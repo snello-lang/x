@@ -1,0 +1,203 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// maxOnePassEntries is the most entries a one-pass table may hold, a
+// state's for each class of bytes; a larger program is left to the
+// other engines.
+const maxOnePassEntries = 64 * 1024
+
+// noState marks an entry of the table no byte of its class takes, and
+// an instruction that starts no state.
+const noState = -1
+
+// noActions marks a state with no path to the match.
+const noActions = -1
+
+// A onePassStep is one thing a one-pass path does on its way to a byte
+// or to the match: record the place in a slot, or check an assertion.
+struct onePassStep impl Copy, Clone {
+	slot        int
+	empty       opcode
+	isAssertion bool
+}
+
+// A onePassPath is a path being followed while a table is built: where
+// it is, and what it has done on its way.
+struct onePassPath {
+	pc    int
+	steps []onePassStep
+}
+
+// A onePass finds the groups of a match whose span is known, for a
+// pattern in which at most one thread can go on at each place: at each
+// byte, one transition of its table says the next state and the slots
+// to record on the way, so the groups are found in one pass over the
+// span, a look-up a byte. A state is an instruction a thread goes on
+// from; its entry for a class of bytes is the one path from it, through
+// splits, saves and assertions, to a byte of that class.
+struct onePass {
+	next    []int
+	actions []int
+	matches []int
+	steps   [][]onePassStep
+	stride  int
+}
+
+// search fills slots with the groups of the match from start to end,
+// and reports whether the one path from start reaches the match at end.
+func (o ref onePass) search(classes ref byteClasses, text ref []byte, start int, end int, slots mut []int) bool {
+	for i := 0; i < len(slots); i++ {
+		slots[i] = noPlace
+	}
+
+	state := 0
+	for at := start; at < end; at++ {
+		entry := state*o.stride + int(classes.classOf[int(text[at])])
+		next := o.next[entry]
+		if next == noState {
+			return false
+		}
+
+		if !applySteps(ref o.steps, o.actions[entry], text, at, mut slots) {
+			return false
+		}
+
+		state = next
+	}
+
+	if o.matches[state] == noActions {
+		return false
+	}
+
+	return applySteps(ref o.steps, o.matches[state], text, end, mut slots)
+}
+
+// newOnePass returns the one-pass table of a program, or None when the
+// program is not one-pass: when two paths from a state reach one class
+// of bytes, or the match, or pass one instruction, or the table would
+// be too large.
+func newOnePass(p ref program, classes ref byteClasses) onePass? {
+	stride := len(classes.representatives) - 1
+	o := onePass{next: []int{}, actions: []int{}, matches: []int{}, steps: [][]onePassStep{}, stride: stride}
+	stateOf := make([]int, len(p.insts))
+	for i := 0; i < len(stateOf); i++ {
+		stateOf[i] = noState
+	}
+
+	roots := []int{p.start}
+	stateOf[p.start] = 0
+	visited := make([]bool, len(p.insts))
+	for k := 0; k < len(roots); k++ {
+		if (k+1)*stride > maxOnePassEntries {
+			return None
+		}
+
+		for c := 0; c < stride; c++ {
+			o.next.Push(noState)
+			o.actions.Push(noActions)
+		}
+
+		o.matches.Push(noActions)
+		for i := 0; i < len(visited); i++ {
+			visited[i] = false
+		}
+
+		paths := []onePassPath{onePassPath{pc: roots[k], steps: []onePassStep{}}}
+		for len(paths) > 0 {
+			path := paths.Pop() ?? break
+			pc := path.pc
+			steps := path.steps
+			for {
+				if visited[pc] {
+					return None
+				}
+
+				visited[pc] = true
+				instruction := ref p.insts[pc]
+				match instruction.kind {
+					split => {
+						paths.Push(onePassPath{pc: instruction.out2, steps: steps.Clone()})
+						pc = instruction.out
+						continue
+					},
+					nop => {
+						pc = instruction.out
+						continue
+					},
+					save => {
+						steps.Push(onePassStep{slot: instruction.slot, empty: emptyMatch, isAssertion: false})
+						pc = instruction.out
+						continue
+					},
+					assertion => {
+						steps.Push(onePassStep{slot: 0, empty: instruction.empty, isAssertion: true})
+						pc = instruction.out
+						continue
+					},
+					bytes => {
+						o.steps.Push(steps.Clone())
+						index := len(o.steps) - 1
+						transitions := ref instruction.transitions
+						for t := 0; t < len(transitions); t++ {
+							target := transitions[t].next
+							if stateOf[target] == noState {
+								stateOf[target] = len(roots)
+								roots.Push(target)
+							}
+
+							first := int(classes.classOf[int(transitions[t].low)])
+							last := int(classes.classOf[int(transitions[t].high)])
+							for c := first; c <= last; c++ {
+								entry := k*stride + c
+								if o.next[entry] != noState {
+									return None
+								}
+
+								o.next[entry] = stateOf[target]
+								o.actions[entry] = index
+							}
+						}
+					},
+					matched => {
+						if o.matches[k] != noActions {
+							return None
+						}
+
+						o.steps.Push(steps.Clone())
+						o.matches[k] = len(o.steps) - 1
+					},
+				}
+
+				break
+			}
+		}
+	}
+
+	return Some(o)
+}
+
+// applySteps does the steps of the list at index at the place at:
+// records it in each slot kept, and checks each assertion. It reports
+// whether every assertion held.
+func applySteps(steps ref [][]onePassStep, index int, text ref []byte, at int, slots mut []int) bool {
+	list := ref steps[index]
+	for i := 0; i < len(list); i++ {
+		step := list[i]
+		if step.isAssertion {
+			if !holdsAt(step.empty, text, at) {
+				return false
+			}
+
+			continue
+		}
+
+		if step.slot < len(slots) {
+			slots[step.slot] = at
+		}
+	}
+
+	return true
+}

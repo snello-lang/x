@@ -1,0 +1,6 @@
+Meeting notes
+2026-11-30: planned the parser and the engines
+the review is on 2026-12-02, after the measurements
+questions to ana@example.com or to the list
+no date on this line
+2026-12-24 is the day of the release

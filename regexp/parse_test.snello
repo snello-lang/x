@@ -1,0 +1,291 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"strconv"
+	"strings"
+)
+
+// A parseCase is a pattern and its tree, written as dump writes it.
+struct parseCase {
+	pattern string
+	tree    string
+}
+
+// A refusalCase is a pattern the parser refuses, why, and the part of
+// the pattern the Error names.
+struct refusalCase {
+	pattern string
+	kind    Kind
+	text    string
+}
+
+// Every form of the syntax, each parsed into the tree it means.
+func TestParse() {
+	cases := []parseCase{
+		parseCase{"", "emp{}"},
+		parseCase{"a", "lit{a}"},
+		parseCase{"abc", "lit{abc}"},
+		parseCase{"a|b", "alt{lit{a}lit{b}}"},
+		parseCase{"a|", "alt{lit{a}emp{}}"},
+		parseCase{"|a", "alt{emp{}lit{a}}"},
+		parseCase{"ab|cd|e", "alt{lit{ab}lit{cd}lit{e}}"},
+		parseCase{"a*", "star{lit{a}}"},
+		parseCase{"a+", "plus{lit{a}}"},
+		parseCase{"a?", "que{lit{a}}"},
+		parseCase{"a*?", "nstar{lit{a}}"},
+		parseCase{"a+?", "nplus{lit{a}}"},
+		parseCase{"a??", "nque{lit{a}}"},
+		parseCase{"a{2}", "rep{2,2 lit{a}}"},
+		parseCase{"a{2,}", "rep{2,-1 lit{a}}"},
+		parseCase{"a{2,5}", "rep{2,5 lit{a}}"},
+		parseCase{"a{2,5}?", "nrep{2,5 lit{a}}"},
+		parseCase{"a{0,1000}", "rep{0,1000 lit{a}}"},
+		parseCase{"ab*c", "cat{lit{a}star{lit{b}}lit{c}}"},
+		parseCase{"(?U)a*", "nstar{lit{a}}"},
+		parseCase{"(?U)a*?", "star{lit{a}}"},
+		parseCase{"a{", "lit{a{}"},
+		parseCase{"a{2", "lit{a{2}"},
+		parseCase{"a{,2}", "lit{a{,2}}"},
+		parseCase{"a{x}", "lit{a{x}}"},
+		parseCase{"(a)", "cap{lit{a}}"},
+		parseCase{"(a)(b)", "cat{cap{lit{a}}cap{lit{b}}}"},
+		parseCase{"(?P<first>a)", "cap{first:lit{a}}"},
+		parseCase{"(?<first>a)", "cap{first:lit{a}}"},
+		parseCase{"(?:a)", "lit{a}"},
+		parseCase{"(?:ab)*", "star{lit{ab}}"},
+		parseCase{"()", "cap{emp{}}"},
+		parseCase{"(a|b)c", "cat{cap{alt{lit{a}lit{b}}}lit{c}}"},
+		parseCase{"[abc]", "cc{0x61-0x63}"},
+		parseCase{"[a-c]", "cc{0x61-0x63}"},
+		parseCase{"[a-cx-z]", "cc{0x61-0x63 0x78-0x7a}"},
+		parseCase{"[^a]", "cc{0x0-0x60 0x62-0x10ffff}"},
+		parseCase{"[]a]", "cc{0x5d 0x61}"},
+		parseCase{"[^]a]", "cc{0x0-0x5c 0x5e-0x60 0x62-0x10ffff}"},
+		parseCase{"[a-]", "cc{0x2d 0x61}"},
+		parseCase{"[-a]", "cc{0x2d 0x61}"},
+		parseCase{"[a-b-c]", "cc{0x2d 0x61-0x63}"},
+		parseCase{"[\\]]", "cc{0x5d}"},
+		parseCase{"[\\d\\s]", "cc{0x9-0xa 0xc-0xd 0x20 0x30-0x39}"},
+		parseCase{"[[:alpha:]]", "cc{0x41-0x5a 0x61-0x7a}"},
+		parseCase{"[[:^alpha:]]", "cc{0x0-0x40 0x5b-0x60 0x7b-0x10ffff}"},
+		parseCase{"[[:word:][:space:]]", "cc{0x9-0xd 0x20 0x30-0x39 0x41-0x5a 0x5f 0x61-0x7a}"},
+		parseCase{"[[]", "cc{0x5b}"},
+		parseCase{"[[:]", "cc{0x3a 0x5b}"},
+		parseCase{"\\d", "cc{0x30-0x39}"},
+		parseCase{"\\D", "cc{0x0-0x2f 0x3a-0x10ffff}"},
+		parseCase{"\\s", "cc{0x9-0xa 0xc-0xd 0x20}"},
+		parseCase{"\\w", "cc{0x30-0x39 0x41-0x5a 0x5f 0x61-0x7a}"},
+		parseCase{"\\p{Cc}", "cc{0x0-0x1f 0x7f-0x9f}"},
+		parseCase{"\\p{^Cc}", "cc{0x20-0x7e 0xa0-0x10ffff}"},
+		parseCase{"\\P{Cc}", "cc{0x20-0x7e 0xa0-0x10ffff}"},
+		parseCase{"\\P{^Cc}", "cc{0x0-0x1f 0x7f-0x9f}"},
+		parseCase{"\\p{Any}", "cc{0x0-0x10ffff}"},
+		parseCase{"[\\p{Cc}a]", "cc{0x0-0x1f 0x61 0x7f-0x9f}"},
+		parseCase{".", "cc{0x0-0x9 0xb-0x10ffff}"},
+		parseCase{"(?s).", "cc{0x0-0x10ffff}"},
+		parseCase{"(?i)k", "cc{0x4b 0x6b 0x212a}"},
+		parseCase{"(?i)1", "lit{1}"},
+		parseCase{"(?i)[a-c]", "cc{0x41-0x43 0x61-0x63}"},
+		parseCase{"(?i)[^k]", "cc{0x0-0x4a 0x4c-0x6a 0x6c-0x2129 0x212b-0x10ffff}"},
+		parseCase{"(?i)a(?-i)b", "cat{cc{0x41 0x61}lit{b}}"},
+		parseCase{"(?i:a)b", "cat{cc{0x41 0x61}lit{b}}"},
+		parseCase{"((?i)a)b", "cat{cap{cc{0x41 0x61}}lit{b}}"},
+		parseCase{"^$", "cat{bot{}eot{}}"},
+		parseCase{"(?m)^$", "cat{bol{}eol{}}"},
+		parseCase{"(?m:^)$", "cat{bol{}eot{}}"},
+		parseCase{"\\A\\z\\b\\B", "cat{bot{}eot{}wb{}nwb{}}"},
+		parseCase{"\\Qa.b*\\E", "lit{a.b*}"},
+		parseCase{"\\Qa.b", "lit{a.b}"},
+		parseCase{"\\Qab\\Ec*", "cat{lit{ab}star{lit{c}}}"},
+		parseCase{"\\x41\\x{42}\\103", "lit{ABC}"},
+		parseCase{"\\x{263a}", "lit{☺}"},
+		parseCase{"\\.\\*\\\\", "lit{.*\\}"},
+		parseCase{"\\t\\n", "lit{\t\n}"},
+		parseCase{"日本", "lit{日本}"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		parsed := expect.IsOk(parse(ref cases[i].pattern))
+		expect.Equal(ref dump(ref parsed), ref cases[i].tree)
+	}
+}
+
+// Every refusal, by its Kind, with the part of the pattern its Error
+// names.
+func TestParseRefusals() {
+	cases := []refusalCase{
+		refusalCase{"(a", MissingParen, "(a"},
+		refusalCase{"(?i", MissingParen, "(?i"},
+		refusalCase{"a)", UnexpectedParen, "a)"},
+		refusalCase{"[a", MissingBracket, "[a"},
+		refusalCase{"[]", MissingBracket, "[]"},
+		refusalCase{"a\\", TrailingBackslash, "\\"},
+		refusalCase{"[a\\", TrailingBackslash, "\\"},
+		refusalCase{"\\y", InvalidEscape, "\\y"},
+		refusalCase{"\\é", InvalidEscape, "\\é"},
+		refusalCase{"\\xZ1", InvalidEscape, "\\xZ"},
+		refusalCase{"\\x4", InvalidEscape, "\\x4"},
+		refusalCase{"\\x{}", InvalidEscape, "\\x{}"},
+		refusalCase{"\\x{12", InvalidEscape, "\\x{12"},
+		refusalCase{"\\x{110000}", InvalidEscape, "\\x{110000"},
+		refusalCase{"[\\b]", InvalidEscape, "\\b"},
+		refusalCase{"[z-a]", InvalidCharRange, "z-a"},
+		refusalCase{"[a-\\d]", InvalidCharRange, "a-\\d"},
+		refusalCase{"[[:foo:]]", InvalidCharClass, "[:foo:]"},
+		refusalCase{"\\p{Foo}", InvalidCharClass, "\\p{Foo}"},
+		refusalCase{"\\pX", InvalidCharClass, "\\pX"},
+		refusalCase{"\\p{L", InvalidCharClass, "\\p{L"},
+		refusalCase{"\\p", InvalidCharClass, "\\p"},
+		refusalCase{"(?P<>a)", InvalidNamedCapture, "(?P<>"},
+		refusalCase{"(?P<a-b>x)", InvalidNamedCapture, "(?P<a-b>"},
+		refusalCase{"(?P<name", InvalidNamedCapture, "(?P<name"},
+		refusalCase{"(?P<x>a)(?<x>b)", DuplicateCaptureName, "(?<x>"},
+		refusalCase{"(?z)", InvalidGroup, "(?z"},
+		refusalCase{"(?é)", InvalidGroup, "(?é"},
+		refusalCase{"(?i-)", InvalidGroup, "(?i-)"},
+		refusalCase{"(?-)", InvalidGroup, "(?-)"},
+		refusalCase{"(?)", InvalidGroup, "(?)"},
+		refusalCase{"(?i-m-s)", InvalidGroup, "(?i-m-"},
+		refusalCase{"(?P>x)", InvalidGroup, "(?P>"},
+		refusalCase{"*a", MissingRepeatArgument, "*"},
+		refusalCase{"(|+)", MissingRepeatArgument, "+"},
+		refusalCase{"a|{2}", MissingRepeatArgument, "{2}"},
+		refusalCase{"a**", NestedRepetition, "**"},
+		refusalCase{"a*??", NestedRepetition, "*??"},
+		refusalCase{"a{2}{3}", NestedRepetition, "{2}{3}"},
+		refusalCase{"a{1001}", RepeatCount, "{1001}"},
+		refusalCase{"a{0,1001}", RepeatCount, "{0,1001}"},
+		refusalCase{"a{99999999999999999999}", RepeatCount, "{99999999999999999999}"},
+		refusalCase{"a{2,1}", RepeatCount, "{2,1}"},
+		refusalCase{"a\xffb", InvalidUTF8, "a\xffb"},
+		refusalCase{"(a)\\1", Backreference, "\\1"},
+		refusalCase{"(a)\\9", Backreference, "\\9"},
+		refusalCase{"\\k<x>", Backreference, "\\k"},
+		refusalCase{"(?P=x)", Backreference, "(?P="},
+		refusalCase{"(?=a)", Lookaround, "(?="},
+		refusalCase{"(?!a)", Lookaround, "(?!"},
+		refusalCase{"(?<=a)", Lookaround, "(?<="},
+		refusalCase{"(?<!a)", Lookaround, "(?<!"},
+		refusalCase{"a*+", PossessiveRepetition, "*+"},
+		refusalCase{"a{2}+", PossessiveRepetition, "{2}+"},
+		refusalCase{"(?>a)", AtomicGroup, "(?>"},
+		refusalCase{"\\Z", UnsupportedEscape, "\\Z"},
+		refusalCase{"\\G", UnsupportedEscape, "\\G"},
+		refusalCase{"\\C", UnsupportedEscape, "\\C"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		refused := expect.IsErr(parse(ref cases[i].pattern))
+		expect.Equal(ref refused.Kind(), ref cases[i].kind)
+		expect.Equal(ref refused.Text, ref cases[i].text)
+	}
+}
+
+// Groups nest a thousand deep, and no deeper; the parser keeps them in
+// a stack of its own, so the depth costs no stack of the program's.
+func TestParseNesting() {
+	expect.IsOk(parse(ref nested(maxDepth)))
+	refused := expect.IsErr(parse(ref nested(maxDepth + 1)))
+	expect.Equal(ref refused.Kind(), ref NestingDepth)
+}
+
+// Each group is numbered in the order its ( comes, and named or not.
+func TestParseGroupNames() {
+	parsed := expect.IsOk(parse("(a)(?P<second>b)((?:c)(?<fourth>d))"))
+	expect.EqualSlice(ref parsed.names, ref []string{"", "", "second", "", "fourth"})
+}
+
+// nested returns depth groups, each inside the one before, around a.
+func nested(depth int) string {
+	return strings.Repeat("(", depth).Expect("a small count") + "a" + strings.Repeat(")", depth).Expect("a small count")
+}
+
+// dump writes a tree in the form the cases are written in: each node's
+// name and, in braces, what it holds.
+func dump(t ref tree) string {
+	var b strings.Builder
+	dumpNode(mut b, t, t.root)
+	return b.String()
+}
+
+// dumpNode writes the node at index and what is under it.
+func dumpNode(b mut strings.Builder, t ref tree, index int) {
+	n := ref t.nodes[index]
+	lazy := if n.greedy { "" } else { "n" }
+	match n.op {
+		emptyMatch => b.WriteString("emp{"),
+		literal => {
+			b.WriteString("lit{")
+			for i := 0; i < len(n.runes); i++ {
+				b.WriteRune(n.runes[i])
+			}
+		},
+		class => {
+			b.WriteString("cc{")
+			for i := 0; i < len(n.ranges); i++ {
+				if i > 0 {
+					b.WriteByte(' ')
+				}
+
+				writeHex(mut b, n.ranges[i].Low)
+				if n.ranges[i].High != n.ranges[i].Low {
+					b.WriteByte('-')
+					writeHex(mut b, n.ranges[i].High)
+				}
+			}
+		},
+		beginLine => b.WriteString("bol{"),
+		endLine => b.WriteString("eol{"),
+		beginText => b.WriteString("bot{"),
+		endText => b.WriteString("eot{"),
+		wordBoundary => b.WriteString("wb{"),
+		noWordBoundary => b.WriteString("nwb{"),
+		runeStart => b.WriteString("rs{"),
+		capture => {
+			b.WriteString("cap{")
+			if t.names[n.group].Len() > 0 {
+				b.WriteString(ref t.names[n.group])
+				b.WriteByte(':')
+			}
+		},
+		star => {
+			b.WriteString(lazy)
+			b.WriteString("star{")
+		},
+		plus => {
+			b.WriteString(lazy)
+			b.WriteString("plus{")
+		},
+		quest => {
+			b.WriteString(lazy)
+			b.WriteString("que{")
+		},
+		repeat => {
+			b.WriteString(lazy)
+			b.WriteString("rep{")
+			b.WriteString(strconv.Itoa(n.min))
+			b.WriteByte(',')
+			b.WriteString(strconv.Itoa(n.max))
+			b.WriteByte(' ')
+		},
+		concat => b.WriteString("cat{"),
+		alternate => b.WriteString("alt{"),
+	}
+
+	for i := 0; i < len(n.subs); i++ {
+		dumpNode(mut b, t, n.subs[i])
+	}
+
+	b.WriteByte('}')
+}
+
+// writeHex writes r as 0x and its hexadecimal digits.
+func writeHex(b mut strings.Builder, r rune) {
+	b.WriteString("0x")
+	b.WriteString(strconv.FormatInt(int(r), 16) ?? "")
+}

@@ -1,0 +1,84 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// A counted repetition is rewritten into the copies of its operand it
+// stands for.
+func TestExpandRepeats() {
+	expanded := []parseCase{
+		parseCase{"a{2}", "cat{lit{a}lit{a}}"},
+		parseCase{"a{0}", "emp{}"},
+		parseCase{"a{0,}", "star{lit{a}}"},
+		parseCase{"a{1,}", "cat{plus{lit{a}}}"},
+		parseCase{"a{2,}", "cat{lit{a}plus{lit{a}}}"},
+		parseCase{"a{1,3}", "cat{lit{a}que{cat{lit{a}que{lit{a}}}}}"},
+		parseCase{"a{0,2}?", "cat{nque{cat{lit{a}nque{lit{a}}}}}"},
+	}
+
+	for i := 0; i < len(expanded); i++ {
+		t := parse(ref expanded[i].pattern).Expect("parsed")
+		expandRepeats(mut t)
+		expect.Equal(ref dump(ref t), ref expanded[i].tree)
+	}
+}
+
+// A pattern whose repetitions multiply past the limit is refused, and
+// fast, the compile stopping at the limit.
+func TestTooLarge() {
+	refused := expect.IsErr(New("((a{1000}){1000}){1000}"))
+	expect.Equal(ref refused.Kind(), ref TooLarge)
+	expect.IsOk(New("a{1000}"))
+	many := strings.Repeat("a{0,1000}", 8000).Expect("a small count")
+	started := time.Now()
+	expect.Equal(ref expect.IsErr(New(ref many)).Kind(), ref TooLarge)
+	expect.True(time.Since(started).Milliseconds() < 100)
+	expect.IsOk(New(`\pL{100}`))
+}
+
+// A negated class under the i flag compiles fast: what it negates is
+// folded, not the rest of Unicode.
+func TestFoldedClassSpeed() {
+	pattern := strings.Repeat("(?i)\\W", 200).Expect("a small count")
+	started := time.Now()
+	expect.IsOk(New(ref pattern))
+	expect.True(time.Since(started).Milliseconds() < 20)
+}
+
+// A class of ASCII alone compiles to one instruction, read forward or
+// backward; the assertions of a text's or a line's ends change places
+// backward.
+func TestCompileShapes() {
+	expect.True(isASCIIClass(ref []unicode.Range{unicode.Range{Low: 'a', High: 'z'}}))
+	expect.False(isASCIIClass(ref []unicode.Range{unicode.Range{Low: 'a', High: 0x80}}))
+	expect.False(isASCIIClass(ref []unicode.Range{}))
+	t := parse("[a-z]").Expect("parsed")
+	forward := compile(mut t, "[a-z]").Expect("compiled")
+	reversed := compileReversed(ref t, "[a-z]").Expect("compiled")
+	expect.Equal(ref countKind(ref forward, bytes), ref 2)
+	expect.Equal(ref countKind(ref reversed, bytes), ref 1)
+	expect.Equal(ref countKind(ref reversed, save), ref 0)
+	expect.Equal(ref mirroredAssertion(beginText), ref endText)
+	expect.Equal(ref mirroredAssertion(endLine), ref beginLine)
+	expect.Equal(ref mirroredAssertion(wordBoundary), ref wordBoundary)
+}
+
+// countKind returns how many instructions of p are of kind.
+func countKind(p ref program, kind instKind) int {
+	count := 0
+	for i := 0; i < len(p.insts); i++ {
+		if p.insts[i].kind == kind {
+			count++
+		}
+	}
+
+	return count
+}

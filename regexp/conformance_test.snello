@@ -1,0 +1,465 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
+
+// The file of RE2's search tests and the words that open its parts.
+const re2SearchFile = "testdata/re2-search.txt"
+const stringsSection = "strings"
+const regexpsSection = "regexps"
+
+// The results of one pattern on one text, in the order the file gives
+// them: the match of the whole text and the leftmost-first match, then
+// both leftmost-longest.
+const resultsPerText = 4
+
+// The most failures a conformance test lists before it stops listing.
+const failuresListed = 25
+
+// A searchCase is a pattern compiled the four ways the file's results
+// are for.
+struct searchCase {
+	first       Regexp
+	full        Regexp
+	longest     Regexp
+	fullLongest Regexp
+	pattern     string
+}
+
+// Every pattern of RE2's search tests, on every text, matches as RE2
+// does: the whole text and the leftmost-first match, then both
+// leftmost-longest, with every group's span.
+func TestRE2Search() {
+	data := os.ReadFile(re2SearchFile).Expect("the RE2 search tests are in testdata")
+	file := string(data)
+	lines := file.Lines()
+	texts := []string{}
+	inStrings := false
+	failures := 0
+	checked := 0
+	i := 0
+	for i < len(lines) {
+		line := lines[i]
+		i++
+		match {
+			line == stringsSection => {
+				texts.Clear()
+				inStrings = true
+			},
+			line == regexpsSection => inStrings = false,
+			len(line) > 0 && line[0] == '"' && inStrings => texts.Push(strconv.Unquote(line).Expect("a quoted text")),
+			len(line) > 0 && line[0] == '"' => {
+				pattern := strconv.Unquote(line).Expect("a quoted pattern")
+				compiled := compileSearchCase(ref pattern)
+				for t := 0; t < len(texts); t++ {
+					results := lines[i].Split(";")
+					i++
+					cases := ref compiled ?? continue
+					if !isSingleBytes(ref texts[t]) && pattern.Contains("\\B") {
+						continue
+					}
+
+					for k := 0; k < resultsPerText; k++ {
+						re := match k {
+							0 => ref cases.full,
+							1 => ref cases.first,
+							2 => ref cases.fullLongest,
+							_ => ref cases.longest,
+						}
+
+						got := spansText(re.CapturesBytes(texts[t].Bytes()))
+						checked++
+						if got != *results[k] {
+							failures++
+							if failures <= failuresListed {
+								testing.Logf("%s on %s, result %d: got %s, want %s", strconv.Quote(pattern), strconv.Quote(texts[t]), k, got, results[k])
+							}
+						}
+					}
+				}
+			},
+			_ => {},
+		}
+	}
+
+	testing.Logf("%d results checked", checked)
+	expect.Equal(ref failures, ref 0)
+}
+
+// compileSearchCase compiles pattern the four ways, or returns None for
+// a pattern of RE2's syntax the package refuses by design, \C.
+func compileSearchCase(pattern ref string) searchCase? {
+	whole := "\\A(?:" + pattern + ")\\z"
+	first := match New(pattern) {
+		Ok(re) => re,
+		Err(refused) => {
+			expect.Equal(ref refused.Kind(), ref UnsupportedEscape)
+			return None
+		},
+	}
+
+	return Some(searchCase{
+		first: first,
+		full: New(ref whole).Expect("compiled"),
+		longest: NewLongest(pattern).Expect("compiled"),
+		fullLongest: NewLongest(ref whole).Expect("compiled"),
+		pattern: pattern.Clone(),
+	})
+}
+
+// spansText writes a search's result as the file writes it: - for no
+// match, or each group's span as start-end, - for one that took no
+// part, separated by spaces.
+func spansText(found Captures?) string {
+	captures := found ?? return "-"
+	var b strings.Builder
+	for g := 0; g < captures.Len(); g++ {
+		if g > 0 {
+			b.WriteByte(' ')
+		}
+
+		if span := captures.Get(g) {
+			b.WriteString(strconv.Itoa(span.Start))
+			b.WriteByte('-')
+			b.WriteString(strconv.Itoa(span.End))
+		} else {
+			b.WriteByte('-')
+		}
+	}
+
+	return b.String()
+}
+
+// isSingleBytes reports whether every byte of text is ASCII.
+func isSingleBytes(text ref string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] >= 0x80 {
+			return false
+		}
+	}
+
+	return true
+}
+
+// The AT&T POSIX tests, each a file of lines of tab-separated fields:
+// the flags, E for a POSIX extended pattern, L for a literal, i to
+// ignore case and $ for escapes; the pattern; the text; the result.
+const posixFiles = "testdata/basic.dat testdata/nullsubexpr.dat testdata/repetition.dat"
+const nullField = "NULL"
+const nilField = "NIL"
+const sameField = "SAME"
+const noMatchResult = "NOMATCH"
+const unspecifiedEndpoint = "?"
+
+// Every extended pattern of the AT&T POSIX tests matches as POSIX
+// defines it, leftmost-longest, with every group's span, under the m
+// flag, since POSIX's ^ and $ match at each line. A text that is not
+// valid UTF-8 is left out: POSIX matches bytes, and here a byte that is
+// not part of valid UTF-8 matches no character.
+func TestPOSIX() {
+	files := posixFiles.Split(" ")
+	failures := 0
+	checked := 0
+	for f := 0; f < len(files); f++ {
+		data := os.ReadFile(files[f]).Expect("the POSIX tests are in testdata")
+		file := string(data)
+		lastPattern := ""
+		lines := file.Lines()
+		for n := 0; n < len(lines); n++ {
+			fields := fieldsOf(lines[n]) ?? continue
+			flags := ref fields[0]
+			if len(flags) == 0 || !flags.Contains("E") && !flags.Contains("L") {
+				continue
+			}
+
+			pattern := if fields[1] == sameField { lastPattern.Clone() } else { fields[1].Clone() }
+			lastPattern = pattern.Clone()
+			text := fields[2].Clone()
+			if flags.Contains("$") {
+				pattern = strconv.Unquote(ref ("\"" + pattern + "\"")).Expect("an escaped pattern")
+				text = strconv.Unquote(ref ("\"" + text + "\"")).Expect("an escaped text")
+			}
+
+			if flags.Contains("L") {
+				pattern = QuoteMeta(ref pattern)
+			}
+
+			if !utf8.ValidString(ref text) {
+				continue
+			}
+
+			prefix := if flags.Contains("i") { "(?mi)" } else { "(?m)" }
+			result := ref fields[3]
+			checked++
+			compiled := NewLongest(ref (prefix + pattern))
+			wantsCompile := len(result) == 0 || result[0] < 'A' || result[0] > 'Z' || *result == noMatchResult
+			re := match compiled {
+				Ok(re) => re,
+				Err(refused) => {
+					if wantsCompile {
+						failures++
+						testing.Logf("%s:%d: %s refused: %s", files[f], n+1, strconv.Quote(pattern), refused.Error())
+					}
+
+					continue
+				},
+			}
+
+			if !wantsCompile {
+				failures++
+				testing.Logf("%s:%d: %s compiled, want an error", files[f], n+1, strconv.Quote(pattern))
+				continue
+			}
+
+			got := re.Captures(ref text)
+			want := posixSpans(result)
+			if !isSameSpans(ref slotsOf(ref got), ref want) {
+				failures++
+				if failures <= failuresListed {
+					testing.Logf("%s:%d: %s on %s: got %s, want %s", files[f], n+1, strconv.Quote(pattern), strconv.Quote(text), spansText(got), result)
+				}
+			}
+		}
+	}
+
+	testing.Logf("%d lines checked", checked)
+	expect.Equal(ref failures, ref 0)
+}
+
+// fieldsOf returns the fields of a test line, NULL read as the empty
+// string, or None for a blank line, a comment, a control line, a line
+// with NIL, or one with fewer than four fields.
+func fieldsOf(line ref string) ([]string)? {
+	if len(line) == 0 || line[0] == '#' {
+		return None
+	}
+
+	fields := []string{}
+	pieces := line.Split("\t")
+	for i := 0; i < len(pieces); i++ {
+		if len(pieces[i]) == 0 {
+			continue
+		}
+
+		if *pieces[i] == nilField {
+			return None
+		}
+
+		fields.Push(if *pieces[i] == nullField { "" } else { pieces[i].Clone() })
+	}
+
+	if len(fields) < 4 {
+		return None
+	}
+
+	return Some(fields)
+}
+
+// posixSpans reads a result field: none for NOMATCH, or the slots it
+// lists, (0,3)(1,2), ? for a group that took no part.
+func posixSpans(result ref string) []int {
+	if *result == noMatchResult {
+		return []int{}
+	}
+
+	slots := []int{}
+	pieces := result.Split(")")
+	for i := 0; i < len(pieces); i++ {
+		piece := pieces[i].TrimPrefix("(")
+		if len(piece) == 0 {
+			continue
+		}
+
+		if (start, end) := piece.SplitOnce(",") {
+			slots.Push(endpointOf(start))
+			slots.Push(endpointOf(end))
+		}
+	}
+
+	return slots
+}
+
+// endpointOf reads one end of a span in a result field, ? for none.
+func endpointOf(text ref string) int {
+	if *text == unspecifiedEndpoint {
+		return noPlace
+	}
+
+	return strconv.Atoi(text).Expect("a number")
+}
+
+// isSameSpans reports whether a search's slots, none for no match,
+// are those want lists, none for NOMATCH; groups past want's are left
+// out.
+func isSameSpans(got ref []int, want ref []int) bool {
+	if len(got) == 0 || len(want) == 0 {
+		return len(got) == len(want)
+	}
+
+	for i := 0; i < len(want) && i < len(got); i++ {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// slotsOf returns the slots of a search's result, none for no match.
+func slotsOf(found ref (Captures?)) []int {
+	if captures := found {
+		return captures.slots.Clone()
+	}
+
+	return []int{}
+}
+
+// Every engine agrees with the Pike VM on the first match, leftmost-
+// first and leftmost-longest, for every pattern and text of RE2's
+// search tests, from every place: the DFAs on its span, the backtracker
+// and, for a one-pass pattern, the one-pass table on its groups; and
+// the DFAs answer for each without giving up.
+func TestEnginesAgree() {
+	data := os.ReadFile(re2SearchFile).Expect("the RE2 search tests are in testdata")
+	file := string(data)
+	lines := file.Lines()
+	texts := []string{}
+	inStrings := false
+	disagreements := 0
+	givenUp := 0
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		match {
+			line == stringsSection => {
+				texts.Clear()
+				inStrings = true
+			},
+			line == regexpsSection => inStrings = false,
+			len(line) > 0 && line[0] == '"' && inStrings => texts.Push(strconv.Unquote(line).Expect("a quoted text")),
+			len(line) > 0 && line[0] == '"' => {
+				pattern := strconv.Unquote(line).Expect("a quoted pattern")
+				first := New(ref pattern) ?? continue
+				longest := NewLongest(ref pattern).Expect("compiled")
+				for t := 0; t < len(texts); t++ {
+					for k := 0; k < 2; k++ {
+						re := if k == 0 { ref first } else { ref longest }
+						c := re.shared.Get()
+						work := newScratch(c)
+						text := texts[t].Bytes()
+						for start := 0; start <= len(text); start++ {
+							dfa := work.findSpan(c, text, start)
+							pike := work.pikeSpan(c, text, start)
+							if !isSameSpan(ref dfa, ref pike) {
+								disagreements++
+								if disagreements <= failuresListed {
+									testing.Logf("%s on %s from %d: the DFAs give %s, the Pike VM %s", strconv.Quote(pattern), strconv.Quote(texts[t]), start, spanText(ref dfa), spanText(ref pike))
+								}
+							}
+
+							if span := ref dfa {
+								disagreements += backtrackerDisagrees(c, mut work, text, span, ref pattern, ref texts[t])
+								disagreements += onePassDisagrees(c, mut work, text, span, ref pattern, ref texts[t])
+							}
+
+							match work.forward.searchForward(ref c.program, ref c.classes, text, start, c.program.unanchored, false, ref c.filter) {
+								gaveUp => givenUp++,
+								_ => {},
+							}
+						}
+					}
+				}
+			},
+			_ => {},
+		}
+	}
+
+	expect.Equal(ref disagreements, ref 0)
+	expect.Equal(ref givenUp, ref 0)
+}
+
+// backtrackerDisagrees returns 1 when the backtracker's groups for the
+// match at span differ from the Pike VM's, and 0 when they agree.
+func backtrackerDisagrees(c ref compiled, work mut scratch, text ref []byte, span ref Span, pattern ref string, subject ref string) int {
+	if !work.groups.search(ref c.program, text, span.Start, true, c.longest, false) {
+		testing.Logf("%s on %s: the Pike VM found no match at %d", strconv.Quote(pattern), strconv.Quote(subject), span.Start)
+		return 1
+	}
+
+	if !work.backtracker.search(ref c.program, text, span.Start, span.End) {
+		testing.Logf("%s on %s: the backtracker found no match at %d", strconv.Quote(pattern), strconv.Quote(subject), span.Start)
+		return 1
+	}
+
+	if !isSameSpans(ref work.backtracker.slots, ref work.groups.found) {
+		testing.Logf("%s on %s: the backtracker gives %s, the Pike VM %s", strconv.Quote(pattern), strconv.Quote(subject), slotsText(ref work.backtracker.slots), slotsText(ref work.groups.found))
+		return 1
+	}
+
+	return 0
+}
+
+// onePassDisagrees returns 1 when the pattern is one-pass and the
+// one-pass table's groups for the match at span differ from the Pike
+// VM's, or it finds no match there, and 0 otherwise.
+func onePassDisagrees(c ref compiled, work mut scratch, text ref []byte, span ref Span, pattern ref string, subject ref string) int {
+	table := newOnePass(ref c.program, ref c.classes) ?? return 0
+	slots := make([]int, c.program.slots)
+	if !table.search(ref c.classes, text, span.Start, span.End, mut slots) {
+		testing.Logf("%s on %s: the one-pass table found no match at %d", strconv.Quote(pattern), strconv.Quote(subject), span.Start)
+		return 1
+	}
+
+	if !work.groups.search(ref c.program, text, span.Start, true, c.longest, false) || !isSameSpans(ref slots, ref work.groups.found) {
+		testing.Logf("%s on %s: the one-pass table gives %s, the Pike VM %s", strconv.Quote(pattern), strconv.Quote(subject), slotsText(ref slots), slotsText(ref work.groups.found))
+		return 1
+	}
+
+	return 0
+}
+
+// slotsText writes slots as numbers separated by spaces.
+func slotsText(slots ref []int) string {
+	var b strings.Builder
+	for i := 0; i < len(slots); i++ {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+
+		b.WriteString(strconv.Itoa(slots[i]))
+	}
+
+	return b.String()
+}
+
+// isSameSpan reports whether two searches found the same span, or both
+// none.
+func isSameSpan(a ref (Span?), b ref (Span?)) bool {
+	if x := a {
+		if y := b {
+			return x.Start == y.Start && x.End == y.End
+		}
+
+		return false
+	}
+
+	return b.IsNone()
+}
+
+// spanText writes a search's span as start-end, or - for none.
+func spanText(found ref (Span?)) string {
+	if span := found {
+		return strconv.Itoa(span.Start) + "-" + strconv.Itoa(span.End)
+	}
+
+	return "-"
+}

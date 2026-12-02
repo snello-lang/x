@@ -1,0 +1,64 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// An instKind is what an instruction of a program does.
+enum instKind impl Copy, Eq {
+	bytes     // reads a byte: on to the next of the transition whose range holds it, or the thread ends
+	split     // on to out, and to out2 at lower priority
+	nop       // on to out
+	save      // records the place in slot, then on to out
+	assertion // on to out when the place is as empty asserts
+	matched   // the pattern has matched
+}
+
+// A transition is where a bytes instruction goes on a byte from low to
+// high.
+struct transition impl Copy, Clone, Eq {
+	low  byte
+	high byte
+	next int
+}
+
+// An inst is one instruction of a program. A bytes instruction's
+// transitions are sorted and disjoint, so a byte takes at most one.
+struct inst {
+	kind        instKind
+	out         int
+	out2        int
+	slot        int
+	empty       opcode
+	transitions []transition
+}
+
+// A program is a pattern compiled to instructions over bytes, which
+// every engine runs: a rune is read as the bytes of its UTF-8, and a
+// class as a tree of byte ranges, so no engine decodes the text.
+struct program {
+	insts      []inst
+	start      int      // where a match starts, anchored at the place it is tried
+	unanchored int      // where a search starts that tries each place a rune starts, the earliest first
+	slots      int      // two for each group, the whole match first
+	names      []string // each group's name, "" for one without
+}
+
+// step returns where the bytes instruction at pc goes on c, or None
+// when no transition takes it.
+func (p ref program) step(pc int, c byte) int? {
+	transitions := ref p.insts[pc].transitions
+	low := 0
+	high := len(transitions)
+	for low < high {
+		middle := (low + high) / 2
+		t := transitions[middle]
+		match {
+			c < t.low => high = middle,
+			c > t.high => low = middle + 1,
+			_ => return Some(t.next),
+		}
+	}
+
+	return None
+}

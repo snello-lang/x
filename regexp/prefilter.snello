@@ -1,0 +1,146 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "unicode/utf8"
+
+// commonBytes are the bytes of text from the most frequent to the
+// least: English's letters in their order of frequency, space first,
+// lower case before upper, then digits and punctuation. A byte not
+// listed is rarer than all of them. The rarest byte of a literal is
+// the one its search looks for.
+const commonBytes = " etaoinshrdlcumwfgypbvkjxqz\nETAOINSHRDLCUMWFGYPBVKJXQZ.,'\"-0123456789:;!?()/"
+
+// A prefilter finds the places a match can start, faster than an
+// engine reads the text: the next place one of the literals every
+// match starts with is found.
+struct prefilter {
+	literal []byte
+	rare    byte
+	rareAt  int
+	other   byte
+	otherAt int
+	active  bool
+}
+
+// isActive reports whether the prefilter has anything to look for.
+func (f ref prefilter) isActive() bool {
+	return f.active
+}
+
+// find returns the first place at or after at where the literal
+// starts, or None when it is not in the rest of text. Its rarest byte
+// is looked for, a whole run of text at a time, then its second rarest,
+// then the literal itself.
+func (f ref prefilter) find(text ref []byte, at int) int? {
+	size := len(f.literal)
+	from := at
+	for from+size <= len(text) {
+		window := text[from+f.rareAt : len(text)-size+f.rareAt+1]
+		hit := window.Index(ref f.rare)?
+		candidate := from + hit
+		if text[candidate+f.otherAt] == f.other && isSameBytes(text[candidate:candidate+size], ref f.literal) {
+			return Some(candidate)
+		}
+
+		from = candidate + 1
+	}
+
+	return None
+}
+
+// newPrefilter returns the prefilter of a parsed pattern: the literal
+// every match starts with, when it has one.
+func newPrefilter(t ref tree) prefilter {
+	literal := prefixLiteral(t)
+	if len(literal) == 0 {
+		return prefilter{literal: literal, active: false}
+	}
+
+	rareAt := 0
+	otherAt := 0
+	for i := 1; i < len(literal); i++ {
+		if byteRank(literal[i]) > byteRank(literal[rareAt]) {
+			rareAt = i
+		}
+	}
+
+	for i := 0; i < len(literal); i++ {
+		if i != rareAt && (otherAt == rareAt || byteRank(literal[i]) > byteRank(literal[otherAt])) {
+			otherAt = i
+		}
+	}
+
+	return prefilter{literal: literal.Clone(), rare: literal[rareAt], rareAt: rareAt, other: literal[otherAt], otherAt: otherAt, active: true}
+}
+
+// isLiteralOnly reports whether a pattern is one literal and nothing
+// more, but for groups around it: its matches are the literal's
+// occurrences, and no engine need run.
+func isLiteralOnly(t ref tree) bool {
+	index := t.root
+	for t.nodes[index].op == capture {
+		index = t.nodes[index].subs[0]
+	}
+
+	return t.nodes[index].op == literal && len(t.nodes[index].runes) > 0
+}
+
+// prefixLiteral returns the bytes every match starts with: the pattern's
+// leading parts read in order, through groups and concatenations,
+// literals taken whole and assertions, which match no byte, passed
+// over, up to the first part that is neither; and the leading literal
+// of a plus, which repeats at least once. The parts
+// are read from a stack of nodes, the next on top.
+func prefixLiteral(t ref tree) []byte {
+	prefix := []byte{}
+	pending := []int{t.root}
+	for len(pending) > 0 {
+		index := pending.Pop() ?? break
+		n := ref t.nodes[index]
+		match n.op {
+			capture => pending.Push(n.subs[0]),
+			concat => {
+				for i := len(n.subs) - 1; i >= 0; i-- {
+					pending.Push(n.subs[i])
+				}
+			},
+			literal => {
+				for i := 0; i < len(n.runes); i++ {
+					utf8.AppendRune(mut prefix, n.runes[i])
+				}
+			},
+			emptyMatch | beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | runeStart => {},
+			plus => {
+				pending.Clear()
+				pending.Push(n.subs[0])
+			},
+			_ => break,
+		}
+	}
+
+	return prefix
+}
+
+// byteRank returns how rare b is in text: its place in commonBytes, or
+// past every place for a byte not listed.
+func byteRank(b byte) int {
+	return commonBytes.IndexByte(b) ?? len(commonBytes)
+}
+
+// isSameBytes reports whether a and b hold the same bytes.
+func isSameBytes(a ref []byte, b ref []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+
+	return true
+}

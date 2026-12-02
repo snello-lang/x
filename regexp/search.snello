@@ -1,0 +1,198 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// matcherSlots is the slots a search that asks only whether there is a
+// match keeps: none.
+const matcherSlots = 0
+
+// A reverseReadiness is whether a part of a scratch made when first
+// needed, the reversed program or the one-pass table, is made, or was
+// refused as too large or, for the table, as not one-pass.
+enum reverseReadiness impl Copy, Eq {
+	reverseUnmade
+	reverseMade
+	reverseRefused
+}
+
+// A scratch is the memory one search works in, taken from its Regexp's
+// pool and given back when the search ends: each engine's own. The
+// reversed program, which only finding where a match starts needs, is
+// compiled the first time a search of the scratch needs it, so that a
+// pattern only ever asked whether it matches never compiles it.
+struct scratch {
+	forward      lazyDFA
+	longest      lazyDFA
+	reverse      lazyDFA
+	reversed     program
+	reverseState reverseReadiness
+	matcher      pikeVM
+	spans        pikeVM
+	groups       pikeVM
+	backtracker  backtracker
+	onePass      onePass
+	onePassState reverseReadiness
+	onePassSlots []int
+}
+
+// isMatch reports whether text holds a match from start: the literal
+// found, or the forward DFA stopped at the first place a match ends.
+func (s mut scratch) isMatch(c ref compiled, text ref []byte, start int) bool {
+	if c.literalOnly {
+		return c.filter.find(text, start).IsSome()
+	}
+
+	return match s.forward.searchForward(ref c.program, ref c.classes, text, start, c.program.unanchored, true, ref c.filter) {
+		notFound => false,
+		foundAt(_) => true,
+		gaveUp => s.matcher.search(ref c.program, text, start, false, false, true),
+	}
+}
+
+// findSpan returns the span of the first match from start. A pattern
+// that is one literal is the literal found. Otherwise the forward DFA
+// finds where the leftmost-first match ends; the reversed program, read
+// back from there, finds the leftmost place a match ending there
+// starts, which is where that match starts; for leftmost-longest the
+// longest DFA, anchored there, finds its longest end.
+func (s mut scratch) findSpan(c ref compiled, text ref []byte, start int) Span? {
+	if c.literalOnly {
+		at := c.filter.find(text, start)?
+		return Some(Span{Start: at, End: at + len(c.filter.literal)})
+	}
+
+	end := match s.forward.searchForward(ref c.program, ref c.classes, text, start, c.program.unanchored, false, ref c.filter) {
+		notFound => return None,
+		foundAt(at) => at,
+		gaveUp => return s.pikeSpan(c, text, start),
+	}
+
+	matchStart := match s.reverseStart(c, text, start, end) {
+		foundAt(at) => at,
+		_ => return s.pikeSpan(c, text, start),
+	}
+
+	if !c.longest {
+		return Some(Span{Start: matchStart, End: end})
+	}
+
+	longestEnd := match s.longest.searchForward(ref c.program, ref c.classes, text, matchStart, c.program.start, false, ref c.filter) {
+		foundAt(at) => at,
+		_ => return s.pikeSpan(c, text, start),
+	}
+
+	return Some(Span{Start: matchStart, End: longestEnd})
+}
+
+// findSlots returns the slots of the first match from start: every
+// group's when groups, and the whole match's alone otherwise.
+func (s mut scratch) findSlots(c ref compiled, text ref []byte, start int, groups bool) ([]int)? {
+	span := s.findSpan(c, text, start)?
+	if !groups {
+		return Some([]int{span.Start, span.End})
+	}
+
+	return s.findGroups(c, text, span)
+}
+
+// findGroups returns the slots of every group of the match at span,
+// found along it: by the one-pass table for a one-pass pattern, by the
+// backtracker when the span is short enough for it, and by the Pike VM
+// anchored at the span's start otherwise.
+func (s mut scratch) findGroups(c ref compiled, text ref []byte, span Span) ([]int)? {
+	if s.onePassState == reverseUnmade {
+		s.makeOnePass(c)
+	}
+
+	if s.onePassState == reverseMade && s.onePass.search(ref c.classes, text, span.Start, span.End, mut s.onePassSlots) {
+		return Some(s.onePassSlots.Clone())
+	}
+
+	if s.backtracker.fits(len(c.program.insts), span.End-span.Start) {
+		if s.backtracker.search(ref c.program, text, span.Start, span.End) {
+			return Some(s.backtracker.slots.Clone())
+		}
+
+		return None
+	}
+
+	if !s.groups.search(ref c.program, text, span.Start, true, c.longest, false) {
+		return None
+	}
+
+	return Some(s.groups.found.Clone())
+}
+
+// reverseStart reads text backward from end to low with the reversed
+// program, made first when the scratch has none, and returns where the
+// match ending at end starts; gaveUp when the reversed program is too
+// large to make.
+func (s mut scratch) reverseStart(c ref compiled, text ref []byte, low int, end int) dfaResult {
+	if s.reverseState == reverseUnmade {
+		s.makeReversed(c)
+	}
+
+	if s.reverseState == reverseRefused {
+		return gaveUp
+	}
+
+	return s.reverse.searchReverse(ref s.reversed, ref c.classes, text, low, end)
+}
+
+// makeReversed compiles the reversed program of the pattern and makes
+// its DFA, or marks it refused when it is too large.
+func (s mut scratch) makeReversed(c ref compiled) {
+	s.reverseState = reverseRefused
+	parsed := parse(ref c.pattern) ?? return
+	expandRepeats(mut parsed)
+	reversed := compileReversed(ref parsed, ref c.pattern) ?? return
+	classes := len(c.classes.representatives) - 1
+	s.reverse = newLazyDFA(len(reversed.insts), classes, true, noPlace, otherBudget)
+	s.reversed = reversed
+	s.reverseState = reverseMade
+}
+
+// makeOnePass builds the one-pass table of the program, or marks it
+// refused when the program is not one-pass.
+func (s mut scratch) makeOnePass(c ref compiled) {
+	s.onePassState = reverseRefused
+	table := newOnePass(ref c.program, ref c.classes) ?? return
+	s.onePass = table
+	s.onePassSlots = make([]int, c.program.slots)
+	s.onePassState = reverseMade
+}
+
+// pikeSpan finds the first match's span with the Pike VM alone, for a
+// search a DFA gave up on.
+func (s mut scratch) pikeSpan(c ref compiled, text ref []byte, start int) Span? {
+	if !s.spans.search(ref c.program, text, start, false, c.longest, false) {
+		return None
+	}
+
+	return Some(Span{Start: s.spans.found[0], End: s.spans.found[1]})
+}
+
+// newScratch returns the memory of a search for a compiled pattern.
+// The forward DFA marks its unanchored start for the prefilter only
+// when the pattern has one.
+func newScratch(c ref compiled) scratch {
+	classes := len(c.classes.representatives) - 1
+	size := len(c.program.insts)
+	filtered := if c.filter.isActive() { c.program.unanchored } else { noPlace }
+	return scratch{
+		forward: newLazyDFA(size, classes, false, filtered, forwardBudget),
+		longest: newLazyDFA(size, classes, true, noPlace, otherBudget),
+		reverse: newLazyDFA(0, classes, true, noPlace, otherBudget),
+		reversed: program{insts: []inst{}, start: 0, unanchored: 0, slots: 0, names: []string{}},
+		reverseState: reverseUnmade,
+		matcher: newPikeVM(size, matcherSlots),
+		spans: newPikeVM(size, spanSlots),
+		groups: newPikeVM(size, c.program.slots),
+		backtracker: newBacktracker(c.program.slots),
+		onePass: onePass{next: []int{}, actions: []int{}, matches: []int{}, steps: [][]onePassStep{}, stride: 0},
+		onePassState: reverseUnmade,
+		onePassSlots: []int{},
+	}
+}

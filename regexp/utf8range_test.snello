@@ -1,0 +1,99 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"unicode"
+	"unicode/utf8"
+)
+
+// A range splits where the number of bytes of its runes changes and
+// leaves the surrogates out.
+func TestSequences() {
+	sequences := []sequence{}
+	appendSequences(mut sequences, 0x7E, 0x81)
+	expect.Equal(ref len(sequences), ref 2)
+	expect.Equal(ref sequences[0].length, ref 1)
+	expect.Equal(ref sequences[1].length, ref 2)
+	sequences.Clear()
+	appendSequences(mut sequences, firstSurrogate, lastSurrogate)
+	expect.Empty(ref sequences)
+	sequences.Clear()
+	appendSequences(mut sequences, 0, unicode.MaxRune)
+	for i := 0; i < len(sequences); i++ {
+		for j := 0; j < sequences[i].length; j++ {
+			expect.True(sequences[i].lows[j] <= sequences[i].highs[j])
+		}
+	}
+}
+
+// The trie of a class takes the UTF-8 of every rune of the class and
+// of no other, every node's edges sorted and disjoint, for classes
+// across every length of UTF-8.
+func TestClassTrie() {
+	classes := [][]unicode.Range{
+		[]unicode.Range{unicode.Range{Low: 0, High: unicode.MaxRune}},
+		unicode.CategoryRanges("L").Expect("a category"),
+		unicode.ScriptRanges("Greek").Expect("a script"),
+		[]unicode.Range{unicode.Range{Low: 0x7F, High: 0x800}, unicode.Range{Low: 0xFFFF, High: 0x10000}},
+		negateClass(ref []unicode.Range{unicode.Range{Low: 'a', High: 'z'}}),
+	}
+
+	var encoded [4]byte
+	for k := 0; k < len(classes); k++ {
+		t := classTrie(ref classes[k])
+		expect.True(hasDisjointEdges(ref t))
+		for r := rune(0); r <= unicode.MaxRune; r += 97 {
+			if r >= firstSurrogate && r <= lastSurrogate {
+				continue
+			}
+
+			size := utf8.EncodeRune(mut encoded[:], r)
+			expect.Equal(ref acceptsBytes(ref t, ref encoded[:size]), ref holds(ref classes[k], r))
+		}
+	}
+}
+
+// acceptsBytes reports whether the trie reads bytes from its root to
+// the end of a sequence.
+func acceptsBytes(t ref byteTrie, input ref []byte) bool {
+	node := 0
+	for i := 0; i < len(input); i++ {
+		edges := ref t.nodes[node]
+		next := noState
+		for e := 0; e < len(edges); e++ {
+			if input[i] >= edges[e].low && input[i] <= edges[e].high {
+				next = edges[e].child
+				if next == noChild {
+					return i == len(input)-1
+				}
+			}
+		}
+
+		if next == noState {
+			return false
+		}
+
+		node = next
+	}
+
+	return false
+}
+
+// hasDisjointEdges reports whether every node's edges are sorted and do
+// not overlap.
+func hasDisjointEdges(t ref byteTrie) bool {
+	for n := 0; n < len(t.nodes); n++ {
+		edges := ref t.nodes[n]
+		for e := 1; e < len(edges); e++ {
+			if edges[e].low <= edges[e-1].high {
+				return false
+			}
+		}
+	}
+
+	return true
+}

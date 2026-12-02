@@ -1,0 +1,58 @@
+#!/bin/sh
+# Copyright 2026 The Snello Programming Language. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
+# Writes a release's changelog in the Keep a Changelog form, from the
+# Conventional Commits since the last release, or since the last tag of
+# any kind for a pre-release, or since the tag given: the version from
+# VERSION and today's date; then the breaking changes first, a commit
+# whose type carries ! or whose body has the footer BREAKING CHANGE;
+# then Added from feat, Fixed from fix, Changed from perf and Removed
+# from revert, each commit as its subject without its type, its scope,
+# the library it changed, in bold before it, and its pull request's
+# number kept, which GitHub links in the notes. docs, test, ci, chore
+# and refactor are left out, since they change nothing a program that
+# requires x sees.
+#
+#	VERSION=0.1.0 sh release/changelog.sh > changelogs/0.1.0.md
+#	VERSION=0.2.0 sh release/changelog.sh v0.1.0 # the commits since v0.1.0
+set -eu
+
+version=${VERSION:-}
+[ -n "$version" ] || { echo "release/changelog.sh: set VERSION, the version the changelog is for" >&2; exit 1; }
+case $version in
+    *-*) last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true) ;;
+    *) last=$(git tag -l 'v*' | grep -v -- - | sort -V | tail -1) ;;
+esac
+since=${1:-$last}
+[ "$(git rev-list --count "${since:+$since..}HEAD")" != 0 ] || echo "release/changelog.sh: no commit since ${since:-the start}: the changelog is empty" >&2
+unit=$(printf '\037')   # parts a commit's hash, subject and body
+record=$(printf '\036') # ends a commit
+
+git log --format="%h$unit%s$unit%b$record" "${since:+$since..}HEAD" |
+    awk -v version="$version" -v date="$(date -u +%Y-%m-%d)" -v RS="$record" -F"$unit" '
+    function add(heading, line) { sections[heading] = sections[heading] line "\n" }
+    NF >= 2 {
+        subject = $2; body = $3
+        type = subject; sub(/[(!:].*/, "", type)
+        scope = ""
+        if (match(subject, /^[a-z]+\([^)]*\)/)) { scope = substr(subject, RSTART, RLENGTH); sub(/^[a-z]+\(/, "", scope); sub(/\)$/, "", scope) }
+        text = subject; sub(/^[a-z]+(\([^)]*\))?!?: /, "", text)
+        key = subject; sub(/ \(#[0-9]+\)$/, "", key)
+        if (key in seen) next
+        seen[key] = 1
+        first = text; sub(/ .*/, "", first)
+        if (first ~ /^[a-z]+(-[a-z]+)*[,:;]?$/) text = toupper(substr(text, 1, 1)) substr(text, 2)
+        line = "- " (scope != "" ? "**" scope "**: " : "") text
+        if (subject ~ /^[a-z]+(\([^)]*\))?!: / || body ~ /(^|\n)BREAKING[ -]CHANGE: /) add("Breaking changes", line)
+        else if (type == "feat") add("Added", line)
+        else if (type == "fix") add("Fixed", line)
+        else if (type == "perf") add("Changed", line)
+        else if (type == "revert") add("Removed", line)
+    }
+    END {
+        printf "## [%s] - %s\n", version, date
+        n = split("Breaking changes,Added,Fixed,Changed,Removed", order, ",")
+        for (i = 1; i <= n; i++) if (order[i] in sections) printf "\n### %s\n\n%s", order[i], sections[order[i]]
+    }'

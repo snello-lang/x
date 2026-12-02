@@ -1,0 +1,44 @@
+# Instructions for AI agents
+
+This file is read by coding agents working in this repository. `x` is Snello's libraries beyond the standard library, one module, each library a directory imported under `x/`.
+
+Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.md) holds here in full: what Snello is, how work is done, Snello's own reasons and never another language's, planning on GitHub, the definition of done, the constraints that need a human to change, and **no AI authorship**: no tool, model or bot credited as an author anywhere, no `Co-Authored-By` trailer, no "Generated with" footer. Read it first. What follows is particular to `x`.
+
+## Read first
+
+1. Snello's [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.md), and the design notes it lists, `05-standard-library.md` and `08-packages.md` above all.
+2. [Chapter 27 of the book](https://github.com/snello-lang/snello/blob/main/_docs/book/27-writing-snello.md): how Snello code is written.
+3. [CONTRIBUTING.md](CONTRIBUTING.md): what a library of `x` must be.
+4. The package's `docs/design.md`: its design, which the code follows.
+5. The issue of the task, in Snello's repository, labeled `x`.
+
+## How work is done here
+
+- **The design wins.** A library's `docs/design.md` is reviewed before its code, and the code follows it; when they disagree, report it, do not silently change either.
+- **One slice at a time.** Land one small, runnable, tested piece, explain it, and stop so the owner can read it.
+- **A package of a program's own.** Snello alone, no C, no function without a body, nothing the standard library is privileged to. A gap in the core is reported to the owner, to be closed in Snello's repository.
+- **Never a panic** on a caller's input, and no recursion on a path a task runs, since one recursive function gives every task a large stack: walk a tree with a stack of indices.
+- **Measured** against the reference implementation and Go before any claim of speed, the machine named.
+- **Layout.** Constants at the top of a file, then each struct followed directly by its methods, exported first, then the free functions. Full words for names. A test file beside every implementation file. `snello fmt` on every file touched.
+- **Do not commit or push**, and do not open an issue or a pull request, without the owner's word for that step.
+
+## Commands
+
+```
+make test     # snello test over every package with tests
+make check    # snello check over every package, and snello fmt -l
+make fmt      # snello fmt over every Snello file
+make release-prepare VERSION=X.Y.Z   # a release's changelog, for its pull request
+make release-dry-run                 # what the release workflow does on a tag, publishing nothing
+```
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `snello.mod` | The module's file: the version of Snello it is written for |
+| `regexp/` | Regular expressions in linear time: `docs/design.md` its design, `README.md` its use and measurements, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
+| `Makefile` | The commands above, over every package |
+| `images/` | Snello's logo, light and dark, which the README shows |
+| `release/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `release/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
+| `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names and runs `make check` and `make test`; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |

@@ -1,0 +1,50 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// A template's groups are found by number or name, a missing one
+// writes nothing, and a $ that starts no name is itself.
+func TestExpansion() {
+	re := New("(?P<first>\\w+) (\\w+)").Expect("compiled")
+	text := "hello world".Bytes()
+	slots := []int{0, 11, 0, 5, 6, 11}
+	expect.Equal(ref expanded(ref re, "$2 $first", text, ref slots), ref "world hello")
+	expect.Equal(ref expanded(ref re, "${2}x$$", text, ref slots), ref "worldx$")
+	expect.Equal(ref expanded(ref re, "[$9][$missing][$99999999999]", text, ref slots), ref "[][][]")
+	expect.Equal(ref expanded(ref re, "$ ${ ${2", text, ref slots), ref "$ ${ ${2")
+	expect.Equal(ref expanded(ref re, "<$0>", text, ref slots), ref "<hello world>")
+	expect.Equal(ref expanded(ref re, "[$01]", text, ref slots), ref "[]")
+	expect.Equal(ref expanded(ref re, "[$2]", "hello".Bytes(), ref slots), ref "[]")
+	expect.Equal(ref groupNamed(ref re, ref []byte("first")).Expect("a group"), ref 1)
+	expect.IsNone(groupNamed(ref re, ref []byte("1234567890")))
+}
+
+// The cursor moves on past an empty match, and passes over one right
+// after the match before it.
+func TestMatchCursor() {
+	re := New("a*").Expect("compiled")
+	c := re.shared.Get()
+	work := newScratch(c)
+	text := "baaac".Bytes()
+	cursor := newMatchCursor()
+	ends := []int{}
+	for {
+		slots := cursor.next(c, mut work, text, false) ?? break
+		ends.Push(slots[1])
+	}
+
+	expect.EqualSlice(ref ends, ref []int{0, 4, 5})
+	expect.Equal(ref runeWidth("é".Bytes(), 0), ref 2)
+	expect.Equal(ref runeWidth("é".Bytes(), 2), ref 1)
+}
+
+// expanded returns template expanded with the groups in slots.
+func expanded(re ref Regexp, template ref string, text ref []byte, slots ref []int) string {
+	out := []byte{}
+	appendExpansion(mut out, template.Bytes(), text, slots, re)
+	return string(out)
+}

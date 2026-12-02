@@ -1,0 +1,849 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"unicode"
+	"unicode/utf8"
+)
+
+// The characters the syntax gives a meaning to.
+const openGroup byte = '('
+const closeGroup byte = ')'
+const choice byte = '|'
+const lineStart byte = '^'
+const lineEnd byte = '$'
+const anyRune byte = '.'
+const openClass byte = '['
+const closeClass byte = ']'
+const classNegation byte = '^'
+const rangeDash byte = '-'
+const starOperator byte = '*'
+const plusOperator byte = '+'
+const questOperator byte = '?'
+const openCount byte = '{'
+const closeCount byte = '}'
+const countSeparator byte = ','
+const escape byte = '\\'
+const groupMark byte = '?'
+const flagsEnd byte = ':'
+const flagMinus byte = '-'
+const nameOpen byte = '<'
+const nameClose byte = '>'
+
+// The openings of the groups after (?: a group named with P< or <, the
+// lookarounds and the atomic group refused by name, and Python's named
+// backreference and recursion.
+const namedGroup = "P<"
+const lookahead = "="
+const negativeLookahead = "!"
+const lookbehind = "<="
+const negativeLookbehind = "<!"
+const atomicGroup = ">"
+const namedBackreference = "P="
+const namedRecursion = "P>"
+
+// The opening and closing of an ASCII class's name in a class,
+// [[:alpha:]], and the mark of its negation, [[:^alpha:]].
+const posixOpen = "[:"
+const posixClose = ":]"
+const posixNegation byte = '^'
+
+// quoteEnd ends the text \Q starts.
+const quoteEnd = "\\E"
+
+// maxRepeat is the largest count a repetition takes, and maxDepth the
+// deepest groups nest.
+const maxRepeat = 1000
+const maxDepth = 1000
+
+// maxCountDigits is the most digits of a count read before it is known
+// to be past maxRepeat, so that the number read never overflows.
+const maxCountDigits = 8
+
+// The runes the escapes \a, \f, \t, \n, \r and \v stand for.
+const bell rune = 7
+const formFeed rune = 12
+const tab rune = 9
+const lineFeed rune = 10
+const carriageReturn rune = 13
+const verticalTab rune = 11
+
+// maxOctalDigits is the most digits an octal escape reads, \123.
+const maxOctalDigits = 3
+
+// hexDigits is the digits of an escape \x7F.
+const hexDigits = 2
+
+// The bits of an octal and a hexadecimal digit.
+const octalBits rune = 3
+const hexBits rune = 4
+
+// A frame is a group being parsed: what it is, and what it holds so
+// far.
+struct frame {
+	group    int   // the group's number, or 0 for a group that captures nothing
+	flags    flags // the flags in force outside the group, given back when it closes
+	choices  []int // the alternatives read so far
+	items    []int // the alternative being read
+	repeated bool  // the last item is a repetition its operator just made
+	repeatAt int   // where that repetition's operator starts
+}
+
+// A parser reads a pattern into a tree, a rune at a time, with the
+// groups open around the rune in a stack.
+struct parser {
+	text   ref string
+	at     int
+	flags  flags
+	nodes  []node
+	frames []frame
+	names  []string
+}
+
+// parseNext parses what starts at the parser's place: an operator, a
+// group's opening or closing, a class, an escape or a literal rune.
+func (p mut parser) parseNext() Result<(), Error> {
+	c := p.text[p.at]
+	match {
+		c == openGroup => return p.parseGroup(),
+		c == closeGroup => return p.closeGroup(),
+		c == choice => {
+			p.at++
+			p.closeItems()
+		},
+		c == lineStart => {
+			p.at++
+			op := if p.flags&multiLine != 0 { beginLine } else { beginText }
+			p.pushItem(node{op: op})
+		},
+		c == lineEnd => {
+			p.at++
+			op := if p.flags&multiLine != 0 { endLine } else { endText }
+			p.pushItem(node{op: op})
+		},
+		c == anyRune => {
+			p.at++
+			p.pushItem(node{op: class, ranges: dotClass(p.flags)})
+		},
+		c == openClass => return p.parseClass(),
+		c == starOperator => {
+			start := p.at
+			p.at++
+			return p.repeatItem(star, 0, unbounded, start)
+		},
+		c == plusOperator => {
+			start := p.at
+			p.at++
+			return p.repeatItem(plus, 1, unbounded, start)
+		},
+		c == questOperator => {
+			start := p.at
+			p.at++
+			return p.repeatItem(quest, 0, 1, start)
+		},
+		c == openCount => return p.parseCount(),
+		c == escape => return p.parseEscape(),
+		_ => {
+			r, size := utf8.DecodeRuneInString(p.text[p.at:])
+			p.at += size
+			p.pushRune(r)
+		},
+	}
+
+	return Ok(())
+}
+
+// parseGroup parses a group's opening, ( or (?...), and the flags
+// (?flags) sets without one.
+func (p mut parser) parseGroup() Result<(), Error> {
+	start := p.at
+	p.at++
+	if p.at >= len(p.text) || p.text[p.at] != groupMark {
+		p.names.Push("")
+		return p.openFrame(len(p.names)-1, p.flags, start)
+	}
+
+	p.at++
+	rest := p.text[p.at:]
+	match {
+		rest.HasPrefix(lookbehind) || rest.HasPrefix(negativeLookbehind) => return Err(newError(Lookaround, p.text[start:p.at+2])),
+		rest.HasPrefix(lookahead) || rest.HasPrefix(negativeLookahead) => return Err(newError(Lookaround, p.text[start:p.at+1])),
+		rest.HasPrefix(atomicGroup) => return Err(newError(AtomicGroup, p.text[start:p.at+1])),
+		rest.HasPrefix(namedBackreference) => return Err(newError(Backreference, p.text[start:p.at+2])),
+		rest.HasPrefix(namedRecursion) => return Err(newError(InvalidGroup, p.text[start:p.at+2])),
+		rest.HasPrefix(namedGroup) => {
+			p.at += len(namedGroup)
+			return p.parseName(start)
+		},
+		len(rest) > 0 && rest[0] == nameOpen => {
+			p.at++
+			return p.parseName(start)
+		},
+		_ => return p.parseFlags(start),
+	}
+}
+
+// parseName parses a group's name after its < up to the >, and opens
+// the group.
+func (p mut parser) parseName(start int) Result<(), Error> {
+	end := p.text[p.at:].IndexByte(nameClose) ?? return Err(newError(InvalidNamedCapture, p.text[start:]))
+	name := p.text[p.at : p.at+end]
+	p.at += end + 1
+	if !isGroupName(name) {
+		return Err(newError(InvalidNamedCapture, p.text[start:p.at]))
+	}
+
+	if p.names.Contains(name) {
+		return Err(newError(DuplicateCaptureName, p.text[start:p.at]))
+	}
+
+	p.names.Push(name.Clone())
+	return p.openFrame(len(p.names)-1, p.flags, start)
+}
+
+// parseFlags parses the flags after (?, up to the ) that sets them for
+// the rest of the group or the : that opens a group under them.
+func (p mut parser) parseFlags(start int) Result<(), Error> {
+	set := p.flags
+	cleared := false
+	flagsSeen := 0
+	flagsAfterMinus := 0
+	for p.at < len(p.text) {
+		c := p.text[p.at]
+		p.at++
+		var bit flags = match c {
+			'i' => foldCase,
+			'm' => multiLine,
+			's' => dotNewline,
+			'U' => ungreedy,
+			_ => 0,
+		}
+
+		match {
+			bit != 0 && cleared => {
+				set = set &^ bit
+				flagsSeen++
+				flagsAfterMinus++
+			},
+			bit != 0 => {
+				set = set | bit
+				flagsSeen++
+			},
+			c == flagMinus && !cleared => cleared = true,
+			(c == flagsEnd || c == closeGroup) && flagsSeen > 0 && (!cleared || flagsAfterMinus > 0) => {
+				if c == closeGroup {
+					p.flags = set
+					return Ok(())
+				}
+
+				return p.openFrame(0, set, start)
+			},
+			c == flagsEnd && flagsSeen == 0 && !cleared => return p.openFrame(0, p.flags, start),
+			_ => {
+				_, size := utf8.DecodeRuneInString(p.text[p.at-1:])
+				return Err(newError(InvalidGroup, p.text[start:p.at-1+size]))
+			},
+		}
+	}
+
+	return Err(newError(MissingParen, p.text))
+}
+
+// openFrame opens a group, its number group or 0, under the flags set,
+// and keeps the flags in force outside it to give back when it closes.
+func (p mut parser) openFrame(group int, set flags, start int) Result<(), Error> {
+	if len(p.frames) > maxDepth {
+		return Err(newError(NestingDepth, p.text[start:]))
+	}
+
+	p.frames.Push(frame{group: group, flags: p.flags})
+	p.flags = set
+	return Ok(())
+}
+
+// closeGroup closes the innermost group at its ), and adds it to the
+// group around it as an item.
+func (p mut parser) closeGroup() Result<(), Error> {
+	if len(p.frames) == 1 {
+		return Err(newError(UnexpectedParen, p.text))
+	}
+
+	p.at++
+	inner := p.closeChoices()
+	closed := p.frames.Pop() ?? return Err(newError(UnexpectedParen, p.text))
+	p.flags = closed.flags
+	if closed.group == 0 {
+		p.pushIndex(inner)
+		return Ok(())
+	}
+
+	p.pushItem(node{op: capture, subs: []int{inner}, group: closed.group})
+	return Ok(())
+}
+
+// parseClass parses a class, from its [ to its ].
+func (p mut parser) parseClass() Result<(), Error> {
+	start := p.at
+	p.at++
+	negated := false
+	if p.at < len(p.text) && p.text[p.at] == classNegation {
+		negated = true
+		p.at++
+	}
+
+	ranges := []unicode.Range{}
+	closed := []unicode.Range{}
+	first := true
+	for {
+		if p.at >= len(p.text) {
+			return Err(newError(MissingBracket, p.text[start:]))
+		}
+
+		c := p.text[p.at]
+		if c == closeClass && !first {
+			p.at++
+			break
+		}
+
+		first = false
+		if p.text[p.at:].HasPrefix(posixOpen) {
+			if (posix, negatedPosix) := p.parsePosixClass()? {
+				p.addClassPart(mut ranges, mut closed, posix, negatedPosix)
+				continue
+			}
+		}
+
+		if c == escape && p.at+1 < len(p.text) && isClassEscape(p.text[p.at+1]) {
+			match p.parseClassEscape()? {
+				(escaped, negatedEscape) => p.addClassPart(mut ranges, mut closed, escaped, negatedEscape),
+			}
+
+			continue
+		}
+
+		rangeStart := p.at
+		low := p.parseClassRune()?
+		high := low
+		if p.at+1 < len(p.text) && p.text[p.at] == rangeDash && p.text[p.at+1] != closeClass {
+			p.at++
+			if p.text[p.at] == escape && p.at+1 < len(p.text) && isClassEscape(p.text[p.at+1]) {
+				return Err(newError(InvalidCharRange, p.text[rangeStart:p.at+2]))
+			}
+
+			high = p.parseClassRune()?
+			if high < low {
+				return Err(newError(InvalidCharRange, p.text[rangeStart:p.at]))
+			}
+		}
+
+		ranges.Push(unicode.Range{Low: low, High: high})
+	}
+
+	p.pushClass(ranges, closed, negated)
+	return Ok(())
+}
+
+// parsePosixClass parses an ASCII class, [:alpha:] or [:^alpha:], in a
+// class, and returns its ranges and whether it is negated. It returns
+// None, reading nothing, when no :] follows, so that the [ is read as
+// itself.
+func (p mut parser) parsePosixClass() Result<([]unicode.Range, bool)?, Error> {
+	nameStart := p.at + len(posixOpen)
+	end := p.text[nameStart:].Index(posixClose) ?? return Ok(None)
+	start := p.at
+	p.at = nameStart + end + len(posixClose)
+	nameEnd := nameStart + end
+	negated := nameStart < nameEnd && p.text[nameStart] == posixNegation
+	if negated {
+		nameStart++
+	}
+
+	name := p.text[nameStart:nameEnd]
+	ranges := posixClass(name) ?? return Err(newError(InvalidCharClass, p.text[start:p.at]))
+	return Ok(Some((ranges, negated)))
+}
+
+// parseClassRune parses one rune of a class: an escape or the rune as
+// written.
+func (p mut parser) parseClassRune() Result<rune, Error> {
+	if p.text[p.at] == escape {
+		return p.parseRuneEscape()
+	}
+
+	r, size := utf8.DecodeRuneInString(p.text[p.at:])
+	p.at += size
+	return Ok(r)
+}
+
+// parseCount parses a counted repetition, {n}, {n,} or {n,m}. A { that
+// starts none of them is read as itself, as the syntax has it.
+func (p mut parser) parseCount() Result<(), Error> {
+	start := p.at
+	at := p.at + 1
+	low, lowDigits := readCount(p.text, at)
+	at += lowDigits
+	if lowDigits == 0 || at >= len(p.text) {
+		p.at++
+		p.pushRune(rune(openCount))
+		return Ok(())
+	}
+
+	high := low
+	if p.text[at] == countSeparator {
+		at++
+		upper, upperDigits := readCount(p.text, at)
+		at += upperDigits
+		high = if upperDigits == 0 { unbounded } else { upper }
+	}
+
+	if at >= len(p.text) || p.text[at] != closeCount {
+		p.at++
+		p.pushRune(rune(openCount))
+		return Ok(())
+	}
+
+	p.at = at + 1
+	if low > maxRepeat || high > maxRepeat || (high != unbounded && high < low) {
+		return Err(newError(RepeatCount, p.text[start:p.at]))
+	}
+
+	return p.repeatItem(repeat, low, high, start)
+}
+
+// repeatItem makes the last item of the alternative being read the
+// operand of a repetition, op from min to max times, whose operator
+// starts at start and ends at the parser's place, before a ? that makes
+// it take as little as it can.
+func (p mut parser) repeatItem(op opcode, min int, max int, start int) Result<(), Error> {
+	greedy := true
+	match {
+		p.at < len(p.text) && p.text[p.at] == questOperator => {
+			greedy = false
+			p.at++
+		},
+		p.at < len(p.text) && p.text[p.at] == plusOperator => return Err(newError(PossessiveRepetition, p.text[start:p.at+1])),
+		_ => {},
+	}
+
+	if p.flags&ungreedy != 0 {
+		greedy = !greedy
+	}
+
+	top := len(p.frames) - 1
+	if len(p.frames[top].items) == 0 {
+		return Err(newError(MissingRepeatArgument, p.text[start:p.at]))
+	}
+
+	if p.frames[top].repeated {
+		return Err(newError(NestedRepetition, p.text[p.frames[top].repeatAt:p.at]))
+	}
+
+	operand := p.frames[top].items.Pop() ?? return Err(newError(MissingRepeatArgument, p.text[start:p.at]))
+	p.pushItem(node{op: op, subs: []int{operand}, min: min, max: max, greedy: greedy})
+	p.frames[top].repeated = true
+	p.frames[top].repeatAt = start
+	return Ok(())
+}
+
+// parseEscape parses an escape outside a class: an assertion, a class,
+// a quoted text or one rune.
+func (p mut parser) parseEscape() Result<(), Error> {
+	if p.at+1 >= len(p.text) {
+		return Err(newError(TrailingBackslash, p.text[p.at:]))
+	}
+
+	letter := p.text[p.at+1]
+	var assertion opcode? = match letter {
+		'A' => Some(beginText),
+		'z' => Some(endText),
+		'b' => Some(wordBoundary),
+		'B' => Some(noWordBoundary),
+		_ => None,
+	}
+
+	if op := assertion {
+		p.at += 2
+		p.pushItem(node{op: op})
+		return Ok(())
+	}
+
+	if letter == 'Q' {
+		p.parseQuote()
+		return Ok(())
+	}
+
+	if isClassEscape(letter) {
+		match p.parseClassEscape()? {
+			(ranges, negated) => p.pushClass(ranges, []unicode.Range{}, negated),
+		}
+
+		return Ok(())
+	}
+
+	r := p.parseRuneEscape()?
+	p.pushRune(r)
+	return Ok(())
+}
+
+// parseQuote parses \Q and the text after it, each rune taken as
+// itself, up to \E or the pattern's end.
+func (p mut parser) parseQuote() {
+	p.at += len(quoteEnd)
+	end := p.at + (p.text[p.at:].Index(quoteEnd) ?? len(p.text) - p.at)
+	for p.at < end {
+		r, size := utf8.DecodeRuneInString(p.text[p.at:end])
+		p.at += size
+		p.pushRune(r)
+	}
+
+	if p.at < len(p.text) {
+		p.at += len(quoteEnd)
+	}
+}
+
+// parseClassEscape parses a class written as an escape, \d, \s, \w,
+// their negations in upper case, and \p and \P with a Unicode class's
+// name, one letter or in braces, ^ before it negating it. It returns
+// the class's ranges and whether it is negated, so that under the i
+// flag it is folded before it is negated.
+func (p mut parser) parseClassEscape() Result<([]unicode.Range, bool), Error> {
+	start := p.at
+	letter := p.text[p.at+1]
+	p.at += 2
+	if letter != 'p' && letter != 'P' {
+		lower := letter | 0x20
+		ranges := perlClass(lower) ?? return Err(newError(InvalidEscape, p.text[start:p.at]))
+		return Ok((ranges, letter != lower))
+	}
+
+	if p.at >= len(p.text) {
+		return Err(newError(InvalidCharClass, p.text[start:]))
+	}
+
+	nameStart := p.at
+	nameEnd := p.at
+	if p.text[p.at] == openCount {
+		end := p.text[p.at:].IndexByte(closeCount) ?? return Err(newError(InvalidCharClass, p.text[start:]))
+		nameStart = p.at + 1
+		nameEnd = p.at + end
+		p.at += end + 1
+	} else {
+		_, size := utf8.DecodeRuneInString(p.text[p.at:])
+		nameEnd = p.at + size
+		p.at += size
+	}
+
+	negated := letter == 'P'
+	if nameStart < nameEnd && p.text[nameStart] == classNegation {
+		negated = !negated
+		nameStart++
+	}
+
+	name := p.text[nameStart:nameEnd]
+	ranges := unicodeClass(name) ?? return Err(newError(InvalidCharClass, p.text[start:p.at]))
+	return Ok((ranges, negated))
+}
+
+// parseRuneEscape parses an escape that stands for one rune: an octal
+// or hexadecimal code, a control character's letter, or a punctuation
+// character taken as itself. The escapes of other syntaxes are refused
+// by name.
+func (p mut parser) parseRuneEscape() Result<rune, Error> {
+	start := p.at
+	p.at++
+	if p.at >= len(p.text) {
+		return Err(newError(TrailingBackslash, p.text[start:]))
+	}
+
+	c := p.text[p.at]
+	p.at++
+	match {
+		c >= '1' && c <= '7' && p.at < len(p.text) && isOctalDigit(p.text[p.at]) => return Ok(p.readOctal(c)),
+		c == '0' => return Ok(p.readOctal(c)),
+		(c >= '1' && c <= '9') || c == 'k' || c == 'g' => return Err(newError(Backreference, p.text[start:p.at])),
+		c == 'Z' || c == 'G' || c == 'C' => return Err(newError(UnsupportedEscape, p.text[start:p.at])),
+		c == 'x' => return p.readHexEscape(start),
+		c == 'a' => return Ok(bell),
+		c == 'f' => return Ok(formFeed),
+		c == 't' => return Ok(tab),
+		c == 'n' => return Ok(lineFeed),
+		c == 'r' => return Ok(carriageReturn),
+		c == 'v' => return Ok(verticalTab),
+		rune(c) < utf8.RuneSelf && !isWordByte(c) => return Ok(rune(c)),
+		_ => {
+			_, size := utf8.DecodeRuneInString(p.text[p.at-1:])
+			p.at += size - 1
+			return Err(newError(InvalidEscape, p.text[start:p.at]))
+		},
+	}
+}
+
+// readOctal reads an octal escape whose first digit is first, already
+// read, and up to two digits more.
+func (p mut parser) readOctal(first byte) rune {
+	value := rune(first - '0')
+	for digits := 1; digits < maxOctalDigits && p.at < len(p.text) && isOctalDigit(p.text[p.at]); digits++ {
+		value = value<<octalBits | rune(p.text[p.at]-'0')
+		p.at++
+	}
+
+	return value
+}
+
+// readHexEscape reads the code of \x, two digits or any number in
+// braces, \x{10FFFF}, after the x.
+func (p mut parser) readHexEscape(start int) Result<rune, Error> {
+	if p.at < len(p.text) && p.text[p.at] == openCount {
+		p.at++
+		var value rune = 0
+		digits := 0
+		for p.at < len(p.text) && p.text[p.at] != closeCount {
+			digit := hexValue(p.text[p.at]) ?? return Err(newError(InvalidEscape, p.text[start:p.at+1]))
+			value = value<<hexBits | digit
+			digits++
+			p.at++
+			if value > unicode.MaxRune {
+				return Err(newError(InvalidEscape, p.text[start:p.at]))
+			}
+		}
+
+		if p.at >= len(p.text) || digits == 0 {
+			return Err(newError(InvalidEscape, p.text[start:min(p.at+1, len(p.text))]))
+		}
+
+		p.at++
+		return Ok(value)
+	}
+
+	var value rune = 0
+	for digits := 0; digits < hexDigits; digits++ {
+		if p.at >= len(p.text) {
+			return Err(newError(InvalidEscape, p.text[start:]))
+		}
+
+		digit := hexValue(p.text[p.at]) ?? return Err(newError(InvalidEscape, p.text[start:p.at+1]))
+		value = value<<hexBits | digit
+		p.at++
+	}
+
+	return Ok(value)
+}
+
+// pushRune adds a literal rune as an item: under the i flag, a rune
+// that folds with others is the class of its orbit. A surrogate, which
+// no UTF-8 text holds, is the class that matches nothing.
+func (p mut parser) pushRune(r rune) {
+	if r >= firstSurrogate && r <= lastSurrogate {
+		p.pushItem(node{op: class, ranges: []unicode.Range{}})
+		return
+	}
+
+	if p.flags&foldCase != 0 && foldsWithOther(r) {
+		p.pushItem(node{op: class, ranges: orbitClass(r)})
+		return
+	}
+
+	p.pushItem(node{op: literal, runes: []rune{r}})
+}
+
+// pushClass adds a class as an item: its ranges folded under the i
+// flag, then joined with the parts closed already, then negated when it
+// is.
+func (p mut parser) pushClass(ranges []unicode.Range, closed []unicode.Range, negated bool) {
+	if p.flags&foldCase != 0 {
+		foldClass(mut ranges)
+	}
+
+	ranges.Extend(ref closed)
+	normalizeClass(mut ranges)
+	if negated {
+		p.pushItem(node{op: class, ranges: negateClass(ref ranges)})
+		return
+	}
+
+	p.pushItem(node{op: class, ranges: ranges})
+}
+
+// addClassPart adds a part of a class, an escape or an ASCII class, to
+// the class's ranges: as it is when it is not negated, folded with the
+// rest; and, when it is, folded under the i flag first, then negated,
+// into closed, which holds whole orbits and needs no folding again.
+func (p mut parser) addClassPart(ranges mut []unicode.Range, closed mut []unicode.Range, part []unicode.Range, negated bool) {
+	if !negated {
+		ranges.Extend(ref part)
+		return
+	}
+
+	if p.flags&foldCase != 0 {
+		foldClass(mut part)
+	} else {
+		normalizeClass(mut part)
+	}
+
+	closed.Extend(ref negateClass(ref part))
+}
+
+// pushItem adds n to the tree and to the alternative being read.
+func (p mut parser) pushItem(n node) {
+	p.nodes.Push(n)
+	p.pushIndex(len(p.nodes) - 1)
+}
+
+// pushIndex adds the node at index to the alternative being read.
+func (p mut parser) pushIndex(index int) {
+	top := len(p.frames) - 1
+	p.frames[top].items.Push(index)
+	p.frames[top].repeated = false
+}
+
+// closeItems ends the alternative being read at a |, and starts the
+// next.
+func (p mut parser) closeItems() {
+	items := p.concatItems()
+	top := len(p.frames) - 1
+	p.frames[top].choices.Push(items)
+	p.frames[top].repeated = false
+}
+
+// closeChoices ends the innermost group's last alternative and returns
+// the node of the group's whole content: its one alternative, or the
+// alternation of them all.
+func (p mut parser) closeChoices() int {
+	p.closeItems()
+	top := len(p.frames) - 1
+	choices := take(mut p.frames[top].choices)
+	if len(choices) == 1 {
+		return choices[0]
+	}
+
+	p.nodes.Push(node{op: alternate, subs: choices})
+	return len(p.nodes) - 1
+}
+
+// concatItems takes the items of the alternative being read and
+// returns the node that matches them in order: the empty string for
+// none, the item itself for one, and their concatenation, with literals
+// side by side joined into one, for more.
+func (p mut parser) concatItems() int {
+	top := len(p.frames) - 1
+	items := take(mut p.frames[top].items)
+	if len(items) == 0 {
+		p.nodes.Push(node{op: emptyMatch})
+		return len(p.nodes) - 1
+	}
+
+	joined := make([]int, 0, len(items))
+	for i := 0; i < len(items); i++ {
+		index := items[i]
+		last := len(joined) - 1
+		if last >= 0 && p.nodes[index].op == literal && p.nodes[joined[last]].op == literal {
+			runes := take(mut p.nodes[index].runes)
+			p.nodes[joined[last]].runes.Extend(ref runes)
+			continue
+		}
+
+		joined.Push(index)
+	}
+
+	if len(joined) == 1 {
+		return joined[0]
+	}
+
+	p.nodes.Push(node{op: concat, subs: joined})
+	return len(p.nodes) - 1
+}
+
+// parse parses pattern into a tree, or returns the Error that refuses
+// it.
+func parse(pattern ref string) Result<tree, Error> {
+	if !utf8.ValidString(pattern) {
+		return Err(newError(InvalidUTF8, pattern))
+	}
+
+	p := parser{text: pattern, at: 0, flags: 0, nodes: []node{}, frames: []frame{frame{}}, names: []string{""}}
+	for p.at < len(p.text) {
+		p.parseNext()?
+	}
+
+	if len(p.frames) > 1 {
+		return Err(newError(MissingParen, pattern))
+	}
+
+	root := p.closeChoices()
+	return Ok(tree{nodes: p.nodes, root: root, names: p.names})
+}
+
+// readCount reads the decimal digits at text[at:] and returns their
+// value and how many there were; a value past maxRepeat is returned
+// as maxRepeat + 1, however many digits follow.
+func readCount(text ref string, at int) (int, int) {
+	value := 0
+	digits := 0
+	for at+digits < len(text) && isDecimalDigit(text[at+digits]) {
+		if digits < maxCountDigits {
+			value = value*10 + int(text[at+digits]-'0')
+		}
+
+		digits++
+	}
+
+	if value > maxRepeat || digits > maxCountDigits {
+		return (maxRepeat+1, digits)
+	}
+
+	return (value, digits)
+}
+
+// isGroupName reports whether name is a group's name: one or more
+// ASCII letters, digits and _.
+func isGroupName(name ref string) bool {
+	if len(name) == 0 {
+		return false
+	}
+
+	for i := 0; i < len(name); i++ {
+		if !isWordByte(name[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isClassEscape reports whether \ and letter write a class: \d, \s,
+// \w, their negations, \p or \P.
+func isClassEscape(letter byte) bool {
+	return match letter {
+		'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P' => true,
+		_ => false,
+	}
+}
+
+// isWordByte reports whether c is an ASCII letter, digit or _.
+func isWordByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDecimalDigit(c) || c == '_'
+}
+
+// isDecimalDigit reports whether c is 0 to 9.
+func isDecimalDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+// isOctalDigit reports whether c is 0 to 7.
+func isOctalDigit(c byte) bool {
+	return c >= '0' && c <= '7'
+}
+
+// hexValue returns the value of the hexadecimal digit c, in either
+// case, or None for a byte that is none.
+func hexValue(c byte) rune? {
+	return match {
+		isDecimalDigit(c) => Some(rune(c - '0')),
+		c >= 'a' && c <= 'f' => Some(rune(c - 'a' + 10)),
+		c >= 'A' && c <= 'F' => Some(rune(c - 'A' + 10)),
+		_ => None,
+	}
+}

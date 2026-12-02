@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "unicode"
+
+// unbounded is a repetition's maximum when it has none, x{2,}.
+const unbounded = -1
+
+// The flags a pattern sets with (?flags), each a bit of a flags value.
+type flags u8
+
+const foldCase flags = 1   // i: letters match every letter they fold with
+const multiLine flags = 2  // m: ^ and $ match at each line
+const dotNewline flags = 4 // s: . matches \n
+const ungreedy flags = 8   // U: repetitions take as little as they can unless marked ?
+
+// An opcode is what a node of the tree matches.
+enum opcode impl Copy, Clone, Eq {
+	emptyMatch     // the empty string
+	literal        // its runes, in order
+	class          // one rune in its ranges; none when it has no ranges
+	beginLine      // ^ under m: the text's start or just after a \n
+	endLine        // $ under m: the text's end or just before a \n
+	beginText      // \A, and ^ without m
+	endText        // \z, and $ without m
+	wordBoundary   // \b: between an ASCII word character and anything else
+	noWordBoundary // \B
+	runeStart      // not inside a rune: where an unanchored search may start a match
+	capture        // its one sub-node, recorded as a group
+	star           // its sub-node, any number of times
+	plus           // its sub-node, at least once
+	quest          // its sub-node, or nothing
+	repeat         // its sub-node, from min to max times
+	concat         // its sub-nodes, one after the other
+	alternate      // one of its sub-nodes, the first preferred
+}
+
+// A node is one part of a parsed pattern. Its sub-nodes are indices
+// into its tree's nodes, so that the tree is walked with a stack of
+// indices and no function of the package calls itself.
+struct node {
+	op     opcode
+	runes  []rune          // literal: the runes matched
+	ranges []unicode.Range // class: sorted, disjoint and not adjacent
+	subs   []int           // the sub-nodes
+	min    int             // repeat: the fewest times
+	max    int             // repeat: the most times, or unbounded
+	greedy bool            // star, plus, quest and repeat: take as much as it can
+	group  int             // capture: the group's number, from 1
+}
+
+// A tree is a parsed pattern: its nodes, the one that matches the whole
+// pattern, and its groups' names, the whole match's first, "" for a
+// group without one.
+struct tree {
+	nodes []node
+	root  int
+	names []string
+}

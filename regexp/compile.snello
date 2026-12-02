@@ -1,0 +1,518 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"unicode"
+	"unicode/utf8"
+)
+
+// maxProgram is the most instructions a pattern compiles to, so that
+// no pattern compiles into memory without bound.
+const maxProgram = 200000
+
+// The lowest and the highest value of a byte.
+const lowestByte byte = 0
+const highestByte byte = 0xff
+
+// The holes of an instruction a fragment leaves to be patched: its out,
+// its out2, or, from 0, the next of one of its transitions.
+const outHole = -1
+const out2Hole = -2
+
+// A hole is a place of an instruction where a fragment goes on, not yet
+// known while the fragment is compiled.
+struct hole impl Copy, Clone {
+	at    int
+	which int
+}
+
+// A fragment is a compiled part of a pattern: where it starts, the
+// places it goes on from, and whether it can match the empty string.
+struct fragment {
+	start    int
+	holes    []hole
+	nullable bool
+}
+
+// A task is a node to compile: when expanded is false its sub-nodes are
+// compiled first; when true their fragments are on the stack.
+struct task impl Copy, Clone {
+	node     int
+	expanded bool
+}
+
+// A compiler turns a tree into a program, a node at a time, with the
+// tree walked through a stack of tasks.
+struct compiler {
+	insts    []inst
+	reversed bool
+}
+
+// compileNodes compiles the tree under root, and returns its fragment
+// or TooLarge.
+func (c mut compiler) compileNodes(nodes ref []node, root int, pattern ref string) Result<fragment, Error> {
+	work := []task{task{node: root, expanded: false}}
+	fragments := []fragment{}
+	for len(work) > 0 {
+		current := work.Pop() ?? break
+		n := ref nodes[current.node]
+		if !current.expanded && len(n.subs) > 0 {
+			work.Push(task{node: current.node, expanded: true})
+			for i := len(n.subs) - 1; i >= 0; i-- {
+				work.Push(task{node: n.subs[i], expanded: false})
+			}
+
+			continue
+		}
+
+		made := c.compileNode(n, mut fragments)
+		fragments.Push(made)
+		if len(c.insts) > maxProgram {
+			return Err(newError(TooLarge, pattern))
+		}
+	}
+
+	return Ok(fragments.Pop() ?? c.nopFragment())
+}
+
+// compileNode compiles n, whose sub-nodes' fragments are the last of
+// fragments, which it takes.
+func (c mut compiler) compileNode(n ref node, fragments mut []fragment) fragment {
+	return match n.op {
+		emptyMatch => c.nopFragment(),
+		literal => c.literalFragment(ref n.runes),
+		class => c.classFragment(ref n.ranges),
+		beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | runeStart => c.assertionFragment(n.op),
+		capture => {
+			inner := fragments.Pop() ?? c.nopFragment()
+			c.captureFragment(inner, n.group)
+		},
+		star => {
+			inner := fragments.Pop() ?? c.nopFragment()
+			c.starFragment(inner, n.greedy)
+		},
+		plus => {
+			inner := fragments.Pop() ?? c.nopFragment()
+			c.plusFragment(inner, n.greedy)
+		},
+		quest => {
+			inner := fragments.Pop() ?? c.nopFragment()
+			c.questFragment(inner, n.greedy)
+		},
+		repeat => fragments.Pop() ?? c.nopFragment(),
+		concat => {
+			joined := fragments.Pop() ?? c.nopFragment()
+			for i := 1; i < len(n.subs); i++ {
+				before := fragments.Pop() ?? c.nopFragment()
+				joined = if c.reversed { c.concatFragments(joined, before) } else { c.concatFragments(before, joined) }
+			}
+
+			joined
+		},
+		alternate => {
+			joined := fragments.Pop() ?? c.nopFragment()
+			for i := 1; i < len(n.subs); i++ {
+				before := fragments.Pop() ?? c.nopFragment()
+				joined = c.alternateFragments(before, joined)
+			}
+
+			joined
+		},
+	}
+}
+
+// emit adds an instruction and returns its index.
+func (c mut compiler) emit(i inst) int {
+	c.insts.Push(i)
+	return len(c.insts) - 1
+}
+
+// patch points every hole at target.
+func (c mut compiler) patch(holes ref []hole, target int) {
+	for i := 0; i < len(holes); i++ {
+		h := holes[i]
+		match {
+			h.which == outHole => c.insts[h.at].out = target,
+			h.which == out2Hole => c.insts[h.at].out2 = target,
+			_ => c.insts[h.at].transitions[h.which].next = target,
+		}
+	}
+}
+
+// nopFragment matches the empty string.
+func (c mut compiler) nopFragment() fragment {
+	at := c.emit(inst{kind: nop})
+	return fragment{start: at, holes: []hole{hole{at: at, which: outHole}}, nullable: true}
+}
+
+// literalFragment matches the UTF-8 of runes, a byte an instruction,
+// from the last byte to the first in a reversed program.
+func (c mut compiler) literalFragment(runes ref []rune) fragment {
+	var encoded [4]byte
+	start := len(c.insts)
+	for i := 0; i < len(runes); i++ {
+		r := if c.reversed { runes[len(runes)-1-i] } else { runes[i] }
+		size := utf8.EncodeRune(mut encoded[:], r)
+		for j := 0; j < size; j++ {
+			b := if c.reversed { encoded[size-1-j] } else { encoded[j] }
+			c.emit(inst{kind: bytes, transitions: []transition{transition{low: b, high: b, next: len(c.insts) + 1}}})
+		}
+	}
+
+	last := len(c.insts) - 1
+	return fragment{start: start, holes: []hole{hole{at: last, which: 0}}, nullable: false}
+}
+
+// classFragment matches one rune of normalized ranges, an instruction
+// for each node of the trie of their UTF-8; no ranges match nothing.
+// A reversed program reads each sequence from its last byte, where the
+// sequences no longer share their beginnings, as one alternative each.
+func (c mut compiler) classFragment(ranges ref []unicode.Range) fragment {
+	if isASCIIClass(ranges) {
+		return c.asciiClassFragment(ranges)
+	}
+
+	if c.reversed {
+		return c.reversedClassFragment(ranges)
+	}
+
+	t := classTrie(ranges)
+	base := len(c.insts)
+	holes := []hole{}
+	for k := 0; k < len(t.nodes); k++ {
+		edges := ref t.nodes[k]
+		transitions := make([]transition, 0, len(edges))
+		for e := 0; e < len(edges); e++ {
+			edge := edges[e]
+			if edge.child == noChild {
+				holes.Push(hole{at: base + k, which: e})
+				transitions.Push(transition{low: edge.low, high: edge.high, next: 0})
+			} else {
+				transitions.Push(transition{low: edge.low, high: edge.high, next: base + edge.child})
+			}
+		}
+
+		c.emit(inst{kind: bytes, transitions: transitions})
+	}
+
+	return fragment{start: base, holes: holes, nullable: false}
+}
+
+// asciiClassFragment matches one byte of ranges that hold no rune past
+// ASCII: one instruction, a transition a range, the same read forward
+// or backward.
+func (c mut compiler) asciiClassFragment(ranges ref []unicode.Range) fragment {
+	transitions := make([]transition, 0, len(ranges))
+	for i := 0; i < len(ranges); i++ {
+		transitions.Push(transition{low: byte(ranges[i].Low), high: byte(ranges[i].High), next: 0})
+	}
+
+	holes := make([]hole, 0, len(ranges))
+	at := len(c.insts)
+	for i := 0; i < len(ranges); i++ {
+		holes.Push(hole{at: at, which: i})
+	}
+
+	c.emit(inst{kind: bytes, transitions: transitions})
+	return fragment{start: at, holes: holes, nullable: false}
+}
+
+// reversedClassFragment matches one rune of normalized ranges read
+// backward: each of their sequences from its last byte to its first,
+// the sequences alternatives of each other.
+func (c mut compiler) reversedClassFragment(ranges ref []unicode.Range) fragment {
+	sequences := []sequence{}
+	for i := 0; i < len(ranges); i++ {
+		appendSequences(mut sequences, ranges[i].Low, ranges[i].High)
+	}
+
+	if len(sequences) == 0 {
+		at := c.emit(inst{kind: bytes})
+		return fragment{start: at, holes: []hole{}, nullable: false}
+	}
+
+	joined := c.sequenceFragment(ref sequences[len(sequences)-1])
+	for i := len(sequences) - 2; i >= 0; i-- {
+		chain := c.sequenceFragment(ref sequences[i])
+		joined = c.alternateFragments(chain, joined)
+	}
+
+	return joined
+}
+
+// sequenceFragment matches a sequence's bytes from the last to the
+// first.
+func (c mut compiler) sequenceFragment(s ref sequence) fragment {
+	start := len(c.insts)
+	for j := s.length - 1; j >= 0; j-- {
+		c.emit(inst{kind: bytes, transitions: []transition{transition{low: s.lows[j], high: s.highs[j], next: len(c.insts) + 1}}})
+	}
+
+	return fragment{start: start, holes: []hole{hole{at: len(c.insts) - 1, which: 0}}, nullable: false}
+}
+
+// assertionFragment matches the empty string where op asserts; in a
+// reversed program the text's and a line's start and end change
+// places.
+func (c mut compiler) assertionFragment(op opcode) fragment {
+	asserted := if c.reversed { mirroredAssertion(op) } else { op }
+	at := c.emit(inst{kind: assertion, empty: asserted})
+	return fragment{start: at, holes: []hole{hole{at: at, which: outHole}}, nullable: true}
+}
+
+// captureFragment records where inner starts and ends in the slots of
+// group; a reversed program records nothing.
+func (c mut compiler) captureFragment(inner fragment, group int) fragment {
+	if c.reversed {
+		return inner
+	}
+
+	open := c.emit(inst{kind: save, slot: 2 * group, out: inner.start})
+	close := c.emit(inst{kind: save, slot: 2*group + 1})
+	c.patch(ref inner.holes, close)
+	return fragment{start: open, holes: []hole{hole{at: close, which: outHole}}, nullable: inner.nullable}
+}
+
+// questFragment matches inner or the empty string, inner first when
+// greedy.
+func (c mut compiler) questFragment(inner fragment, greedy bool) fragment {
+	at := c.emit(inst{kind: split})
+	holes := inner.holes
+	if greedy {
+		c.insts[at].out = inner.start
+		holes.Push(hole{at: at, which: out2Hole})
+	} else {
+		c.insts[at].out2 = inner.start
+		holes.Push(hole{at: at, which: outHole})
+	}
+
+	return fragment{start: at, holes: holes, nullable: true}
+}
+
+// plusFragment matches inner once, then as many times more as it can,
+// or as few when not greedy.
+func (c mut compiler) plusFragment(inner fragment, greedy bool) fragment {
+	loop := c.emit(inst{kind: split})
+	c.patch(ref inner.holes, loop)
+	way := if greedy {
+		c.insts[loop].out = inner.start
+		hole{at: loop, which: out2Hole}
+	} else {
+		c.insts[loop].out2 = inner.start
+		hole{at: loop, which: outHole}
+	}
+
+	return fragment{start: inner.start, holes: []hole{way}, nullable: inner.nullable}
+}
+
+// starFragment matches inner any number of times. An inner that can
+// match the empty string is compiled as (inner+)?, so that the loop
+// back is tried after inner's own ways out and a match that repeats it
+// zero times is preferred to one that repeats it empty.
+func (c mut compiler) starFragment(inner fragment, greedy bool) fragment {
+	if inner.nullable {
+		repeated := c.plusFragment(inner, greedy)
+		return c.questFragment(repeated, greedy)
+	}
+
+	loop := c.emit(inst{kind: split})
+	c.patch(ref inner.holes, loop)
+	way := if greedy {
+		c.insts[loop].out = inner.start
+		hole{at: loop, which: out2Hole}
+	} else {
+		c.insts[loop].out2 = inner.start
+		hole{at: loop, which: outHole}
+	}
+
+	return fragment{start: loop, holes: []hole{way}, nullable: true}
+}
+
+// concatFragments matches first, then second.
+func (c mut compiler) concatFragments(first fragment, second fragment) fragment {
+	c.patch(ref first.holes, second.start)
+	return fragment{start: first.start, holes: second.holes, nullable: first.nullable && second.nullable}
+}
+
+// alternateFragments matches first or, at lower priority, second.
+func (c mut compiler) alternateFragments(first fragment, second fragment) fragment {
+	at := c.emit(inst{kind: split, out: first.start, out2: second.start})
+	holes := first.holes
+	holes.Extend(ref second.holes)
+	return fragment{start: at, holes: holes, nullable: first.nullable || second.nullable}
+}
+
+// unanchoredStart adds the loop that tries start at each place a rune
+// starts, the earliest first, a byte of any value read between, and
+// returns where it begins.
+func (c mut compiler) unanchoredStart(start int) int {
+	loop := c.emit(inst{kind: split})
+	tried := c.emit(inst{kind: assertion, empty: runeStart, out: start})
+	skipped := c.emit(inst{kind: bytes, transitions: []transition{transition{low: lowestByte, high: highestByte, next: loop}}})
+	c.insts[loop].out = tried
+	c.insts[loop].out2 = skipped
+	return loop
+}
+
+// compile compiles a parsed pattern to its program: the pattern as the
+// whole match's group, then the match. It returns TooLarge for a
+// program past maxProgram instructions, refused before a repetition is
+// written out when its bound is past it already, so that no pattern
+// takes memory for copies it will not compile.
+func compile(t mut tree, pattern ref string) Result<program, Error> {
+	if programBound(t) > maxProgram {
+		return Err(newError(TooLarge, pattern))
+	}
+
+	expandRepeats(mut t)
+	c := compiler{insts: []inst{}, reversed: false}
+	body := c.compileNodes(ref t.nodes, t.root, pattern)?
+	whole := c.captureFragment(body, 0)
+	done := c.emit(inst{kind: matched})
+	c.patch(ref whole.holes, done)
+	unanchored := c.unanchoredStart(whole.start)
+	return Ok(program{insts: c.insts, start: whole.start, unanchored: unanchored, slots: 2 * len(t.names), names: t.names.Clone()})
+}
+
+// compileReversed compiles a parsed pattern, its repetitions expanded
+// already, to the program that reads its matches backward, from the
+// end of a match to its start, with no groups.
+func compileReversed(t ref tree, pattern ref string) Result<program, Error> {
+	c := compiler{insts: []inst{}, reversed: true}
+	body := c.compileNodes(ref t.nodes, t.root, pattern)?
+	done := c.emit(inst{kind: matched})
+	c.patch(ref body.holes, done)
+	return Ok(program{insts: c.insts, start: body.start, unanchored: body.start, slots: 0, names: []string{}})
+}
+
+// programBound returns a bound on the instructions a parsed pattern,
+// its repetitions not written out yet, compiles to, past maxProgram
+// counted as maxProgram + 1: each node's from its sub-nodes', the tree
+// walked from its leaves up with a stack, each node worked out once, a
+// counted repetition as its operand's times its count.
+func programBound(t ref tree) int {
+	bounds := make([]int, len(t.nodes))
+	work := []task{task{node: t.root, expanded: false}}
+	for len(work) > 0 {
+		current := work.Pop() ?? break
+		n := ref t.nodes[current.node]
+		if !current.expanded && len(n.subs) > 0 {
+			work.Push(task{node: current.node, expanded: true})
+			for i := len(n.subs) - 1; i >= 0; i-- {
+				work.Push(task{node: n.subs[i], expanded: false})
+			}
+
+			continue
+		}
+
+		bounds[current.node] = nodeBound(n, ref bounds)
+	}
+
+	return bounds[t.root]
+}
+
+// nodeBound returns the bound of n's instructions from its sub-nodes'.
+func nodeBound(n ref node, bounds ref []int) int {
+	parts := 0
+	for i := 0; i < len(n.subs); i++ {
+		parts = cappedSum(parts, bounds[n.subs[i]])
+	}
+
+	return match n.op {
+		literal => cappedSum(len(n.runes)*utf8.UTFMax, 0),
+		class => if isASCIIClass(ref n.ranges) { 1 } else { len(classTrie(ref n.ranges).nodes) },
+		capture | star | plus | quest => cappedSum(parts, 2),
+		repeat => {
+			copies := if n.max == unbounded { max(n.min, 1) } else { n.max }
+			cappedSum(cappedProduct(parts, copies), copies)
+		},
+		alternate => cappedSum(parts, len(n.subs)),
+		_ => cappedSum(parts, 1),
+	}
+}
+
+// cappedSum returns a + b, or maxProgram + 1 when it is past maxProgram.
+func cappedSum(a int, b int) int {
+	return min(a+b, maxProgram+1)
+}
+
+// cappedProduct returns a * b, or maxProgram + 1 when it is past
+// maxProgram.
+func cappedProduct(a int, b int) int {
+	if a > 0 && b > (maxProgram+1)/a {
+		return maxProgram + 1
+	}
+
+	return min(a*b, maxProgram+1)
+}
+
+// expandRepeats rewrites each counted repetition into the copies of its
+// operand it stands for: x{2,4} as xx(x(x)?)?, x{2,} as xx+. The copies
+// are the operand's one node named again, compiled once for each name.
+func expandRepeats(t mut tree) {
+	count := len(t.nodes)
+	for i := 0; i < count; i++ {
+		if t.nodes[i].op != repeat {
+			continue
+		}
+
+		operand := t.nodes[i].subs[0]
+		min := t.nodes[i].min
+		max := t.nodes[i].max
+		greedy := t.nodes[i].greedy
+		parts := []int{}
+		for k := 0; k < min; k++ {
+			parts.Push(operand)
+		}
+
+		match {
+			max == unbounded && min == 0 => {
+				t.nodes[i] = node{op: star, subs: []int{operand}, greedy: greedy}
+				continue
+			},
+			max == unbounded => {
+				parts.Pop()
+				parts.Push(addNode(mut t, node{op: plus, subs: []int{operand}, greedy: greedy}))
+			},
+			max > min => {
+				optional := addNode(mut t, node{op: quest, subs: []int{operand}, greedy: greedy})
+				for k := min + 1; k < max; k++ {
+					inner := addNode(mut t, node{op: concat, subs: []int{operand, optional}})
+					optional = addNode(mut t, node{op: quest, subs: []int{inner}, greedy: greedy})
+				}
+
+				parts.Push(optional)
+			},
+			_ => {},
+		}
+
+		t.nodes[i] = if len(parts) == 0 { node{op: emptyMatch} } else { node{op: concat, subs: parts} }
+	}
+}
+
+// isASCIIClass reports whether ranges hold at least one rune and none
+// past ASCII.
+func isASCIIClass(ranges ref []unicode.Range) bool {
+	return len(ranges) > 0 && ranges[len(ranges)-1].High <= maxOneByte
+}
+
+// mirroredAssertion returns the assertion that holds in a text read
+// backward where op holds in it read forward.
+func mirroredAssertion(op opcode) opcode {
+	return match op {
+		beginText => endText,
+		endText => beginText,
+		beginLine => endLine,
+		endLine => beginLine,
+		_ => op,
+	}
+}
+
+// addNode adds n to the tree and returns its index.
+func addNode(t mut tree, n node) int {
+	t.nodes.Push(n)
+	return len(t.nodes) - 1
+}

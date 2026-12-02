@@ -1,0 +1,8 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package bench measures x/regexp on the rows its README lists, the
+// text read from the file REGEXP_CORPUS names; regexp/bench/go measures
+// Go's regexp on the same rows and the same text.
+package bench

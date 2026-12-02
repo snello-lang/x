@@ -1,0 +1,76 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// The classes of bytes part every range a transition reads, and the
+// bytes the assertions tell apart.
+func TestByteClasses() {
+	p := programOf("[b-d]")
+	classes := newByteClasses(ref p)
+	expect.Equal(ref classes.classOf[int('b')], ref classes.classOf[int('d')])
+	expect.NotEqual(ref classes.classOf[int('a')], ref classes.classOf[int('b')])
+	expect.NotEqual(ref classes.classOf[int('d')], ref classes.classOf[int('e')])
+	expect.NotEqual(ref classes.classOf[int(lineBreak)], ref classes.classOf[int(lineBreak)+1])
+	expect.Equal(ref classes.representatives[classes.endClass], ref endOfText)
+}
+
+// A state's key gives back its instructions and flags, small numbers
+// and large.
+func TestStateKeys() {
+	d := newLazyDFA(1, 1, false, noPlace, forwardBudget)
+	d.nextPcs = []int{0, 127, 128, 16384, 300000}
+	offset := d.insertState(afterWord)
+	pcs := []int{}
+	flags := decodeKey(ref d.keys[offset/d.stride], mut pcs)
+	expect.Equal(ref flags, ref afterWord)
+	expect.EqualSlice(ref pcs, ref []int{0, 127, 128, 16384, 300000})
+	expect.Equal(ref d.insertState(afterWord), ref offset)
+}
+
+// The forward DFA finds where a match ends, the earliest when asked, a
+// DFA with too little memory gives up, and the reversed program finds
+// where it starts.
+func TestLazyDFA() {
+	re := New("b+").Expect("compiled")
+	c := re.shared.Get()
+	work := newScratch(c)
+	text := []byte("aabbbc")
+	match work.forward.searchForward(ref c.program, ref c.classes, ref text, 0, c.program.unanchored, false, ref c.filter) {
+		foundAt(at) => expect.Equal(ref at, ref 5),
+		_ => expect.Fail("the end of the match"),
+	}
+
+	match work.forward.searchForward(ref c.program, ref c.classes, ref text, 0, c.program.unanchored, true, ref c.filter) {
+		foundAt(at) => expect.Equal(ref at, ref 3),
+		_ => expect.Fail("the earliest end"),
+	}
+
+	match work.reverseStart(c, ref text, 0, 5) {
+		foundAt(at) => expect.Equal(ref at, ref 2),
+		_ => expect.Fail("the start of the match"),
+	}
+
+	starved := newLazyDFA(len(c.program.insts), len(c.classes.representatives)-1, false, noPlace, 1)
+	match starved.searchForward(ref c.program, ref c.classes, ref text, 0, c.program.unanchored, false, ref c.filter) {
+		gaveUp => {},
+		_ => expect.Fail("a DFA with no memory gives up"),
+	}
+}
+
+// Each assertion is decided by the flags before a place and the byte
+// after it.
+func TestHoldsBetween() {
+	expect.True(holdsBetween(beginText, atTextEdge, 'a'))
+	expect.False(holdsBetween(beginText, afterNewline, 'a'))
+	expect.True(holdsBetween(beginLine, afterNewline, 'a'))
+	expect.True(holdsBetween(endText, 0, endOfText))
+	expect.True(holdsBetween(endLine, 0, int(lineBreak)))
+	expect.True(holdsBetween(wordBoundary, afterWord, ' '))
+	expect.True(holdsBetween(noWordBoundary, afterWord, 'a'))
+	expect.False(holdsBetween(runeStart, 0, 0x80))
+	expect.True(holdsBetween(runeStart, 0, endOfText))
+}

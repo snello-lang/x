@@ -1,0 +1,138 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command grep prints the lines that hold a match of a pattern: x's
+// example of a program with a dependency, which requires x and imports
+// x/regexp.
+//
+//	snello run . PATTERN FILE...   the matching lines of each file, after its name when there are several
+//	snello run . PATTERN           the matching lines of standard input
+//	snello run .                   a demonstration, on sample text of its own
+//
+// It exits 0 when a line matched, 1 when none did, and 2 when the
+// pattern is refused or a file cannot be read.
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+
+	"x/regexp"
+)
+
+// What a run with no arguments prints, the pattern it looks for and
+// the text it looks in.
+const introduction = "grep prints the lines that hold a match of a pattern.\n\n  snello run . PATTERN FILE...   searches files\n  snello run . PATTERN           searches standard input\n\nWith no arguments it shows itself on this sample text:\n\n"
+const demonstrationPattern = `\d{4}-\d{2}-\d{2}`
+const demonstrationText = "Meeting notes\n2026-11-30: planned the parser and the engines\nthe review is on 2026-12-02, after the measurements\nquestions to ana@example.com or to the list\nno date on this line\n2026-12-24 is the day of the release\n"
+
+// The status the program exits with when no line matched, and when it
+// could not do what it was asked.
+const exitNoMatch = 1
+const exitTrouble = 2
+
+// The argument that is the pattern, and the first that is a file.
+const patternArgument = 1
+const firstFile = 2
+
+func main() {
+	stdout := os.Stdout()
+	out := bufio.NewWriter(mut stdout)
+	if len(os.Args) <= patternArgument {
+		demonstrate(mut out)
+		out.Flush()
+		return
+	}
+
+	re := match regexp.New(ref os.Args[patternArgument]) {
+		Ok(compiled) => compiled,
+		Err(refused) => {
+			fail(ref refused.Error())
+			return
+		},
+	}
+
+	matched := false
+	troubled := false
+	if len(os.Args) == firstFile {
+		stdin := os.Stdin()
+		match io.ReadAll(mut stdin) {
+			Ok(data) => matched = writeMatches(mut out, ref re, ref string(data), ""),
+			Err(failure) => {
+				report(ref ("grep: standard input: " + failure.Error()))
+				troubled = true
+			},
+		}
+	}
+
+	named := len(os.Args) > firstFile+1
+	for i := firstFile; i < len(os.Args); i++ {
+		data := match os.ReadFile(ref os.Args[i]) {
+			Ok(read) => read,
+			Err(failure) => {
+				report(ref ("grep: " + os.Args[i] + ": " + failure.Error()))
+				troubled = true
+				continue
+			},
+		}
+
+		prefix := if named { os.Args[i] + ":" } else { "" }
+		if writeMatches(mut out, ref re, ref string(data), ref prefix) {
+			matched = true
+		}
+	}
+
+	out.Flush()
+	match {
+		troubled => os.Exit(exitTrouble),
+		!matched => os.Exit(exitNoMatch),
+		_ => {},
+	}
+}
+
+// demonstrate writes what the program does, the sample text, and the
+// lines of it that hold a date.
+func demonstrate<W: io.Writer>(out mut W) {
+	re := regexp.New(demonstrationPattern).Expect("the demonstration's pattern is valid")
+	_ = out.Write(introduction.Bytes())
+	_ = out.Write(demonstrationText.Bytes())
+	_ = out.Write(ref []byte("\nThe lines that hold a date, "))
+	_ = out.Write(demonstrationPattern.Bytes())
+	_ = out.Write(ref []byte(":\n\n"))
+	writeMatches(mut out, ref re, demonstrationText, "")
+	_ = out.Write(ref []byte("\nTry another pattern on it: snello run . 'ana@\\w+' notes.txt\n"))
+}
+
+// writeMatches writes to out each line of text that holds a match of
+// re, after prefix, and reports whether a line matched.
+func writeMatches<W: io.Writer>(out mut W, re ref regexp.Regexp, text ref string, prefix ref string) bool {
+	matched := false
+	lines := text.Lines()
+	for n := 0; n < len(lines); n++ {
+		if !re.Match(lines[n]) {
+			continue
+		}
+
+		matched = true
+		_ = out.Write(prefix.Bytes())
+		_ = out.Write(lines[n].Bytes())
+		_ = out.Write(ref []byte("\n"))
+	}
+
+	return matched
+}
+
+// report writes a line to standard error.
+func report(line ref string) {
+	errors := os.Stderr()
+	fmt.Fprintf(mut errors, "%s\n", line)
+}
+
+// fail reports a line and exits with exitTrouble.
+func fail(line ref string) {
+	report(line)
+	os.Exit(exitTrouble)
+}
