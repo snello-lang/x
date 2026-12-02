@@ -1,0 +1,4 @@
+# Changelog
+
+Every release of x, newest first: the version a program requires it at, and the day it was prepared. Each release's notes are a file of their own in [changelogs/](changelogs/), in the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) form, written by `make release-prepare` from the commits since the release before; [release/README.md](release/README.md) says how a release is made.
+

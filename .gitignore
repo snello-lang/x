@@ -1,0 +1,19 @@
+# The programs and test binaries snello build and snello test -c write
+# next to a package: any file without an extension under a package's
+# examples, and the .test binaries.
+*.test
+/*/examples/**
+!/*/examples/**/
+!/*/examples/**/*.snello
+!/*/examples/**/*.txt
+!/*/examples/**/snello.mod
+!/*/examples/**/snello.lock
+!/*/examples/**/README.md
+
+.DS_Store
+Thumbs.db
+
+.idea/
+.vscode/
+*.iml
+.claude/
