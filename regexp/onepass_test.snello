@@ -1,0 +1,32 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// A pattern where one thread at most goes on at each byte has a
+// one-pass table, which finds its groups; one where two can does not.
+func TestOnePass() {
+	onePassPatterns := []string{"(?s)^(.*)$", "(\\w+)@(\\w+)\\.(\\w+)", "a(b|c)d", "(a*)b"}
+	for i := 0; i < len(onePassPatterns); i++ {
+		p := programOf(ref onePassPatterns[i])
+		expect.IsSome(newOnePass(ref p, ref newByteClasses(ref p)))
+	}
+
+	ambiguous := []string{"(a|ab)", "a*a", "(a*)*", "(|)"}
+	for i := 0; i < len(ambiguous); i++ {
+		p := programOf(ref ambiguous[i])
+		expect.IsNone(newOnePass(ref p, ref newByteClasses(ref p)))
+	}
+
+	p := programOf("(\\w+)@(\\w+)")
+	classes := newByteClasses(ref p)
+	table := newOnePass(ref p, ref classes).Expect("one-pass")
+	slots := make([]int, p.slots)
+	text := []byte("me@host!")
+	expect.True(table.search(ref classes, ref text, 0, 7, mut slots))
+	expect.EqualSlice(ref slots, ref []int{0, 7, 0, 2, 3, 7})
+	expect.False(table.search(ref classes, ref text, 0, 8, mut slots))
+}

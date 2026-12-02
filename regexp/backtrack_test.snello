@@ -1,0 +1,23 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// The backtracker finds the groups of the preferred match ending at a
+// given place, and nothing when no match ends there; it takes a span
+// only when its map of visits fits.
+func TestBacktracker() {
+	p := programOf("(a|ab)(c|bcd)")
+	b := newBacktracker(p.slots)
+	text := []byte("abcd")
+	expect.True(b.search(ref p, ref text, 0, 4))
+	expect.EqualSlice(ref b.slots, ref []int{0, 4, 0, 1, 1, 4})
+	expect.True(b.search(ref p, ref text, 0, 3))
+	expect.EqualSlice(ref b.slots, ref []int{0, 3, 0, 2, 2, 3})
+	expect.False(b.search(ref p, ref text, 0, 2))
+	expect.True(b.fits(100, 100))
+	expect.False(b.fits(1000, maxBacktrackBits))
+}

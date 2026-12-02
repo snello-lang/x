@@ -1,0 +1,24 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// An Error prints what is wrong and the part of the pattern it is wrong
+// at, and gives its Kind.
+func TestErrorMessage() {
+	refused := expect.IsErr(parse("(a"))
+	expect.Equal(ref refused.Error(), ref "regexp: missing closing ): (a")
+	expect.Equal(ref refused.Kind(), ref MissingParen)
+	expect.Equal(ref expect.IsErr(parse("(a)\\1")).Error(), ref "regexp: backreferences are not supported: \\1")
+	expect.Equal(ref newError(InvalidUTF8, "").Error(), ref "regexp: invalid UTF-8")
+}
+
+// Two Errors are equal when their kind and text are.
+func TestErrorEqual() {
+	expect.Equal(ref newError(RepeatCount, "{2,1}"), ref newError(RepeatCount, "{2,1}"))
+	expect.NotEqual(ref newError(RepeatCount, "{2,1}"), ref newError(NestedRepetition, "{2,1}"))
+	expect.Equal(ref newError(Lookaround, "(?=").Clone(), ref newError(Lookaround, "(?="))
+}

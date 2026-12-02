@@ -1,0 +1,303 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// noPlace is a slot no save has written: its group took no part in the
+// match.
+const noPlace = -1
+
+// lineBreak is the byte ^ and $ match beside under the m flag.
+const lineBreak byte = '\n'
+
+// A byte that continues a rune in UTF-8 is continuationTag under
+// continuationMask.
+const continuationMask byte = 0xC0
+const continuationTag byte = 0x80
+
+// noRestore marks a job that runs an instruction, not one that gives a
+// slot back its value.
+const noRestore = -1
+
+// A job is a step of a closure: an instruction to follow, or a slot to
+// give back the value it had before a save on a branch since left.
+struct job impl Copy, Clone {
+	pc    int
+	slot  int
+	value int
+}
+
+// A threadList is the threads alive at one place of the text, in
+// priority order: a sparse set of instructions, and the slots of each.
+struct threadList {
+	sparse    []int
+	dense     []int
+	size      int
+	slots     []int
+	slotCount int
+}
+
+// contains reports whether pc is in the list.
+func (l ref threadList) contains(pc int) bool {
+	index := l.sparse[pc]
+	return index < l.size && l.dense[index] == pc
+}
+
+// insert adds pc, after every instruction in the list, and returns its
+// index.
+func (l mut threadList) insert(pc int) int {
+	l.dense[l.size] = pc
+	l.sparse[pc] = l.size
+	l.size++
+	return l.size - 1
+}
+
+// clear empties the list.
+func (l mut threadList) clear() {
+	l.size = 0
+}
+
+// newThreadList returns an empty list for a program of size
+// instructions, each thread keeping slotCount slots.
+func newThreadList(size int, slotCount int) threadList {
+	return threadList{sparse: make([]int, size), dense: make([]int, size), size: 0, slots: make([]int, size*slotCount), slotCount: slotCount}
+}
+
+// A pikeVM runs a program over a text, every thread in step, a byte at
+// a time: each instruction is in at most one thread at each place, so
+// a search takes time linear in the text times the program. Threads
+// keep the order of their priority, so the first to match is the match
+// leftmost-first prefers. Its two lists take turns as the current one.
+struct pikeVM {
+	first     threadList
+	second    threadList
+	flipped   bool
+	stack     []job
+	scratch   []int
+	found     []int
+	slotCount int
+}
+
+// search looks for a match in text from start, at start alone when
+// anchored, the leftmost-longest when longest, and the leftmost-first
+// otherwise; when earliest, it stops at the first match it sees, for a
+// caller that asks only whether there is one. It reports whether there
+// is one, with its slots in found:
+// the first slotCount of the program's, each noPlace for a group that
+// took no part.
+func (m mut pikeVM) search(p ref program, text ref []byte, start int, anchored bool, longest bool, earliest bool) bool {
+	m.first.clear()
+	m.second.clear()
+	m.flipped = false
+	matched := false
+	for at := start; at <= len(text); at++ {
+		if !matched && ((anchored && at == start) || (!anchored && isRuneStart(text, at))) {
+			for i := 0; i < m.slotCount; i++ {
+				m.scratch[i] = noPlace
+			}
+
+			if m.flipped {
+				addThread(p, text, mut m.second, mut m.stack, mut m.scratch, p.start, at)
+			} else {
+				addThread(p, text, mut m.first, mut m.stack, mut m.scratch, p.start, at)
+			}
+		}
+
+		currentSize := if m.flipped { m.second.size } else { m.first.size }
+		if currentSize == 0 && (matched || anchored) {
+			break
+		}
+
+		over := if m.flipped {
+			stepList(p, text, at, longest, earliest, ref m.second, mut m.first, mut m.stack, mut m.scratch, mut m.found, mut matched)
+		} else {
+			stepList(p, text, at, longest, earliest, ref m.first, mut m.second, mut m.stack, mut m.scratch, mut m.found, mut matched)
+		}
+
+		if over {
+			break
+		}
+
+		if m.flipped {
+			m.second.clear()
+		} else {
+			m.first.clear()
+		}
+
+		m.flipped = !m.flipped
+	}
+
+	return matched
+}
+
+// newPikeVM returns a machine for a program of size instructions that
+// keeps slotCount slots.
+func newPikeVM(size int, slotCount int) pikeVM {
+	return pikeVM{
+		first: newThreadList(size, slotCount),
+		second: newThreadList(size, slotCount),
+		flipped: false,
+		stack: []job{},
+		scratch: make([]int, slotCount),
+		found: make([]int, slotCount),
+		slotCount: slotCount,
+	}
+}
+
+// stepList runs each thread of current at at, in priority order: one at
+// a match is recorded in found, one at a bytes instruction that reads
+// text[at] goes on into next. It reports whether the search is over: at
+// the text's end, or with no thread left. A match found leftmost-first
+// cuts every thread after it.
+func stepList(p ref program, text ref []byte, at int, longest bool, earliest bool, current ref threadList, next mut threadList, stack mut []job, scratch mut []int, found mut []int, hasMatch mut bool) bool {
+	count := current.slotCount
+	for i := 0; i < current.size; i++ {
+		pc := current.dense[i]
+		kind := p.insts[pc].kind
+		if kind == matched {
+			if earliest {
+				*hasMatch = true
+				return true
+			}
+
+			if !longest {
+				copySlots(mut found, 0, ref current.slots, i*count, count)
+				*hasMatch = true
+				return at >= len(text) || next.size == 0
+			}
+
+			if !*hasMatch || isLongerMatch(ref current.slots, i*count, ref found) {
+				copySlots(mut found, 0, ref current.slots, i*count, count)
+				*hasMatch = true
+			}
+
+			continue
+		}
+
+		if kind != bytes || at >= len(text) {
+			continue
+		}
+
+		target := p.step(pc, text[at]) ?? continue
+		copySlots(mut scratch, 0, ref current.slots, i*count, count)
+		addThread(p, text, mut next, mut stack, mut scratch, target, at+1)
+	}
+
+	return at >= len(text)
+}
+
+// addThread adds to list, the threads at the place at, the thread at pc
+// with the slots in scratch, and every thread its splits, saves and
+// assertions lead to, each in its place of priority. The closure is
+// walked with a stack of jobs, each save undone as its branch is left.
+func addThread(p ref program, text ref []byte, list mut threadList, stack mut []job, scratch mut []int, pc int, at int) {
+	count := list.slotCount
+	current := pc
+	for {
+		if !list.contains(current) {
+			index := list.insert(current)
+			instruction := ref p.insts[current]
+			match instruction.kind {
+				split => {
+					stack.Push(job{pc: instruction.out2, slot: noRestore, value: 0})
+					current = instruction.out
+					continue
+				},
+				nop => {
+					current = instruction.out
+					continue
+				},
+				save => {
+					if instruction.slot < count {
+						stack.Push(job{pc: 0, slot: instruction.slot, value: scratch[instruction.slot]})
+						scratch[instruction.slot] = at
+					}
+
+					current = instruction.out
+					continue
+				},
+				assertion => {
+					if holdsAt(instruction.empty, text, at) {
+						current = instruction.out
+						continue
+					}
+				},
+				bytes | matched => {
+					if count > 0 {
+						copySlots(mut list.slots, index*count, ref scratch, 0, count)
+					}
+				},
+			}
+		}
+
+		next := nextJob(mut stack, mut scratch) ?? return
+		current = next
+	}
+}
+
+// nextJob gives back the slots of the restore jobs on top of the stack
+// and returns the instruction of the job under them, or None when the
+// stack is empty.
+func nextJob(stack mut []job, scratch mut []int) int? {
+	for {
+		j := stack.Pop()?
+		if j.slot == noRestore {
+			return Some(j.pc)
+		}
+
+		scratch[j.slot] = j.value
+	}
+}
+
+// holdsAt reports whether the assertion op holds at the place at of
+// text.
+func holdsAt(op opcode, text ref []byte, at int) bool {
+	return match op {
+		beginText => at == 0,
+		endText => at == len(text),
+		beginLine => at == 0 || text[at-1] == lineBreak,
+		endLine => at == len(text) || text[at] == lineBreak,
+		wordBoundary => isWordBefore(text, at) != isWordAfter(text, at),
+		noWordBoundary => isWordBefore(text, at) == isWordAfter(text, at),
+		runeStart => isRuneStart(text, at),
+		_ => true,
+	}
+}
+
+// isWordBefore reports whether the byte before at is an ASCII word
+// character.
+func isWordBefore(text ref []byte, at int) bool {
+	return at > 0 && isWordByte(text[at-1])
+}
+
+// isWordAfter reports whether the byte at at is an ASCII word
+// character.
+func isWordAfter(text ref []byte, at int) bool {
+	return at < len(text) && isWordByte(text[at])
+}
+
+// isRuneStart reports whether a match may start at at: at the text's
+// end, or at a byte that does not continue a rune, 0x80 to 0xBF, so
+// that no match starts inside one. A stray byte of that range, which
+// continues no rune, is no start either: the rule looks at the byte
+// alone, as the DFA's does, so that every engine starts its matches at
+// the same places.
+func isRuneStart(text ref []byte, at int) bool {
+	return at == len(text) || text[at]&continuationMask != continuationTag
+}
+
+// isLongerMatch reports whether the slots at offset in slots are a
+// match leftmost-longest prefers to found: further left, or as far left
+// and longer.
+func isLongerMatch(slots ref []int, offset int, found ref []int) bool {
+	return slots[offset] < found[0] || (slots[offset] == found[0] && slots[offset+1] > found[1])
+}
+
+// copySlots copies count slots of from, from fromOffset, into to from
+// toOffset.
+func copySlots(to mut []int, toOffset int, from ref []int, fromOffset int, count int) {
+	for i := 0; i < count; i++ {
+		to[toOffset+i] = from[fromOffset+i]
+	}
+}

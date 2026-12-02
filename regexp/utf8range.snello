@@ -1,0 +1,158 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"unicode"
+	"unicode/utf8"
+)
+
+// The largest code point UTF-8 writes in one, two and three bytes.
+const maxOneByte rune = 0x7F
+const maxTwoBytes rune = 0x7FF
+const maxThreeBytes rune = 0xFFFF
+
+// The surrogates, which UTF-8 never writes.
+const firstSurrogate rune = 0xD800
+const lastSurrogate rune = 0xDFFF
+
+// continuationBits is the bits of a code point each byte after the
+// first carries.
+const continuationBits = 6
+
+// noChild marks a trie edge where a sequence ends.
+const noChild = -1
+
+// A sequence is the UTF-8 of a range of code points as one byte range
+// for each byte: every code point in the range is written as length
+// bytes, the i-th from lows[i] to highs[i], and every such byte string
+// is one of the range's code points.
+struct sequence impl Copy, Clone {
+	length int
+	lows   [4]byte
+	highs  [4]byte
+}
+
+// A trieEdge is a byte range from one node of a trie to the next, or
+// to the end of a sequence.
+struct trieEdge impl Copy, Clone {
+	low   byte
+	high  byte
+	child int
+}
+
+// A byteTrie is the sequences of a class merged by their common
+// beginnings: each node's edges are sorted and disjoint, so a byte
+// takes at most one, and a class compiles to one instruction a node.
+struct byteTrie {
+	nodes [][]trieEdge
+}
+
+// insert adds a sequence, which sorts after every sequence inserted
+// before it.
+func (t mut byteTrie) insert(s ref sequence) {
+	node := 0
+	for level := 0; level < s.length; level++ {
+		low := s.lows[level]
+		high := s.highs[level]
+		if level == s.length-1 {
+			t.nodes[node].Push(trieEdge{low: low, high: high, child: noChild})
+			return
+		}
+
+		count := len(t.nodes[node])
+		if count > 0 {
+			last := t.nodes[node][count-1]
+			if last.low == low && last.high == high && last.child != noChild {
+				node = last.child
+				continue
+			}
+		}
+
+		t.nodes.Push([]trieEdge{})
+		child := len(t.nodes) - 1
+		t.nodes[node].Push(trieEdge{low: low, high: high, child: child})
+		node = child
+	}
+}
+
+// classTrie returns the trie of the UTF-8 of normalized ranges.
+func classTrie(ranges ref []unicode.Range) byteTrie {
+	t := byteTrie{nodes: [][]trieEdge{[]trieEdge{}}}
+	sequences := []sequence{}
+	for i := 0; i < len(ranges); i++ {
+		sequences.Clear()
+		appendSequences(mut sequences, ranges[i].Low, ranges[i].High)
+		for j := 0; j < len(sequences); j++ {
+			t.insert(ref sequences[j])
+		}
+	}
+
+	return t
+}
+
+// appendSequences appends the sequences of the code points from low to
+// high, in order, leaving out the surrogates. A range is split until
+// each piece is written in one number of bytes and, at each byte, by
+// every value between its ends, so that the piece is one sequence.
+func appendSequences(sequences mut []sequence, low rune, high rune) {
+	pending := []unicode.Range{unicode.Range{Low: low, High: high}}
+	for len(pending) > 0 {
+		r := pending.Pop() ?? return
+		if r.Low > r.High {
+			continue
+		}
+
+		if (lower, upper) := splitRange(r) {
+			pending.Push(upper)
+			pending.Push(lower)
+			continue
+		}
+
+		sequences.Push(encodeRange(r.Low, r.High))
+	}
+}
+
+// splitRange returns the two pieces r is to be split into before it is
+// one sequence, the lower first, or None when it is one already.
+func splitRange(r unicode.Range) (unicode.Range, unicode.Range)? {
+	if r.Low <= lastSurrogate && r.High >= firstSurrogate {
+		return Some((unicode.Range{Low: r.Low, High: firstSurrogate - 1}, unicode.Range{Low: lastSurrogate + 1, High: r.High}))
+	}
+
+	limits := [3]rune{maxOneByte, maxTwoBytes, maxThreeBytes}
+	for i := 0; i < len(limits); i++ {
+		if r.Low <= limits[i] && r.High > limits[i] {
+			return Some((unicode.Range{Low: r.Low, High: limits[i]}, unicode.Range{Low: limits[i] + 1, High: r.High}))
+		}
+	}
+
+	length := utf8.RuneLen(r.Low)
+	for i := 1; i < length; i++ {
+		mask := (rune(1) << rune(continuationBits*i)) - 1
+		if r.Low & ^mask != r.High & ^mask {
+			if r.Low&mask != 0 {
+				return Some((unicode.Range{Low: r.Low, High: r.Low | mask}, unicode.Range{Low: (r.Low | mask) + 1, High: r.High}))
+			}
+
+			if r.High&mask != mask {
+				return Some((unicode.Range{Low: r.Low, High: (r.High & ^mask) - 1}, unicode.Range{Low: r.High & ^mask, High: r.High}))
+			}
+		}
+	}
+
+	return None
+}
+
+// encodeRange returns the sequence of a range splitRange leaves whole:
+// the UTF-8 of its ends, byte by byte.
+func encodeRange(low rune, high rune) sequence {
+	s := sequence{}
+	var highBytes [4]byte
+	s.length = utf8.EncodeRune(mut s.lows[:], low)
+	utf8.EncodeRune(mut highBytes[:], high)
+	s.highs = highBytes
+	return s
+}

@@ -1,0 +1,197 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "unicode"
+
+// The Perl classes \d, \s and \w and the ASCII classes [[:name:]], each
+// written as pairs of bytes, the low and high end of each range.
+const digitPairs = "09"
+const spacePairs = "\t\n\f\r  "
+const wordPairs = "09AZ__az"
+const alnumPairs = "09AZaz"
+const alphaPairs = "AZaz"
+const asciiPairs = "\x00\x7f"
+const blankPairs = "\t\t  "
+const controlPairs = "\x00\x1f\x7f\x7f"
+const graphPairs = "!~"
+const lowerPairs = "az"
+const printPairs = " ~"
+const punctPairs = "!/:@[`{~"
+const posixSpacePairs = "\t\r  "
+const upperPairs = "AZ"
+const hexDigitPairs = "09AFaf"
+
+// anyName is the Unicode class of every code point, \p{Any}.
+const anyName = "Any"
+
+// newline is the one rune . does not match without the s flag.
+const newline rune = '\n'
+
+// firstFolding and lastFolding bound the code points that fold with
+// another: every rune outside them is its own orbit, which the tests
+// check against the whole of Unicode.
+const firstFolding rune = 0x41
+const lastFolding rune = 0x1E943
+
+// perlClass returns the ranges of the Perl class \d, \s or \w named by
+// its letter in lower case, or None for another letter.
+func perlClass(letter byte) ([]unicode.Range)? {
+	return match letter {
+		'd' => Some(pairsClass(digitPairs)),
+		's' => Some(pairsClass(spacePairs)),
+		'w' => Some(pairsClass(wordPairs)),
+		_ => None,
+	}
+}
+
+// posixClass returns the ranges of the ASCII class [[:name:]], or None
+// for a name that is none.
+func posixClass(name ref string) ([]unicode.Range)? {
+	return match name {
+		"alnum" => Some(pairsClass(alnumPairs)),
+		"alpha" => Some(pairsClass(alphaPairs)),
+		"ascii" => Some(pairsClass(asciiPairs)),
+		"blank" => Some(pairsClass(blankPairs)),
+		"cntrl" => Some(pairsClass(controlPairs)),
+		"digit" => Some(pairsClass(digitPairs)),
+		"graph" => Some(pairsClass(graphPairs)),
+		"lower" => Some(pairsClass(lowerPairs)),
+		"print" => Some(pairsClass(printPairs)),
+		"punct" => Some(pairsClass(punctPairs)),
+		"space" => Some(pairsClass(posixSpacePairs)),
+		"upper" => Some(pairsClass(upperPairs)),
+		"word" => Some(pairsClass(wordPairs)),
+		"xdigit" => Some(pairsClass(hexDigitPairs)),
+		_ => None,
+	}
+}
+
+// unicodeClass returns the ranges of \p{name}: every code point for
+// Any, a general category's, or a script's, with the name matched as
+// Unicode matches a property's value, ignoring case, spaces, _ and -;
+// None for a name that is none of them.
+func unicodeClass(name ref string) ([]unicode.Range)? {
+	if name == anyName {
+		return Some([]unicode.Range{unicode.Range{Low: 0, High: unicode.MaxRune}})
+	}
+
+	if ranges := unicode.CategoryRanges(name) {
+		return Some(ranges)
+	}
+
+	return unicode.ScriptRanges(name)
+}
+
+// dotClass returns the ranges . matches: every rune, or every rune but
+// \n when the s flag is not set.
+func dotClass(set flags) []unicode.Range {
+	if set&dotNewline != 0 {
+		return []unicode.Range{unicode.Range{Low: 0, High: unicode.MaxRune}}
+	}
+
+	return []unicode.Range{
+		unicode.Range{Low: 0, High: newline - 1},
+		unicode.Range{Low: newline + 1, High: unicode.MaxRune},
+	}
+}
+
+// pairsClass returns the ranges written as pairs of bytes.
+func pairsClass(pairs ref string) []unicode.Range {
+	ranges := make([]unicode.Range, 0, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		ranges.Push(unicode.Range{Low: rune(pairs[i]), High: rune(pairs[i+1])})
+	}
+
+	return ranges
+}
+
+// normalizeClass sorts ranges and merges those that overlap or touch,
+// so that each rune is in at most one and no two could be one.
+func normalizeClass(ranges mut []unicode.Range) {
+	ranges.SortBy(func(a ref unicode.Range, b ref unicode.Range) bool { return a.Low < b.Low })
+	kept := 0
+	for i := 0; i < len(ranges); i++ {
+		current := ranges[i]
+		if kept > 0 && current.Low <= ranges[kept-1].High+1 {
+			if current.High > ranges[kept-1].High {
+				ranges[kept-1].High = current.High
+			}
+
+			continue
+		}
+
+		ranges[kept] = current
+		kept++
+	}
+
+	ranges.Truncate(kept)
+}
+
+// negateClass returns the runes normalized ranges leave out, from 0 to
+// unicode.MaxRune.
+func negateClass(ranges ref []unicode.Range) []unicode.Range {
+	negated := make([]unicode.Range, 0, len(ranges)+1)
+	var next rune = 0
+	for i := 0; i < len(ranges); i++ {
+		if ranges[i].Low > next {
+			negated.Push(unicode.Range{Low: next, High: ranges[i].Low - 1})
+		}
+
+		next = ranges[i].High + 1
+	}
+
+	if next <= unicode.MaxRune {
+		negated.Push(unicode.Range{Low: next, High: unicode.MaxRune})
+	}
+
+	return negated
+}
+
+// foldClass adds to ranges every rune that folds with one of them,
+// Unicode's simple case folding, and normalizes the result. A range
+// that holds every rune from firstFolding to lastFolding holds every
+// orbit already, and nothing is added.
+func foldClass(ranges mut []unicode.Range) {
+	count := len(ranges)
+	for i := 0; i < count; i++ {
+		if ranges[i].Low <= firstFolding && ranges[i].High >= lastFolding {
+			normalizeClass(mut ranges)
+			return
+		}
+	}
+
+	for i := 0; i < count; i++ {
+		low := max(ranges[i].Low, firstFolding)
+		high := min(ranges[i].High, lastFolding)
+		for r := low; r <= high; r++ {
+			appendOrbit(mut ranges, r)
+		}
+	}
+
+	normalizeClass(mut ranges)
+}
+
+// orbitClass returns the normalized ranges of r's orbit: r and every
+// rune that folds with it.
+func orbitClass(r rune) []unicode.Range {
+	ranges := []unicode.Range{unicode.Range{Low: r, High: r}}
+	appendOrbit(mut ranges, r)
+	normalizeClass(mut ranges)
+	return ranges
+}
+
+// appendOrbit appends to ranges each rune that folds with r, r left
+// out.
+func appendOrbit(ranges mut []unicode.Range, r rune) {
+	for folded := unicode.SimpleFold(r); folded != r; folded = unicode.SimpleFold(folded) {
+		ranges.Push(unicode.Range{Low: folded, High: folded})
+	}
+}
+
+// foldsWithOther reports whether r folds with a rune other than itself.
+func foldsWithOther(r rune) bool {
+	return unicode.SimpleFold(r) != r
+}

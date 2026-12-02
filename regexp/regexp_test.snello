@@ -1,0 +1,319 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The tasks the sharing test runs and the searches each makes.
+const sharingTasks = 8
+const searchesPerTask = 200
+
+// The lengths of text the linear-time test matches, the longer twice
+// the shorter, and the most the longer may take over twice the shorter.
+const shortRun = 20000
+const longRun = 40000
+const linearSlack i64 = 3
+
+// A findCase is a pattern, a text and the spans FindAll gives.
+struct findCase {
+	pattern string
+	text    string
+	spans   string
+}
+
+// A splitCase is a pattern, a text, a limit and the pieces Split gives,
+// joined by |.
+struct splitCase {
+	pattern string
+	text    string
+	limit   int
+	pieces  string
+}
+
+// A replaceCase is a pattern, a text, a template and what Replace
+// gives.
+struct replaceCase {
+	pattern  string
+	text     string
+	template string
+	replaced string
+}
+
+// Match, Find and Captures answer the first match, and both kinds of
+// match are kept apart.
+func TestFirstMatch() {
+	re := New("a+b").Expect("compiled")
+	expect.True(re.Match("xxaab"))
+	expect.False(re.Match("xxa"))
+	expect.Equal(ref re.Find("xxaabaab").Expect("a match"), ref Span{Start: 2, End: 5})
+	expect.IsNone(re.Find("bbb"))
+	expect.True(re.MatchBytes(ref []byte("ab")))
+	expect.Equal(ref re.FindBytes(ref []byte("cab")).Expect("a match"), ref Span{Start: 1, End: 3})
+	expect.Equal(ref New("a|ab").Expect("compiled").Find("ab").Expect("a match"), ref Span{Start: 0, End: 1})
+	expect.Equal(ref NewLongest("a|ab").Expect("compiled").Find("ab").Expect("a match"), ref Span{Start: 0, End: 2})
+	expect.Equal(ref New("a*?").Expect("compiled").Find("aaa").Expect("a match"), ref Span{Start: 0, End: 0})
+	expect.Equal(ref NewLongest("a*?").Expect("compiled").Find("aaa").Expect("a match"), ref Span{Start: 0, End: 3})
+}
+
+// A group is found by number or name, and one that took no part in the
+// match is None.
+func TestCaptures() {
+	re := New("(?P<key>\\w+)=(?P<value>\\w*)|(-)").Expect("compiled")
+	captures := re.Captures("  size=10 ").Expect("a match")
+	expect.Equal(ref captures.Span(), ref Span{Start: 2, End: 9})
+	expect.Equal(ref captures.Named("key").Expect("a group"), ref Span{Start: 2, End: 6})
+	expect.Equal(ref captures.Get(2).Expect("a group"), ref Span{Start: 7, End: 9})
+	expect.IsNone(captures.Get(3))
+	expect.IsNone(captures.Get(4))
+	expect.IsNone(captures.Get(-1))
+	expect.IsNone(captures.Get(4611686018427387904))
+	expect.IsNone(captures.Named("missing"))
+	expect.Equal(ref captures.Len(), ref 4)
+	expect.Equal(ref re.GroupCount(), ref 3)
+	expect.EqualSlice(re.GroupNames(), ref []string{"", "key", "value", ""})
+	expect.Equal(ref re.GroupIndex("value").Expect("a group"), ref 2)
+	expect.IsNone(re.GroupIndex("missing"))
+	expect.Equal(re.String(), "(?P<key>\\w+)=(?P<value>\\w*)|(-)")
+	expect.Equal(ref captures.Expand("$value:${key}$$", "  size=10 "), ref "10:size$")
+	expect.Equal(re.Clone().String(), re.String())
+}
+
+// FindAll gives each match that does not overlap the one before it,
+// and no empty match right after another; no match starts inside a
+// rune.
+func TestFindAll() {
+	cases := []findCase{
+		findCase{"a*", "baaac", "0-0 1-4 5-5"},
+		findCase{"", "abc", "0-0 1-1 2-2 3-3"},
+		findCase{"a|b", "abc", "0-1 1-2"},
+		findCase{"\\b", "ab cd", "0-0 2-2 3-3 5-5"},
+		findCase{"x*", "日本", "0-0 3-3 6-6"},
+		findCase{"\\d+", "a1b22c333", "1-2 3-5 6-9"},
+		findCase{"z", "abc", ""},
+		findCase{"", "\xffa", "0-0 1-1 2-2"},
+		findCase{"(?m)^\\w", "ab\ncd", "0-1 3-4"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		re := New(ref cases[i].pattern).Expect("compiled")
+		expect.Equal(ref spansList(ref re.FindAll(ref cases[i].text)), ref cases[i].spans)
+		expect.Equal(ref len(re.CapturesAll(ref cases[i].text)), ref len(re.FindAll(ref cases[i].text)))
+	}
+}
+
+// Split gives the pieces between the matches, as many as the limit
+// asks.
+func TestSplit() {
+	cases := []splitCase{
+		splitCase{"", "abc", -1, "a|b|c"},
+		splitCase{"b", "abc", -1, "a|c"},
+		splitCase{"a*", "baaac", -1, "b|c"},
+		splitCase{"a", "aaa", -1, "|||"},
+		splitCase{"b", "abcbd", 2, "a|cbd"},
+		splitCase{"b", "abcbd", 1, "abcbd"},
+		splitCase{"b", "abc", 0, ""},
+		splitCase{"a", "", -1, ""},
+		splitCase{",\\s*", "x, y,z", -1, "x|y|z"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		re := New(ref cases[i].pattern).Expect("compiled")
+		spans := re.Split(ref cases[i].text, cases[i].limit)
+		expect.Equal(ref piecesOf(ref cases[i].text, ref spans), ref cases[i].pieces)
+	}
+
+	expect.Equal(ref len(New("a").Expect("compiled").Split("", -1)), ref 1)
+	expect.Equal(ref len(New("").Expect("compiled").Split("", -1)), ref 0)
+}
+
+// Replace expands its template for each match; ReplaceLiteral takes it
+// as it is; ReplaceFunc asks a function.
+func TestReplace() {
+	cases := []replaceCase{
+		replaceCase{"a*", "baaac", "X", "XbXcX"},
+		replaceCase{"(\\w+)@(\\w+)", "me@host", "$2 at $1", "host at me"},
+		replaceCase{"(?P<y>\\d+)-(?P<m>\\d+)", "2026-12", "${m}/${y}", "12/2026"},
+		replaceCase{"a", "aaa", "$$", "$$$"},
+		replaceCase{"(a)", "a", "$1x", ""},
+		replaceCase{"(a)", "a", "${1}x", "ax"},
+		replaceCase{"b", "abc", "$", "a$c"},
+		replaceCase{"b", "abc", "${", "a${c"},
+		replaceCase{"x", "abc", "Y", "abc"},
+		replaceCase{"(a)|(b)", "ab", "[$1$2$9]", "[a][b]"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		re := New(ref cases[i].pattern).Expect("compiled")
+		expect.Equal(ref re.Replace(ref cases[i].text, ref cases[i].template), ref cases[i].replaced)
+		expect.EqualSlice(ref re.ReplaceBytes(cases[i].text.Bytes(), cases[i].template.Bytes()), cases[i].replaced.Bytes())
+	}
+
+	digits := New("\\d+").Expect("compiled")
+	expect.Equal(ref digits.ReplaceLiteral("a1b22", "$1"), ref "a$1b$1")
+	expect.EqualSlice(ref digits.ReplaceLiteralBytes(ref []byte("a1b22"), ref []byte("#")), ref []byte("a#b#"))
+	lengths := digits.ReplaceFunc("a12b345", func(c ref Captures) string {
+		span := c.Span()
+		return strconv.Itoa(span.End - span.Start)
+	})
+
+	expect.Equal(ref lengths, ref "a2b3")
+	marked := digits.ReplaceFuncBytes(ref []byte("x9"), func(c ref Captures) []byte { return []byte("<>") })
+	expect.EqualSlice(ref marked, ref []byte("x<>"))
+}
+
+// QuoteMeta's pattern matches its text and nothing else.
+func TestQuoteMeta() {
+	text := "1.5+[x]*(y)|{z}^$\\?"
+	re := New(ref QuoteMeta(ref text)).Expect("compiled")
+	expect.Equal(ref re.Find(ref ("a" + text)).Expect("a match"), ref Span{Start: 1, End: 1 + len(text)})
+	expect.False(re.Match("1x5"))
+	expect.Equal(ref QuoteMeta("abc"), ref "abc")
+}
+
+// A byte that is not part of valid UTF-8 matches no character, and a
+// match never holds it.
+func TestInvalidUTF8() {
+	expect.IsNone(New(".").Expect("compiled").Find("\xff"))
+	expect.False(New("a.c").Expect("compiled").Match("a\xffc"))
+	expect.Equal(ref New("[^a]").Expect("compiled").Find("\xffb").Expect("a match"), ref Span{Start: 1, End: 2})
+	expect.Equal(ref New("\\x{FF}").Expect("compiled").Find("\xff\u00ff").Expect("a match"), ref Span{Start: 1, End: 3})
+}
+
+// A pattern that takes a backtracking matcher exponential time is
+// matched in time linear in the text: twice the text takes about twice
+// the time, and thirty a's take well under a millisecond.
+func TestLinearTime() {
+	starred := New("(a*)*b").Expect("compiled")
+	thirty := strings.Repeat("a", 30).Expect("a small count")
+	started := time.Now()
+	expect.False(starred.Match(ref thirty))
+	expect.True(time.Since(started).Microseconds() < 1000)
+	doubled := New("(x+x+)+y").Expect("compiled")
+	short := strings.Repeat("x", shortRun).Expect("a small count")
+	long := strings.Repeat("x", longRun).Expect("a small count")
+	shortTime := timeMatch(ref doubled, ref short)
+	longTime := timeMatch(ref doubled, ref long)
+	expect.True(longTime < linearSlack*max(shortTime, i64(1))*i64(longRun)/i64(shortRun))
+	deep := New(ref nested(maxDepth)).Expect("compiled")
+	expect.True(deep.Match("a"))
+}
+
+// Many tasks match with one Regexp at once, each with scratch memory
+// of its own.
+func TestSharedAcrossTasks() {
+	re := New("(\\w+)@(\\w+)\\.com").Expect("compiled")
+	done := make(chan int, sharingTasks)
+	for t := 0; t < sharingTasks; t++ {
+		spawn func(shared Regexp, out chan<- int, task int) {
+			found := 0
+			for i := 0; i < searchesPerTask; i++ {
+				text := "user" + strconv.Itoa(task) + "@host.com"
+				if captures := shared.Captures(ref text) {
+					if captures.Get(1).Expect("a group").End == 4+strconv.Itoa(task).Len() {
+						found++
+					}
+				}
+			}
+
+			out <- found
+		}(re.Clone(), done.Clone(), t)
+	}
+
+	for t := 0; t < sharingTasks; t++ {
+		expect.Equal(ref (<-done ?? 0), ref searchesPerTask)
+	}
+}
+
+// timeMatch returns the microseconds re takes to search text.
+func timeMatch(re ref Regexp, text ref string) i64 {
+	started := time.Now()
+	re.Match(text)
+	return time.Since(started).Microseconds()
+}
+
+// spansList writes spans as start-end, separated by spaces.
+func spansList(spans ref []Span) string {
+	var b strings.Builder
+	for i := 0; i < len(spans); i++ {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+
+		b.WriteString(strconv.Itoa(spans[i].Start))
+		b.WriteByte('-')
+		b.WriteString(strconv.Itoa(spans[i].End))
+	}
+
+	return b.String()
+}
+
+// piecesOf writes the pieces of text spans mark, separated by |.
+func piecesOf(text ref string, spans ref []Span) string {
+	var b strings.Builder
+	for i := 0; i < len(spans); i++ {
+		if i > 0 {
+			b.WriteByte('|')
+		}
+
+		b.WriteString(text[spans[i].Start:spans[i].End])
+	}
+
+	return b.String()
+}
+
+// A literal pattern of any length matches whole, not by a prefix of it.
+func TestLongLiteral() {
+	long := "abcdefghijklmnopqrstuvwxyz0123456789"
+	re := New(ref long).Expect("compiled")
+	expect.False(re.Match("abcdefghijklmnopqrstuvwxyz012345"))
+	expect.Equal(ref re.Find(ref ("--" + long)).Expect("a match"), ref Span{Start: 2, End: 38})
+	expect.Equal(ref re.ReplaceLiteral(ref (long+"!"), "X"), ref "X!")
+	expect.IsSome(NewLongest(ref ("(" + long + ")")).Expect("compiled").Captures(ref long))
+}
+
+// Under the i flag a negated class is folded before it is negated, so
+// it leaves out every letter that folds with one it leaves out.
+func TestFoldedNegations() {
+	patterns := []string{"(?i)\\W", "(?i)[\\W]", "(?i)[[:^lower:]]", "(?i)\\P{Ll}"}
+	texts := []string{"k", "K", "\u212A", "S", "s", "\u017F", "a"}
+	for i := 0; i < len(patterns); i++ {
+		re := New(ref patterns[i]).Expect("compiled")
+		for j := 0; j < len(texts); j++ {
+			expect.False(re.Match(ref texts[j]))
+		}
+	}
+
+	expect.False(New("(?i)\\PL").Expect("compiled").Match("\u03B9"))
+	expect.True(New("(?i)[^\\w]").Expect("compiled").Match("-"))
+}
+
+// A surrogate, which no UTF-8 text holds, matches nothing, as a literal
+// and in a class.
+func TestSurrogates() {
+	expect.False(New("\\x{D800}").Expect("compiled").Match("\uFFFD"))
+	expect.False(New("a\\x{D800}").Expect("compiled").Match("a\uFFFD"))
+	expect.False(New("[\\x{D800}]").Expect("compiled").Match("\uFFFD"))
+}
+
+// No match starts at a byte that continues a rune, valid or stray, in
+// any engine.
+func TestStrayContinuation() {
+	re := New("x*").Expect("compiled")
+	expect.Equal(ref spansList(ref re.FindAll("\x80\x80a")), ref "2-2 3-3")
+	c := re.shared.Get()
+	work := newScratch(c)
+	text := []byte("\xE2\x82x")
+	for start := 0; start <= len(text); start++ {
+		dfa := work.findSpan(c, ref text, start)
+		pike := work.pikeSpan(c, ref text, start)
+		expect.True(isSameSpan(ref dfa, ref pike))
+	}
+}

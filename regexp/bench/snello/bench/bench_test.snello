@@ -1,0 +1,108 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"os"
+	"testing"
+
+	"x/regexp"
+)
+
+// corpusVariable names the file of the text the rows search.
+const corpusVariable = "REGEXP_CORPUS"
+
+// corpus returns the text the rows search.
+func corpus() string {
+	return string(os.ReadFile(ref os.Getenv(corpusVariable)).Expect("the corpus, at the path REGEXP_CORPUS names"))
+}
+
+func findAll(pattern ref string) {
+	text := corpus()
+	re := regexp.New(pattern).Expect("compiled")
+	for testing.Loop() {
+		_ = len(re.FindAll(ref text))
+	}
+}
+
+func matchOnce(pattern ref string) {
+	text := corpus()
+	re := regexp.New(pattern).Expect("compiled")
+	for testing.Loop() {
+		_ = re.Match(ref text)
+	}
+}
+
+func BenchmarkLiteral() { findAll("Sherlock Holmes") }
+func BenchmarkLiteralNoMatch() { matchOnce("Sherlock Holmesx") }
+func BenchmarkCaseless() { findAll("(?i)sherlock holmes") }
+func BenchmarkAlternation() { findAll("Sherlock|Holmes|example") }
+func BenchmarkSuffixWord() { findAll("[a-zA-Z]+ing") }
+func BenchmarkEmail() { findAll("\\w+@\\w+\\.com") }
+func BenchmarkUnicode() { findAll("\\p{Greek}+") }
+func BenchmarkLineStart() { findAll("(?m)^the") }
+func BenchmarkHard() { matchOnce("[a-q][^u-z]{13}x") }
+
+func BenchmarkDates() {
+	text := corpus()
+	re := regexp.New("(\\d{4})-(\\d{2})-(\\d{2})").Expect("compiled")
+	for testing.Loop() {
+		_ = len(re.CapturesAll(ref text))
+	}
+}
+
+func BenchmarkReplace() {
+	text := corpus()
+	re := regexp.New("\\d+").Expect("compiled")
+	for testing.Loop() {
+		_ = re.Replace(ref text, "#")
+	}
+}
+
+func BenchmarkCompile() {
+	for testing.Loop() {
+		_ = regexp.New("(?P<year>\\d{4})-(?P<month>\\d{2})-(?P<day>\\d{2})T\\w+").Expect("compiled")
+	}
+}
+
+func BenchmarkCapturePairs() {
+	text := corpus()
+	re := regexp.New("(\\w+)\\s(\\w+)").Expect("compiled")
+	for testing.Loop() {
+		_ = len(re.CapturesAll(ref text))
+	}
+}
+
+func BenchmarkLongCapture() {
+	text := corpus()
+	re := regexp.New("(?s)^(.*)$").Expect("compiled")
+	for testing.Loop() {
+		_ = re.Captures(ref text)
+	}
+}
+
+func BenchmarkShortCaptures() {
+	re := regexp.New("(\\w+)@(\\w+)\\.(\\w+)").Expect("compiled")
+	text := "contact: someone@example.com today"
+	for testing.Loop() {
+		_ = re.Captures(ref text)
+	}
+}
+
+func BenchmarkShortMatch() {
+	re := regexp.New("(\\w+)@(\\w+)\\.(\\w+)").Expect("compiled")
+	text := "contact: someone@example.com today"
+	for testing.Loop() {
+		_ = re.Match(ref text)
+	}
+}
+
+func BenchmarkShortFind() {
+	re := regexp.New("(\\w+)@(\\w+)\\.(\\w+)").Expect("compiled")
+	text := "contact: someone@example.com today"
+	for testing.Loop() {
+		_ = re.Find(ref text)
+	}
+}

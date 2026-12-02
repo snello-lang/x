@@ -1,0 +1,155 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// errorPrefix begins every Error's message, and textSeparator stands
+// between what is wrong and the part of the pattern it is wrong at.
+const errorPrefix = "regexp: "
+const textSeparator = ": "
+
+// A Kind says why a pattern was refused: an Error's Kind, compared
+// with ==, tells a program's cases apart without reading the message.
+//
+//	if refused.Kind() == regexp.Backreference { ... }
+enum Kind impl Copy, Clone, Eq {
+	// MissingParen: a group opened with ( is not closed.
+	MissingParen
+
+	// UnexpectedParen: a ) closes no group.
+	UnexpectedParen
+
+	// MissingBracket: a class opened with [ is not closed.
+	MissingBracket
+
+	// TrailingBackslash: the pattern ends in a \ that escapes nothing.
+	TrailingBackslash
+
+	// InvalidEscape: a \ is followed by what no escape is, \y, or by a
+	// code point past U+10FFFF, \x{110000}.
+	InvalidEscape
+
+	// InvalidCharRange: a range in a class runs backward, [z-a], or
+	// has a class at an end, [a-\d].
+	InvalidCharRange
+
+	// InvalidCharClass: a class's name is no ASCII class, [[:foo:]],
+	// and no Unicode category or script, \p{Foo}.
+	InvalidCharClass
+
+	// InvalidNamedCapture: a group's name is empty, holds a character
+	// that is no letter, digit or _, or is not closed by >.
+	InvalidNamedCapture
+
+	// DuplicateCaptureName: two groups have one name.
+	DuplicateCaptureName
+
+	// InvalidGroup: (? is followed by what no group or flag is, or by
+	// a flag the syntax does not have, (?z), or a minus with no flag
+	// after it, (?i-).
+	InvalidGroup
+
+	// MissingRepeatArgument: a repetition repeats nothing, *a or (|+).
+	MissingRepeatArgument
+
+	// NestedRepetition: a repetition repeats a repetition, a** or
+	// a*??.
+	NestedRepetition
+
+	// RepeatCount: a count is past the limit of 1000, a{1001}, or its
+	// minimum is above its maximum, a{2,1}.
+	RepeatCount
+
+	// NestingDepth: groups nest more than 1000 deep.
+	NestingDepth
+
+	// InvalidUTF8: the pattern is not valid UTF-8.
+	InvalidUTF8
+
+	// Backreference: \1 to \9, which a linear-time match cannot follow.
+	Backreference
+
+	// Lookaround: (?=, (?!, (?<= or (?<!, which a linear-time match
+	// cannot follow.
+	Lookaround
+
+	// PossessiveRepetition: a repetition followed by +, a*+.
+	PossessiveRepetition
+
+	// AtomicGroup: (?>, a group that gives nothing back.
+	AtomicGroup
+
+	// UnsupportedEscape: \Z, \G or \C, escapes of other syntaxes:
+	// \z is the end of the text, and a match moves on by whole runes.
+	UnsupportedEscape
+
+	// TooLarge: the pattern compiles to a program past the size limit,
+	// as repetitions of repetitions can, ((a{1000}){1000}){1000}.
+	TooLarge
+}
+
+// An Error says why New or NewLongest refused a pattern, and where: its
+// Kind says why, and Text is the part of the pattern the fault was
+// found in, or the whole pattern when it lies in no one part, as a
+// group left open does. It prints as "regexp: missing closing ): (a",
+// and two are equal when their kind and text are.
+//
+//	re := match regexp.New(ref pattern) {
+//		Ok(compiled) => compiled,
+//		Err(refused) => return Err(refused),
+//	}
+struct Error impl Error, Clone, Eq {
+	// Text is the part of the pattern the fault is in.
+	Text string
+
+	kind Kind
+}
+
+// Kind returns why the pattern was refused, one of the Kind's cases.
+func (e ref Error) Kind() Kind {
+	return e.kind
+}
+
+// Error returns the message: "regexp: ", what is wrong, and the part of
+// the pattern it is wrong at, "regexp: backreferences are not supported:
+// \1"; with no Text, the first two alone.
+func (e ref Error) Error() string {
+	if e.Text.Len() == 0 {
+		return errorPrefix + describeKind(e.kind)
+	}
+
+	return errorPrefix + describeKind(e.kind) + textSeparator + e.Text
+}
+
+// newError returns an Error of the kind at the text.
+func newError(kind Kind, text ref string) Error {
+	return Error{Text: text.Clone(), kind: kind}
+}
+
+// describeKind says what a kind of fault is, as a message reads it.
+func describeKind(kind Kind) string {
+	return match kind {
+		MissingParen => "missing closing )",
+		UnexpectedParen => "unexpected )",
+		MissingBracket => "missing closing ]",
+		TrailingBackslash => "trailing backslash at end of expression",
+		InvalidEscape => "invalid escape sequence",
+		InvalidCharRange => "invalid character class range",
+		InvalidCharClass => "invalid character class",
+		InvalidNamedCapture => "invalid named capture",
+		DuplicateCaptureName => "duplicate capture group name",
+		InvalidGroup => "invalid group or flags",
+		MissingRepeatArgument => "missing argument to repetition operator",
+		NestedRepetition => "invalid nested repetition operator",
+		RepeatCount => "invalid repeat count",
+		NestingDepth => "expression nests too deeply",
+		InvalidUTF8 => "invalid UTF-8",
+		Backreference => "backreferences are not supported",
+		Lookaround => "lookaround is not supported",
+		PossessiveRepetition => "possessive repetition is not supported",
+		AtomicGroup => "atomic groups are not supported",
+		UnsupportedEscape => "escape is not supported",
+		TooLarge => "expression too large",
+	}
+}

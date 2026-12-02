@@ -1,0 +1,54 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// A prefixCase is a pattern and the literal every match of it starts
+// with, "" for none.
+struct prefixCase {
+	pattern string
+	prefix  string
+}
+
+// The prefix is read through groups, literals and assertions, up to the
+// first part that is neither, a plus's operand included.
+func TestPrefixLiteral() {
+	cases := []prefixCase{
+		prefixCase{"Sherlock Holmes", "Sherlock Holmes"},
+		prefixCase{"(?m)^the", "the"},
+		prefixCase{"(ab)(cd)e", "abcde"},
+		prefixCase{"ab+c", "ab"},
+		prefixCase{"a|b", ""},
+		prefixCase{"\\w+@", ""},
+		prefixCase{"(?i)abc", ""},
+		prefixCase{"ab?c", "a"},
+		prefixCase{"日本[a-z]", "日本"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		t := parse(ref cases[i].pattern).Expect("parsed")
+		expandRepeats(mut t)
+		expect.Equal(ref string(prefixLiteral(ref t)), ref cases[i].prefix)
+	}
+
+	expect.True(isLiteralOnly(ref parse("(abc)").Expect("parsed")))
+	expect.False(isLiteralOnly(ref parse("^abc").Expect("parsed")))
+}
+
+// The prefilter finds each place its literal starts, from any place,
+// and nothing past the last.
+func TestPrefilterFind() {
+	t := parse("needle").Expect("parsed")
+	filter := newPrefilter(ref t)
+	expect.True(filter.isActive())
+	text := []byte("hay needle hay needlXneedle")
+	expect.Equal(ref filter.find(ref text, 0).Expect("found"), ref 4)
+	expect.Equal(ref filter.find(ref text, 5).Expect("found"), ref 21)
+	expect.IsNone(filter.find(ref text, 22))
+	expect.False(newPrefilter(ref parse("a|b").Expect("parsed")).isActive())
+	expect.True(byteRank('q') > byteRank('e'))
+	expect.True(byteRank(0x01) > byteRank('z'))
+}

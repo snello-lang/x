@@ -1,0 +1,28 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// A literal pattern is found with no engine, a scratch without its
+// reversed program falls back to the Pike VM, and groups are found by
+// whichever engine fits, each giving the same spans.
+func TestScratchPaths() {
+	literal := New("needle").Expect("compiled")
+	expect.True(literal.shared.Get().literalOnly)
+	expect.Equal(ref literal.Find("a needle").Expect("found"), ref Span{Start: 2, End: 8})
+	re := New("(\\w+)@(\\w+)").Expect("compiled")
+	c := re.shared.Get()
+	work := newScratch(c)
+	text := "to me@host now".Bytes()
+	expect.Equal(ref work.findSpan(c, text, 0).Expect("found"), ref Span{Start: 3, End: 10})
+	work.reverseState = reverseRefused
+	expect.Equal(ref work.findSpan(c, text, 0).Expect("found by the Pike VM"), ref Span{Start: 3, End: 10})
+	expect.EqualSlice(ref work.findSlots(c, text, 0, true).Expect("groups"), ref []int{3, 10, 3, 5, 6, 10})
+	work.onePassState = reverseRefused
+	expect.EqualSlice(ref work.findSlots(c, text, 0, true).Expect("groups by the backtracker"), ref []int{3, 10, 3, 5, 6, 10})
+	expect.True(work.isMatch(c, text, 0))
+	expect.False(work.isMatch(c, "no address".Bytes(), 0))
+}

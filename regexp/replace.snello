@@ -1,0 +1,143 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"strconv"
+	"unicode/utf8"
+)
+
+// The characters of a template: $ before a group's number or name, the
+// braces around one, ${name}, and $$ for a $.
+const templateMark byte = '$'
+const templateOpen byte = '{'
+const templateClose byte = '}'
+
+// maxTemplateDigits is the most digits of a group's number a template
+// reads; a longer number names no group.
+const maxTemplateDigits = 9
+
+// A matchCursor walks the matches of a text that do not overlap, in
+// order. An empty match right after the match before it is passed
+// over, so that the walk always moves on and a pattern that matches
+// both the empty string and more is not counted twice at one place.
+struct matchCursor {
+	at          int
+	previousEnd int
+}
+
+// next returns the slots of the next match, every group's when groups
+// and the whole match's alone otherwise, or None when there is none,
+// searching in the scratch memory work.
+func (c mut matchCursor) next(compiledPattern ref compiled, work mut scratch, text ref []byte, groups bool) ([]int)? {
+	for c.at <= len(text) {
+		slots := work.findSlots(compiledPattern, text, c.at, groups)?
+		start := slots[0]
+		end := slots[1]
+		accepted := true
+		if end == c.at {
+			accepted = start != c.previousEnd
+			c.at += runeWidth(text, c.at)
+		} else {
+			c.at = end
+		}
+
+		c.previousEnd = end
+		if accepted {
+			return Some(slots)
+		}
+	}
+
+	return None
+}
+
+// newMatchCursor returns a cursor at the text's start.
+func newMatchCursor() matchCursor {
+	return matchCursor{at: 0, previousEnd: noPlace}
+}
+
+// runeWidth returns the bytes of the rune at at, one for a byte that
+// starts none, and one past the text's end at its end.
+func runeWidth(text ref []byte, at int) int {
+	if at >= len(text) {
+		return 1
+	}
+
+	_, size := utf8.DecodeRune(text[at:])
+	return size
+}
+
+// appendExpansion appends template to out, each $1, ${1}, $name or
+// ${name} replaced by the text of that group in slots, nothing for a
+// group that took no part or that the pattern does not have, and $$ by
+// $. A name is the longest run of ASCII letters, digits and _ after the
+// $, so $1x names the group 1x; a $ that starts no name is itself. A
+// group whose span lies past the end of text writes nothing.
+func appendExpansion(out mut []byte, template ref []byte, text ref []byte, slots ref []int, r ref Regexp) {
+	i := 0
+	for i < len(template) {
+		c := template[i]
+		if c != templateMark || i+1 >= len(template) {
+			out.Push(c)
+			i++
+			continue
+		}
+
+		if template[i+1] == templateMark {
+			out.Push(templateMark)
+			i += 2
+			continue
+		}
+
+		braced := template[i+1] == templateOpen
+		nameStart := if braced { i + 2 } else { i + 1 }
+		nameEnd := nameStart
+		for nameEnd < len(template) && isWordByte(template[nameEnd]) {
+			nameEnd++
+		}
+
+		closed := !braced || (nameEnd < len(template) && template[nameEnd] == templateClose)
+		if nameEnd == nameStart || !closed {
+			out.Push(c)
+			i++
+			continue
+		}
+
+		group := groupNamed(r, template[nameStart:nameEnd])
+		if g := group {
+			if 2*g+1 < len(slots) && slots[2*g] != noPlace && slots[2*g+1] <= len(text) {
+				out.Extend(ref text[slots[2*g]:slots[2*g+1]])
+			}
+		}
+
+		i = if braced { nameEnd + 1 } else { nameEnd }
+	}
+}
+
+// groupNamed returns the number of the group a template names, by its
+// number or its name, or None for one the pattern does not have. A
+// number with a leading zero, 01, is a name, and no group has it.
+func groupNamed(r ref Regexp, name ref []byte) int? {
+	if isAllDigits(name) {
+		if len(name) > maxTemplateDigits || (len(name) > 1 && name[0] == '0') {
+			return None
+		}
+
+		return strconv.Atoi(ref string(name)).Ok()
+	}
+
+	return r.GroupIndex(ref string(name))
+}
+
+// isAllDigits reports whether every byte of name is a decimal digit.
+func isAllDigits(name ref []byte) bool {
+	for i := 0; i < len(name); i++ {
+		if !isDecimalDigit(name[i]) {
+			return false
+		}
+	}
+
+	return true
+}

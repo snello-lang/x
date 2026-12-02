@@ -1,0 +1,131 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// maxBacktrackBits is the most pairs of an instruction and a place the
+// backtracker keeps a bit for: a span it would need more for is left to
+// another engine.
+const maxBacktrackBits = 256 * 1024
+
+// The bits of a word of the visited map.
+const bitsPerWord = 64
+const wordShift = 6
+const wordMask = 63
+
+// A backtrackJob is a path to try, an instruction at a place, or a slot
+// to give back the value it had before a save on a path since left.
+struct backtrackJob impl Copy, Clone {
+	pc    int
+	at    int
+	slot  int
+	value int
+}
+
+// A backtracker finds the groups of a match whose span is known: it
+// tries the program's paths from the span's start, the preferred first,
+// as a backtracking matcher does, but marks each pair of an instruction
+// and a place it has been at and never goes there twice, so that it
+// stays linear in the span times the program. Its paths are kept in a
+// stack of jobs, each save undone as its path is left.
+struct backtracker {
+	visited []u64
+	stack   []backtrackJob
+	slots   []int
+}
+
+// fits reports whether the backtracker can search a span of length
+// bytes in a program of size instructions.
+func (b ref backtracker) fits(size int, length int) bool {
+	return size*(length+1) <= maxBacktrackBits
+}
+
+// search fills slots with the groups of the match of p from start that
+// ends at end, the one leftmost-first prefers, which in leftmost-longest
+// is the preferred of those as long. It reports whether it found it.
+func (b mut backtracker) search(p ref program, text ref []byte, start int, end int) bool {
+	width := end - start + 1
+	words := (len(p.insts)*width + wordMask) >> wordShift
+	b.visited.Clear()
+	for i := 0; i < words; i++ {
+		b.visited.Push(0)
+	}
+
+	for i := 0; i < len(b.slots); i++ {
+		b.slots[i] = noPlace
+	}
+
+	b.stack.Clear()
+	b.stack.Push(backtrackJob{pc: p.start, at: start, slot: noRestore, value: 0})
+	for len(b.stack) > 0 {
+		j := b.stack.Pop() ?? break
+		if j.slot != noRestore {
+			b.slots[j.slot] = j.value
+			continue
+		}
+
+		pc := j.pc
+		at := j.at
+		for {
+			bit := pc*width + at - start
+			word := bit >> wordShift
+			mask := u64(1) << u64(bit&wordMask)
+			if b.visited[word]&mask != 0 {
+				break
+			}
+
+			b.visited[word] = b.visited[word] | mask
+			instruction := ref p.insts[pc]
+			match instruction.kind {
+				split => {
+					b.stack.Push(backtrackJob{pc: instruction.out2, at: at, slot: noRestore, value: 0})
+					pc = instruction.out
+					continue
+				},
+				nop => {
+					pc = instruction.out
+					continue
+				},
+				save => {
+					if instruction.slot < len(b.slots) {
+						b.stack.Push(backtrackJob{pc: 0, at: 0, slot: instruction.slot, value: b.slots[instruction.slot]})
+						b.slots[instruction.slot] = at
+					}
+
+					pc = instruction.out
+					continue
+				},
+				assertion => {
+					if holdsAt(instruction.empty, text, at) {
+						pc = instruction.out
+						continue
+					}
+				},
+				bytes => {
+					if at < end {
+						if next := p.step(pc, text[at]) {
+							pc = next
+							at++
+							continue
+						}
+					}
+				},
+				matched => {
+					if at == end {
+						return true
+					}
+				},
+			}
+
+			break
+		}
+	}
+
+	return false
+}
+
+// newBacktracker returns a backtracker that keeps slotCount slots.
+func newBacktracker(slotCount int) backtracker {
+	return backtracker{visited: []u64{}, stack: []backtrackJob{}, slots: make([]int, slotCount)}
+}

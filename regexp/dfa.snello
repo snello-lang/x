@@ -1,0 +1,553 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// The bits of a state's flags, what the place before its next byte is:
+// the text's start, read forward, or its end, read backward; just
+// after a \n; just after an ASCII word character.
+const atTextEdge u8 = 1
+const afterNewline u8 = 2
+const afterWord u8 = 4
+
+// flagCombinations is how many values the flags take, each a start
+// state a DFA keeps for the instruction it starts from.
+const flagCombinations = 8
+
+// lastContinuation is the highest byte that continues a rune.
+const lastContinuation byte = 0xBF
+
+// endOfText stands for the end of the text where a byte would be, past
+// every byte's value.
+const endOfText = 256
+const byteValues = 256
+
+// A transition's value is the next state's offset in the table shifted
+// left twice, with matchBit set when the place before the byte ends a
+// match and startBit when the next state is the unanchored start, where
+// no match is under way and a prefilter may skip ahead; unknown is one
+// not computed yet. The flag bits are stopBits.
+const unknownTransition i32 = -1
+const matchBit i32 = 1
+const startBit i32 = 2
+const stopBits i32 = 3
+const flagShift i32 = 2
+
+// deadState is the state, and the offset, no thread is alive in: no
+// match goes on.
+const deadState = 0
+
+// The memory the DFAs of a search may take for their states and
+// transitions: RE2's default of 8 MB a pattern, two shares to the
+// forward DFA, which reads the most, one to the reversed and one to the
+// leftmost-longest. A search gives up and leaves the search to the Pike
+// VM when it would clear them more than maxClears times, or when it
+// fills them having read fewer than minBytesPerState bytes for each
+// state it made: a pattern whose states are too many for the cache.
+const forwardBudget = 4 * 1024 * 1024
+const otherBudget = 2 * 1024 * 1024
+const maxClears = 8
+const minBytesPerState = 10
+
+// The low seven bits of a byte of an instruction's number in a key, and
+// the bit that says another byte follows.
+const keyDigitBits = 7
+const keyDigitMask = 0x7F
+const keyMoreBit = 0x80
+
+// The bytes a state costs beyond its key and its transitions: its
+// headers and its entry in the index; and the bytes of a transition.
+const stateOverhead = 48
+const transitionBytes = 4
+
+// A dfaResult is how a DFA's search ended.
+enum dfaResult {
+	notFound
+	foundAt(int)
+	gaveUp
+}
+
+// byteClasses sorts the 256 values of a byte into classes no program
+// tells apart: every byte of a class takes the same transitions and
+// asserts the same, so a DFA keeps a transition a class, not a byte.
+struct byteClasses {
+	classOf         [byteValues]u8
+	representatives []int
+	endClass        int
+}
+
+// A lazyDFA is the deterministic automaton of a program, built while it
+// searches: a state is the threads of the program alive at a place, a
+// transition is computed the first time it is taken, and both are kept
+// in a cache of bounded size, cleared when it fills. Each byte then
+// costs a look-up in its table, whatever the pattern. A transition
+// says whether the place before its byte ends a match, so that $ and \b,
+// which look at that byte, are decided by it. In leftmost-first mode a
+// state keeps no thread after one that has matched, whose match those
+// threads could not take from it; in longest mode it keeps them all.
+struct lazyDFA {
+	keys    []string
+	index   map[string]int
+	table   []i32
+	stride  int
+	longest bool
+	memory  int
+	clears  int
+	cleared bool
+	failed  bool
+	scanned int
+	from    int
+	reached int
+	budget  int
+	startPc int
+	starts  [flagCombinations]int
+	startOf int
+	visited threadList
+	stack   []int
+	pcs     []int
+	list    []int
+	nextPcs []int
+	key     []byte
+}
+
+// searchForward reads text from start, the program started at startPc,
+// and returns where the last match it sees ends, before every thread
+// is dead or at the text's end; the first one it sees when earliest.
+// With a prefilter, each time no match is under way it skips to the
+// next place one can start.
+func (d mut lazyDFA) searchForward(p ref program, classes ref byteClasses, text ref []byte, start int, startPc int, earliest bool, filter ref prefilter) dfaResult {
+	d.clears = 0
+	d.failed = false
+	d.from = start
+	at := start
+	skipping := startPc == d.startPc && filter.isActive()
+	if skipping {
+		at = filter.find(text, at) ?? return notFound
+	}
+
+	offset := d.startState(startPc, forwardFlags(text, at))
+	lastEnd := noPlace
+	for {
+		var value i32 = 0
+		{
+			table := ref d.table
+			classOf := ref classes.classOf
+			for at < len(text) {
+				value = table[offset+int(classOf[int(text[at])])]
+				if value <= 0 || value&stopBits != 0 {
+					break
+				}
+
+				offset = int(value >> flagShift)
+				at++
+			}
+		}
+
+		if at >= len(text) {
+			value = d.table[offset+classes.endClass]
+		}
+
+		if value == unknownTransition {
+			class := if at < len(text) { int(classes.classOf[int(text[at])]) } else { classes.endClass }
+			d.reached = at
+			value = d.computeTransition(p, classes, offset, class)
+			if d.failed {
+				return gaveUp
+			}
+		}
+
+		if value&matchBit != 0 {
+			lastEnd = at
+			if earliest {
+				return foundAt(at)
+			}
+		}
+
+		offset = int(value >> flagShift)
+		if offset == deadState || at >= len(text) {
+			break
+		}
+
+		at++
+		if skipping && value&startBit != 0 && lastEnd == noPlace {
+			at = filter.find(text, at) ?? break
+			offset = d.startState(startPc, forwardFlags(text, at))
+		}
+	}
+
+	d.scanned += at - start
+	if lastEnd == noPlace {
+		return notFound
+	}
+
+	return foundAt(lastEnd)
+}
+
+// searchReverse reads text backward from end down to low with a
+// reversed program, and returns the leftmost place a match of it
+// reaches: where the match ending at end starts.
+func (d mut lazyDFA) searchReverse(p ref program, classes ref byteClasses, text ref []byte, low int, end int) dfaResult {
+	d.clears = 0
+	d.failed = false
+	d.from = end
+	offset := d.startState(p.start, reverseFlags(text, end))
+	lastStart := noPlace
+	at := end
+	for {
+		class := if at > 0 { int(classes.classOf[int(text[at-1])]) } else { classes.endClass }
+		value := d.table[offset+class]
+		if value == unknownTransition {
+			d.reached = at
+			value = d.computeTransition(p, classes, offset, class)
+			if d.failed {
+				return gaveUp
+			}
+		}
+
+		if value&matchBit != 0 {
+			lastStart = at
+		}
+
+		offset = int(value >> flagShift)
+		if offset == deadState || at <= low {
+			break
+		}
+
+		at--
+	}
+
+	d.scanned += end - at
+	if lastStart == noPlace {
+		return notFound
+	}
+
+	return foundAt(lastStart)
+}
+
+// startState returns the offset of the state of startPc alone under
+// flags.
+func (d mut lazyDFA) startState(startPc int, flags u8) int {
+	if startPc == d.startOf && d.starts[int(flags)] != noState {
+		return d.starts[int(flags)]
+	}
+
+	d.nextPcs.Clear()
+	d.nextPcs.Push(startPc)
+	offset := d.insertState(flags)
+	if startPc != d.startOf {
+		d.resetStarts()
+		d.startOf = startPc
+	}
+
+	d.starts[int(flags)] = offset
+	return offset
+}
+
+// resetStarts forgets every start state kept.
+func (d mut lazyDFA) resetStarts() {
+	for i := 0; i < flagCombinations; i++ {
+		d.starts[i] = noState
+	}
+}
+
+// computeTransition computes, caches and returns the transition of the
+// state at offset on class: the closure of its threads at the place,
+// every assertion decided by the flags and the byte, then each thread
+// at a bytes instruction stepped on the byte.
+func (d mut lazyDFA) computeTransition(p ref program, classes ref byteClasses, offset int, class int) i32 {
+	b := classes.representatives[class]
+	flags := decodeKey(ref d.keys[offset/d.stride], mut d.pcs)
+	matchedHere := closeThreads(p, ref d.pcs, flags, b, d.longest, mut d.visited, mut d.stack, mut d.list)
+	d.nextPcs.Clear()
+	d.visited.clear()
+	if b != endOfText {
+		for i := 0; i < len(d.list); i++ {
+			next := p.step(d.list[i], byte(b)) ?? continue
+			if !d.visited.contains(next) {
+				d.visited.insert(next)
+				d.nextPcs.Push(next)
+			}
+		}
+	}
+
+	d.cleared = false
+	next := if len(d.nextPcs) == 0 { deadState } else { d.insertState(flagsAfter(b)) }
+	var value i32 = i32(next) << flagShift
+	if matchedHere {
+		value = value | matchBit
+	}
+
+	if next != deadState && d.startPc != noPlace && len(d.nextPcs) == 1 && d.nextPcs[0] == d.startPc {
+		value = value | startBit
+	}
+
+	if !d.cleared {
+		d.table[offset+class] = value
+	}
+
+	return value
+}
+
+// insertState returns the offset of the state of the instructions in
+// nextPcs under flags, adding it when the cache has none, after
+// clearing the cache when it is full.
+func (d mut lazyDFA) insertState(flags u8) int {
+	d.key.Clear()
+	d.key.Push(flags)
+	for i := 0; i < len(d.nextPcs); i++ {
+		value := d.nextPcs[i]
+		for value > keyDigitMask {
+			d.key.Push(byte(value&keyDigitMask | keyMoreBit))
+			value = value >> keyDigitBits
+		}
+
+		d.key.Push(byte(value))
+	}
+
+	key := string(d.key)
+	if found := d.index.Get(ref key) {
+		return *found
+	}
+
+	cost := stateOverhead + d.stride*transitionBytes + 2*len(key)
+	if d.memory+cost > d.budget {
+		progress := d.scanned + (d.reached - d.from).Abs()
+		if progress < minBytesPerState*len(d.keys) {
+			d.failed = true
+		}
+
+		d.clear()
+		d.clears++
+		d.cleared = true
+		d.scanned = 0
+		d.from = d.reached
+		if d.clears > maxClears {
+			d.failed = true
+		}
+	}
+
+	d.memory += cost
+	offset := len(d.keys) * d.stride
+	d.keys.Push(key.Clone())
+	for i := 0; i < d.stride; i++ {
+		d.table.Push(unknownTransition)
+	}
+
+	d.index[key] = offset
+	return offset
+}
+
+// clear empties the cache but for the dead state.
+func (d mut lazyDFA) clear() {
+	d.resetStarts()
+	d.keys.Clear()
+	d.index = map[string]int{}
+	d.table.Clear()
+	d.memory = 0
+	d.keys.Push("")
+	for i := 0; i < d.stride; i++ {
+		d.table.Push(i32(deadState))
+	}
+}
+
+// newLazyDFA returns an empty DFA for a program of size instructions
+// over classes classes of bytes and the end of the text, whose cache
+// may take budget bytes; startPc, when not noPlace, is the unanchored
+// start, whose state transitions mark with startBit for a prefilter.
+func newLazyDFA(size int, classes int, longest bool, startPc int, budget int) lazyDFA {
+	d := lazyDFA{
+		keys: []string{},
+		index: map[string]int{},
+		table: []i32{},
+		stride: classes + 1,
+		longest: longest,
+		memory: 0,
+		clears: 0,
+		cleared: false,
+		failed: false,
+		scanned: 0,
+		from: 0,
+		reached: 0,
+		budget: budget,
+		startPc: startPc,
+		starts: [flagCombinations]int{noState, noState, noState, noState, noState, noState, noState, noState},
+		startOf: noState,
+		visited: newThreadList(size, 0),
+		stack: []int{},
+		pcs: []int{},
+		list: []int{},
+		nextPcs: []int{},
+		key: []byte{},
+	}
+
+	d.clear()
+	return d
+}
+
+// decodeKey writes the instructions of a state's key into pcs and
+// returns its flags. A key is the flags, then each instruction's number
+// seven bits a byte, lowest first, the top bit set on every byte but
+// its last.
+func decodeKey(key ref string, pcs mut []int) u8 {
+	pcs.Clear()
+	if len(key) == 0 {
+		return 0
+	}
+
+	value := 0
+	shift := 0
+	for i := 1; i < len(key); i++ {
+		digit := int(key[i])
+		value = value | (digit&keyDigitMask)<<shift
+		if digit&keyMoreBit != 0 {
+			shift += keyDigitBits
+			continue
+		}
+
+		pcs.Push(value)
+		value = 0
+		shift = 0
+	}
+
+	return key[0]
+}
+
+// closeThreads follows the threads at pcs, in priority order, through
+// splits, saves and the assertions that hold at a place with flags
+// before it and b after it, and leaves in list each bytes instruction
+// they reach, in priority order. It reports whether one reaches the
+// match; in leftmost-first mode every thread after that one is cut.
+func closeThreads(p ref program, pcs ref []int, flags u8, b int, longest bool, visited mut threadList, stack mut []int, list mut []int) bool {
+	visited.clear()
+	list.Clear()
+	matchedHere := false
+	for k := 0; k < len(pcs); k++ {
+		stack.Push(pcs[k])
+		for len(stack) > 0 {
+			pc := stack.Pop() ?? break
+			if visited.contains(pc) {
+				continue
+			}
+
+			visited.insert(pc)
+			instruction := ref p.insts[pc]
+			match instruction.kind {
+				split => {
+					stack.Push(instruction.out2)
+					stack.Push(instruction.out)
+				},
+				nop | save => stack.Push(instruction.out),
+				assertion => {
+					if holdsBetween(instruction.empty, flags, b) {
+						stack.Push(instruction.out)
+					}
+				},
+				bytes => list.Push(pc),
+				matched => {
+					matchedHere = true
+					if !longest {
+						stack.Clear()
+						return true
+					}
+				},
+			}
+		}
+	}
+
+	return matchedHere
+}
+
+// holdsBetween reports whether the assertion op holds at a place with
+// flags before it and b, a byte or endOfText, after it.
+func holdsBetween(op opcode, flags u8, b int) bool {
+	wordAfter := b != endOfText && isWordByte(byte(b))
+	wordBefore := flags&afterWord != 0
+	return match op {
+		beginText => flags&atTextEdge != 0,
+		beginLine => flags&(atTextEdge|afterNewline) != 0,
+		endText => b == endOfText,
+		endLine => b == endOfText || b == int(lineBreak),
+		wordBoundary => wordBefore != wordAfter,
+		noWordBoundary => wordBefore == wordAfter,
+		runeStart => b == endOfText || byte(b)&continuationMask != continuationTag,
+		_ => true,
+	}
+}
+
+// flagsAfter returns the flags of the place after the byte b.
+func flagsAfter(b int) u8 {
+	var flags u8 = 0
+	if b == int(lineBreak) {
+		flags = flags | afterNewline
+	}
+
+	if isWordByte(byte(b)) {
+		flags = flags | afterWord
+	}
+
+	return flags
+}
+
+// forwardFlags returns the flags of the place at, read forward.
+func forwardFlags(text ref []byte, at int) u8 {
+	if at == 0 {
+		return atTextEdge
+	}
+
+	return flagsAfter(int(text[at-1]))
+}
+
+// reverseFlags returns the flags of the place at, read backward: the
+// byte after it comes before it.
+func reverseFlags(text ref []byte, at int) u8 {
+	if at == len(text) {
+		return atTextEdge
+	}
+
+	return flagsAfter(int(text[at]))
+}
+
+// newByteClasses returns the classes of bytes of a program: a class
+// starts at each end of a transition's range, and at each end of the
+// bytes the assertions tell apart, \n, the ASCII word characters and
+// the bytes that continue a rune.
+func newByteClasses(p ref program) byteClasses {
+	var starts [byteValues + 1]bool
+	starts[0] = true
+	for i := 0; i < len(p.insts); i++ {
+		transitions := ref p.insts[i].transitions
+		for t := 0; t < len(transitions); t++ {
+			starts[int(transitions[t].low)] = true
+			starts[int(transitions[t].high)+1] = true
+		}
+	}
+
+	markRange(mut starts[:], lineBreak, lineBreak)
+	markRange(mut starts[:], '0', '9')
+	markRange(mut starts[:], 'A', 'Z')
+	markRange(mut starts[:], '_', '_')
+	markRange(mut starts[:], 'a', 'z')
+	markRange(mut starts[:], continuationTag, lastContinuation)
+	classes := byteClasses{representatives: []int{}, endClass: 0}
+	class := -1
+	for b := 0; b < byteValues; b++ {
+		if starts[b] {
+			class++
+			classes.representatives.Push(b)
+		}
+
+		classes.classOf[b] = u8(class)
+	}
+
+	classes.representatives.Push(endOfText)
+	classes.endClass = class + 1
+	return classes
+}
+
+// markRange marks the start of the bytes from low to high and of those
+// after them.
+func markRange(starts mut []bool, low byte, high byte) {
+	starts[int(low)] = true
+	starts[int(high)+1] = true
+}

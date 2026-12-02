@@ -1,0 +1,131 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"unicode"
+)
+
+// The Greek small letter alpha, in the Greek script and no ASCII class.
+const alpha rune = 0x3B1
+
+// The Kelvin sign and the long s, which fold with k and s.
+const kelvinSign rune = 0x212A
+const longS rune = 0x17F
+
+// The Perl and ASCII classes are found by name, and no other name is.
+func TestNamedClasses() {
+	expect.EqualSlice(ref perlClass('d').Expect("a Perl class"), ref []unicode.Range{unicode.Range{Low: '0', High: '9'}})
+	expect.IsNone(perlClass('x'))
+	expect.EqualSlice(ref posixClass("xdigit").Expect("an ASCII class"), ref []unicode.Range{
+		unicode.Range{Low: '0', High: '9'},
+		unicode.Range{Low: 'A', High: 'F'},
+		unicode.Range{Low: 'a', High: 'f'},
+	})
+
+	expect.EqualSlice(ref posixClass("cntrl").Expect("an ASCII class"), ref []unicode.Range{
+		unicode.Range{Low: 0, High: 0x1F},
+		unicode.Range{Low: 0x7F, High: 0x7F},
+	})
+
+	expect.IsNone(posixClass("letters"))
+}
+
+// A Unicode class is a general category or a script, by its name read
+// loosely, or Any; any other name is none.
+func TestUnicodeClass() {
+	greek := unicodeClass("Greek").Expect("a script")
+	expect.True(holds(ref greek, alpha))
+	expect.False(holds(ref greek, 'a'))
+	expect.True(holds(ref unicodeClass("greek").Expect("a script read loosely"), alpha))
+	expect.True(holds(ref unicodeClass("Lu").Expect("a category"), 'A'))
+	expect.False(holds(ref unicodeClass("Lu").Expect("a category"), 'a'))
+	expect.EqualSlice(ref unicodeClass("Any").Expect("every rune"), ref []unicode.Range{unicode.Range{Low: 0, High: unicode.MaxRune}})
+	expect.IsNone(unicodeClass("Klingon"))
+}
+
+// Ranges are sorted, and those that overlap or touch become one.
+func TestNormalizeClass() {
+	ranges := []unicode.Range{
+		unicode.Range{Low: 'x', High: 'z'},
+		unicode.Range{Low: 'a', High: 'c'},
+		unicode.Range{Low: 'd', High: 'd'},
+		unicode.Range{Low: 'b', High: 'b'},
+		unicode.Range{Low: 'w', High: 'y'},
+	}
+
+	normalizeClass(mut ranges)
+	expect.EqualSlice(ref ranges, ref []unicode.Range{unicode.Range{Low: 'a', High: 'd'}, unicode.Range{Low: 'w', High: 'z'}})
+}
+
+// A negated class holds every rune its class leaves out, the ends of
+// the code points included.
+func TestNegateClass() {
+	everything := []unicode.Range{unicode.Range{Low: 0, High: unicode.MaxRune}}
+	expect.EqualSlice(ref negateClass(ref []unicode.Range{}), ref everything)
+	expect.Empty(ref negateClass(ref everything))
+	expect.EqualSlice(ref negateClass(ref []unicode.Range{unicode.Range{Low: 0, High: 'a'}, unicode.Range{Low: 'c', High: unicode.MaxRune}}), ref []unicode.Range{unicode.Range{Low: 'b', High: 'b'}})
+}
+
+// No rune outside firstFolding and lastFolding folds with another, and
+// both ends do, so foldClass looks at no rune it need not.
+func TestFoldingBounds() {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r < firstFolding || r > lastFolding {
+			expect.False(foldsWithOther(r))
+		}
+	}
+
+	expect.True(foldsWithOther(firstFolding))
+	expect.True(foldsWithOther(lastFolding))
+}
+
+// A rune's orbit holds every rune that folds with it, beyond ASCII
+// too.
+func TestOrbitClass() {
+	expect.EqualSlice(ref orbitClass('k'), ref []unicode.Range{
+		unicode.Range{Low: 'K', High: 'K'},
+		unicode.Range{Low: 'k', High: 'k'},
+		unicode.Range{Low: kelvinSign, High: kelvinSign},
+	})
+
+	expect.EqualSlice(ref orbitClass('S'), ref []unicode.Range{
+		unicode.Range{Low: 'S', High: 'S'},
+		unicode.Range{Low: 's', High: 's'},
+		unicode.Range{Low: longS, High: longS},
+	})
+
+	expect.EqualSlice(ref orbitClass('1'), ref []unicode.Range{unicode.Range{Low: '1', High: '1'}})
+}
+
+// A folded class gains every rune that folds with one of its own.
+func TestFoldClass() {
+	ranges := []unicode.Range{unicode.Range{Low: 'a', High: 'c'}, unicode.Range{Low: '0', High: '9'}}
+	foldClass(mut ranges)
+	expect.EqualSlice(ref ranges, ref []unicode.Range{
+		unicode.Range{Low: '0', High: '9'},
+		unicode.Range{Low: 'A', High: 'C'},
+		unicode.Range{Low: 'a', High: 'c'},
+	})
+}
+
+// . is every rune, or every rune but \n without the s flag.
+func TestDotClass() {
+	expect.False(holds(ref dotClass(0), newline))
+	expect.True(holds(ref dotClass(0), unicode.MaxRune))
+	expect.True(holds(ref dotClass(dotNewline), newline))
+}
+
+// holds reports whether r is in one of ranges.
+func holds(ranges ref []unicode.Range, r rune) bool {
+	for i := 0; i < len(ranges); i++ {
+		if r >= ranges[i].Low && r <= ranges[i].High {
+			return true
+		}
+	}
+
+	return false
+}

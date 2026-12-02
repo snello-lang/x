@@ -1,0 +1,31 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// A bytes instruction goes where the transition holding the byte says,
+// at the ends of each range too, and nowhere for a byte between them.
+func TestStep() {
+	p := program{
+		insts: []inst{inst{kind: bytes, transitions: []transition{
+			transition{low: '0', high: '9', next: 1},
+			transition{low: 'a', high: 'f', next: 2},
+			transition{low: 0xC2, high: 0xDF, next: 3},
+		}}},
+		start: 0,
+		unanchored: 0,
+		slots: 2,
+		names: []string{""},
+	}
+
+	expect.Equal(ref p.step(0, '0').Expect("a digit"), ref 1)
+	expect.Equal(ref p.step(0, '9').Expect("a digit"), ref 1)
+	expect.Equal(ref p.step(0, 'c').Expect("a letter"), ref 2)
+	expect.Equal(ref p.step(0, 0xDF).Expect("a lead byte"), ref 3)
+	expect.IsNone(p.step(0, 'g'))
+	expect.IsNone(p.step(0, ':'))
+	expect.IsNone(p.step(0, 0xFF))
+}

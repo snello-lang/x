@@ -1,0 +1,48 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// The Pike VM finds a match anchored or not, leftmost-first or longest,
+// stops at the first match when asked only whether there is one, and
+// starts no match inside a rune.
+func TestPikeVM() {
+	p := programOf("a+|ab")
+	vm := newPikeVM(len(p.insts), spanSlots)
+	expect.True(vm.search(ref p, ref []byte("xxaab"), 0, false, false, false))
+	expect.EqualSlice(ref vm.found, ref []int{2, 4})
+	expect.False(vm.search(ref p, ref []byte("xxaab"), 0, true, false, false))
+	expect.True(vm.search(ref p, ref []byte("ab"), 0, false, true, false))
+	expect.EqualSlice(ref vm.found, ref []int{0, 2})
+	matcher := newPikeVM(len(p.insts), matcherSlots)
+	expect.True(matcher.search(ref p, ref []byte("zzza"), 0, false, false, true))
+	empty := programOf("")
+	inside := newPikeVM(len(empty.insts), spanSlots)
+	expect.True(inside.search(ref empty, "é".Bytes(), 1, false, false, false))
+	expect.EqualSlice(ref inside.found, ref []int{2, 2})
+	expect.True(inside.search(ref empty, ref []byte("é!"), 1, false, false, false) && inside.found[0] == 2)
+	expect.True(isRuneStart(ref []byte("é"), 0))
+	expect.False(isRuneStart(ref []byte("é"), 1))
+	expect.True(isRuneStart(ref []byte("é"), 2))
+}
+
+// Each assertion holds where its place says.
+func TestHoldsAt() {
+	text := []byte("ab\ncd")
+	expect.True(holdsAt(beginText, ref text, 0))
+	expect.False(holdsAt(beginText, ref text, 3))
+	expect.True(holdsAt(beginLine, ref text, 3))
+	expect.True(holdsAt(endLine, ref text, 2))
+	expect.True(holdsAt(endText, ref text, 5))
+	expect.True(holdsAt(wordBoundary, ref text, 2))
+	expect.True(holdsAt(noWordBoundary, ref text, 1))
+}
+
+// programOf compiles a pattern the tests know is valid.
+func programOf(pattern ref string) program {
+	t := parse(pattern).Expect("parsed")
+	return compile(mut t, pattern).Expect("compiled")
+}
