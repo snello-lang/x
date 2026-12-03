@@ -56,7 +56,7 @@ fi
 mkdir "$work/program"
 cp "$(git rev-parse --show-toplevel)/regexp/examples/grep/main.snello" "$(git rev-parse --show-toplevel)/regexp/examples/grep/notes.txt" "$work/program/"
 cd "$work/program"
-printf 'snello 0.1.0-alpha.3\n' > snello.mod
+printf 'module program\n\nsnello 0.1.0-beta.1\n' > snello.mod
 "$SNELLO" add x "$url" "$version" >/dev/null || fail "snello add x $url $version failed"
 printed=$("$SNELLO" run . '\d{4}-\d{2}-\d{2}' notes.txt) || fail "the grep that requires x $version did not build or run"
 wanted=$(grep -E '[0-9]{4}-[0-9]{2}-[0-9]{2}' notes.txt)

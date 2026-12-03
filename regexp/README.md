@@ -25,7 +25,10 @@ import "x/regexp"
 `x` has no release yet. Until it has, require a clone of it by its directory, in `snello.mod`:
 
 ```
-snello 0.1.0-alpha.3
+module app
+
+snello 0.1.0-beta.1
+
 require x ../x
 ```
 

@@ -43,4 +43,4 @@ A maintainer's part is steps 1 to 4; the rest is the workflow's, in a few minute
 
 ## The compiler a release is checked with
 
-`x` is checked with the Snello release `SNELLO_VERSION` names in `release.yml` and `test.yml`, `0.1.0-alpha.3` today, installed by that release's own install script, so a release of `x` is checked against a compiler its users can install. A new Snello release that `x` needs is taken by raising `SNELLO_VERSION` in both, in a pull request of its own, before the release of `x` that needs it; the release's notes say which Snello it needs.
+`x` is checked with the Snello release `SNELLO_VERSION` names in `release.yml` and `test.yml`, `0.1.0-beta.1` today, installed by that release's own install script, so a release of `x` is checked against a compiler its users can install. A new Snello release that `x` needs is taken by raising `SNELLO_VERSION` in both, in a pull request of its own, before the release of `x` that needs it; the release's notes say which Snello it needs.
