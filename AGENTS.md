@@ -36,7 +36,7 @@ make release-dry-run                 # what the release workflow does on a tag, 
 
 | Path | Contents |
 |---|---|
-| `snello.mod` | The module's file: the version of Snello it is written for |
+| `snello.mod` | The module's file: its name, `x`, and the version of Snello it is written for |
 | `regexp/` | Regular expressions in linear time: `docs/design.md` its design, `README.md` its use and measurements, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
 | `Makefile` | The commands above, over every package |
 | `images/` | Snello's logo, light and dark, which the README shows |

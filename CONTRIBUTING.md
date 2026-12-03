@@ -8,10 +8,10 @@ The work on `x` is planned in Snello's repository: issues labeled [`x`](https://
 
 ## Setting up
 
-`x` is built and tested with Snello `0.1.0-alpha.3`, the release its CI installs:
+`x` is built and tested with Snello `0.1.0-beta.1`, the release its CI installs:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=0.1.0-alpha.3 sh
+curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=0.1.0-beta.1 sh
 git clone https://github.com/snello-lang/x
 cd x
 make test
