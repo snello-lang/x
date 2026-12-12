@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.png">
-    <img alt="Snello" src="images/logo-light.png" width="220">
+    <source media="(prefers-color-scheme: dark)" srcset="_assets/logo-dark.png">
+    <img alt="Snello" src="_assets/logo-light.png" width="220">
   </picture>
 </p>
 
