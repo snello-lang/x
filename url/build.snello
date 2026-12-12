@@ -295,7 +295,7 @@ func portSpan(buffer ref []byte, host span) span {
 	bracket := text.LastIndexByte(']')
 	match text.LastIndexByte(':') {
 		Some(colon) => {
-			if bracket.IsNone() || colon > bracket.Expect("a bracket") {
+			if colon > (bracket ?? -1) {
 				return span{host.from + colon + 1, host.to}
 			}
 		},
