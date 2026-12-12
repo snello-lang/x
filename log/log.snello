@@ -1,0 +1,294 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package log writes structured logs. A line of a structured log is a
+// level, a time, a message and fields, each field a key and a typed
+// value, written in a form a machine reads back, so that a log can be
+// searched by field, port=8080, and not only by its text.
+//
+// A line is built as a chain: a level's method starts it, each field
+// method adds a field, and Msg writes it.
+//
+//	logger := log.NewText(os.Stderr())
+//	logger.Info().Str("dir", "public").Int("port", 8080).Msg("listening")
+//
+// writes
+//
+//	time=2026-12-12T15:04:05.123Z level=INFO dir=public port=8080 msg=listening
+//
+// # Making a logger
+//
+// [NewText] writes the text form, key=value pairs; [NewJSON] writes the
+// JSON form, one object a line. Each takes the writer the lines go to: any
+// value that writes bytes and can be sent to another task, a file such
+// as os.Stderr(), a network connection, or a writer of the program's
+// own. A new logger writes the lines at InfoLevel and above;
+// [Logger.Level] gives one that writes from another level.
+//
+//	logger := log.NewJSON(os.Stdout()).Level(log.DebugLevel)
+//
+// The functions [Debug], [Info], [Warn] and [Error] log through a
+// standard logger, the text form to standard error from InfoLevel, for
+// a program that needs no other. The standard logger cannot be
+// replaced: a program that wants another form, writer or level makes a
+// Logger and passes it to what logs.
+//
+// # Levels
+//
+// A [Level] is one of four, DebugLevel, InfoLevel, WarnLevel and
+// ErrorLevel, in that order. A logger writes a line when the line's
+// level is the logger's level or above. Each level has the severity
+// number OpenTelemetry's log data model gives it, 5, 9, 13 and 17,
+// which [Level.Severity] returns.
+//
+// # Fields
+//
+// Each field method takes a key and a value, formats the field into the
+// line at once and returns the event, so that the next is chained on:
+// [Event.Str], [Event.Strs], [Event.Bytes], [Event.Int], [Event.Ints],
+// [Event.Uint], [Event.Float64], [Event.Bool], [Event.Dur],
+// [Event.Time], [Event.Err], [Event.AnErr] and [Event.Stringer]. The
+// fields are written in the order they are added, after the line's
+// time and level and before its message; a key given twice is written
+// twice, and a reader takes the last.
+//
+// [Event.Group] opens a group: every field added after it, to the end
+// of the line, belongs to it. Groups nest.
+//
+//	logger.Info().Str("user", "ada").Group("db").Str("host", "h1").Int("port", 5432).Msg("connected")
+//
+// writes, in the text form and the JSON form,
+//
+//	time=… level=INFO user=ada db.host=h1 db.port=5432 msg=connected
+//	{"level":"info","time":"…","user":"ada","db":{"host":"h1","port":5432},"message":"connected"}
+//
+// # Writing the line
+//
+// [Event.Msg] writes the line with a message, [Event.Msgf] with a
+// message formatted as fmt.Printf formats one, and [Event.Send] with
+// none. Until one of them is called nothing is written: an event that
+// is dropped without them writes nothing.
+//
+// # Lines below the level cost almost nothing
+//
+// An event whose level the logger does not write is off from the
+// start: each of its field methods returns at once, formats nothing
+// and calls nothing on its value, so an error's Error method is never
+// called for a line no one reads. Work that only a written line needs
+// can be skipped by asking first:
+//
+//	event := logger.Debug()
+//	if event.Enabled() {
+//		event.Int("entries", cache.Count()).Msg("cache")
+//	}
+//
+// # Fields every line carries
+//
+// [Logger.With] starts a [Context]: the fields added to it are carried
+// by every line of the logger its [Context.Logger] returns, before the
+// line's own fields. They are formatted once, when Logger is called.
+//
+//	requestLog := logger.With().Str("request", id).Str("method", "GET").Logger()
+//	requestLog.Info().Int("status", 200).Msg("served")
+//
+// writes
+//
+//	time=… level=INFO request=r1 method=GET status=200 msg=served
+//
+// # The two forms
+//
+// A text line is time=, level= with DEBUG, INFO, WARN or ERROR, the
+// fields as key=value separated by spaces, and msg= with the message
+// last. A key or a value is written as it is unless it is empty or
+// holds a space, an equals sign, a double quote, a control character,
+// a byte that is not UTF-8, or a character that is white space or does
+// not print; then it is quoted as strconv.Quote quotes it. A key in a
+// group is written with the group's name and a dot before it, db.host.
+//
+// A JSON line is one object: "level" with debug, info, warn or error,
+// "time", the fields as members, and "message" last. A string is
+// escaped as RFC 8259 asks: a double quote and a backslash with a
+// backslash, a control character as \n, \r, \t or \u00XX, a byte
+// that is not UTF-8 as \ufffd, and U+2028 and U+2029 as \u2028 and
+// \u2029. A group is an object of its own, written only when a field
+// is added to it.
+//
+// The time is when the level's method was called, in UTC to the
+// millisecond, 2026-12-12T15:04:05.123Z. A float that is not a number
+// or is infinite is written NaN, +Inf or -Inf, as a string in the JSON
+// form, which has no number for it. A duration is written 1.5s in the
+// text form and as a number of nanoseconds in the JSON form.
+//
+// # Many tasks
+//
+// A [Logger] is cloned for each task that logs. Every clone of a
+// logger, and every logger made from it by Level or With, shares its
+// writer. A line is built in memory of its own and given to the writer
+// in one write, under a lock that is held for that write alone, so the
+// lines of many tasks never interleave, and building a line never
+// waits for another task.
+//
+// # When the writer fails
+//
+// A line the writer fails to take is dropped: a log has nowhere to
+// report its own failure. A program that must know gives the logger a
+// writer of its own that records its errors.
+//
+// # What it does not do
+//
+// It does not end the program or panic at any level, does not write
+// the caller's file and line, does not sample lines and does not take
+// a format of the program's own beyond the two above.
+package log
+
+import (
+	"io"
+	"os"
+	"sync"
+	"time"
+)
+
+// standard is the logger log.Info() and the other package functions
+// log through: text, to standard error, from InfoLevel.
+var standard = NewText(os.Stderr())
+
+// A Logger writes the lines at its level and above to its writer, in
+// its form, each line carrying the fields of the context it was made
+// with. Make one with [NewText] or [NewJSON]; derive others with
+// [Logger.Level] and [Logger.With]. Clone it for each task that logs:
+// every clone and every logger derived from it shares its writer, and
+// each line is given to the writer in one write, under a lock held for
+// that write alone, so the lines of many tasks never interleave.
+struct Logger impl Clone {
+	out    sync.Arc<sync.Mutex<sink>>
+	level  Level
+	prefix fields                     // the context's fields, formatted once, which every line starts from
+}
+
+// NewText returns a logger that writes its lines to w in the text form,
+// key=value pairs separated by spaces, from InfoLevel up. The package's
+// documentation gives the form's rules.
+//
+//	logger := log.NewText(os.Stderr())
+//	logger.Info().Int("port", 8080).Msg("listening")
+//	// time=2026-12-12T15:04:05.123Z level=INFO port=8080 msg=listening
+func NewText<W: io.Writer + Send>(w W) Logger {
+	return newLogger(w, textForm)
+}
+
+// NewJSON returns a logger that writes its lines to w in the JSON form,
+// one object a line, from InfoLevel up. The package's documentation
+// gives the form's rules.
+//
+//	logger := log.NewJSON(os.Stdout())
+//	logger.Info().Int("port", 8080).Msg("listening")
+//	// {"level":"info","time":"2026-12-12T15:04:05.123Z","port":8080,"message":"listening"}
+func NewJSON<W: io.Writer + Send>(w W) Logger {
+	return newLogger(w, jsonForm)
+}
+
+// Clone returns a logger of the same writer, form, level and fields,
+// for another task to log with.
+func (l ref Logger) Clone() Logger {
+	return Logger{out: l.out.Clone(), level: l.level, prefix: l.prefix.Clone()}
+}
+
+// Level returns a logger of the same writer, form and fields that
+// writes the lines at level and above.
+//
+//	verbose := logger.Level(log.DebugLevel)
+func (l ref Logger) Level(level Level) Logger {
+	return Logger{out: l.out.Clone(), level: level, prefix: l.prefix.Clone()}
+}
+
+// Enabled reports whether a line at level would be written: whether
+// level is the logger's level or above.
+func (l ref Logger) Enabled(level Level) bool {
+	return level.AtLeast(l.level)
+}
+
+// Debug starts a line at DebugLevel, for what only a developer reads.
+func (l ref Logger) Debug() Event {
+	return l.event(DebugLevel)
+}
+
+// Info starts a line at InfoLevel, for what the program did.
+func (l ref Logger) Info() Event {
+	return l.event(InfoLevel)
+}
+
+// Warn starts a line at WarnLevel, for what may need a look.
+func (l ref Logger) Warn() Event {
+	return l.event(WarnLevel)
+}
+
+// Error starts a line at ErrorLevel, for what failed.
+func (l ref Logger) Error() Event {
+	return l.event(ErrorLevel)
+}
+
+// WithLevel starts a line at level, for a level the program decides
+// while it runs.
+func (l ref Logger) WithLevel(level Level) Event {
+	return l.event(level)
+}
+
+// With starts a [Context]: the fields added to it are carried by every
+// line of the logger its Logger method returns.
+//
+//	requestLog := logger.With().Str("request", id).Logger()
+func (l ref Logger) With() Context {
+	return Context{out: l.out.Clone(), level: l.level, fields: l.prefix.Clone()}
+}
+
+// event starts a line at level: its header and the context's fields
+// when the level is written, and an event that does nothing otherwise.
+func (l ref Logger) event(level Level) Event {
+	if !l.Enabled(level) {
+		return Event{out: None, fields: emptyFields(l.prefix.form)}
+	}
+
+	return Event{out: Some(l.out.Clone()), fields: startLine(ref l.prefix, level, time.Now())}
+}
+
+// Debug starts a line at DebugLevel on the standard logger. The standard
+// logger writes from InfoLevel, so it never writes a Debug line: a
+// program that wants them makes a logger of its own with
+// Level(DebugLevel).
+func Debug() Event {
+	return standard.Debug()
+}
+
+// Info starts a line at InfoLevel on the standard logger, which writes
+// the text form to standard error.
+//
+//	log.Info().Int("port", 8080).Msg("listening")
+func Info() Event {
+	return standard.Info()
+}
+
+// Warn starts a line at WarnLevel on the standard logger, which writes
+// the text form to standard error.
+func Warn() Event {
+	return standard.Warn()
+}
+
+// Error starts a line at ErrorLevel on the standard logger, which
+// writes the text form to standard error.
+func Error() Event {
+	return standard.Error()
+}
+
+// newLogger returns a logger that writes w lines in the form form.
+func newLogger<W: io.Writer + Send>(w W, form form) Logger {
+	out := sync.NewArc(sync.NewMutex<sink>(writerOf<W>{writer: w}))
+	return Logger{out: out, level: InfoLevel, prefix: emptyFields(form)}
+}
+
+// writeLine writes one finished line to out, in one write, under its
+// lock, which is held for the write alone.
+func writeLine(out ref sync.Arc<sync.Mutex<sink>>, line ref []byte) {
+	g := out.Get().Lock()
+	g.Get().writeLine(line)
+}

@@ -1,0 +1,59 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"io"
+	"testing"
+	"time"
+
+	"x/log"
+)
+
+// A discard is a writer that takes every byte and keeps none.
+struct discard impl io.Writer {
+	written int
+}
+
+func (d mut discard) Write(p ref []byte) Result<int, io.Error> {
+	d.written += len(p)
+	return Ok(len(p))
+}
+
+func logger() log.Logger {
+	return log.NewJSON(discard{written: 0})
+}
+
+func BenchmarkNoField() {
+	l := logger()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		l.Info().Msg("request served")
+	}
+}
+
+func BenchmarkFiveFields() {
+	l := logger()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		l.Info().Str("path", "/api/items").Int("status", 200).Float64("ratio", 0.75).Bool("cached", true).Dur("took", 1500*time.Microsecond).Msg("request served")
+	}
+}
+
+func BenchmarkContextFiveFields() {
+	l := logger().With().Str("service", "items").Int("pid", 4242).Float64("version", 1.5).Bool("primary", true).Str("region", "eu-west-1").Logger()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		l.Info().Msg("request served")
+	}
+}
+
+func BenchmarkDisabledFiveFields() {
+	l := logger()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		l.Debug().Str("path", "/api/items").Int("status", 200).Float64("ratio", 0.75).Bool("cached", true).Dur("took", 1500*time.Microsecond).Msg("request served")
+	}
+}

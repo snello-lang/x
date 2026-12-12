@@ -1,0 +1,133 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+// A Context gathers the fields every line of a new logger carries.
+// [Logger.With] starts one, its field methods add fields as an event's
+// do, and [Context.Logger] returns the logger. The fields are formatted
+// once, as they are added, and copied into each line, before the line's
+// own fields.
+//
+//	requestLog := logger.With().Str("request", id).Str("method", "GET").Logger()
+//	requestLog.Info().Int("status", 200).Msg("served")
+//	// time=… level=INFO request=r1 method=GET status=200 msg=served
+struct Context {
+	out    sync.Arc<sync.Mutex<sink>>
+	level  Level
+	fields fields
+}
+
+// Logger returns a logger that writes to the context's writer at its
+// level, every line carrying the context's fields first, before the
+// line's own. The fields were formatted when they were added, so each
+// line only copies them.
+//
+//	requestLog := logger.With().Str("request", id).Logger()
+//	requestLog.Info().Int("status", 200).Msg("served")
+//	// time=… level=INFO request=r1 status=200 msg=served
+func (c mut Context) Logger() Logger {
+	return Logger{out: c.out.Clone(), level: c.level, prefix: c.fields.Clone()}
+}
+
+// Str adds a field whose value is a string, as [Event.Str] does.
+func (keep c mut Context) Str(key ref string, value ref string) mut Context {
+	c.fields.str(key, value)
+	return c
+}
+
+// Strs adds a field whose value is a list of strings, as [Event.Strs] does.
+func (keep c mut Context) Strs(key ref string, values ref []string) mut Context {
+	c.fields.strs(key, values)
+	return c
+}
+
+// Bytes adds a field whose value is bytes, as [Event.Bytes] does.
+func (keep c mut Context) Bytes(key ref string, value ref []byte) mut Context {
+	c.fields.str(key, value.Text())
+	return c
+}
+
+// Int adds a field whose value is an integer, as [Event.Int] does.
+func (keep c mut Context) Int(key ref string, value int) mut Context {
+	c.fields.integer(key, value)
+	return c
+}
+
+// Ints adds a field whose value is a list of integers, as [Event.Ints]
+// does.
+func (keep c mut Context) Ints(key ref string, values ref []int) mut Context {
+	c.fields.integers(key, values)
+	return c
+}
+
+// Uint adds a field whose value is an unsigned integer, as [Event.Uint]
+// does.
+func (keep c mut Context) Uint(key ref string, value uint) mut Context {
+	c.fields.unsigned(key, value)
+	return c
+}
+
+// Float64 adds a field whose value is a float, as [Event.Float64] does.
+func (keep c mut Context) Float64(key ref string, value f64) mut Context {
+	c.fields.float(key, value)
+	return c
+}
+
+// Bool adds a field whose value is true or false, as [Event.Bool] does.
+func (keep c mut Context) Bool(key ref string, value bool) mut Context {
+	c.fields.boolean(key, value)
+	return c
+}
+
+// Dur adds a field whose value is a duration, as [Event.Dur] does.
+func (keep c mut Context) Dur(key ref string, value time.Duration) mut Context {
+	c.fields.duration(key, value)
+	return c
+}
+
+// Time adds a field whose value is a time, as [Event.Time] does.
+func (keep c mut Context) Time(key ref string, value time.Time) mut Context {
+	c.fields.instant(key, value)
+	return c
+}
+
+// Err adds the message of err under the key error, as [Event.Err] does;
+// the message is made here, once, since the context's fields are written
+// into every line.
+func (keep c mut Context) Err<E: Error>(err ref E) mut Context {
+	c.fields.str(errorKey, ref err.Error())
+	return c
+}
+
+// AnErr adds the message of err under key, as [Event.AnErr] does.
+func (keep c mut Context) AnErr<E: Error>(key ref string, err ref E) mut Context {
+	c.fields.str(key, ref err.Error())
+	return c
+}
+
+// Stringer adds a field whose value is value.String(), as
+// [Event.Stringer] does.
+func (keep c mut Context) Stringer<T: fmt.Stringer>(key ref string, value ref T) mut Context {
+	c.fields.str(key, ref value.String())
+	return c
+}
+
+// Group opens a group named name, as [Event.Group] does: the context's
+// fields added after it, and every field each line of its logger adds,
+// belong to it.
+//
+//	dbLog := logger.With().Group("db").Str("host", "h1").Logger()
+//	dbLog.Info().Int("port", 5432).Msg("connected")
+//	// time=… level=INFO db.host=h1 db.port=5432 msg=connected
+func (keep c mut Context) Group(name ref string) mut Context {
+	c.fields.group(name)
+	return c
+}

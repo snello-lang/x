@@ -1,0 +1,162 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"expect"
+	"io"
+	"sync"
+)
+
+// The tasks the sharing test runs and the lines each writes.
+const loggingTasks = 8
+const linesPerTask = 200
+
+// The length of the time a line's header writes, which stable masks.
+const timeLength = 24
+
+// The mark stable writes in place of a line's time.
+const timeMark = "TIME"
+
+// A captured is a writer that keeps what it is given, shared by its
+// clones, for a test to read back.
+struct captured impl io.Writer, Clone {
+	bytes sync.Arc<sync.Mutex<[]byte>>
+}
+
+func (c mut captured) Write(p ref []byte) Result<int, io.Error> {
+	g := c.bytes.Get().Lock()
+	g.Get().Extend(p)
+	return Ok(len(p))
+}
+
+func (c ref captured) Clone() captured {
+	return captured{bytes: c.bytes.Clone()}
+}
+
+// text returns what the writer was given, each line's time masked.
+func (c ref captured) text() string {
+	g := c.bytes.Get().Lock()
+	return stable(g.Get().Text())
+}
+
+// newCaptured returns an empty captured writer.
+func newCaptured() captured {
+	return captured{bytes: sync.NewArc(sync.NewMutex([]byte{}))}
+}
+
+// stable returns text with the time each line's header writes replaced
+// by timeMark, so that a test compares lines made at any time.
+func stable(text ref string) string {
+	out := []byte{}
+	for _, line := range text.Lines() {
+		bytes := line.Bytes()
+		match {
+			line.HasPrefix("time=") => {
+				out.Extend("time=".Bytes())
+				out.Extend(timeMark.Bytes())
+				out.Extend(ref bytes[len("time=")+timeLength:])
+			},
+			line.HasPrefix("{\"level\":") => {
+				at := line.Index("\"time\":\"").Expect("a time") + len("\"time\":\"")
+				out.Extend(ref bytes[:at])
+				out.Extend(timeMark.Bytes())
+				out.Extend(ref bytes[at+timeLength:])
+			},
+			_ => out.Extend(bytes),
+		}
+
+		out.Push('\n')
+	}
+
+	return out.Text().Clone()
+}
+
+// A new logger writes from InfoLevel, in the form it was made for.
+func TestNewLoggers() {
+	text := newCaptured()
+	NewText(text.Clone()).Info().Int("port", 8080).Msg("listening")
+	NewText(text.Clone()).Debug().Msg("hidden")
+	expect.Equal(ref text.text(), ref "time=TIME level=INFO port=8080 msg=listening\n")
+
+	json := newCaptured()
+	NewJSON(json.Clone()).Info().Int("port", 8080).Msg("listening")
+	expect.Equal(ref json.text(), ref "{\"level\":\"info\",\"time\":\"TIME\",\"port\":8080,\"message\":\"listening\"}\n")
+}
+
+// A logger writes the lines at its level and above, at every level.
+func TestLevels() {
+	levels := []Level{DebugLevel, InfoLevel, WarnLevel, ErrorLevel}
+	for _, at := range ref levels {
+		for _, line := range ref levels {
+			out := newCaptured()
+			logger := NewText(out.Clone()).Level(*at)
+			expect.Equal(ref logger.Enabled(*line), ref line.AtLeast(*at))
+			logger.WithLevel(*line).Send()
+			written := len(out.text()) > 0
+			expect.Equal(ref written, ref line.AtLeast(*at))
+		}
+	}
+}
+
+// Each level's method starts a line at its level.
+func TestLevelMethods() {
+	out := newCaptured()
+	logger := NewText(out.Clone()).Level(DebugLevel)
+	logger.Debug().Send()
+	logger.Info().Send()
+	logger.Warn().Send()
+	logger.Error().Send()
+	expect.Equal(ref out.text(), ref "time=TIME level=DEBUG\ntime=TIME level=INFO\ntime=TIME level=WARN\ntime=TIME level=ERROR\n")
+}
+
+// A clone shares its logger's writer, level and fields.
+func TestClone() {
+	out := newCaptured()
+	logger := NewText(out.Clone()).Level(WarnLevel).With().Str("app", "x").Logger()
+	clone := logger.Clone()
+	clone.Info().Msg("dropped")
+	clone.Warn().Msg("kept")
+	expect.Equal(ref out.text(), ref "time=TIME level=WARN app=x msg=kept\n")
+}
+
+// Many tasks log through clones of one logger at once, and every line
+// comes out whole.
+func TestSharedAcrossTasks() {
+	out := newCaptured()
+	logger := NewJSON(out.Clone())
+	done := make(chan int, loggingTasks)
+	for t := 0; t < loggingTasks; t++ {
+		spawn func(shared Logger, finished chan<- int, task int) {
+			for i := 0; i < linesPerTask; i++ {
+				shared.Info().Int("task", task).Int("line", i).Str("text", "a line of some length").Msg("logged")
+			}
+
+			finished <- task
+		}(logger.Clone(), done.Clone(), t)
+	}
+
+	for t := 0; t < loggingTasks; t++ {
+		_ = <-done
+	}
+
+	written := out.text()
+	lines := written.Lines()
+	expect.Equal(ref len(lines), ref loggingTasks*linesPerTask)
+	for _, line := range ref lines {
+		expect.True(line.HasPrefix("{\"level\":\"info\",\"time\":\"TIME\",\"task\":"))
+		expect.True(line.Contains(",\"text\":\"a line of some length\",\"message\":\"logged\"}"))
+	}
+}
+
+// The package's functions log through the standard logger, which
+// writes from InfoLevel.
+func TestStandard() {
+	expect.False(Debug().Enabled())
+	expect.True(Info().Enabled())
+	expect.True(Warn().Enabled())
+	expect.True(Error().Enabled())
+	expect.Equal(ref standard.level.Severity(), ref 9)
+}

@@ -1,0 +1,24 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import "expect"
+
+// A writerOf gives each line to its writer whole.
+func TestWriterOf() {
+	out := newCaptured()
+	s := writerOf<captured>{writer: out.Clone()}
+	s.writeLine(ref []byte("one\n"))
+	s.writeLine(ref []byte("two\n"))
+	expect.Equal(ref out.text(), ref "one\ntwo\n")
+}
+
+// A textBuffer gathers every write.
+func TestTextBuffer() {
+	b := textBuffer{bytes: []byte{}}
+	_ = b.Write(ref []byte("ab"))
+	_ = b.Write(ref []byte("c"))
+	expect.Equal(ref b.bytes.Text(), ref "abc")
+}
