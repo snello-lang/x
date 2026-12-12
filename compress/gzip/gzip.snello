@@ -62,8 +62,8 @@ const reservedFlags u8 = 0xe0
 
 // The longest extra field, its length two bytes; the latest time a
 // header holds, in seconds since 1970, four bytes, a time outside them
-// written as none; and the longest name or comment read, as Go's reader
-// holds it, a longer one refused.
+// written as none; and the longest name or comment read, a longer one
+// refused, so that a header cannot make a reader hold more.
 const maxExtraLength = 65535
 const maxModTime i64 = 4294967295
 const maxHeaderString = 512

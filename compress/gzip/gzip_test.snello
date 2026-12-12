@@ -12,14 +12,16 @@ import (
 	"slices"
 )
 
-// The directory of the inputs and of the files Python wrote of them.
+// The directory of the inputs and of the files zlib's own library wrote
+// of them.
 const testdata = "../testdata/"
 
 // The time the test files name, in seconds since 1970.
 const modified i64 = 1700000000
 
-// A Reader reads the file Python's gzip writes, its name and its time.
-func TestReadsPythonFile() {
+// A Reader reads a gzip file zlib's library writes, its name and its
+// time.
+func TestReadsLibraryFile() {
 	text := readFile(testdata + "text.in")
 	source := bytes.NewBuffer(readFile(testdata + "text.gz"))
 	z := NewReader(mut source).Expect("the header")

@@ -10,7 +10,8 @@ import (
 )
 
 // The Adler-32 of nothing is one, of a word the RFC's example sum, and of
-// the text, past many blocks of 5,552 bytes, the one Python's zlib gives.
+// the text, past many blocks of 5,552 bytes, the one zlib's own library
+// gives.
 func TestAdler32() {
 	expect.Equal(ref updateAdler(adlerStart, ref []byte{}), ref u32(1))
 	expect.Equal(ref updateAdler(adlerStart, ref []byte("Wikipedia")), ref u32(0x11e60398))

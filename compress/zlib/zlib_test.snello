@@ -16,7 +16,8 @@ import (
 // The directory of the inputs and of the streams zlib wrote of them.
 const testdata = "../testdata/"
 
-// A Reader reads the streams Python's zlib writes at levels 1, 6 and 9.
+// A Reader reads the streams zlib's own library writes at levels 1, 6 and
+// 9.
 func TestReadsZlibStreams() {
 	text := readFile(testdata + "text.in")
 	for _, level := range []int{1, 6, 9} {
