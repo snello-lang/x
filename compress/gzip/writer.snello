@@ -1,0 +1,172 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gzip
+
+import (
+	"hash/crc32"
+	"io"
+
+	"compress/flate"
+)
+
+// A Writer compresses what is written to it into a gzip member, written to
+// the writer under it, which it holds a mut borrow of for as long as it
+// lives. Its Header is written with the first Write, Flush or Close, so it
+// is set before them. It is an io.Writer; Close writes the last block, the
+// CRC-32 and the length, so a program defers it.
+struct Writer<W: io.Writer> impl io.Writer {
+	Header      Header
+	inner       flate.Writer<W>
+	level       int
+	crc         u32
+	size        u32
+	wroteHeader bool
+	closed      bool
+}
+
+// Write compresses p, lent, and returns its length, after the header the
+// first time. It is io.Writer's method.
+func (z mut Writer<W>) Write(p ref []byte) Result<int, io.Error> {
+	z.writeHeader()?
+	z.inner.Write(p)?
+	z.crc = crc32.Update(z.crc, crc32.IEEE, p)
+	z.size += u32(len(p))
+	return Ok(len(p))
+}
+
+// Flush writes every byte written so far to the writer under the Writer,
+// as flate's Flush does.
+func (z mut Writer<W>) Flush() Result<(), io.Error> {
+	z.writeHeader()?
+	return z.inner.Flush()
+}
+
+// Close writes the last block, then the CRC-32 and the length of the
+// data. A Writer closed again does nothing.
+func (z mut Writer<W>) Close() Result<(), io.Error> {
+	if z.closed {
+		return Ok(())
+	}
+
+	z.writeHeader()?
+	z.inner.Close()?
+	trailer := []byte{}
+	appendLittleEndian(mut trailer, z.crc)
+	appendLittleEndian(mut trailer, z.size)
+	z.inner.Get().Write(ref trailer)?
+	z.closed = true
+	return Ok(())
+}
+
+// Get lends the writer under the Writer, mut, for as long as the Writer is
+// lent.
+func (z mut Writer<W>) Get() mut W {
+	return z.inner.Get()
+}
+
+// writeHeader writes the header once: the fixed bytes, then the extra
+// fields, the name and the comment, each when the Header has one; a name
+// or a comment with a character Latin-1 has not, or a zero, is refused.
+func (z mut Writer<W>) writeHeader() Result<(), io.Error> {
+	if z.wroteHeader {
+		return Ok(())
+	}
+
+	if len(z.Header.Extra) > maxExtraLength {
+		return Err(failure("an extra field longer than 65,535 bytes"))
+	}
+
+	var flags u8 = 0
+	if len(z.Header.Extra) > 0 {
+		flags |= extraFlag
+	}
+
+	if len(z.Header.Name) > 0 {
+		flags |= nameFlag
+	}
+
+	if len(z.Header.Comment) > 0 {
+		flags |= commentFlag
+	}
+
+	header := []byte{firstMagic, secondMagic, deflateMethod, flags}
+	var seconds u32 = 0
+	if changed := z.Header.ModTime {
+		unix := changed.Unix()
+		if unix > 0 && unix <= maxModTime {
+			seconds = u32(unix)
+		}
+	}
+
+	appendLittleEndian(mut header, seconds)
+	header.Push(match {
+		z.level == BestCompression => smallestExtraFlag,
+		z.level == BestSpeed => fastestExtraFlag,
+		_ => 0,
+	})
+
+	header.Push(z.Header.OS)
+	if len(z.Header.Extra) > 0 {
+		header.Push(u8(len(z.Header.Extra) & 0xff))
+		header.Push(u8(len(z.Header.Extra) >> 8))
+		header.Extend(ref z.Header.Extra)
+	}
+
+	if len(z.Header.Name) > 0 {
+		appendLatin1(mut header, ref z.Header.Name)?
+	}
+
+	if len(z.Header.Comment) > 0 {
+		appendLatin1(mut header, ref z.Header.Comment)?
+	}
+
+	z.inner.Get().Write(ref header)?
+	z.wroteHeader = true
+	return Ok(())
+}
+
+// NewWriter returns a Writer at the default level into w, borrowing w mut
+// for as long as the Writer lives.
+func NewWriter<W: io.Writer>(w mut W) Result<Writer<W>, io.Error> {
+	return NewWriterLevel(w, DefaultCompression)
+}
+
+// NewWriterLevel is NewWriter at level, which flate refuses when it is
+// none of its levels.
+func NewWriterLevel<W: io.Writer>(keep w mut W, level int) Result<Writer<W>, io.Error> {
+	inner := flate.NewWriter(w, level)?
+	return Ok(Writer<W>{
+		Header: emptyHeader(),
+		inner: inner,
+		level: level,
+		crc: 0,
+		size: 0,
+		wroteHeader: false,
+		closed: false,
+	})
+}
+
+// appendLatin1 writes text after out in Latin-1, then a zero byte; a
+// character above U+00FF, or a zero, is refused.
+func appendLatin1(out mut []byte, text ref string) Result<(), io.Error> {
+	for _, r := range text.Runes() {
+		if r == 0 || r > 0xff {
+			return Err(failure("a header string that is not Latin-1"))
+		}
+
+		out.Push(u8(r))
+	}
+
+	out.Push(0)
+	return Ok(())
+}
+
+// appendLittleEndian writes value after out, its lowest byte first.
+func appendLittleEndian(out mut []byte, value u32) {
+	out.Push(u8(value & 0xff))
+	out.Push(u8((value >> 8) & 0xff))
+	out.Push(u8((value >> 16) & 0xff))
+	out.Push(u8(value >> 24))
+}

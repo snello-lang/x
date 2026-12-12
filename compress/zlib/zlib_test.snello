@@ -1,0 +1,112 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package zlib
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+)
+
+// The directory of the inputs and of the streams zlib wrote of them.
+const testdata = "../testdata/"
+
+// A Reader reads the streams Python's zlib writes at levels 1, 6 and 9.
+func TestReadsZlibStreams() {
+	text := readFile(testdata + "text.in")
+	for _, level := range []int{1, 6, 9} {
+		expect.True(slices.Equal(ref inflate(readFile(testdata+"text-"+strconv.Itoa(level)+".zlib")), ref text))
+	}
+}
+
+// A stream written with a dictionary reads with it, and is refused without
+// it or with another.
+func TestDictionary() {
+	text := readFile(testdata + "text.in")
+	stream := readFile(testdata + "text-dict.zlib")
+	source := bytes.NewBuffer(stream.Clone())
+	z := NewReaderDict(mut source, text[:2000]).Expect("the header")
+	expect.True(slices.Equal(ref io.ReadAll(mut z).Expect("the stream"), ref text[2000:12000].Clone()))
+
+	source = bytes.NewBuffer(stream.Clone())
+	expect.True(NewReader(mut source).IsErr())
+	source = bytes.NewBuffer(stream)
+	expect.True(NewReaderDict(mut source, text[1:2001]).IsErr())
+}
+
+// A checksum that is not the data's is refused, and so is a header that is
+// no zlib header.
+func TestRefused() {
+	stream := readFile(testdata + "text-6.zlib")
+	stream[len(stream)-1] ^= 1
+	source := bytes.NewBuffer(stream)
+	z := NewReader(mut source).Expect("the header")
+	failure := io.ReadAll(mut z).Err().Expect("a checksum mismatch")
+	expect.True(failure.Error().Contains("checksum mismatch"))
+
+	source = bytes.NewBuffer([]byte{0x78, 0x9d, 0, 0})
+	expect.True(NewReader(mut source).IsErr())
+}
+
+// Every prefix of a stream is refused as cut short.
+func TestCutShort() {
+	stream := readFile(testdata + "text-dict.zlib")
+	for length := 0; length < 40; length++ {
+		source := bytes.NewBuffer(stream[:length].Clone())
+		match NewReader(mut source) {
+			Ok(z) => {
+				failure := io.ReadAll(mut z).Err().Expect("cut short")
+				expect.Equal(ref failure.Kind(), ref io.UnexpectedEOF)
+			},
+			Err(_) => {},
+		}
+	}
+
+	small := readFile(testdata + "text-6.zlib")
+	for length := len(small) - 8; length < len(small); length++ {
+		source := bytes.NewBuffer(small[:length].Clone())
+		z := NewReader(mut source).Expect("the header")
+		expect.Equal(ref io.ReadAll(mut z).Err().Expect("cut short").Kind(), ref io.UnexpectedEOF)
+	}
+}
+
+// Every level writes a stream that reads back, its header valid and naming
+// the level as zlib names it, and one with a dictionary reads back with it.
+func TestRoundTrips() {
+	text := readFile(testdata + "text.in")
+	for level := HuffmanOnly; level <= BestCompression; level++ {
+		out := bytes.NewBuffer([]byte{})
+		z := NewWriterLevel(mut out, level).Expect("a writer")
+		z.Write(ref text).Expect("written")
+		z.Close().Expect("closed")
+		stream := out.Bytes().Clone()
+		expect.Equal(ref (int(stream[0])*256+int(stream[1]))%headerCheck, ref 0)
+		expect.Equal(ref int(stream[1])>>levelShift, ref levelFlag(level))
+		expect.True(slices.Equal(ref inflate(stream), ref text))
+	}
+
+	out := bytes.NewBuffer([]byte{})
+	z := NewWriterLevelDict(mut out, 6, text[:2000]).Expect("a writer")
+	z.Write(text[2000:12000]).Expect("written")
+	z.Close().Expect("closed")
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	reader := NewReaderDict(mut source, text[:2000]).Expect("the header")
+	expect.True(slices.Equal(ref io.ReadAll(mut reader).Expect("the stream"), ref text[2000:12000].Clone()))
+}
+
+// inflate returns what a Reader reads of stream.
+func inflate(stream []byte) []byte {
+	source := bytes.NewBuffer(stream)
+	z := NewReader(mut source).Expect("the header")
+	return io.ReadAll(mut z).Expect("the stream")
+}
+
+// readFile returns the bytes of a file of the test data.
+func readFile(path ref string) []byte {
+	return os.ReadFile(path).Expect("a file of the test data")
+}

@@ -1,0 +1,21 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package flate reads and writes DEFLATE, the compressed format of RFC
+// 1951, which gzip and zlib wrap: blocks of literal bytes and of matches,
+// copies of bytes up to 32 KiB back, coded with Huffman codes.
+//
+// A [Reader] decompresses a stream read from a reader it borrows, as an
+// io.Reader:
+//
+//	z := flate.NewReader(mut f)
+//	io.Copy(mut out, mut z)?
+//
+// # Errors
+//
+// Nothing panics. Input that is no DEFLATE stream is an io.Error of the
+// kind Other whose message names what was wrong and the byte of the input
+// it was found at, "corrupt input at byte 812: distance too far back", and
+// a stream cut short is one of the kind UnexpectedEOF.
+package flate

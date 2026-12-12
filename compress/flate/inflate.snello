@@ -1,0 +1,761 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import (
+	"io"
+	"strconv"
+)
+
+// The window a match reaches back into, and the longest match.
+const windowSize = 32768
+const maxMatch = 258
+
+// A reader's buffer: the window, a ring the output is decoded into, a
+// byte at the position's lowest 15 bits, then the input read from the
+// reader under it. Output is decoded while what is not yet handed out
+// leaves room for the longest match, so that no byte is overwritten
+// before it is handed out.
+const windowMask = windowSize - 1
+const pendingLimit = windowSize - maxMatch
+const inputStart = windowSize
+const inputSize = 2048
+const bufferSize = inputStart + inputSize
+
+// The input bytes kept before the next byte to read when the input
+// buffer is refilled: the bytes the bit buffer was filled from, which go
+// back to the input when the stream ends or a stored block starts.
+const keptInput = 8
+
+// The bytes the fast refill of the bit buffer loads at once.
+const wordBytes = 8
+
+// The block types of RFC 1951 section 3.2.3.
+const storedBlock = 0
+const fixedBlock = 1
+const dynamicBlock = 2
+
+// The order a dynamic block lists the code lengths of its code lengths
+// in, by RFC 1951 section 3.2.7.
+var lengthCodeOrder = [19]u8{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+
+// The operation a reader's errors name.
+const readOperation = "flate"
+
+// A Reader decompresses a DEFLATE stream, RFC 1951, read from the reader
+// under it, which it holds a mut borrow of for as long as it lives. It is
+// an io.Reader: Read gives the data decompressed, and zero at the end of
+// the stream.
+//
+//	f := os.Open("data.deflate")?
+//	z := flate.NewReader(mut f)
+//	io.Copy(mut out, mut z)?
+//
+// It reads the reader under it in blocks of 2 KiB, so it may read past
+// the end of the stream; ReadUnused gives those bytes, and the ones after
+// them, for a format whose data follows the stream, as gzip's and zlib's
+// checksums do.
+struct Reader<R: io.Reader> impl io.Reader {
+	reader       mut R
+	buffer       []byte    // the window, then the input
+	written      int       // the bytes decoded, a preset dictionary's included: every one of the last window's is history a match may copy
+	handed       int       // the bytes handed out
+	position     int       // the next input byte to read into the bit buffer
+	end          int       // the input read ends here
+	dropped      int       // the input bytes dropped from the input buffer, for an error's offset
+	inputEnded   bool      // the reader under it gave zero
+	bits         u64       // input bits not yet decoded, the next one lowest; past bitCount, the input's next bytes or zeros
+	bitCount     int
+	tables       []u32     // the decoding tables of the block's codes
+	literalBits  int       // the bits of the literal code's first table
+	distanceBits int       // the bits of the distance code's first table
+	fixedTables  bool      // tables holds the fixed codes
+	state        readState
+	started      bool      // a bit of the stream has been read
+	finalBlock   bool      // the block being read is the stream's last
+	storedLeft   int       // the bytes of the stored block left to copy
+	failure      io.Error? // the first error, which every later call returns
+}
+
+// Read decompresses into p, lent mut, and returns how many bytes it wrote:
+// zero at the end of the stream, and for an empty p. A stream that is not
+// DEFLATE fails with an io.Error of the kind Other naming what was wrong
+// and at which byte of the input, and one that ends too soon with the kind
+// UnexpectedEOF; a failure of the reader under it is passed up. The first
+// error is kept, and every later call returns it. It is io.Reader's
+// method.
+func (z mut Reader<R>) Read(p mut []byte) Result<int, io.Error> {
+	if len(p) == 0 {
+		return Ok(0)
+	}
+
+	for z.handed == z.written {
+		if failure := ref z.failure {
+			return Err(failure.Clone())
+		}
+
+		if z.state == streamEnded {
+			return Ok(0)
+		}
+
+		if e := z.decode().Err() {
+			z.failure = Some(e.Clone())
+			return Err(e)
+		}
+	}
+
+	start := z.handed & windowMask
+	end := start + (z.written - z.handed)
+	if end > windowSize {
+		end = windowSize
+	}
+
+	n := p.Copy(z.buffer[start:end])
+	z.handed += n
+	return Ok(n)
+}
+
+// ReadUnused reads the input that follows the stream into p, lent mut,
+// and returns how many bytes it wrote: the bytes the Reader read past the
+// stream's end, then more of the reader under it, read through the
+// Reader's input buffer, zero at its end. Read
+// before the stream's first byte, it reads the input before the stream,
+// a header the stream follows. At any other time it fails, since the
+// stream's own bytes are not unused.
+func (z mut Reader<R>) ReadUnused(p mut []byte) Result<int, io.Error> {
+	if z.state != streamEnded && z.started {
+		return Err(io.NewError(readOperation, "", "unused input read before the stream's end", io.Other))
+	}
+
+	if z.position == z.end {
+		z.fillInput()?
+	}
+
+	n := p.Copy(z.buffer[z.position:z.end])
+	z.position += n
+	return Ok(n)
+}
+
+// Reset makes the Reader read a new stream from the input that follows
+// the last, as the stream after a gzip member's trailer, with dict as
+// its preset dictionary, as NewReaderDict takes one. The error the Reader
+// kept is dropped.
+func (z mut Reader<R>) Reset(dict ref []byte) {
+	z.written = 0
+	z.handed = 0
+	z.bits = 0
+	z.bitCount = 0
+	z.state = blockHeader
+	z.started = false
+	z.finalBlock = false
+	z.storedLeft = 0
+	z.failure = None
+	z.setDictionary(dict)
+}
+
+// Get lends the reader under the Reader, mut, for as long as the Reader is
+// lent.
+func (z mut Reader<R>) Get() mut R {
+	return mut z.reader
+}
+
+// setDictionary puts the last window of dict at the start of the output,
+// as history a match may copy and the output does not hold.
+func (z mut Reader<R>) setDictionary(dict ref []byte) {
+	from := 0
+	if len(dict) > windowSize {
+		from = len(dict) - windowSize
+	}
+
+	z.written = (mut z.buffer[:windowSize]).Copy(dict[from:])
+	z.handed = z.written
+}
+
+// decode decodes the stream on until the window holds as much output not
+// yet handed out as it has room for, or the stream ends, or the input runs
+// out while it holds output to hand out.
+func (z mut Reader<R>) decode() Result<(), io.Error> {
+	for z.written-z.handed <= pendingLimit && z.state != streamEnded {
+		if z.written > z.handed && z.end-z.position < wordBytes && !z.inputEnded {
+			return Ok(())
+		}
+
+		match z.state {
+			blockHeader => z.readBlockHeader()?,
+			storedBytes => z.copyStored()?,
+			huffmanBlock => z.decodeSymbols()?,
+			streamEnded => {},
+		}
+	}
+
+	return Ok(())
+}
+
+// readBlockHeader reads the header of the next block and its codes, or,
+// after the last block, ends the stream, giving the input past it back.
+func (z mut Reader<R>) readBlockHeader() Result<(), io.Error> {
+	if z.finalBlock {
+		z.alignToByte()
+		z.state = streamEnded
+		return Ok(())
+	}
+
+	z.started = true
+	z.need(3)?
+	z.finalBlock = z.take(1) == 1
+	blockType := z.take(2)
+	match {
+		blockType == storedBlock => {
+			z.alignToByte()
+			length := z.readByte()? | z.readByte()?<<8
+			complement := z.readByte()? | z.readByte()?<<8
+			if length != complement^0xffff {
+				return Err(z.corrupt("stored block length does not match its complement"))
+			}
+
+			z.storedLeft = length
+			z.state = storedBytes
+		},
+		blockType == fixedBlock => {
+			z.buildFixedTables()?
+			z.state = huffmanBlock
+		},
+		blockType == dynamicBlock => {
+			z.readDynamicTables()?
+			z.state = huffmanBlock
+		},
+		_ => return Err(z.corrupt("invalid block type")),
+	}
+
+	return Ok(())
+}
+
+// copyStored copies the stored block's bytes from the input to the
+// output, as many as the output has room for.
+func (z mut Reader<R>) copyStored() Result<(), io.Error> {
+	for z.storedLeft > 0 && z.written-z.handed < windowSize {
+		if z.position == z.end {
+			z.fillInput()?
+			if z.position == z.end {
+				return Err(cutShort())
+			}
+		}
+
+		count := z.end - z.position
+		if count > z.storedLeft {
+			count = z.storedLeft
+		}
+
+		if count > windowSize-(z.written-z.handed) {
+			count = windowSize - (z.written - z.handed)
+		}
+
+		for i := 0; i < count; i++ {
+			z.buffer[(z.written+i)&windowMask] = z.buffer[z.position+i]
+		}
+
+		z.written += count
+		z.position += count
+		z.storedLeft -= count
+	}
+
+	if z.storedLeft == 0 {
+		z.state = blockHeader
+	}
+
+	return Ok(())
+}
+
+// buildFixedTables builds the fixed codes of RFC 1951 section 3.2.6,
+// once for as long as no dynamic block's codes replace them.
+func (z mut Reader<R>) buildFixedTables() Result<(), io.Error> {
+	if z.fixedTables {
+		return Ok(())
+	}
+
+	var lengths [literalSymbols + distanceSymbols]u8
+	for symbol := 0; symbol < literalSymbols; symbol++ {
+		lengths[symbol] = match {
+			symbol < 144 => 8,
+			symbol < 256 => 9,
+			symbol < 280 => 7,
+			_ => 8,
+		}
+	}
+
+	for symbol := literalSymbols; symbol < len(lengths); symbol++ {
+		lengths[symbol] = 5
+	}
+
+	z.buildCodes(lengths[:literalSymbols], lengths[literalSymbols:])?
+	z.fixedTables = true
+	return Ok(())
+}
+
+// readDynamicTables reads a dynamic block's codes, by RFC 1951 section
+// 3.2.7: the counts of its codes, the code of their lengths, then the
+// lengths, run-length coded.
+func (z mut Reader<R>) readDynamicTables() Result<(), io.Error> {
+	z.need(14)?
+	literalCount := z.take(5) + firstLength
+	distanceCount := z.take(5) + 1
+	lengthCodeCount := z.take(4) + 4
+	if literalCount > validLiteralSymbols || distanceCount > validDistanceSymbols {
+		return Err(z.corrupt("too many length or distance symbols"))
+	}
+
+	var codeLengths [lengthCodeSymbols]u8
+	for i := 0; i < lengthCodeCount; i++ {
+		z.need(3)?
+		codeLengths[int(lengthCodeOrder[i])] = u8(z.take(3))
+	}
+
+	z.fixedTables = false
+	lengthCodeBits := match buildTable(mut z.tables, lengthCodeTableStart, codeLengths[:], lengthCodeCode, lengthCodeTableBits) {
+		Some(bits) => bits,
+		None => return Err(z.corrupt("invalid code lengths code")),
+	}
+
+	var lengths [validLiteralSymbols + validDistanceSymbols]u8
+	total := literalCount + distanceCount
+	for i := 0; i < total; {
+		entry := z.decodeEntry(lengthCodeTableStart, lengthCodeBits)?
+		symbol := int(entry >> entryValueShift)
+		z.consume(int(entry & entryBitsMask))
+		match {
+			symbol < 16 => {
+				lengths[i] = u8(symbol)
+				i += 1
+			},
+			_ => {
+				var repeated u8 = 0
+				var count = 0
+				match symbol {
+					16 => {
+						if i == 0 {
+							return Err(z.corrupt("repeated length with no length before it"))
+						}
+
+						z.need(2)?
+						repeated = lengths[i-1]
+						count = 3 + z.take(2)
+					},
+					17 => {
+						z.need(3)?
+						count = 3 + z.take(3)
+					},
+					_ => {
+						z.need(7)?
+						count = 11 + z.take(7)
+					},
+				}
+
+				if i+count > total {
+					return Err(z.corrupt("repeated lengths past the last symbol"))
+				}
+
+				for j := 0; j < count; j++ {
+					lengths[i+j] = repeated
+				}
+
+				i += count
+			},
+		}
+	}
+
+	if lengths[endOfBlock] == 0 {
+		return Err(z.corrupt("no code for the end of the block"))
+	}
+
+	return z.buildCodes(lengths[:literalCount], lengths[literalCount:total])
+}
+
+// buildCodes builds the literal and the distance codes of a block from
+// their lengths.
+func (z mut Reader<R>) buildCodes(literalLengths ref []u8, distanceLengths ref []u8) Result<(), io.Error> {
+	z.literalBits = match buildTable(mut z.tables, literalTableStart, literalLengths, literalCode, literalTableBits) {
+		Some(bits) => bits,
+		None => return Err(z.corrupt("invalid literal/length code")),
+	}
+
+	z.distanceBits = match buildTable(mut z.tables, distanceTableStart, distanceLengths, distanceCode, distanceTableBits) {
+		Some(bits) => bits,
+		None => return Err(z.corrupt("invalid distance code")),
+	}
+
+	return Ok(())
+}
+
+// decodeSymbols decodes the block's symbols into the window until the
+// block ends or the window has no room for the longest match.
+func (z mut Reader<R>) decodeSymbols() Result<(), io.Error> {
+	for z.written-z.handed <= pendingLimit {
+		if z.end-z.position >= wordBytes {
+			state := fastState{
+				bits: z.bits,
+				bitCount: z.bitCount,
+				position: z.position,
+				end: z.end,
+				written: z.written,
+				handed: z.handed,
+				literalBits: z.literalBits,
+				distanceBits: z.distanceBits,
+			}
+
+			// Views, held in registers: a store to the window does not
+			// make the loop reload them.
+			bufferLength := len(z.buffer)
+			tablesLength := len(z.tables)
+			reached, outcome := decodeFast(mut z.buffer[0:bufferLength], z.tables[0:tablesLength], state)
+			z.bits = reached.bits
+			z.bitCount = reached.bitCount
+			z.position = reached.position
+			z.written = reached.written
+			match outcome {
+				blockEnded => {
+					z.state = blockHeader
+					return Ok(())
+				},
+				invalidLiteral => return Err(z.corrupt("invalid literal/length code")),
+				invalidDistance => return Err(z.corrupt("invalid distance code")),
+				distanceTooFar => return Err(z.corrupt("distance too far back")),
+				stopped => continue,
+			}
+		}
+
+		if z.written > z.handed && !z.inputEnded {
+			return Ok(())
+		}
+
+		entry := z.decodeEntry(literalTableStart, z.literalBits)?
+		z.consume(int(entry & entryBitsMask))
+		if entry&literalEntry != 0 {
+			z.buffer[z.written&windowMask] = u8(entry >> entryValueShift)
+			z.written += 1
+			continue
+		}
+
+		if entry&endEntry != 0 {
+			z.state = blockHeader
+			return Ok(())
+		}
+
+		if entry&invalidEntry != 0 {
+			return Err(z.corrupt("invalid literal/length code"))
+		}
+
+		length := int(entry>>entryValueShift) + z.takeExtra(entry)?
+		entry = z.decodeEntry(distanceTableStart, z.distanceBits)?
+		z.consume(int(entry & entryBitsMask))
+		if entry&invalidEntry != 0 {
+			return Err(z.corrupt("invalid distance code"))
+		}
+
+		distance := int(entry>>entryValueShift) + z.takeExtra(entry)?
+		if distance > z.written {
+			return Err(z.corrupt("distance too far back"))
+		}
+
+		from := z.written - distance
+		for i := 0; i < length; i++ {
+			z.buffer[(z.written+i)&windowMask] = z.buffer[(from+i)&windowMask]
+		}
+
+		z.written += length
+	}
+
+	return Ok(())
+}
+
+// decodeEntry returns the table entry of the next code of the input, by
+// the tables from start whose first table has rootBits bits, reading as
+// many bytes as the code takes.
+func (z mut Reader<R>) decodeEntry(start int, rootBits int) Result<u32, io.Error> {
+	entry := z.lookUp(start, rootBits)
+	for int(entry&entryBitsMask) > z.bitCount {
+		z.pullByte()?
+		entry = z.lookUp(start, rootBits)
+	}
+
+	return Ok(entry)
+}
+
+// lookUp returns the entry the input's next bits select in the tables
+// from start, through its second table when the code is longer than the
+// first table's rootBits.
+func (z ref Reader<R>) lookUp(start int, rootBits int) u32 {
+	entry := z.tables[start+int(z.bits&lowBits(rootBits))]
+	if entry&subtableEntry != 0 {
+		subtableBits := int((entry >> entryExtraShift) & entryExtraMask)
+		subtable := start + int(entry>>entryValueShift)
+		entry = z.tables[subtable+int((z.bits>>u64(rootBits))&lowBits(subtableBits))]
+	}
+
+	return entry
+}
+
+// takeExtra takes the extra bits an entry of a length or a distance says
+// follow its code, and returns their value.
+func (z mut Reader<R>) takeExtra(entry u32) Result<int, io.Error> {
+	count := int((entry >> entryExtraShift) & entryExtraMask)
+	z.need(count)?
+	return Ok(z.take(count))
+}
+
+// need reads input into the bit buffer until it holds count bits.
+func (z mut Reader<R>) need(count int) Result<(), io.Error> {
+	for z.bitCount < count {
+		z.pullByte()?
+	}
+
+	return Ok(())
+}
+
+// pullByte reads the input's next byte into the bit buffer, refilling the
+// input buffer when it is empty; the input's end is a stream cut short.
+func (z mut Reader<R>) pullByte() Result<(), io.Error> {
+	if z.position == z.end {
+		z.fillInput()?
+		if z.position == z.end {
+			return Err(cutShort())
+		}
+	}
+
+	z.bits |= u64(z.buffer[z.position]) << u64(z.bitCount)
+	z.position += 1
+	z.bitCount += 8
+	return Ok(())
+}
+
+// take takes count bits from the bit buffer, which holds them, and
+// returns their value.
+func (z mut Reader<R>) take(count int) int {
+	value := int(z.bits & lowBits(count))
+	z.consume(count)
+	return value
+}
+
+// consume drops count bits from the bit buffer.
+func (z mut Reader<R>) consume(count int) {
+	z.bits >>= u64(count)
+	z.bitCount -= count
+}
+
+// alignToByte drops the bits of a byte partly read, and gives the whole
+// bytes in the bit buffer back to the input, which still holds them.
+func (z mut Reader<R>) alignToByte() {
+	z.position -= z.bitCount >> 3
+	z.bits = 0
+	z.bitCount = 0
+}
+
+// readByte reads the input's next byte, when the bit buffer is empty.
+func (z mut Reader<R>) readByte() Result<int, io.Error> {
+	if z.position == z.end {
+		z.fillInput()?
+		if z.position == z.end {
+			return Err(cutShort())
+		}
+	}
+
+	value := int(z.buffer[z.position])
+	z.position += 1
+	return Ok(value)
+}
+
+// fillInput reads from the reader under the Reader into the input buffer,
+// after moving its unread bytes, and the few before them the bit buffer
+// was filled from, to its start.
+func (z mut Reader<R>) fillInput() Result<(), io.Error> {
+	if z.inputEnded {
+		return Ok(())
+	}
+
+	from := z.position - keptInput
+	if from > inputStart {
+		(mut z.buffer[inputStart:]).CopyWithin(from-inputStart, z.end-inputStart)
+		z.dropped += from - inputStart
+		z.position -= from - inputStart
+		z.end -= from - inputStart
+	}
+
+	n := z.reader.Read(mut z.buffer[z.end:])?
+	if n == 0 {
+		z.inputEnded = true
+	}
+
+	z.end += n
+	return Ok(())
+}
+
+// corrupt returns the error of input that is no DEFLATE stream, naming
+// what was wrong and the byte of the input that holds the last bit read.
+func (z ref Reader<R>) corrupt(what ref string) io.Error {
+	bitsRead := 8*(z.dropped+z.position-inputStart) - z.bitCount
+	offset := 0
+	if bitsRead > 0 {
+		offset = (bitsRead - 1) / 8
+	}
+
+	return io.NewError(readOperation, "", "corrupt input at byte "+strconv.Itoa(offset)+": "+what, io.Other)
+}
+
+// What a reader reads next.
+enum readState impl Copy, Eq {
+	blockHeader  // a block's header, or the end of the stream after the last block
+	storedBytes  // the bytes of a stored block
+	huffmanBlock // the symbols of a block coded with Huffman codes
+	streamEnded  // nothing: the last block has ended
+}
+
+// A fastState is what decodeFast decodes with, held in locals: the bit
+// buffer, the input and the window's positions, and the bits of the
+// block's first tables.
+struct fastState impl Copy, Clone {
+	bits         u64
+	bitCount     int
+	position     int
+	end          int
+	written      int
+	handed       int
+	literalBits  int
+	distanceBits int
+}
+
+// Why decodeFast stopped: the input or the window ran short, the block
+// ended, or the input is corrupt.
+enum fastOutcome impl Copy, Eq {
+	stopped
+	blockEnded
+	invalidLiteral
+	invalidDistance
+	distanceTooFar
+}
+
+// NewReader returns a Reader of the DEFLATE stream that r holds from its
+// next byte, borrowing r mut for as long as the Reader lives. It makes
+// two allocations: one of bytes for its window and its input, 34 KiB,
+// and one of words for its decoding tables, under 6 KiB.
+func NewReader<R: io.Reader>(r mut R) Reader<R> {
+	return NewReaderDict(r, ref []byte{})
+}
+
+// NewReaderDict is NewReader for a stream written with a preset
+// dictionary, dict, which matches at its start may copy from: its last
+// 32 KiB, as a window holds them.
+func NewReaderDict<R: io.Reader>(keep r mut R, dict ref []byte) Reader<R> {
+	z := Reader<R>{
+		reader: r,
+		buffer: make([]byte, bufferSize),
+		written: 0,
+		handed: 0,
+		position: inputStart,
+		end: inputStart,
+		dropped: 0,
+		inputEnded: false,
+		bits: 0,
+		bitCount: 0,
+		tables: make([]u32, tablesSize),
+		literalBits: 0,
+		distanceBits: 0,
+		fixedTables: false,
+		state: blockHeader,
+		started: false,
+		finalBlock: false,
+		storedLeft: 0,
+		failure: None,
+	}
+
+	z.setDictionary(dict)
+	return z
+}
+
+// cutShort returns the error of a stream that ends before its last block
+// does.
+func cutShort() io.Error {
+	return io.NewError(readOperation, "", "unexpected end of input", io.UnexpectedEOF)
+}
+
+// lowBits returns a mask of the count lowest bits.
+func lowBits(count int) u64 {
+	return (u64(1) << u64(count)) - 1
+}
+
+// decodeFast decodes a block's symbols into the window, from state, while
+// the input holds eight bytes and the window has room for the longest
+// match, as zlib's inflate_fast and libdeflate's fast loop do: the bit
+// buffer refilled to 56 bits at least at each symbol, eight bytes loaded
+// at once, so that a length and a distance with their extra bits need no
+// further check of the input. It returns the state it reached and why it
+// stopped.
+func decodeFast(buffer mut []byte, tables ref []u32, from fastState) (fastState, fastOutcome) {
+	s := from
+	literalMask := lowBits(s.literalBits)
+	distanceMask := lowBits(s.distanceBits)
+	for s.end-s.position >= wordBytes && s.written-s.handed <= pendingLimit {
+		word := buffer[s.position : s.position+wordBytes]
+		loaded := u64(word[0]) | u64(word[1])<<8 | u64(word[2])<<16 | u64(word[3])<<24 | u64(word[4])<<32 | u64(word[5])<<40 | u64(word[6])<<48 | u64(word[7])<<56
+		s.bits |= loaded << u64(s.bitCount)
+		count := (63 - s.bitCount) >> 3
+		s.position += count
+		s.bitCount += count * 8
+		entry := tables[literalTableStart+int(s.bits&literalMask)]
+		if entry&subtableEntry != 0 {
+			subtableBits := int((entry >> entryExtraShift) & entryExtraMask)
+			entry = tables[literalTableStart+int(entry>>entryValueShift)+int((s.bits>>u64(s.literalBits))&lowBits(subtableBits))]
+		}
+
+		codeLength := int(entry & entryBitsMask)
+		s.bits >>= u64(codeLength)
+		s.bitCount -= codeLength
+		if entry&literalEntry != 0 {
+			buffer[s.written&windowMask] = u8(entry >> entryValueShift)
+			s.written += 1
+			continue
+		}
+
+		if entry&endEntry != 0 {
+			return (s, blockEnded)
+		}
+
+		if entry&invalidEntry != 0 {
+			return (s, invalidLiteral)
+		}
+
+		extra := int((entry >> entryExtraShift) & entryExtraMask)
+		length := int(entry>>entryValueShift) + int(s.bits&lowBits(extra))
+		s.bits >>= u64(extra)
+		s.bitCount -= extra
+		entry = tables[distanceTableStart+int(s.bits&distanceMask)]
+		if entry&subtableEntry != 0 {
+			subtableBits := int((entry >> entryExtraShift) & entryExtraMask)
+			entry = tables[distanceTableStart+int(entry>>entryValueShift)+int((s.bits>>u64(s.distanceBits))&lowBits(subtableBits))]
+		}
+
+		codeLength = int(entry & entryBitsMask)
+		s.bits >>= u64(codeLength)
+		s.bitCount -= codeLength
+		if entry&invalidEntry != 0 {
+			return (s, invalidDistance)
+		}
+
+		extra = int((entry >> entryExtraShift) & entryExtraMask)
+		distance := int(entry>>entryValueShift) + int(s.bits&lowBits(extra))
+		s.bits >>= u64(extra)
+		s.bitCount -= extra
+		if distance > s.written {
+			return (s, distanceTooFar)
+		}
+
+		from := s.written - distance
+		for i := 0; i < length; i++ {
+			buffer[(s.written+i)&windowMask] = buffer[(from+i)&windowMask]
+		}
+
+		s.written += length
+	}
+
+	return (s, stopped)
+}

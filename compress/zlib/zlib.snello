@@ -1,0 +1,275 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package zlib reads and writes zlib streams, RFC 1950: a DEFLATE stream
+// of package x/compress/flate after a two-byte header, which names a
+// preset dictionary by its Adler-32 when the stream was written with one,
+// and the Adler-32 of the data at the end, which a Reader checks.
+//
+//	z := zlib.NewReader(mut f)?
+//	io.Copy(mut out, mut z)?
+//
+//	w := zlib.NewWriterLevel(mut f, zlib.BestSpeed)?
+//	w.Write(ref data)?
+//	w.Close()?
+//
+// # Errors
+//
+// Nothing panics. A header that is no zlib header, a stream that names a
+// dictionary the Reader was not given, and a checksum that is not the
+// data's are io.Errors of the kind Other; a stream cut short is one of the
+// kind UnexpectedEOF. A failure of the reader or writer under is passed
+// up.
+package zlib
+
+import (
+	"io"
+
+	"compress/flate"
+)
+
+// The levels of compression, flate's: none, the fastest to the smallest,
+// the default, and Huffman codes alone.
+const NoCompression = 0
+const BestSpeed = 1
+const BestCompression = 9
+const DefaultCompression = -1
+const HuffmanOnly = -2
+
+// The operation a zlib error names.
+const operation = "zlib"
+
+// The header's first byte: DEFLATE, with a window of 32 KiB; its second's
+// flags, a dictionary and the level, and the remainder by 31 that the two
+// bytes, read as one number, leave none of.
+const deflateWithWindow = 0x78
+const methodMask = 0x0f
+const deflateMethod = 8
+const largestWindowInfo = 7
+const dictionaryFlag = 0x20
+const levelShift = 6
+const headerCheck = 31
+
+// The level the header names: the fastest, fast, the default, the
+// smallest, as zlib names them by its levels.
+const fastestFlag = 0
+const fastFlag = 1
+const defaultFlag = 2
+const smallestFlag = 3
+
+// A Reader decompresses a zlib stream read from the reader under it, which
+// it holds a mut borrow of for as long as it lives. It is an io.Reader:
+// Read gives the data, and zero at the end, once the Adler-32 is checked.
+struct Reader<R: io.Reader> impl io.Reader {
+	inner   flate.Reader<R>
+	sum     u32
+	ended   bool
+	failure io.Error?
+}
+
+// Read decompresses into p, lent mut, and returns how many bytes it wrote:
+// zero at the end of the stream, after its Adler-32 is read and checked.
+// The first error is kept, and every later call returns it. It is
+// io.Reader's method.
+func (z mut Reader<R>) Read(p mut []byte) Result<int, io.Error> {
+	if failure := ref z.failure {
+		return Err(failure.Clone())
+	}
+
+	if z.ended || len(p) == 0 {
+		return Ok(0)
+	}
+
+	match z.read(p) {
+		Ok(n) => return Ok(n),
+		Err(e) => {
+			z.failure = Some(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// Get lends the reader under the Reader, mut, for as long as the Reader is
+// lent.
+func (z mut Reader<R>) Get() mut R {
+	return z.inner.Get()
+}
+
+// read reads the stream's data into p, and at its end checks the
+// Adler-32 that follows it.
+func (z mut Reader<R>) read(p mut []byte) Result<int, io.Error> {
+	n := z.inner.Read(p)?
+	if n > 0 {
+		z.sum = updateAdler(z.sum, p[:n])
+		return Ok(n)
+	}
+
+	var trailer [4]u8
+	readExact(mut z.inner, mut trailer[:])?
+	if bigEndian(ref trailer[:]) != z.sum {
+		return Err(failure("checksum mismatch"))
+	}
+
+	z.ended = true
+	return Ok(0)
+}
+
+// A Writer compresses what is written to it into a zlib stream, written to
+// the writer under it, which it holds a mut borrow of for as long as it
+// lives. It is an io.Writer; Close writes the last block and the Adler-32,
+// so a program defers it.
+struct Writer<W: io.Writer> impl io.Writer {
+	inner  flate.Writer<W>
+	sum    u32
+	closed bool
+}
+
+// Write compresses p, lent, and returns its length. It is io.Writer's
+// method.
+func (z mut Writer<W>) Write(p ref []byte) Result<int, io.Error> {
+	z.inner.Write(p)?
+	z.sum = updateAdler(z.sum, p)
+	return Ok(len(p))
+}
+
+// Flush writes every byte written so far to the writer under the Writer,
+// as flate's Flush does.
+func (z mut Writer<W>) Flush() Result<(), io.Error> {
+	return z.inner.Flush()
+}
+
+// Close writes the last block and the Adler-32 of the data. A Writer
+// closed again does nothing.
+func (z mut Writer<W>) Close() Result<(), io.Error> {
+	if z.closed {
+		return Ok(())
+	}
+
+	z.inner.Close()?
+	trailer := []byte{}
+	appendBigEndian(mut trailer, z.sum)
+	z.inner.Get().Write(ref trailer)?
+	z.closed = true
+	return Ok(())
+}
+
+// Get lends the writer under the Writer, mut, for as long as the Writer is
+// lent.
+func (z mut Writer<W>) Get() mut W {
+	return z.inner.Get()
+}
+
+// NewReader reads the header of the zlib stream r holds from its next byte
+// and returns a Reader of the stream, borrowing r mut for as long as the
+// Reader lives; a stream written with a dictionary is refused.
+func NewReader<R: io.Reader>(r mut R) Result<Reader<R>, io.Error> {
+	return NewReaderDict(r, ref []byte{})
+}
+
+// NewReaderDict is NewReader for a stream written with the preset
+// dictionary dict, which the header names by its Adler-32: a stream whose
+// header names a dictionary other than dict, or names one when dict is
+// empty, is refused; dict is not used when the header names none.
+func NewReaderDict<R: io.Reader>(keep r mut R, dict ref []byte) Result<Reader<R>, io.Error> {
+	inner := flate.NewReader(r)
+	var header [2]u8
+	readExact(mut inner, mut header[:])?
+	first := int(header[0])
+	second := int(header[1])
+	if first&methodMask != deflateMethod || first>>4 > largestWindowInfo || (first*256+second)%headerCheck != 0 {
+		return Err(failure("invalid header"))
+	}
+
+	if second&dictionaryFlag != 0 {
+		var named [4]u8
+		readExact(mut inner, mut named[:])?
+		if len(dict) == 0 || bigEndian(ref named[:]) != updateAdler(adlerStart, dict) {
+			return Err(failure("invalid dictionary"))
+		}
+
+		inner.Reset(dict)
+	}
+
+	return Ok(Reader<R>{inner: inner, sum: adlerStart, ended: false, failure: None})
+}
+
+// NewWriter returns a Writer at the default level into w, borrowing w mut
+// for as long as the Writer lives, and writes the header.
+func NewWriter<W: io.Writer>(w mut W) Result<Writer<W>, io.Error> {
+	return NewWriterLevelDict(w, DefaultCompression, ref []byte{})
+}
+
+// NewWriterLevel is NewWriter at level, which flate refuses when it is
+// none of its levels.
+func NewWriterLevel<W: io.Writer>(w mut W, level int) Result<Writer<W>, io.Error> {
+	return NewWriterLevelDict(w, level, ref []byte{})
+}
+
+// NewWriterLevelDict is NewWriterLevel with a preset dictionary, dict,
+// which the header names by its Adler-32 and a reader must be given.
+func NewWriterLevelDict<W: io.Writer>(keep w mut W, level int, dict ref []byte) Result<Writer<W>, io.Error> {
+	inner := flate.NewWriterDict(w, level, dict)?
+	header := []byte{u8(deflateWithWindow), 0}
+	flags := levelFlag(level) << levelShift
+	if len(dict) > 0 {
+		flags |= dictionaryFlag
+	}
+
+	flags += headerCheck - (deflateWithWindow*256+flags)%headerCheck
+	header[1] = u8(flags)
+	if len(dict) > 0 {
+		appendBigEndian(mut header, updateAdler(adlerStart, dict))
+	}
+
+	inner.Get().Write(ref header)?
+	return Ok(Writer<W>{inner: inner, sum: adlerStart, closed: false})
+}
+
+// levelFlag returns the level the header names for a level of compression,
+// as zlib names it: Huffman codes alone and levels below 2 the fastest,
+// below 6 fast, 6 the default, and above it the smallest.
+func levelFlag(level int) int {
+	return match {
+		level == DefaultCompression => defaultFlag,
+		level < 2 => fastestFlag,
+		level < 6 => fastFlag,
+		level == 6 => defaultFlag,
+		_ => smallestFlag,
+	}
+}
+
+// readExact reads the bytes that follow the stream, or come before it,
+// into buffer, all of them, through the flate Reader; the input's end
+// before them is a stream cut short.
+func readExact<R: io.Reader>(inner mut flate.Reader<R>, buffer mut []byte) Result<(), io.Error> {
+	at := 0
+	for at < len(buffer) {
+		n := inner.ReadUnused(mut buffer[at:])?
+		if n == 0 {
+			return Err(io.NewError(operation, "", "unexpected end of input", io.UnexpectedEOF))
+		}
+
+		at += n
+	}
+
+	return Ok(())
+}
+
+// bigEndian returns the u32 four bytes hold, the first highest.
+func bigEndian(bytes ref []byte) u32 {
+	return u32(bytes[0])<<24 | u32(bytes[1])<<16 | u32(bytes[2])<<8 | u32(bytes[3])
+}
+
+// appendBigEndian writes value after out, its highest byte first.
+func appendBigEndian(out mut []byte, value u32) {
+	out.Push(u8(value >> 24))
+	out.Push(u8((value >> 16) & 0xff))
+	out.Push(u8((value >> 8) & 0xff))
+	out.Push(u8(value & 0xff))
+}
+
+// failure returns the error of input that is no zlib stream.
+func failure(what ref string) io.Error {
+	return io.NewError(operation, "", what.Clone(), io.Other)
+}

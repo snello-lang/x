@@ -1,0 +1,83 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gzip
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"slices"
+	"time"
+)
+
+// A file written with every field of the header reads back with them, at
+// every level, its extra flags and system as set.
+func TestWriteHeader() {
+	text := readFile(testdata + "text.in")
+	for level := HuffmanOnly; level <= BestCompression; level++ {
+		out := bytes.NewBuffer([]byte{})
+		w := NewWriterLevel(mut out, level).Expect("a writer")
+		w.Header.Name = "caf\u00e9.txt"
+		w.Header.Comment = "written"
+		w.Header.Extra = []byte("xy")
+		w.Header.ModTime = Some(time.Unix(modified, 0))
+		w.Header.OS = 3
+		w.Write(ref text).Expect("written")
+		w.Close().Expect("closed")
+		file := out.Bytes().Clone()
+		expect.Equal(ref file[9], ref u8(3))
+		source := bytes.NewBuffer(file)
+		z := NewReader(mut source).Expect("the header")
+		expect.Equal(ref z.Header().Name, ref "caf\u00e9.txt")
+		expect.Equal(ref z.Header().Comment, ref "written")
+		expect.Equal(ref z.Header().ModTime.Expect("a time").Unix(), ref modified)
+		expect.True(slices.Equal(ref io.ReadAll(mut z).Expect("the data"), ref text))
+	}
+}
+
+// A header's defaults: no name, no time, the system unknown; the extra
+// flags say the fastest and the smallest levels.
+func TestWriteDefaults() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriterLevel(mut out, BestSpeed).Expect("a writer")
+	w.Close().Expect("closed")
+	file := out.Bytes().Clone()
+	expect.Equal(ref file[3], ref u8(0))
+	expect.Equal(ref file[8], ref fastestExtraFlag)
+	expect.Equal(ref file[9], ref unknownSystem)
+	source := bytes.NewBuffer(file)
+	z := NewReader(mut source).Expect("the header")
+	expect.True(z.Header().ModTime.IsNone())
+	expect.Equal(ref len(io.ReadAll(mut z).Expect("no data")), ref 0)
+}
+
+// A name with a character Latin-1 has not is refused.
+func TestNotLatin1() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out).Expect("a writer")
+	w.Header.Name = "\u4e2d.txt"
+	expect.True(w.Write(ref []byte("x")).IsErr())
+}
+
+// An extra field longer than 65,535 bytes, whose length two bytes cannot
+// hold, is refused.
+func TestExtraTooLong() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out).Expect("a writer")
+	w.Header.Extra = make([]byte, 65536)
+	expect.True(w.Write(ref []byte("x")).IsErr())
+}
+
+// A time before 1970, which four bytes of seconds cannot hold, is written
+// as none.
+func TestTimeBefore1970() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out).Expect("a writer")
+	w.Header.ModTime = Some(time.Unix(-86400, 0))
+	w.Close().Expect("closed")
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	z := NewReader(mut source).Expect("the header")
+	expect.True(z.Header().ModTime.IsNone())
+}

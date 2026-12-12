@@ -1,0 +1,168 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"os"
+	"slices"
+)
+
+// The directory of the inputs and of the streams zlib wrote of them.
+const testdata = "../testdata/"
+
+// A Reader reads every stream zlib writes of the samples: stored, at
+// levels 1, 6 and 9, with Huffman codes alone and with the fixed codes.
+func TestReadsZlibStreams() {
+	for _, sample := range []string{"text", "random"} {
+		want := readFile(testdata + sample + ".in")
+		for _, kind := range []string{"0", "1", "6", "9", "huffman", "fixed"} {
+			stream := readFile(testdata + sample + "-" + kind + ".deflate")
+			expect.True(slices.Equal(ref inflate(stream), ref want))
+		}
+	}
+}
+
+// Zeros are coded as matches of a distance of one, each copying bytes it
+// writes itself.
+func TestZeros() {
+	stream := readFile(testdata + "zeros-6.deflate")
+	expect.True(slices.Equal(ref inflate(stream), ref make([]byte, 70000)))
+}
+
+// A stream written with a preset dictionary reads with it, and is refused
+// without it, its first match reaching before the stream's start.
+func TestDictionary() {
+	text := readFile(testdata + "text.in")
+	stream := readFile(testdata + "text-dict.deflate")
+	source := bytes.NewBuffer(stream.Clone())
+	z := NewReaderDict(mut source, text[:2000])
+	got := io.ReadAll(mut z).Expect("the stream read with its dictionary")
+	expect.True(slices.Equal(ref got, ref text[2000:12000].Clone()))
+
+	source = bytes.NewBuffer(stream)
+	z = NewReader(mut source)
+	failure := io.ReadAll(mut z).Err().Expect("refused without the dictionary")
+	expect.True(failure.Error().Contains("distance too far back"))
+}
+
+// A stream read a byte at a time from the reader under it, into a buffer
+// of one byte, gives what it gives read whole.
+func TestByteAtATime() {
+	want := readFile(testdata + "text.in")
+	source := oneByteReader{data: readFile(testdata + "text-6.deflate"), at: 0}
+	z := NewReader(mut source)
+	got := []byte{}
+	one := []byte{0}
+	for {
+		n := z.Read(mut one).Expect("a byte")
+		if n == 0 {
+			break
+		}
+
+		got.Push(one[0])
+	}
+
+	expect.True(slices.Equal(ref got, ref want))
+}
+
+// Every prefix of a stream is refused as cut short, and nothing is read
+// past it.
+func TestCutShort() {
+	stream := readFile(testdata + "small-6.deflate")
+	for length := 0; length < len(stream); length++ {
+		source := bytes.NewBuffer(stream[:length].Clone())
+		z := NewReader(mut source)
+		failure := io.ReadAll(mut z).Err().Expect("a stream cut short")
+		expect.Equal(ref failure.Kind(), ref io.UnexpectedEOF)
+	}
+}
+
+// A stream with any byte changed is refused exactly when zlib refuses
+// it, and otherwise read to an end, never past its input and never
+// stopping the program.
+func TestCorrupt() {
+	stream := readFile(testdata + "small-6.deflate")
+	verdicts := readFile(testdata + "small-6.refused")
+	flips := []u8{0x01, 0x80, 0xff}
+	for at := 0; at < len(stream); at++ {
+		for i, flip := range ref flips {
+			changed := stream.Clone()
+			changed[at] ^= *flip
+			source := bytes.NewBuffer(changed)
+			z := NewReader(mut source)
+			expect.Equal(ref io.ReadAll(mut z).IsErr(), ref verdicts[at*len(flips)+i] == 1)
+		}
+	}
+}
+
+// A corrupt stream's error names what was wrong and where, and every Read
+// after it returns it again.
+func TestCorruptError() {
+	source := bytes.NewBuffer([]byte{0x07})
+	z := NewReader(mut source)
+	buffer := make([]byte, 16)
+	failure := z.Read(mut buffer).Err().Expect("an invalid block type")
+	expect.Equal(ref failure.Error(), ref "flate: corrupt input at byte 0: invalid block type")
+	expect.Equal(ref failure.Kind(), ref io.Other)
+	expect.Equal(ref z.Read(mut buffer).Err().Expect("the same error").Error(), ref failure.Error())
+}
+
+// The input after a stream is read with ReadUnused, and Reset reads the
+// next stream from it.
+func TestUnusedAndReset() {
+	small := readFile(testdata + "small-6.deflate")
+	input := small.Clone()
+	input.Extend(ref small)
+	input.Extend(ref []byte("after"))
+	source := bytes.NewBuffer(input)
+	z := NewReader(mut source)
+	text := readFile(testdata + "text.in")
+	expect.True(slices.Equal(ref io.ReadAll(mut z).Expect("the first stream"), ref text[:2000].Clone()))
+	z.Reset(ref []byte{})
+	expect.True(slices.Equal(ref io.ReadAll(mut z).Expect("the second stream"), ref text[:2000].Clone()))
+	rest := make([]byte, 16)
+	n := z.ReadUnused(mut rest).Expect("the bytes after the streams")
+	expect.Equal(ref rest[:n].Text(), ref "after")
+}
+
+// ReadUnused is refused in the middle of a stream.
+func TestUnusedInStream() {
+	source := bytes.NewBuffer(readFile(testdata + "text-6.deflate"))
+	z := NewReader(mut source)
+	buffer := make([]byte, 100)
+	z.Read(mut buffer).Expect("the stream's first bytes")
+	expect.True(z.ReadUnused(mut buffer).IsErr())
+}
+
+// A oneByteReader gives its data a byte a Read.
+struct oneByteReader impl io.Reader {
+	data []byte
+	at   int
+}
+
+func (r mut oneByteReader) Read(p mut []byte) Result<int, io.Error> {
+	if r.at == len(r.data) || len(p) == 0 {
+		return Ok(0)
+	}
+
+	p[0] = r.data[r.at]
+	r.at += 1
+	return Ok(1)
+}
+
+// inflate returns what a Reader reads of stream.
+func inflate(stream []byte) []byte {
+	source := bytes.NewBuffer(stream)
+	z := NewReader(mut source)
+	return io.ReadAll(mut z).Expect("the stream read")
+}
+
+// readFile returns the bytes of a file of the test data.
+func readFile(path ref string) []byte {
+	return os.ReadFile(path).Expect("a file of the test data")
+}

@@ -1,0 +1,136 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"slices"
+)
+
+// At levels 1, 6 and 9 the text is written no larger than it is now, so
+// that a change that writes more is seen, and reads back.
+func TestSizes() {
+	text := readFile(testdata + "text.in")
+	limits := []int{35526, 33310, 30801}
+	for i, level := range []int{1, 6, 9} {
+		stream := deflate(ref text, level)
+		expect.True(len(stream) <= limits[i])
+		expect.True(slices.Equal(ref inflate(stream), ref text))
+	}
+}
+
+// Matches of the longest length, 258 bytes, with no extra bits, read back
+// at every level: runs of one byte and of a short pattern, ended at every
+// offset from a match's end.
+func TestLongestMatches() {
+	for _, size := range []int{258, 259, 300, 516, 517, 1000, 4000} {
+		input := make([]byte, size)
+		for i := 0; i < size; i++ {
+			input[i] = u8('a' + i%7)
+		}
+
+		for level := BestSpeed; level <= BestCompression; level++ {
+			expect.True(slices.Equal(ref inflate(deflate(ref input, level)), ref input))
+			zeros := make([]byte, size)
+			expect.True(slices.Equal(ref inflate(deflate(ref zeros, level)), ref zeros))
+		}
+	}
+}
+
+// A stream written in writes of any size reads back as the input.
+func TestWritesInPieces() {
+	text := readFile(testdata + "text.in")
+	for _, level := range []int{1, 4, 6, 9} {
+		for _, piece := range []int{1, 7, 4096, 40000} {
+			out := bytes.NewBuffer([]byte{})
+			z := NewWriter(mut out, level).Expect("a writer")
+			for at := 0; at < len(text); at += piece {
+				end := at + piece
+				if end > len(text) {
+					end = len(text)
+				}
+
+				z.Write(text[at:end]).Expect("a write")
+			}
+
+			z.Close().Expect("the stream's end")
+			expect.True(slices.Equal(ref inflate(out.Bytes().Clone()), ref text))
+		}
+	}
+}
+
+// Every level, stored, DefaultCompression and HuffmanOnly among them,
+// writes a stream that reads back as its input, of empty input, of one
+// byte, of text and of random bytes.
+func TestRoundTrips() {
+	inputs := [][]byte{[]byte{}, []byte("a"), readFile(testdata + "text.in"), readFile(testdata + "random.in")}
+	for level := HuffmanOnly; level <= BestCompression; level++ {
+		for _, input := range ref inputs {
+			expect.True(slices.Equal(ref inflate(deflate(input, level)), input))
+		}
+	}
+}
+
+// Flush writes every byte so far: what was written before it reads back
+// from the stream cut after it.
+func TestFlush() {
+	text := readFile(testdata + "text.in")
+	for _, level := range []int{0, 1, 6} {
+		out := bytes.NewBuffer([]byte{})
+		z := NewWriter(mut out, level).Expect("a writer")
+		z.Write(text[:30000]).Expect("a write")
+		z.Flush().Expect("a flush")
+		flushed := z.Get().Bytes().Clone()
+		z.Write(text[30000:]).Expect("a write")
+		z.Close().Expect("the stream's end")
+		expect.True(slices.Equal(ref inflate(out.Bytes().Clone()), ref text))
+
+		source := bytes.NewBuffer(flushed)
+		reader := NewReader(mut source)
+		got := make([]byte, 30000)
+		io.ReadFull(mut reader, mut got).Expect("the bytes before the flush")
+		expect.True(slices.Equal(ref got, ref text[:30000].Clone()))
+	}
+}
+
+// A stream written with a dictionary reads back with it, at every level
+// that matches, and its matches reach into the dictionary.
+func TestWriteDictionary() {
+	text := readFile(testdata + "text.in")
+	for _, level := range []int{1, 2, 6, 9} {
+		out := bytes.NewBuffer([]byte{})
+		z := NewWriterDict(mut out, level, text[:2000]).Expect("a writer")
+		z.Write(text[2000:12000]).Expect("a write")
+		z.Close().Expect("the stream's end")
+		stream := out.Bytes().Clone()
+		expect.True(len(stream) < len(deflate(text[2000:12000], level)))
+		source := bytes.NewBuffer(stream)
+		reader := NewReaderDict(mut source, text[:2000])
+		expect.True(slices.Equal(ref io.ReadAll(mut reader).Expect("the stream read"), ref text[2000:12000].Clone()))
+	}
+}
+
+// A level outside the range is refused, and a closed Writer refuses a
+// write but closes again.
+func TestLevelsAndClose() {
+	out := bytes.NewBuffer([]byte{})
+	expect.True(NewWriter(mut out, 10).IsErr())
+	expect.True(NewWriter(mut out, -3).IsErr())
+	z := NewWriter(mut out, DefaultCompression).Expect("a writer")
+	z.Close().Expect("closed")
+	expect.True(z.Close().IsOk())
+	expect.True(z.Write(ref []byte("late")).IsErr())
+}
+
+// deflate returns the stream a Writer at level writes of input.
+func deflate(input ref []byte, level int) []byte {
+	out := bytes.NewBuffer([]byte{})
+	z := NewWriter(mut out, level).Expect("a writer")
+	z.Write(input).Expect("a write")
+	z.Close().Expect("the stream's end")
+	return out.Bytes().Clone()
+}

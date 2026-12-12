@@ -1,0 +1,235 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+// The longest code of RFC 1951, in bits.
+const maxCodeLength = 15
+
+// The bits of the first table of each code, zlib's, which one look-up
+// decodes most symbols with, and the entries each code's tables take at
+// most, first table and second tables together, as zlib's enough program
+// counts them.
+const literalTableBits = 9
+const distanceTableBits = 6
+const lengthCodeTableBits = 7
+const literalTableSize = 852
+const distanceTableSize = 592
+const lengthCodeTableSize = 128
+
+// Where each code's tables lie in a reader's slice of tables. The code of
+// the code lengths is read before the literal code is built, so it is
+// built where the literal code will be, as zlib builds it.
+const literalTableStart = 0
+const distanceTableStart = literalTableSize
+const lengthCodeTableStart = 0
+const tablesSize = literalTableSize + distanceTableSize
+
+// The symbols of the codes: the literals and lengths, of which 256 ends
+// a block and 257 is the first length, the distances, and the code
+// lengths, of which 16, 17 and 18 repeat.
+const endOfBlock = 256
+const firstLength = 257
+const literalSymbols = 288
+const validLiteralSymbols = 286
+const distanceSymbols = 32
+const validDistanceSymbols = 30
+const lengthCodeSymbols = 19
+
+// An entry of a decoding table is a u32: the bits its code takes from
+// the input, the extra bits that follow it or the bits of the second
+// table it leads to, what kind of entry it is, and its value, a literal,
+// the base of a length or a distance, or where its second table starts.
+const entryBitsMask u32 = 0xff
+const entryExtraShift u32 = 8
+const entryExtraMask u32 = 0xf
+const entryValueShift u32 = 16
+const literalEntry u32 = 0x1000
+const subtableEntry u32 = 0x2000
+const endEntry u32 = 0x4000
+const invalidEntry u32 = 0x8000
+
+// The base and the extra bits of each length, symbols 257 to 285, and of
+// each distance, symbols 0 to 29, by RFC 1951 section 3.2.5.
+var lengthBases = [29]u16{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258}
+var lengthExtraBits = [29]u8{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0}
+var distanceBases = [30]u16{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577}
+var distanceExtraBits = [30]u8{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13}
+
+// The kind of code a table decodes, which says what its symbols mean.
+enum codeKind impl Copy, Eq {
+	literalCode    // literals, the end of a block and lengths
+	distanceCode   // distances
+	lengthCodeCode // the code lengths of a dynamic block's codes
+}
+
+// buildTable builds the decoding tables of the code whose lengths, one a
+// symbol, are lengths, into tables from start, and returns the bits of
+// its first table, or None for lengths that are no code: too many codes
+// of a length, or too few, but for a code of one symbol of one bit,
+// which RFC 1951 allows of distances, and lengths with no code at all.
+// It is zlib's inflate_table: the codes counted by length, the symbols
+// sorted by length, then each code's entry written into the first
+// table, replicated over the bits it does not use, or into a second
+// table when it is longer than the first table's bits.
+func buildTable(tables mut []u32, start int, lengths ref []u8, kind codeKind, rootBits int) int? {
+	var counts [16]int
+	for _, length := range lengths {
+		counts[int(*length)] += 1
+	}
+
+	longest := maxCodeLength
+	for longest >= 1 && counts[longest] == 0 {
+		longest -= 1
+	}
+
+	root := rootBits
+	if root > longest {
+		root = longest
+	}
+
+	if longest == 0 {
+		// No symbol has a code: one bit's table of invalid entries,
+		// which a block that uses the code meets as corrupt input.
+		tables[start] = invalidEntry | 1
+		tables[start+1] = invalidEntry | 1
+		return Some(1)
+	}
+
+	shortest := 1
+	for shortest < longest && counts[shortest] == 0 {
+		shortest += 1
+	}
+
+	if root < shortest {
+		root = shortest
+	}
+
+	left := 1
+	for length := 1; length <= maxCodeLength; length++ {
+		left = left*2 - counts[length]
+		if left < 0 {
+			return None
+		}
+	}
+
+	if left > 0 && (kind == lengthCodeCode || longest != 1) {
+		return None
+	}
+
+	var offsets [16]int
+	for length := 1; length < maxCodeLength; length++ {
+		offsets[length+1] = offsets[length] + counts[length]
+	}
+
+	var sorted [literalSymbols]u16
+	for symbol, length := range lengths {
+		if *length != 0 {
+			sorted[offsets[int(*length)]] = u16(symbol)
+			offsets[int(*length)] += 1
+		}
+	}
+
+	code := 0
+	symbolIndex := 0
+	length := shortest
+	tableStart := start
+	tableBits := root
+	drop := 0
+	low := -1
+	used := 1 << root
+	mask := used - 1
+	size := match kind {
+		literalCode => literalTableSize,
+		distanceCode => distanceTableSize,
+		lengthCodeCode => lengthCodeTableSize,
+	}
+
+	for {
+		entry := symbolEntry(int(sorted[symbolIndex]), kind) | u32(length)
+		step := 1 << (length - drop)
+		fill := 1 << tableBits
+		next := fill
+		for fill != 0 {
+			fill -= step
+			tables[tableStart+(code>>drop)+fill] = entry
+		}
+
+		increment := 1 << (length - 1)
+		for code&increment != 0 {
+			increment >>= 1
+		}
+
+		code = match increment {
+			0 => 0,
+			_ => (code & (increment - 1)) + increment,
+		}
+
+		symbolIndex += 1
+		counts[length] -= 1
+		if counts[length] == 0 {
+			if length == longest {
+				break
+			}
+
+			length = int(lengths[int(sorted[symbolIndex])])
+		}
+
+		if length > root && code&mask != low {
+			if drop == 0 {
+				drop = root
+			}
+
+			tableStart += next
+			tableBits = length - drop
+			remaining := 1 << tableBits
+			for tableBits+drop < longest {
+				remaining -= counts[tableBits+drop]
+				if remaining <= 0 {
+					break
+				}
+
+				tableBits += 1
+				remaining <<= 1
+			}
+
+			used += 1 << tableBits
+			if used > size {
+				return None
+			}
+
+			low = code & mask
+			tables[start+low] = subtableEntry | u32(root) | u32(tableBits)<<entryExtraShift | u32(tableStart-start)<<entryValueShift
+		}
+	}
+
+	if code != 0 {
+		tables[tableStart+(code>>drop)] = invalidEntry | u32(length)
+	}
+
+	return Some(root)
+}
+
+// symbolEntry returns the entry of a code's symbol, without the bits its
+// code takes: a literal, the end of a block, a length or a distance with
+// its base and extra bits, a code length, or an invalid entry for a
+// symbol RFC 1951 reserves.
+func symbolEntry(symbol int, kind codeKind) u32 {
+	return match kind {
+		literalCode => match {
+			symbol < endOfBlock => literalEntry | u32(symbol)<<entryValueShift,
+			symbol == endOfBlock => endEntry,
+			symbol < firstLength+len(lengthBases) => {
+				index := symbol - firstLength
+				u32(lengthExtraBits[index])<<entryExtraShift | u32(lengthBases[index])<<entryValueShift
+			},
+			_ => invalidEntry,
+		},
+		distanceCode => match {
+			symbol < validDistanceSymbols => u32(distanceExtraBits[symbol])<<entryExtraShift | u32(distanceBases[symbol])<<entryValueShift,
+			_ => invalidEntry,
+		},
+		lengthCodeCode => literalEntry | u32(symbol)<<entryValueShift,
+	}
+}

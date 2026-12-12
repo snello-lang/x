@@ -1,0 +1,1038 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import (
+	"io"
+	"math/bits"
+	"strconv"
+)
+
+// The levels of compression: none, stored blocks; the fastest to the
+// smallest, 1 to 9; the default, which is 6; and Huffman codes alone,
+// with no matches.
+const NoCompression = 0
+const BestSpeed = 1
+const BestCompression = 9
+const DefaultCompression = -1
+const HuffmanOnly = -2
+
+// The level DefaultCompression is.
+const defaultLevel = 6
+
+// The matchers' hash tables. For level 1, zstd's fast matcher's: one
+// position each of 2^16 hashes of five bytes. For the other levels,
+// libdeflate's: one of 2^15 single positions by a hash of three bytes,
+// one of 2^16 chain heads by a hash of four, and the chain of each
+// position in the window. A hash is the bytes times a constant, its top
+// bits kept.
+const fastHashBits = 16
+const hash3Bits = 15
+const hash4Bits = 16
+const hashMultiplier u32 = 0x1e35a7bd
+const fiveByteMultiplier u64 = 889523592379
+const fastPositions = 1 << fastHashBits
+
+// The fast matcher's step grows by one for each 2^fastSkipShift bytes
+// since its last match, so that data with no matches costs little, as
+// zstd's and LZ4's fast matchers skip; it hashes eight bytes ahead.
+const fastSkipShift = 4
+const fastHashReach = 8
+const hash3At = 0
+const hash4At = hash3At + (1 << hash3Bits)
+const chainAt = hash4At + (1 << hash4Bits)
+const chainPositions = chainAt + windowSize
+
+// The input a writer must hold before it decides at a position: the
+// longest match, the two positions the lazy matcher looks ahead and the
+// bytes a hash reads past them.
+const minLookahead = maxMatch + 8
+
+// The window slides down when the position reaches this far into it.
+const slideAt = 2*windowSize - minLookahead
+
+// The bytes past the window an eight-byte compare may read.
+const windowSlack = 8
+
+// The longest stored block, and what a writer at level zero holds before
+// it writes one.
+const maxStored = 65535
+
+// libdeflate's blocks: at least 5,000 bytes before a block is ended where
+// the data changes, checked every 512 symbols; at most 300,000 bytes, and
+// 65,535 at level 1, which ends a block only when it is full.
+const minBlockLength = 5000
+const softMaxBlockLength = 300000
+const fastMaxBlockLength = 65535
+const observationsPerCheck = 512
+
+// The kinds of symbol a block's statistics count: eight of literals, by
+// two of their high bits and their low bit, and two of matches, shorter
+// than nine bytes and not.
+const literalObservations = 8
+const observationKinds = 10
+
+// libdeflate's minimum match length: for a block whose literals are few,
+// longer, since a short match costs more than its literals; the bytes the
+// first estimate reads, the input below which it is three, and how often
+// it is estimated again from the block's literals.
+const minLengthSample = 4096
+const minLengthSmallInput = 512
+const minLengthRecalculation = 10000
+
+// The minimum match length of a block that uses each count of distinct
+// literals, 0 to 79; from 80 on it is three.
+var minLengthsByLiterals = [80]u8{9, 9, 9, 9, 9, 9, 8, 8, 7, 7, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4}
+
+// A match of three bytes farther back than this costs more than its
+// literals: 4,096 for the greedy matcher, 8,192 for the lazy one.
+const greedyFarThree = 4096
+const lazyFarThree = 8192
+
+// The operation a writer's errors name.
+const writeOperation = "flate"
+
+// libdeflate's levels: the matcher, the chain positions searched, and the
+// length of a match that ends the search.
+var levelSearchDepths = [10]u16{0, 0, 4, 6, 6, 8, 12, 35, 300, 600}
+var levelNiceLengths = [10]u16{0, 32, 8, 10, 12, 14, 24, 65, 258, 258}
+var levelInsertLimits = [10]u16{0, 0, 8, 8, 16, 16, 32, 258, 258, 258}
+
+// The first level whose matcher is lazy, and the first that looks two
+// bytes ahead.
+const firstLazyLevel = 7
+const firstTwoAheadLevel = 8
+
+// A Writer compresses what is written to it into a DEFLATE stream, RFC
+// 1951, written to the writer under it, which it holds a mut borrow of for
+// as long as it lives. It is an io.Writer.
+//
+//	z := flate.NewWriter(mut f, flate.BestSpeed)?
+//	z.Write(ref data)?
+//	z.Close()?
+//
+// Level 1 is zstd's fast matcher: one position for each hash of five
+// bytes, the search stepping further where nothing matches. Levels 2 to 9
+// are libdeflate's matchers over hash chains: 2 to 6 take the longest
+// match at once, 7 looks one byte further before taking it, and 8 and 9
+// two. A block ends where its data changes, as libdeflate ends it, and is
+// written with the fixed codes or with its own, whichever is smaller, or
+// stored when that is smaller still and the window still holds the
+// block's bytes. Close writes the
+// last block; a Writer dropped without it leaves a stream with no end, so
+// a program defers Close. The first error is kept, and every later call
+// returns it.
+struct Writer<W: io.Writer> impl io.Writer {
+	writer     mut W
+	level      int
+	window     []byte     // two windows: the one matches reach back into, and the input after it
+	positions  []u16      // the matcher's hash tables and chains; a position of zero is none
+	coder      blockCoder
+	search     search     // the matcher's settings and the block's statistics
+	start      int        // the window position of the next input byte to code
+	lookahead  int        // the input bytes after start
+	blockStart int        // where the block's input starts in the window, below zero when it slid out
+	blockFresh bool       // the block has no symbol yet
+	closed     bool
+	failure    io.Error?  // the first error, which every later call returns
+}
+
+// Write compresses p, lent, and returns its length; the compressed bytes
+// go to the writer under the Writer a block at a time, so some of p may
+// be held until a later Write, Flush or Close. It is io.Writer's method.
+func (z mut Writer<W>) Write(p ref []byte) Result<int, io.Error> {
+	z.check()?
+	z.run(p, noFlush)?
+	return Ok(len(p))
+}
+
+// Flush writes every byte written so far, coded, to the writer under the
+// Writer, then an empty stored block, so that a reader has all of them, as
+// zlib's Z_SYNC_FLUSH does.
+func (z mut Writer<W>) Flush() Result<(), io.Error> {
+	z.check()?
+	return z.run(ref []byte{}, syncFlush)
+}
+
+// Close writes what the Writer holds and the stream's last block. A
+// Writer closed again does nothing; one written to after it fails.
+func (z mut Writer<W>) Close() Result<(), io.Error> {
+	if z.closed {
+		return Ok(())
+	}
+
+	if failure := ref z.failure {
+		return Err(failure.Clone())
+	}
+
+	z.run(ref []byte{}, finish)?
+	z.closed = true
+	return Ok(())
+}
+
+// Get lends the writer under the Writer, mut, for as long as the Writer is
+// lent.
+func (z mut Writer<W>) Get() mut W {
+	return mut z.writer
+}
+
+// check returns the error the Writer kept, or the one of a Writer closed.
+func (z ref Writer<W>) check() Result<(), io.Error> {
+	if failure := ref z.failure {
+		return Err(failure.Clone())
+	}
+
+	if z.closed {
+		return Err(io.NewError(writeOperation, "", "write to a closed writer", io.Other))
+	}
+
+	return Ok(())
+}
+
+// run compresses input as far as flush says, and keeps the error it
+// meets.
+func (z mut Writer<W>) run(input ref []byte, flush flushMode) Result<(), io.Error> {
+	if e := z.compress(input, flush).Err() {
+		z.failure = Some(e.Clone())
+		return Err(e)
+	}
+
+	return Ok(())
+}
+
+// compress runs the level's matcher over input, as far as flush says,
+// then, for a sync flush, writes an empty stored block. The matcher runs
+// over the positions that have the lookahead a decision needs, or every
+// one when flushing, and stops early where the block ends.
+func (z mut Writer<W>) compress(input ref []byte, flush flushMode) Result<(), io.Error> {
+	if z.level == NoCompression {
+		return z.compressStored(input, flush)
+	}
+
+	at := 0
+	for {
+		if z.lookahead <= minLookahead {
+			z.fillWindow(input, mut at)
+			if z.lookahead <= minLookahead && flush == noFlush {
+				return Ok(())
+			}
+
+			if z.lookahead == 0 {
+				break
+			}
+		}
+
+		if z.blockFresh {
+			z.blockFresh = false
+			z.search.beginBlock(ref z.window[z.start:z.start+z.lookahead], z.blockStart, flush != noFlush)
+		}
+
+		dataEnd := z.start + z.lookahead
+		end := dataEnd
+		if flush == noFlush {
+			end = dataEnd - minLookahead
+		}
+
+		// The window and the tables are lent as views, which the matchers
+		// hold in registers: a store to a table does not make them reload.
+		windowLength := len(z.window)
+		tableLength := len(z.positions)
+		reached := match {
+			z.level == HuffmanOnly => runLiterals(z.window[0:windowLength], mut z.coder, mut z.search, z.start, end, z.blockStart),
+			z.level == BestSpeed => runFastest(z.window[0:windowLength], mut z.positions[0:tableLength], mut z.coder, mut z.search, z.start, end, dataEnd, z.blockStart),
+			_ => runChained(z.window[0:windowLength], mut z.positions[0:tableLength], mut z.coder, mut z.search, z.start, end, dataEnd, z.blockStart, flush != noFlush),
+		}
+
+		z.lookahead -= reached - z.start
+		z.start = reached
+		if z.search.ended {
+			z.flushBlock(false)?
+		}
+	}
+
+	match flush {
+		finish => z.flushBlock(true)?,
+		_ => {
+			if z.coder.hasSymbols() {
+				z.flushBlock(false)?
+			}
+
+			if flush == syncFlush {
+				z.coder.storedBlock(ref []byte{}, false)
+				z.writePending()?
+			}
+		},
+	}
+
+	return Ok(())
+}
+
+// compressStored is level zero: the input held in the window and written
+// in stored blocks of at most 65,535 bytes.
+func (z mut Writer<W>) compressStored(input ref []byte, flush flushMode) Result<(), io.Error> {
+	at := 0
+	for at < len(input) {
+		count := (mut z.window[z.lookahead:maxStored]).Copy(input[at:])
+		z.lookahead += count
+		at += count
+		if z.lookahead == maxStored {
+			z.coder.storedBlock(z.window[:z.lookahead], false)
+			z.lookahead = 0
+			z.writePending()?
+		}
+	}
+
+	match flush {
+		noFlush => {},
+		syncFlush => {
+			if z.lookahead > 0 {
+				z.coder.storedBlock(z.window[:z.lookahead], false)
+				z.lookahead = 0
+			}
+
+			z.coder.storedBlock(ref []byte{}, false)
+			z.writePending()?
+		},
+		finish => {
+			z.coder.storedBlock(z.window[:z.lookahead], true)
+			z.lookahead = 0
+			z.writePending()?
+		},
+	}
+
+	return Ok(())
+}
+
+// flushBlock writes the block, with its input when the window still holds
+// it, so that it may be written stored, then hands the output to the
+// writer under the Writer.
+func (z mut Writer<W>) flushBlock(last bool) Result<(), io.Error> {
+	length := z.start - z.blockStart
+	if z.blockStart >= 0 {
+		z.coder.flushBlock(Some(z.window[z.blockStart:z.start]), length, last, z.level)
+	} else {
+		z.coder.flushBlock(None, length, last, z.level)
+	}
+
+	z.blockStart = z.start
+	z.blockFresh = true
+	z.search.ended = false
+	return z.writePending()
+}
+
+// writePending hands the coder's output to the writer under the Writer.
+func (z mut Writer<W>) writePending() Result<(), io.Error> {
+	if z.coder.pendingLength > 0 {
+		z.writer.Write(z.coder.takePending())?
+		z.coder.clearPending()
+	}
+
+	return Ok(())
+}
+
+// fillWindow reads input from at into the window after the lookahead: the
+// upper window slides down first when the position nears the end, then the
+// window takes as much input as it has room for.
+func (z mut Writer<W>) fillWindow(input ref []byte, at mut int) {
+	if z.start >= slideAt {
+		z.window.CopyWithin(windowSize, z.start+z.lookahead)
+		z.start -= windowSize
+		z.blockStart -= windowSize
+		z.search.recalculateAt -= windowSize
+		z.slidePositions()
+	}
+
+	end := z.start + z.lookahead
+	count := (mut z.window[end : 2*windowSize]).Copy(input[*at:])
+	*at += count
+	z.lookahead += count
+}
+
+// slidePositions moves every position in the tables down a window, as the
+// window slid, a position that slid out of it becoming none: a position
+// is below 65,536, so one in the upper window has its top bit set, and
+// that bit, made a mask, keeps the rest or none, with no branch, which the
+// compiler turns into vector instructions.
+func (z mut Writer<W>) slidePositions() {
+	// A view, which the loop holds in registers, so that it is vectorised.
+	length := len(z.positions)
+	slidePositions(mut z.positions[0:length])
+}
+
+// setDictionary reads the last window of dict into the window and puts
+// each of its positions in the tables, as history the first matches may
+// copy.
+func (z mut Writer<W>) setDictionary(dict ref []byte) {
+	from := 0
+	if len(dict) > windowSize {
+		from = len(dict) - windowSize
+	}
+
+	// Position zero is none, so the dictionary starts a byte in.
+	count := (mut z.window[1 : 1+windowSize]).Copy(dict[from:])
+	for p := 1; p+minMatch+1 < 1+count; p++ {
+		match {
+			z.level == BestSpeed && p+fastHashReach <= 1+count => z.positions[fastHash(ref z.window, p)] = u16(p),
+			z.level > BestSpeed => insertChained(ref z.window, mut z.positions, p, true),
+			_ => {},
+		}
+	}
+
+	z.start = 1 + count
+	z.blockStart = z.start
+}
+
+// How far a call compresses: as far as the input allows, every byte
+// written so far, or the end of the stream.
+enum flushMode impl Copy, Eq {
+	noFlush
+	syncFlush
+	finish
+}
+
+// A search is a writer's matcher settings and its block's statistics:
+// the chain positions searched, the length that ends a search, the
+// block's shortest match, and, as libdeflate's block_split_stats, the
+// symbols of each kind at the last check and since, which say where the
+// data changes.
+struct search {
+	level           int
+	depth           int
+	nice            int
+	insertLimit     int     // a greedy match this long or shorter puts its positions in the tables
+	minLength       int
+	recalculateAt   int     // the window position at which the shortest match is estimated again
+	observations    [10]int
+	newObservations [10]int
+	observed        int
+	newObserved     int
+	ended           bool    // the block ends where the matcher stopped
+}
+
+// beginBlock starts a block's statistics, and estimates the shortest match
+// worth taking from the distinct literals of its first bytes, ahead, as
+// libdeflate does; at the stream's end, a block of under 512 bytes takes
+// every match.
+func (s mut search) beginBlock(ahead ref []byte, blockStart int, flushing bool) {
+	s.observed = 0
+	s.newObserved = 0
+	for i := 0; i < observationKinds; i++ {
+		s.observations[i] = 0
+		s.newObservations[i] = 0
+	}
+
+	s.recalculateAt = blockStart + minLengthRecalculation
+	if s.level < 2 || flushing && len(ahead) < minLengthSmallInput {
+		s.minLength = minMatch
+		return
+	}
+
+	sample := len(ahead)
+	if sample > minLengthSample {
+		sample = minLengthSample
+	}
+
+	var used [256]bool
+	distinct := 0
+	for i := 0; i < sample; i++ {
+		c := int(ahead[i])
+		if !used[c] {
+			used[c] = true
+			distinct += 1
+		}
+	}
+
+	s.minLength = s.chooseMinLength(distinct)
+}
+
+// chooseMinLength returns the shortest match worth taking in a block that
+// uses distinct literals, shorter for a shallow search, which finds long
+// matches less.
+func (s ref search) chooseMinLength(distinct int) int {
+	if distinct >= len(minLengthsByLiterals) {
+		return minMatch
+	}
+
+	length := int(minLengthsByLiterals[distinct])
+	if s.depth < 16 {
+		limit := match {
+			s.depth < 5 => 4,
+			s.depth < 10 => 5,
+			_ => 7,
+		}
+
+		if length > limit {
+			length = limit
+		}
+	}
+
+	return length
+}
+
+// recalculate estimates the block's shortest match again from the
+// literals it has used, those used rarely left out, and sets when to do
+// it next.
+func (s mut search) recalculate(coder mut blockCoder, position int, blockStart int) {
+	literals := coder.countLiterals()
+	cutoff := literals >> 10
+	distinct := 0
+	for i := 0; i < literalBytes; i++ {
+		if coder.literalFrequency(i) > cutoff {
+			distinct += 1
+		}
+	}
+
+	s.minLength = s.chooseMinLength(distinct)
+	s.recalculateAt = position + (position - blockStart)
+}
+
+// observeLiteral counts a literal in the block's statistics, by two of its
+// high bits and its low bit.
+func (s mut search) observeLiteral(literal byte) {
+	s.newObservations[int((literal>>5)&0x6)|int(literal&1)] += 1
+	s.newObserved += 1
+}
+
+// observeMatch counts a match, shorter than nine bytes or not.
+func (s mut search) observeMatch(length int) {
+	kind := literalObservations
+	if length >= 9 {
+		kind += 1
+	}
+
+	s.newObservations[kind] += 1
+	s.newObserved += 1
+}
+
+// shouldEnd is libdeflate's should_end_block, judged every 512 symbols in
+// a block of 5,000 bytes or more: whether the symbols since the last check
+// differ from the block's by enough, a larger block ending more readily;
+// when they do not, they join the block's. remaining is the input left
+// after the position, at the stream's end, where a block too short to be
+// worth its own codes is not split off.
+func (s mut search) shouldEnd(length int, remaining int, atStreamEnd bool) bool {
+	if s.newObserved < observationsPerCheck || length < minBlockLength {
+		return false
+	}
+
+	if atStreamEnd && remaining < minBlockLength {
+		return false
+	}
+
+	if s.observed > 0 {
+		delta := 0
+		for i := 0; i < observationKinds; i++ {
+			expected := s.observations[i] * s.newObserved
+			actual := s.newObservations[i] * s.observed
+			delta += match {
+				actual > expected => actual - expected,
+				_ => expected - actual,
+			}
+		}
+
+		items := s.observed + s.newObserved
+		cutoff := s.newObserved * 200 / 512 * s.observed
+		if length < 10000 && items < 8192 {
+			cutoff += cutoff * (8192 - items) / 8192
+		}
+
+		if delta+(length/4096)*s.observed >= cutoff {
+			return true
+		}
+	}
+
+	for i := 0; i < observationKinds; i++ {
+		s.observations[i] += s.newObservations[i]
+		s.newObservations[i] = 0
+	}
+
+	s.observed += s.newObserved
+	s.newObserved = 0
+	return false
+}
+
+// NewWriter returns a Writer that compresses at level into w, borrowing w
+// mut for as long as the Writer lives; a level that is none of
+// HuffmanOnly, DefaultCompression and 0 to 9 is refused. It makes six
+// allocations, about 470 KiB at level 1 and 595 KiB at the others.
+func NewWriter<W: io.Writer>(w mut W, level int) Result<Writer<W>, io.Error> {
+	return NewWriterDict(w, level, ref []byte{})
+}
+
+// NewWriterDict is NewWriter with a preset dictionary, dict, which the
+// first matches may copy from, as a reader given the same dictionary reads
+// them: its last 32 KiB, as a window holds them.
+func NewWriterDict<W: io.Writer>(keep w mut W, level int, dict ref []byte) Result<Writer<W>, io.Error> {
+	if level < HuffmanOnly || level > BestCompression {
+		return Err(io.NewError(writeOperation, "", "invalid compression level "+strconv.Itoa(level), io.Other))
+	}
+
+	effective := level
+	if level == DefaultCompression {
+		effective = defaultLevel
+	}
+
+	tableSize := match {
+		effective == BestSpeed => fastPositions,
+		effective > BestSpeed => chainPositions,
+		_ => 0,
+	}
+
+	z := Writer<W>{
+		writer: w,
+		level: effective,
+		window: make([]byte, 2*windowSize+windowSlack),
+		positions: make([]u16, tableSize),
+		coder: newBlockCoder(),
+		search: newSearch(effective),
+		start: 0,
+		lookahead: 0,
+		blockStart: 0,
+		blockFresh: true,
+		closed: false,
+		failure: None,
+	}
+
+	if effective > NoCompression && len(dict) > 0 {
+		z.setDictionary(dict)
+	}
+
+	return Ok(z)
+}
+
+// newSearch returns the settings of a level, libdeflate's.
+func newSearch(level int) search {
+	configured := 0
+	if level > 0 {
+		configured = level
+	}
+
+	return search{
+		level: level,
+		depth: int(levelSearchDepths[configured]),
+		nice: int(levelNiceLengths[configured]),
+		insertLimit: int(levelInsertLimits[configured]),
+		minLength: minMatch,
+		recalculateAt: 0,
+		observations: [10]int{},
+		newObservations: [10]int{},
+		observed: 0,
+		newObserved: 0,
+		ended: false,
+	}
+}
+
+// runLiterals codes the positions from start up to end as literals, for
+// HuffmanOnly, and returns where it stopped: at end, or where the block is
+// full.
+func runLiterals(window ref []byte, coder mut blockCoder, state mut search, start int, end int, blockStart int) int {
+	position := start
+	for position < end {
+		coder.tallyLiteral(window[position])
+		position += 1
+		if coder.isFull() || position-blockStart >= fastMaxBlockLength {
+			state.ended = true
+			break
+		}
+	}
+
+	return position
+}
+
+// runFastest is zstd's fast matcher over the positions from start up to
+// end: at each, the one position the table holds for the five bytes there,
+// a match when its first four bytes are the same, extended forward and
+// back into the bytes not yet coded, which are coded as literals before
+// it; two of its positions go in the table. With no match, the search
+// steps on, further the longer it has gone without one. It returns where
+// it stopped: past end, or where the block is full or 65,535 bytes long.
+func runFastest(window ref []byte, table mut []u16, coder mut blockCoder, state mut search, start int, end int, dataEnd int, blockStart int) int {
+	anchor := start
+	position := start
+	for position < end {
+		maxLength := dataEnd - position
+		if maxLength > maxMatch {
+			maxLength = maxMatch
+		}
+
+		if maxLength < fastHashReach {
+			position = end
+			break
+		}
+
+		hash := fastHash(window, position)
+		candidate := int(table[hash])
+		table[hash] = u16(position)
+		if !reaches(position, candidate) || load32(window, candidate) != load32(window, position) {
+			position += 1 + (position-anchor)>>fastSkipShift
+			continue
+		}
+
+		length := extend(window, position, candidate, 4, maxLength)
+		matchStart := position
+		source := candidate
+		for matchStart > anchor && source > 1 && length < maxMatch && window[matchStart-1] == window[source-1] {
+			matchStart -= 1
+			source -= 1
+			length += 1
+		}
+
+		reached := codeLiterals(window, coder, anchor, matchStart, blockStart)
+		if reached < matchStart {
+			state.ended = true
+			return reached
+		}
+
+		coder.tallyMatch(matchStart-source, length-minMatch)
+		position = matchStart + length
+		anchor = position
+		if matchStart+2+fastHashReach <= dataEnd {
+			table[fastHash(window, matchStart+2)] = u16(matchStart + 2)
+		}
+
+		if position+fastHashReach <= dataEnd {
+			table[fastHash(window, position-2)] = u16(position - 2)
+		}
+
+		if coder.isFull() || position-blockStart >= fastMaxBlockLength {
+			state.ended = true
+			return position
+		}
+	}
+
+	// A step may pass end; the bytes up to end, or up to the last match's
+	// end past it, are the ones coded.
+	if position > end {
+		position = end
+		if anchor > end {
+			position = anchor
+		}
+	}
+
+	reached := codeLiterals(window, coder, anchor, position, blockStart)
+	if reached < position {
+		state.ended = true
+	}
+
+	return reached
+}
+
+// codeLiterals codes the bytes from start up to end as literals, in one
+// copy, and returns where it stopped: at end, or where the block is full
+// or 65,535 bytes long.
+func codeLiterals(window ref []byte, coder mut blockCoder, start int, end int, blockStart int) int {
+	stop := end
+	if stop > blockStart+fastMaxBlockLength {
+		stop = blockStart + fastMaxBlockLength
+	}
+
+	if stop <= start {
+		return start
+	}
+
+	return start + coder.tallyLiterals(window[start:stop])
+}
+
+// fastHash returns zstd's hash of the five bytes at position.
+func fastHash(window ref []byte, position int) int {
+	return int(((load64(window, position) << 24) * fiveByteMultiplier) >> u64(64-fastHashBits))
+}
+
+// runChained is libdeflate's greedy and lazy matchers over the positions
+// from start up to end, by the hash chains: at levels 2 to 6 the longest
+// match is taken at once, its positions put in the tables when it is no
+// longer than the level's insert limit; at 7 to 9 it is taken only when
+// the match one byte further, and at 8 and 9 two, is not better by its
+// length less the bits of its distance, the byte before a better one coded
+// as a literal. A match of three bytes far back is no match. It returns
+// where it stopped: past end, or where the block ends.
+func runChained(window ref []byte, table mut []u16, coder mut blockCoder, state mut search, start int, end int, dataEnd int, blockStart int, atStreamEnd bool) int {
+	lazy := state.level >= firstLazyLevel
+	twoAhead := state.level >= firstTwoAheadLevel
+	farThree := greedyFarThree
+	if lazy {
+		farThree = lazyFarThree
+	}
+
+	position := start
+	for position < end {
+		if position >= state.recalculateAt {
+			state.recalculate(coder, position, blockStart)
+		}
+
+		maxLength, nice := limits(dataEnd-position, state.nice)
+		current, distance := longestMatch(window, table, position, state.minLength-1, maxLength, nice, state.depth)
+		if current < state.minLength || current == minMatch && distance > farThree {
+			literal := window[position]
+			coder.tallyLiteral(literal)
+			state.observeLiteral(literal)
+			position += 1
+		} else if !lazy {
+			coder.tallyMatch(distance, current-minMatch)
+			state.observeMatch(current)
+			if current <= state.insertLimit {
+				skipChained(window, table, position+1, current-1, dataEnd, state.minLength <= minMatch)
+			}
+
+			position += current
+		} else {
+			// The match at the position is current; position moves past
+			// the bytes weighed, and the match starts back before it.
+			position += 1
+			for {
+				if current >= nice || coder.isFull() {
+					coder.tallyMatch(distance, current-minMatch)
+					state.observeMatch(current)
+					skipChained(window, table, position, current-1, dataEnd, state.minLength <= minMatch)
+					position += current - 1
+					break
+				}
+
+				maxLength, nice = limits(dataEnd-position, state.nice)
+				next, nextDistance := longestMatch(window, table, position, current-1, maxLength, nice, state.depth>>1)
+				position += 1
+				if next >= current && 4*(next-current)+bitLength(distance)-bitLength(nextDistance) > 2 {
+					literal := window[position-2]
+					coder.tallyLiteral(literal)
+					state.observeLiteral(literal)
+					current = next
+					distance = nextDistance
+					continue
+				}
+
+				if !twoAhead {
+					coder.tallyMatch(distance, current-minMatch)
+					state.observeMatch(current)
+					skipChained(window, table, position, current-2, dataEnd, state.minLength <= minMatch)
+					position += current - 2
+					break
+				}
+
+				maxLength, nice = limits(dataEnd-position, state.nice)
+				next, nextDistance = longestMatch(window, table, position, current-1, maxLength, nice, state.depth>>2)
+				position += 1
+				if next >= current && 4*(next-current)+bitLength(distance)-bitLength(nextDistance) > 6 {
+					first := window[position-3]
+					coder.tallyLiteral(first)
+					state.observeLiteral(first)
+					second := window[position-2]
+					coder.tallyLiteral(second)
+					state.observeLiteral(second)
+					current = next
+					distance = nextDistance
+					continue
+				}
+
+				coder.tallyMatch(distance, current-minMatch)
+				state.observeMatch(current)
+				if current > 3 {
+					skipChained(window, table, position, current-3, dataEnd, state.minLength <= minMatch)
+					position += current - 3
+				}
+
+				break
+			}
+		}
+
+		length := position - blockStart
+		if coder.isFull() || length >= softMaxBlockLength || state.shouldEnd(length, dataEnd-position, atStreamEnd) {
+			state.ended = true
+			break
+		}
+	}
+
+	return position
+}
+
+// longestMatch is libdeflate's hc_matchfinder: it puts position in the
+// tables, then returns the longest match longer than best: when best is
+// below three, a match of three bytes from the table of three-byte hashes,
+// which is read and written only then, then the matches of
+// the four-byte hash's chain, searched to depth positions back and no
+// farther than a window, a candidate's last bytes checked first, the
+// search ending at a nice length. It returns the length and the distance,
+// best itself when it finds no longer match. Below five bytes of
+// lookahead it finds none and puts nothing in the tables.
+func longestMatch(window ref []byte, table mut []u16, position int, best int, maxLength int, nice int, depth int) (int, int) {
+	bestLength := best
+	distance := 0
+	if maxLength < minMatch+2 {
+		return (bestLength, distance)
+	}
+
+	sequence := load32(window, position)
+	hash4 := hash4At + hashOf(sequence, hash4Bits)
+	node4 := int(table[hash4])
+	table[hash4] = u16(position)
+	table[chainAt+(position&windowMask)] = u16(node4)
+	remaining := depth
+	if bestLength < 4 {
+		if bestLength < 3 {
+			hash3 := hash3At + hashOf(sequence&0xffffff, hash3Bits)
+			node3 := int(table[hash3])
+			table[hash3] = u16(position)
+			if !reaches(position, node3) {
+				return (bestLength, distance)
+			}
+
+			if load32(window, node3)&0xffffff == sequence&0xffffff {
+				bestLength = 3
+				distance = position - node3
+			}
+		}
+
+		if !reaches(position, node4) {
+			return (bestLength, distance)
+		}
+
+		for load32(window, node4) != sequence {
+			node4 = int(table[chainAt+(node4&windowMask)])
+			remaining -= 1
+			if !reaches(position, node4) || remaining == 0 {
+				return (bestLength, distance)
+			}
+		}
+
+		bestLength = extend(window, position, node4, 4, maxLength)
+		distance = position - node4
+		if bestLength >= nice {
+			return (bestLength, distance)
+		}
+
+		node4 = int(table[chainAt+(node4&windowMask)])
+		remaining -= 1
+		if !reaches(position, node4) || remaining == 0 {
+			return (bestLength, distance)
+		}
+	} else if !reaches(position, node4) || bestLength >= nice {
+		return (bestLength, distance)
+	}
+
+	for {
+		if load32(window, node4+bestLength-3) == load32(window, position+bestLength-3) && load32(window, node4) == sequence {
+			length := extend(window, position, node4, 4, maxLength)
+			if length > bestLength {
+				bestLength = length
+				distance = position - node4
+				if bestLength >= nice {
+					return (bestLength, distance)
+				}
+			}
+		}
+
+		node4 = int(table[chainAt+(node4&windowMask)])
+		remaining -= 1
+		if !reaches(position, node4) || remaining == 0 {
+			return (bestLength, distance)
+		}
+	}
+}
+
+// skipChained puts count positions from position in the tables, the bytes
+// of a match taken, when the window holds four bytes past the last; in the
+// table of three-byte hashes only when three says the block takes matches
+// of three bytes.
+func skipChained(window ref []byte, table mut []u16, position int, count int, dataEnd int, three bool) {
+	if count+minMatch+2 > dataEnd-position {
+		return
+	}
+
+	for p := position; p < position+count; p++ {
+		insertChained(window, table, p, three)
+	}
+}
+
+// insertChained puts a position at the head of its four-byte hash's chain,
+// and, when three says so, in the table of three-byte hashes.
+func insertChained(window ref []byte, table mut []u16, position int, three bool) {
+	sequence := load32(window, position)
+	hash4 := hash4At + hashOf(sequence, hash4Bits)
+	table[chainAt+(position&windowMask)] = table[hash4]
+	table[hash4] = u16(position)
+	if three {
+		table[hash3At+hashOf(sequence&0xffffff, hash3Bits)] = u16(position)
+	}
+}
+
+// limits returns the longest match the input left allows, and the length
+// that ends a search, no longer.
+func limits(remaining int, niceLength int) (int, int) {
+	maxLength := maxMatch
+	if remaining < maxMatch {
+		maxLength = remaining
+	}
+
+	nice := niceLength
+	if nice > maxLength {
+		nice = maxLength
+	}
+
+	return (maxLength, nice)
+}
+
+// reaches reports whether a match at position may copy from candidate: a
+// position the tables hold, before position, and no farther back than a
+// window. A table may hold a position past one where coding resumes, when
+// a block filled after the matcher had looked further.
+func reaches(position int, candidate int) bool {
+	return candidate != 0 && candidate < position && position-candidate <= windowSize
+}
+
+// extend returns the length of the match of the bytes at position and at
+// candidate, which match for length bytes, no longer than maxLength: eight
+// bytes compared at once, their first difference found by its bit.
+func extend(window ref []byte, position int, candidate int, length int, maxLength int) int {
+	matched := length
+	for matched+8 <= maxLength {
+		difference := load64(window, position+matched) ^ load64(window, candidate+matched)
+		if difference != 0 {
+			return matched + bits.TrailingZeros64(difference)>>3
+		}
+
+		matched += 8
+	}
+
+	for matched < maxLength && window[position+matched] == window[candidate+matched] {
+		matched += 1
+	}
+
+	return matched
+}
+
+// load32 returns the four bytes of the window at position, the first
+// lowest.
+func load32(window ref []byte, position int) u32 {
+	b := window[position : position+4]
+	return u32(b[0]) | u32(b[1])<<8 | u32(b[2])<<16 | u32(b[3])<<24
+}
+
+// load64 returns the eight bytes of the window at position, the first
+// lowest.
+func load64(window ref []byte, position int) u64 {
+	b := window[position : position+8]
+	return u64(b[0]) | u64(b[1])<<8 | u64(b[2])<<16 | u64(b[3])<<24 | u64(b[4])<<32 | u64(b[5])<<40 | u64(b[6])<<48 | u64(b[7])<<56
+}
+
+// slidePositions moves each position of table down a window, one in the
+// lower window becoming none.
+func slidePositions(table mut []u16) {
+	for n := 0; n < len(table); n++ {
+		position := table[n]
+		upper := u16(0) - (position >> 15)
+		table[n] = position & 0x7fff & upper
+	}
+}
+
+// hashOf returns the hash of width bits of a sequence of bytes: the bytes
+// times libdeflate's constant, the top bits kept.
+func hashOf(sequence u32, width int) int {
+	return int((sequence * hashMultiplier) >> u32(32-width))
+}
+
+// bitLength returns the bits of a distance, the position of its highest
+// set bit.
+func bitLength(distance int) int {
+	return 31 - bits.LeadingZeros32(u32(distance))
+}

@@ -1,0 +1,104 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"slices"
+)
+
+// The length and distance codes are those of RFC 1951 section 3.2.5,
+// computed again here from the bases and extra bits the reader decodes
+// with: every length from 3 to 258 and every distance from 1 to 32,768
+// has the code whose base it is at or past and whose extra bits reach it.
+func TestCodeTables() {
+	for length := 3; length <= maxMatch; length++ {
+		code := int(matchLengthCodes[length-minMatch])
+		base := int(lengthBases[code])
+		expect.True(length >= base && length-base < 1<<int(lengthExtraBits[code]))
+		expect.Equal(ref length-minMatch-int(matchLengthBases[code]), ref length-base)
+	}
+
+	for distance := 1; distance <= windowSize; distance++ {
+		code := distanceCodeOf(distance - 1)
+		base := int(distanceBases[code])
+		expect.True(distance >= base && distance-base < 1<<int(distanceExtraBits[code]))
+		expect.Equal(ref distance-1-int(distanceCodeBases[code]), ref distance-base)
+	}
+}
+
+// The fixed codes are canonical: in the order of their symbols, each
+// code of a length is the one before it plus one, read the right way.
+func TestFixedCodes() {
+	expect.Equal(ref reverseBits(0b1011, 4), ref 0b1101)
+	var last [16]int
+	for i := 0; i < 16; i++ {
+		last[i] = -1
+	}
+
+	for symbol := 0; symbol < fixedLiteralCount; symbol++ {
+		length := fixedLiteralLength(symbol)
+		code := reverseBits(int(fixedLiteralCodes[symbol]), length)
+		if last[length] >= 0 {
+			expect.Equal(ref code, ref last[length]+1)
+		}
+
+		last[length] = code
+	}
+
+	for symbol := 0; symbol < distanceCodeCount; symbol++ {
+		expect.Equal(ref reverseBits(int(fixedDistanceCodes[symbol]), 5), ref symbol)
+	}
+}
+
+// Frequencies that would make codes longer than 15 bits, a Fibonacci
+// sequence, are given lengths of 15 bits at most that still make a
+// complete code.
+func TestLengthLimit() {
+	coder := newBlockCoder()
+	layout := treeOf(literalTree)
+	previous := 1
+	current := 1
+	for symbol := 0; symbol < 25; symbol++ {
+		coder.words[layout.frequency+symbol] = u16(current)
+		next := previous + current
+		previous = current
+		current = next
+		if current > 60000 {
+			current = 60000
+		}
+	}
+
+	maxCode := coder.buildTree(layout)
+	room := 0
+	for symbol := 0; symbol <= maxCode; symbol++ {
+		length := int(coder.words[layout.length+symbol])
+		expect.True(length <= maxCodeLength)
+		if length > 0 {
+			room += 1 << (maxCodeLength - length)
+		}
+	}
+
+	expect.Equal(ref room, ref 1<<maxCodeLength)
+}
+
+// A stored block longer than 65,535 bytes is written as two, which read
+// back as the data.
+func TestStoredSplit() {
+	data := make([]byte, 70000)
+	for i := 0; i < len(data); i++ {
+		data[i] = u8(i * 7 % 251)
+	}
+
+	coder := newBlockCoder()
+	coder.storedBlock(ref data, true)
+	stream := coder.takePending().Clone()
+	expect.Equal(ref len(stream), ref len(data)+10)
+	source := bytes.NewBuffer(stream)
+	reader := NewReader(mut source)
+	expect.True(slices.Equal(ref io.ReadAll(mut reader).Expect("the blocks"), ref data))
+}

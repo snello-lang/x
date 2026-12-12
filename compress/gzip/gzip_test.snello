@@ -1,0 +1,113 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gzip
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"os"
+	"slices"
+)
+
+// The directory of the inputs and of the files Python wrote of them.
+const testdata = "../testdata/"
+
+// The time the test files name, in seconds since 1970.
+const modified i64 = 1700000000
+
+// A Reader reads the file Python's gzip writes, its name and its time.
+func TestReadsPythonFile() {
+	text := readFile(testdata + "text.in")
+	source := bytes.NewBuffer(readFile(testdata + "text.gz"))
+	z := NewReader(mut source).Expect("the header")
+	expect.Equal(ref z.Header().Name, ref "text.in")
+	expect.Equal(ref z.Header().ModTime.Expect("a time").Unix(), ref modified)
+	expect.True(slices.Equal(ref io.ReadAll(mut z).Expect("the data"), ref text))
+}
+
+// Every field of a header is read: the extra fields, a Latin-1 name, a
+// comment, the system, and the header's CRC checked.
+func TestHeaderFields() {
+	text := readFile(testdata + "text.in")
+	source := bytes.NewBuffer(readFile(testdata + "fields.gz"))
+	z := NewReader(mut source).Expect("the header")
+	expect.Equal(ref z.Header().Name, ref "notes-\u00e9.txt")
+	expect.Equal(ref z.Header().Comment, ref "a comment")
+	expect.True(slices.Equal(ref z.Header().Extra.Clone(), ref []byte("AB\x02\x00hi")))
+	expect.Equal(ref z.Header().OS, ref u8(3))
+	expect.True(slices.Equal(ref io.ReadAll(mut z).Expect("the data"), ref text[:2000].Clone()))
+
+	changed := readFile(testdata + "fields.gz")
+	changed[12] ^= 1
+	source = bytes.NewBuffer(changed)
+	expect.True(NewReader(mut source).IsErr())
+}
+
+// A file of two members reads as one stream, and, with Multistream(false),
+// one member at a time.
+func TestMembers() {
+	text := readFile(testdata + "text.in")
+	two := readFile(testdata + "two.gz")
+	source := bytes.NewBuffer(two.Clone())
+	z := NewReader(mut source).Expect("the header")
+	expect.True(slices.Equal(ref io.ReadAll(mut z).Expect("both members"), ref text[:9000].Clone()))
+
+	source = bytes.NewBuffer(two)
+	one := NewReader(mut source).Expect("the header")
+	one.Multistream(false)
+	expect.True(slices.Equal(ref io.ReadAll(mut one).Expect("the first member"), ref text[:5000].Clone()))
+	expect.True(one.Next().Expect("the second header"))
+	expect.True(slices.Equal(ref io.ReadAll(mut one).Expect("the second member"), ref text[5000:9000].Clone()))
+	expect.False(one.Next().Expect("the end"))
+}
+
+// A CRC-32 that is not the data's is refused, and a header that is no
+// gzip header.
+func TestRefused() {
+	file := readFile(testdata + "text.gz")
+	file[len(file)-6] ^= 1
+	source := bytes.NewBuffer(file)
+	z := NewReader(mut source).Expect("the header")
+	expect.True(io.ReadAll(mut z).Err().Expect("a mismatch").Error().Contains("checksum mismatch"))
+
+	source = bytes.NewBuffer([]byte{0x1f, 0x8c, 8, 0, 0, 0, 0, 0, 0, 255})
+	expect.True(NewReader(mut source).IsErr())
+}
+
+// Every prefix of a file is refused as cut short.
+func TestCutShort() {
+	file := readFile(testdata + "fields.gz")
+	for length := 1; length < len(file); length++ {
+		source := bytes.NewBuffer(file[:length].Clone())
+		match NewReader(mut source) {
+			Ok(z) => {
+				failure := io.ReadAll(mut z).Err().Expect("cut short")
+				expect.Equal(ref failure.Kind(), ref io.UnexpectedEOF)
+			},
+			Err(failure) => expect.Equal(ref failure.Kind(), ref io.UnexpectedEOF),
+		}
+	}
+}
+
+// readFile returns the bytes of a file of the test data.
+func readFile(path ref string) []byte {
+	return os.ReadFile(path).Expect("a file of the test data")
+}
+
+// A name longer than 512 bytes is refused.
+func TestNameTooLong() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out).Expect("a writer")
+	long := []byte{}
+	for i := 0; i < 600; i++ {
+		long.Push('n')
+	}
+
+	w.Header.Name = string(long)
+	w.Close().Expect("closed")
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	expect.True(NewReader(mut source).IsErr())
+}
