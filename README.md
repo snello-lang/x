@@ -24,11 +24,13 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 
 ## Packages
 
-| Package             | Description                                                  |
-|---------------------|--------------------------------------------------------------|
-| [`regexp`](regexp/) | Regular expressions in time linear in the text, RE2's syntax |
+| Package             | Description                                                                         |
+|---------------------|-------------------------------------------------------------------------------------|
+| [`log`](log/)       | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines |
+| [`regexp`](regexp/) | Regular expressions in time linear in the text, RE2's syntax                        |
+| [`url`](url/)       | URLs as RFC 3986 defines them, read, resolved and written, and query strings        |
 
-The libraries to come are planned in Snello's [x libraries](https://github.com/snello-lang/snello/milestone/10) milestone.
+The libraries to come are planned in [this repository's issues](https://github.com/snello-lang/x/issues), in the order Snello's [Roadmap](https://github.com/snello-lang/snello/issues/122) gives.
 
 ## Using a package
 
@@ -39,10 +41,14 @@ snello add x https://github.com/snello-lang/x
 ```
 
 ```go
-import "x/regexp"
+import (
+	"x/log"
+	"x/regexp"
+	"x/url"
+)
 ```
 
-`x` has no release yet; the first comes with `regexp`. Each library's documentation is in its package, its doc comments, which `snello doc` shows, and a `docs/` folder with its design.
+`x` has no release yet; the first comes with Snello 0.1.0. Until then a module requires a clone of `x` by its directory, `require x ../x`, and builds with Snello built from its main branch, as [CONTRIBUTING.md](CONTRIBUTING.md) says. Each library's documentation is in its package, its doc comments, which `snello doc` shows, and a `docs/` folder with its design.
 
 ## Contributing
 
