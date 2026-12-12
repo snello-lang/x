@@ -61,7 +61,14 @@ struct fields impl Clone {
 }
 
 func (f ref fields) Clone() fields {
-	return fields{form: f.form, line: f.line.Clone(), path: f.path.Clone(), pending: f.pending.Clone(), open: f.open, first: f.first}
+	return fields{
+		form: f.form,
+		line: f.line.Clone(),
+		path: f.path.Clone(),
+		pending: f.pending.Clone(),
+		open: f.open,
+		first: f.first,
+	}
 }
 
 // emptyFields returns a line of the form form with nothing in it.
@@ -73,7 +80,15 @@ func emptyFields(form form) fields {
 // room for the line, the prefix's groups, and the prefix's fields after
 // the header, written at level and now.
 func startLine(prefix ref fields, level Level, now time.Time) fields {
-	line := fields{form: prefix.form, line: make([]byte, 0, len(prefix.line)+lineRoom), path: copied(ref prefix.path), pending: copiedNames(ref prefix.pending), open: prefix.open, first: prefix.first}
+	line := fields{
+		form: prefix.form,
+		line: make([]byte, 0, len(prefix.line)+lineRoom),
+		path: copied(ref prefix.path),
+		pending: copiedNames(ref prefix.pending),
+		open: prefix.open,
+		first: prefix.first,
+	}
+
 	line.header(level, now)
 	line.line.Extend(ref prefix.line)
 	return line
