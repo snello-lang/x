@@ -1,6 +1,6 @@
 # `x/log`: structured logging
 
-Status: built. This note is the package's design, written before the code; where building it changed a decision, the section says so and why. The issue is snello-lang/x#3; the package's README holds its use and its measurements.
+Status: built. This note is the package's design, written before the code; where building it changed a decision, the section says so and why. The package's README holds its use and its measurements.
 
 ## What it is for
 
