@@ -18,17 +18,17 @@
 # that repository is fetched. The module cache is one made for the run
 # and removed with the rest when it ends.
 #
-#	sh release/verify.sh 0.1.0
-#	sh release/verify.sh 0.1.0 https://github.com/snello-lang/x
+#	sh _release/verify.sh 0.1.0
+#	sh _release/verify.sh 0.1.0 https://github.com/snello-lang/x
 set -eu
 
 SNELLO=${SNELLO:-snello}
 fail() {
-    echo "release/verify.sh: $*" >&2
+    echo "_release/verify.sh: $*" >&2
     exit 1
 }
 
-[ $# -ge 1 ] && [ -n "$1" ] || fail "usage: sh release/verify.sh VERSION [URL]"
+[ $# -ge 1 ] && [ -n "$1" ] || fail "usage: sh _release/verify.sh VERSION [URL]"
 version=$1
 url=${2:-}
 work=$(mktemp -d)
@@ -63,5 +63,5 @@ wanted=$(grep -E '[0-9]{4}-[0-9]{2}-[0-9]{2}' notes.txt)
 [ "$printed" = "$wanted" ] || fail "the grep printed $printed, not $wanted"
 grep -q "^require x $url $version\$" snello.mod || fail "snello.mod does not require x $url $version"
 lock=$(grep " $version " snello.lock) || fail "snello.lock has no line for x $version"
-echo "release/verify.sh: the grep requires x $version from $url, builds and runs"
+echo "_release/verify.sh: the grep requires x $version from $url, builds and runs"
 echo "$lock"

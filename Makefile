@@ -7,7 +7,7 @@
 # files: snello test and snello check take one package at a time.
 # make release-prepare VERSION=X.Y.Z writes a release's changelog for
 # the pull request that prepares it, and make release-dry-run does what
-# the release workflow does on a tag, publishing nothing; release/README.md
+# the release workflow does on a tag, publishing nothing; _release/README.md
 # is the procedure.
 
 SNELLO ?= snello
@@ -30,7 +30,7 @@ fmt:
 	$(SNELLO) fmt .
 
 release-prepare:
-	sh release/prepare.sh "$(VERSION)"
+	sh _release/prepare.sh "$(VERSION)"
 
 release-dry-run:
-	SNELLO=$(SNELLO) sh release/dry-run.sh $(VERSION)
+	SNELLO=$(SNELLO) sh _release/dry-run.sh $(VERSION)

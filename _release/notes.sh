@@ -12,14 +12,14 @@
 # what they fetched against what was released. The Snello release is
 # the one SNELLO_VERSION names in .github/workflows/release.yml.
 #
-#	sh release/notes.sh 0.1.0 "LOCK LINE"
+#	sh _release/notes.sh 0.1.0 "LOCK LINE"
 set -eu
 
-[ $# -eq 2 ] || { echo "usage: sh release/notes.sh VERSION LOCK-LINE" >&2; exit 1; }
+[ $# -eq 2 ] || { echo "usage: sh _release/notes.sh VERSION LOCK-LINE" >&2; exit 1; }
 version=$1
 lock=$2
 snello=$(sed -n 's/^  SNELLO_VERSION: \([^ ]*\).*/\1/p' .github/workflows/release.yml)
-[ -n "$snello" ] || { echo "release/notes.sh: no SNELLO_VERSION in .github/workflows/release.yml" >&2; exit 1; }
+[ -n "$snello" ] || { echo "_release/notes.sh: no SNELLO_VERSION in .github/workflows/release.yml" >&2; exit 1; }
 sed '1d' "changelogs/$version.md"
 cat <<NOTES
 

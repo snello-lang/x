@@ -4,20 +4,22 @@ Snello's [contributing guide](https://github.com/snello-lang/snello/blob/main/CO
 
 ## Finding work
 
-The work on `x` is planned in Snello's repository: issues labeled [`x`](https://github.com/snello-lang/snello/issues?q=is%3Aissue+is%3Aopen+label%3Ax), in the [x libraries](https://github.com/snello-lang/snello/milestone/10) milestone, in the order the pinned [Roadmap](https://github.com/snello-lang/snello/issues/122) gives. Comment on an issue before starting it.
+The work on `x` is planned in [this repository's issues](https://github.com/snello-lang/x/issues), one a library, in the order the pinned [Roadmap](https://github.com/snello-lang/snello/issues/122) of Snello's repository gives; a gap a library meets in the core is an issue in Snello's repository. Comment on an issue before starting it.
 
 ## Setting up
 
-`x` is built and tested with Snello `0.1.0-beta.1`, the release its CI installs:
+Until Snello 0.1.0 is released, `x` is built and tested with Snello built from the main branch of its repository, as its CI builds it, since its libraries use what no release has yet. Building Snello needs Go:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=0.1.0-beta.1 sh
+git clone https://github.com/snello-lang/snello
+(cd snello && go build -o bin/snello ./cmd/snello)
+export PATH="$PWD/snello/bin:$PATH"
 git clone https://github.com/snello-lang/x
 cd x
 make test
 ```
 
-A build needs `clang`, which `snello doctor` checks. A change that needs a newer Snello raises `SNELLO_VERSION` in `.github/workflows/test.yml` and `release.yml` with it.
+A build needs `clang`, which `snello doctor` checks. Once Snello 0.1.0 is released, `x` is tested against it again, installed as a developer installs it, and `.github/workflows/test.yml` and `release.yml` name its version.
 
 ## Testing a change
 
@@ -39,6 +41,6 @@ make fmt      # lay out every Snello file with snello fmt
 
 ## Releasing
 
-The maintainers decide what is released and when. A release is prepared in a pull request, `make release-prepare VERSION=X.Y.Z`, which writes its changelog; after its merge and a dry run, a maintainer pushes the tag `vX.Y.Z`, and `.github/workflows/release.yml` checks it, proves that a program can require `x` at it, and publishes it. The steps, with the reason for each, are in [release/README.md](release/README.md).
+The maintainers decide what is released and when. A release is prepared in a pull request, `make release-prepare VERSION=X.Y.Z`, which writes its changelog; after its merge and a dry run, a maintainer pushes the tag `vX.Y.Z`, and `.github/workflows/release.yml` checks it, proves that a program can require `x` at it, and publishes it. The steps, with the reason for each, are in [_release/README.md](_release/README.md).
 
 Contributors working with AI tools also follow [AGENTS.md](AGENTS.md).

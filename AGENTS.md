@@ -10,7 +10,7 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 2. [Chapter 27 of the book](https://github.com/snello-lang/snello/blob/main/_docs/book/27-writing-snello.md): how Snello code is written.
 3. [CONTRIBUTING.md](CONTRIBUTING.md): what a library of `x` must be.
 4. The package's `docs/design.md`: its design, which the code follows.
-5. The issue of the task, in Snello's repository, labeled `x`.
+5. The issue of the task, in this repository; a gap a library meets in the core is an issue in Snello's repository.
 
 ## How work is done here
 
@@ -40,5 +40,5 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | `regexp/` | Regular expressions in linear time: `docs/design.md` its design, `README.md` its use and measurements, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
 | `Makefile` | The commands above, over every package |
 | `images/` | Snello's logo, light and dark, which the README shows |
-| `release/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `release/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
+| `_release/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `_release/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
 | `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names and runs `make check` and `make test`; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |
