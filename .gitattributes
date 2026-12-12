@@ -4,6 +4,10 @@
 # is compared byte for byte.
 * text=auto eol=lf
 
+# The forms the mime packages are tested on are bytes as clients sent
+# them, their CR LF line breaks included, which no checkout may change.
+mime/testdata/** -text
+
 # Until GitHub's Linguist knows Snello, GitHub highlights its files
 # with the grammars of languages it knows: source with the one that
 # colors ownership, match, traits and generic types, snello.mod and

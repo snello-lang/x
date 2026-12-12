@@ -1,0 +1,48 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package multipart
+
+import "url"
+
+// The most parts a form has, a form with more refused, so that the work
+// one form makes a server do is bounded.
+const maxFormParts = 1000
+
+// The room a part's body is first read into, doubled as it fills.
+const firstBodySize = 4096
+
+// A Form is a multipart form read whole by ReadForm: its fields, each name
+// with its values in order, as a query's are, and its files.
+struct Form {
+	Value url.Values
+	File  []FileHeader
+}
+
+// Files returns the files of the field name, in order.
+func (f ref Form) Files(name ref string) []ref FileHeader {
+	files := []ref FileHeader{}
+	for _, file := range ref f.File {
+		if file.FormName == *name {
+			files.Push(file)
+		}
+	}
+
+	return files
+}
+
+// A FileHeader is a file of a form: the field it was sent in, its file
+// name, its part's headers, and its bytes.
+struct FileHeader {
+	FormName string
+	Filename string
+	Header   Header
+	Size     int
+	content  []byte
+}
+
+// Content lends the file's bytes.
+func (h ref FileHeader) Content() ref []byte {
+	return ref h.content
+}

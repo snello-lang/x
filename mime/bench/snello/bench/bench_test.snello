@@ -1,0 +1,104 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"bytes"
+	"io"
+	"strconv"
+	"testing"
+
+	"x/mime"
+	"x/mime/multipart"
+)
+
+// The boundary of the form every form row reads.
+const boundary = "bench-boundary-7MA4YWxkTrZu0gW"
+
+// The form's files' size.
+const fileSize = 65536
+
+// The media types the parsing row reads: a body's type, a form part's
+// disposition, and a value RFC 2231 encodes.
+func mediaTypes() []string {
+	return []string{
+		"text/html; charset=utf-8",
+		"form-data; name=\"upload\"; filename=\"report.pdf\"",
+		"application/x-stuff; title*=us-ascii'en-us'This%20is%20%2A%2A%2Afun%2A%2A%2A",
+	}
+}
+
+func BenchmarkParseMediaType() {
+	all := mediaTypes()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		for _, s := range ref all {
+			_ = mime.ParseMediaType(s)
+		}
+	}
+}
+
+// BenchmarkReadForm reads a form of ten fields and three files of 64 KiB
+// into memory.
+func BenchmarkReadForm() {
+	source := sliceReader{data: form(), at: 0}
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source.at = 0
+		r := multipart.NewReader(mut source, boundary)
+		_ = r.ReadForm(1 << 24).Expect("the form")
+	}
+}
+
+// BenchmarkParts reads the same form part by part, each body into a
+// buffer of 32 KiB a read.
+func BenchmarkParts() {
+	source := sliceReader{data: form(), at: 0}
+	out := make([]byte, 32768)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source.at = 0
+		r := multipart.NewReader(mut source, boundary)
+		for r.NextPart().Expect("a part") {
+			for r.Read(mut out).Expect("its body") > 0 {
+			}
+		}
+	}
+}
+
+// form returns the form the rows read, written with the boundary.
+func form() []byte {
+	body := bytes.NewBuffer([]byte{})
+	w := multipart.NewWriter(mut body).Expect("a writer")
+	w.SetBoundary(boundary).Expect("the boundary")
+	for i := 0; i < 10; i++ {
+		w.WriteField(ref "field"+strconv.Itoa(i), "a value of some forty bytes, field text").Expect("a field")
+	}
+
+	file := make([]byte, fileSize)
+	for i := 0; i < fileSize; i++ {
+		file[i] = u8(i * 31 % 251)
+	}
+
+	for i := 0; i < 3; i++ {
+		w.CreateFormFile(ref "file"+strconv.Itoa(i), ref "file"+strconv.Itoa(i)+".bin").Expect("a file")
+		w.Write(ref file).Expect("its bytes")
+	}
+
+	w.Close().Expect("closed")
+	return body.Bytes().Clone()
+}
+
+// A sliceReader reads its data from memory, from at on.
+struct sliceReader impl io.Reader {
+	data []byte
+	at   int
+}
+
+func (r mut sliceReader) Read(p mut []byte) Result<int, io.Error> {
+	n := p.Copy(r.data[r.at:])
+	r.at += n
+	return Ok(n)
+}

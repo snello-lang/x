@@ -1,0 +1,77 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package multipart
+
+import (
+	"bytes"
+	"expect"
+	"slices"
+)
+
+// The form curl -F posts reads whole: its fields, a field given twice in
+// order and an empty one, and its file, with its name, type and bytes.
+func TestCurlForm() {
+	source := bytes.NewBuffer(readFile(testdata + "curl.form"))
+	boundary := readFile(testdata + "curl.boundary")
+	r := NewReader(mut source, boundary.Text())
+	form := r.ReadForm(1 << 20).Expect("the form")
+	expect.Equal(ref form.Value.Get("title"), ref Some("Notes of the day"))
+	tags := form.Value.GetAll("tags")
+	expect.Equal(ref len(tags), ref 2)
+	expect.Equal(ref tags[1], ref "two")
+	expect.Equal(ref form.Value.Get("empty"), ref Some(""))
+	files := form.Files("upload")
+	expect.Equal(ref len(files), ref 1)
+	expect.Equal(ref files[0].Filename, ref "notes.txt")
+	expect.Equal(ref files[0].Header.Get("Content-Type"), ref Some("text/plain"))
+	expect.True(slices.Equal(ref files[0].Content().Clone(), ref readFile(testdata+"notes.txt")))
+	expect.Equal(ref files[0].Size, ref len(readFile(testdata+"notes.txt")))
+}
+
+// The browser's form reads whole, its file's name unescaped.
+func TestBrowserForm() {
+	source := bytes.NewBuffer(readFile(testdata + "browser.form"))
+	boundary := readFile(testdata + "browser.boundary")
+	r := NewReader(mut source, boundary.Text())
+	form := r.ReadForm(1 << 20).Expect("the form")
+	expect.Equal(ref form.Value.Get("name"), ref Some("Ada Lovelace"))
+	expect.Equal(ref form.Files("avatar")[0].Filename, ref "ada %22the%22 first.png")
+}
+
+// A form past its limit is refused.
+func TestFormLimit() {
+	source := bytes.NewBuffer(readFile(testdata + "browser.form"))
+	boundary := readFile(testdata + "browser.boundary")
+	r := NewReader(mut source, boundary.Text())
+	expect.True(r.ReadForm(100).IsErr())
+}
+
+// A file name sent with a path keeps its last element alone.
+func TestFileNamePath() {
+	body := "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"C:\\\\Users\\\\ada\\\\../notes.txt\"\r\n\r\nx\r\n--b--\r\n"
+	source := bytes.NewBuffer([]byte(body))
+	r := NewReader(mut source, "b")
+	expect.True(r.NextPart().Expect("the part"))
+	expect.Equal(ref r.FileName(), ref Some("notes.txt"))
+}
+
+// A part's headers and names count toward the limit: many parts of large
+// headers and empty bodies are refused under a small limit.
+func TestHeadersCounted() {
+	body := []byte{}
+	for i := 0; i < 50; i++ {
+		body.Extend(ref []byte("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\nX-Filler: "))
+		for k := 0; k < 100; k++ {
+			body.Extend(ref []byte("aaaaaaaaaa"))
+		}
+
+		body.Extend(ref []byte("\r\n\r\n\r\n"))
+	}
+
+	body.Extend(ref []byte("--b--\r\n"))
+	source := bytes.NewBuffer(body)
+	r := NewReader(mut source, "b")
+	expect.True(r.ReadForm(1024).IsErr())
+}

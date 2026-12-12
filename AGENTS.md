@@ -39,6 +39,7 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | `snello.mod` | The module's file: its name, `x`, and the version of Snello it is written for |
 | `compress/` | DEFLATE, gzip and zlib, `flate/`, `gzip/` and `zlib/`: `docs/design.md` their design, `README.md` their use and measurements, `testdata/` the inputs and the streams Python's zlib and gzip wrote of them, with the script that writes them, `bench/` Snello's rows and their Go twins, and `bench/silesia` the harness of the Silesia corpus in both |
 | `log/` | Structured logging, text and JSON lines: `docs/design.md` its design, `README.md` its use and measurements, `bench/` Snello's rows and their Go twins, zerolog's and `slog`'s |
+| `mime/` | Media types, types by extension, `multipart/` and `quotedprintable/`: `docs/design.md` their design, `README.md` their use and measurements, `testdata/` forms curl and a browser send, with the script that writes them, `bench/` Snello's rows and their Go twins |
 | `regexp/` | Regular expressions in linear time: `docs/design.md` its design, `README.md` its use and measurements, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
 | `url/` | URLs as RFC 3986 defines them, and query strings: `docs/design.md` its design, `README.md` its use and measurements, `bench/` Snello's rows and their Go twins |
 | `Makefile` | The commands above, over every package |

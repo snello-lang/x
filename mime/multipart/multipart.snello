@@ -1,0 +1,904 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package multipart reads and writes multipart bodies, RFC 2046 section
+// 5.1, and the forms browsers post, RFC 7578: parts between boundaries,
+// each with headers and a body, a form's part naming its field and a
+// file's its file name.
+//
+//	r := multipart.NewReader(mut body, ref boundary)
+//	for r.NextPart()? {
+//		r.FormName() // Some("upload")
+//		io.Copy(mut out, mut r)? // the part's body
+//	}
+//
+//	form := r.ReadForm(10 << 20)? // every field and file, at most 10 MiB
+//
+// A Reader is the io.Reader of its part, so no part holds a borrow of it;
+// a part sent quoted-printable is read through
+// quotedprintable.NewReader over the Reader.
+//
+// # Errors
+//
+// Nothing panics. A body that is not multipart is an io.Error of the kind
+// Other, and one that ends before its last boundary of the kind
+// UnexpectedEOF.
+package multipart
+
+import (
+	"io"
+
+	"mime"
+	"url"
+)
+
+// The operation an error names.
+const operation = "multipart"
+
+// The input a Reader holds past its boundary's delimiter: 4 KiB, which
+// measured no slower than 8 or 16 KiB and holds the least.
+const readSize = 4096
+
+// The most bytes of headers a part has, a larger header refused.
+const maxHeaderBytes = 65536
+
+// The characters RFC 2046 allows in a boundary besides letters and
+// digits, and its longest.
+const boundaryCharacters = "'()+_,-./:=? "
+const maxBoundaryLength = 70
+
+// A Header is a part's headers: each name, in its canonical form,
+// Content-Type, with its values in order, held in one buffer of text and
+// a list of where each is in it. Get and Values find a name by any case.
+struct Header impl Clone {
+	text   []byte
+	fields []field
+}
+
+// Get returns the first value of name, compared without case, or None.
+func (h ref Header) Get(name ref string) ref string? {
+	for _, f := range ref h.fields {
+		if equalFold(h.at(f.name), name) {
+			return Some(h.at(f.value))
+		}
+	}
+
+	return None
+}
+
+// Values returns every value of name, compared without case, in order.
+func (h ref Header) Values(name ref string) []ref string {
+	values := []ref string{}
+	for _, f := range ref h.fields {
+		if equalFold(h.at(f.name), name) {
+			values.Push(h.at(f.value))
+		}
+	}
+
+	return values
+}
+
+// Add adds a value to name, written in its canonical form.
+func (h mut Header) Add(name ref string, value ref string) {
+	from := len(h.text)
+	appendCanonical(mut h.text, name)
+	nameAt := span{from, len(h.text)}
+	valueFrom := len(h.text)
+	h.text.Extend(value.Bytes())
+	h.fields.Push(field{name: nameAt, value: span{valueFrom, len(h.text)}})
+}
+
+// Set makes value the one value of name.
+func (h mut Header) Set(name ref string, value ref string) {
+	h.Del(name)
+	h.Add(name, value)
+}
+
+// Del removes every value of name; the text they held is kept until the
+// header is cleared.
+func (h mut Header) Del(name ref string) {
+	kept := 0
+	for i := 0; i < len(h.fields); i++ {
+		f := h.fields[i]
+		if !equalFold(h.text[f.name.from:f.name.to].Text(), name) {
+			h.fields[kept] = f
+			kept += 1
+		}
+	}
+
+	h.fields.Truncate(kept)
+}
+
+// Len returns how many values the header holds.
+func (h ref Header) Len() int {
+	return len(h.fields)
+}
+
+// Fields returns every name and value in the order they came.
+func (h ref Header) Fields() []Field {
+	out := make([]Field, 0, len(h.fields))
+	for _, f := range ref h.fields {
+		out.Push(Field{Name: h.at(f.name), Value: h.at(f.value)})
+	}
+
+	return out
+}
+
+// clear empties the header, keeping its room for the next part's.
+func (h mut Header) clear() {
+	h.text.Clear()
+	h.fields.Clear()
+}
+
+// at lends the text at s.
+func (h ref Header) at(s span) ref string {
+	return h.text[s.from:s.to].Text()
+}
+
+// A Field is a header's name and one of its values, lent.
+struct Field {
+	Name  ref string
+	Value ref string
+}
+
+// A span is a part of a header's text, by the offsets of its first byte
+// and of the byte after its last.
+struct span impl Copy, Clone, Eq {
+	from int
+	to   int
+}
+
+// A field is where a header's name and value are in its text.
+struct field impl Copy, Clone, Eq {
+	name  span
+	value span
+}
+
+// A Reader reads a multipart body from the reader under it, which it
+// holds a mut borrow of for as long as it lives, a part at a time:
+// NextPart goes to the next part and reads its headers, and the Reader is
+// then the io.Reader of the part's body.
+struct Reader<R: io.Reader> impl io.Reader {
+	reader       mut R
+	buffer       []byte    // the input read and not yet used lies from start up to end
+	start        int
+	end          int
+	ended        bool      // the reader under it gave zero
+	dashBoundary []byte    // -- and the boundary
+	delimiter    []byte    // the line break, -- and the boundary: CR LF, or LF alone in a body written so
+	header       Header
+	inPart       bool
+	partsRead    int
+	available    int       // the part's body bytes found in the buffer and not yet read
+	total        int       // the part's body bytes read
+	outcome      partEnd   // what ends the part's body, once found
+	finished     bool      // the last boundary was read
+	failure      io.Error?
+}
+
+// NextPart goes to the next part, after the rest of the current one, and
+// reads its headers; it reports whether there was one, false after the
+// last boundary. The text before the first boundary is passed over, as
+// RFC 2046 says.
+func (r mut Reader<R>) NextPart() Result<bool, io.Error> {
+	if failure := ref r.failure {
+		return Err(failure.Clone())
+	}
+
+	match r.nextPart() {
+		Ok(found) => return Ok(found),
+		Err(e) => {
+			r.failure = Some(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// Header lends the headers of the current part.
+func (r ref Reader<R>) Header() ref Header {
+	return ref r.header
+}
+
+// FormName returns the name of the form field the current part holds, its
+// Content-Disposition's name when that is form-data, or None.
+func (r ref Reader<R>) FormName() string? {
+	return formName(ref r.disposition()?)
+}
+
+// FileName returns the file name of the current part, its
+// Content-Disposition's filename, its last path element alone, past the
+// last / or \, so that a name a client sends is never a path, as RFC 7578
+// section 4.2 asks; None when it has none, or its last element is empty,
+// . or ...
+func (r ref Reader<R>) FileName() string? {
+	return fileName(ref r.disposition()?)
+}
+
+// ReadForm reads every part of the body into a Form: a part with no form
+// name, which RFC 7578 section 4.2 requires, passed over, one with a file
+// name a file, and the rest fields. A form is refused, of the kind Other,
+// when its fields and files, with each part's headers, field name and file
+// name, are more than limit bytes together, or when it has more than
+// 1,000 parts: a server sets the limit it accepts, and nothing past it is
+// kept, in memory or on disk.
+func (r mut Reader<R>) ReadForm(limit int) Result<Form, io.Error> {
+	form := Form{Value: url.NewValues(), File: []FileHeader{}}
+	used := 0
+	parts := 0
+	body := make([]byte, firstBodySize)
+	for r.NextPart()? {
+		parts += 1
+		if parts > maxFormParts {
+			return Err(failure("too many parts"))
+		}
+
+		used += len(r.header.text)
+		if used > limit {
+			return Err(failure("message too large"))
+		}
+
+		disposition := match r.disposition() {
+			Some(found) => found,
+			None => continue,
+		}
+
+		name := match formName(ref disposition) {
+			Some(found) => found,
+			None => continue,
+		}
+
+		file := fileName(ref disposition)
+		used += len(name)
+		if sent := ref file {
+			used += len(sent)
+		}
+
+		filled := 0
+		for {
+			if filled == len(body) && !r.partEnded() {
+				grown := make([]byte, 2*len(body))
+				grown.Copy(ref body)
+				body = grown
+			}
+
+			if filled == len(body) {
+				break
+			}
+
+			n := r.Read(mut body[filled:])?
+			if n == 0 {
+				break
+			}
+
+			filled += n
+			used += n
+			if used > limit {
+				return Err(failure("message too large"))
+			}
+		}
+
+		match file {
+			Some(filename) => form.File.Push(FileHeader{
+				FormName: name,
+				Filename: filename,
+				Header: r.header.Clone(),
+				Size: filled,
+				content: body[:filled].Clone(),
+			}),
+			None => form.Value.Add(ref name, body[:filled].Text()),
+		}
+	}
+
+	return Ok(form)
+}
+
+// Read reads the current part's body into p, lent mut, and returns how
+// many bytes it wrote: zero at the part's end. A body that ends before its
+// boundary is an io.Error of the kind UnexpectedEOF. It is io.Reader's
+// method.
+func (r mut Reader<R>) Read(p mut []byte) Result<int, io.Error> {
+	if failure := ref r.failure {
+		return Err(failure.Clone())
+	}
+
+	if !r.inPart || len(p) == 0 {
+		return Ok(0)
+	}
+
+	match r.readBody(p) {
+		Ok(n) => return Ok(n),
+		Err(e) => {
+			r.failure = Some(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// Get lends the reader under the Reader, mut, for as long as the Reader is
+// lent.
+func (r mut Reader<R>) Get() mut R {
+	return mut r.reader
+}
+
+// nextPart skips the rest of the current part, then reads lines until a
+// boundary starts a part, whose headers it reads,
+// or the last boundary ends the body; the preamble is passed over, and a
+// line break alone may come between a part and the next boundary.
+func (r mut Reader<R>) nextPart() Result<bool, io.Error> {
+	if r.finished {
+		return Ok(false)
+	}
+
+	if r.inPart {
+		r.skipBody()?
+		r.inPart = false
+	}
+
+	expectPart := false
+	for {
+		match r.readLine(readSize)? {
+			Some(found) => {
+				lineStart, lineEnd := found
+				if r.isDelimiterLine(lineStart, lineEnd) {
+					r.partsRead += 1
+					r.readHeader()?
+					r.inPart = true
+					r.available = 0
+					r.total = 0
+					r.outcome = notFound
+					return Ok(true)
+				}
+
+				if r.isFinalBoundary(lineStart, lineEnd) {
+					r.finished = true
+					return Ok(false)
+				}
+
+				if r.ended && (lineEnd == lineStart || r.buffer[lineEnd-1] != '\n') {
+					return Err(cutShort())
+				}
+
+				if expectPart {
+					return Err(failure("expected a new part"))
+				}
+
+				if r.partsRead == 0 {
+					continue
+				}
+
+				if *r.buffer[lineStart:lineEnd].Text() == *r.lineBreak() {
+					expectPart = true
+					continue
+				}
+
+				return Err(failure("unexpected line between parts"))
+			},
+			None => {
+				if r.partsRead > 0 {
+					return Err(failure("line too long between parts"))
+				}
+
+				r.skipLine()?
+			},
+		}
+	}
+}
+
+// partEnded reports whether the part's body has been read to its
+// delimiter, so that a form reading it into a full buffer need not grow
+// the buffer to learn that it has.
+func (r ref Reader<R>) partEnded() bool {
+	return !r.inPart || r.available == 0 && r.outcome == atDelimiter
+}
+
+// readBody reads the part's body into p: the bytes the buffer holds before
+// the delimiter, found by scanUntilBoundary, reading more input until it
+// finds some or the delimiter.
+func (r mut Reader<R>) readBody(p mut []byte) Result<int, io.Error> {
+	for r.available == 0 && r.outcome == notFound {
+		found, outcome := scanUntilBoundary(r.buffer[r.start:r.end], ref r.dashBoundary, ref r.delimiter, r.total, r.ended)
+		r.available = found
+		r.outcome = outcome
+		if found == 0 && outcome == notFound {
+			r.fill()?
+		}
+	}
+
+	if r.available == 0 {
+		return match r.outcome {
+			cutOff => Err(cutShort()),
+			_ => {
+				r.inPart = false
+				Ok(0)
+			},
+		}
+	}
+
+	count := p.Copy(r.buffer[r.start : r.start+r.available])
+	r.start += count
+	r.available -= count
+	r.total += count
+	return Ok(count)
+}
+
+// readHeader reads a part's headers, RFC 2046 section 5.1.1's body part
+// headers in RFC 5322 section 2.2's form, up to an empty line: each a
+// name, :, and a value, its spaces trimmed, a line
+// that starts with a space or a tab continuing the value before; more than
+// 64 KiB of them is refused.
+func (r mut Reader<R>) readHeader() Result<(), io.Error> {
+	r.header.clear()
+	size := 0
+	for {
+		lineStart, lineEnd := r.readLine(maxHeaderBytes - size)? ?? return Err(failure("header too large"))
+		size += lineEnd - lineStart
+		if size > maxHeaderBytes {
+			return Err(failure("header too large"))
+		}
+
+		line := trimLineBreak(r.buffer[lineStart:lineEnd].Text())
+		if len(line) == 0 {
+			if lineEnd == lineStart {
+				return Err(cutShort())
+			}
+
+			return Ok(())
+		}
+
+		first := line.Bytes()[0]
+		if first == ' ' || first == '\t' {
+			if r.header.Len() == 0 {
+				return Err(failure("malformed header line"))
+			}
+
+			last := len(r.header.fields) - 1
+			r.header.text.Push(' ')
+			r.header.text.Extend(line.TrimSpace().Bytes())
+			r.header.fields[last].value.to = len(r.header.text)
+			continue
+		}
+
+		match line.SplitOnce(":") {
+			Some(parts) => {
+				name, value := parts
+				if len(name) == 0 || name.ContainsAny(" \t") {
+					return Err(failure("malformed header line"))
+				}
+
+				r.header.Add(name, value.TrimSpace())
+			},
+			None => return Err(failure("malformed header line")),
+		}
+	}
+}
+
+// readLine returns where the next line starts and ends, past its LF,
+// reading more input as needed, which may move it in the buffer, and moves
+// start past it; at the input's end, the rest is the line. A line longer
+// than the buffer grows the buffer, up to limit bytes; a longer one is
+// None, read no further.
+func (r mut Reader<R>) readLine(limit int) Result<(int, int)?, io.Error> {
+	searched := r.start
+	for {
+		for i := searched; i < r.end; i++ {
+			if r.buffer[i] == '\n' {
+				lineStart := r.start
+				r.start = i + 1
+				return Ok(Some((lineStart, i+1)))
+			}
+		}
+
+		if r.ended {
+			lineStart := r.start
+			r.start = r.end
+			return Ok(Some((lineStart, r.end)))
+		}
+
+		if r.end-r.start == len(r.buffer) {
+			if r.end-r.start >= limit {
+				return Ok(None)
+			}
+
+			grown := make([]byte, 2*len(r.buffer))
+			r.end = grown.Copy(r.buffer[r.start:r.end])
+			r.start = 0
+			r.buffer = grown
+		}
+
+		searched = r.end - r.start
+		r.fill()?
+	}
+}
+
+// skipLine passes over the rest of a line too long to hold, up to its LF,
+// holding none of it.
+func (r mut Reader<R>) skipLine() Result<(), io.Error> {
+	for {
+		for i := r.start; i < r.end; i++ {
+			if r.buffer[i] == '\n' {
+				r.start = i + 1
+				return Ok(())
+			}
+		}
+
+		r.start = r.end
+		if r.ended {
+			return Ok(())
+		}
+
+		r.fill()?
+	}
+}
+
+// skipBody passes over the rest of the current part's body, up to its
+// delimiter, copying none of it.
+func (r mut Reader<R>) skipBody() Result<(), io.Error> {
+	for {
+		if r.available > 0 {
+			r.start += r.available
+			r.total += r.available
+			r.available = 0
+		}
+
+		match r.outcome {
+			atDelimiter => return Ok(()),
+			cutOff => return Err(cutShort()),
+			notFound => {},
+		}
+
+		found, outcome := scanUntilBoundary(r.buffer[r.start:r.end], ref r.dashBoundary, ref r.delimiter, r.total, r.ended)
+		r.available = found
+		r.outcome = outcome
+		if found == 0 && outcome == notFound {
+			r.fill()?
+		}
+	}
+}
+
+// fill moves the unread input to the buffer's start and reads more from
+// the reader under the Reader.
+func (r mut Reader<R>) fill() Result<(), io.Error> {
+	if r.ended {
+		return Ok(())
+	}
+
+	if r.start > 0 {
+		r.buffer.CopyWithin(r.start, r.end)
+		r.end -= r.start
+		r.start = 0
+	}
+
+	if r.end == len(r.buffer) {
+		return Ok(())
+	}
+
+	n := r.reader.Read(mut r.buffer[r.end:])?
+	if n == 0 {
+		r.ended = true
+	}
+
+	r.end += n
+	return Ok(())
+}
+
+// isDelimiterLine reports whether the line from lineStart to lineEnd is a
+// boundary that starts a part: -- and the boundary, white space, and the
+// line break; on the first part a line ending in LF alone switches the
+// Reader to LF line breaks, which RFC 2046 does not allow but clients
+// write.
+func (r mut Reader<R>) isDelimiterLine(lineStart int, lineEnd int) bool {
+	dashed := len(r.dashBoundary)
+	if lineEnd-lineStart < dashed || r.buffer[lineStart:lineStart+dashed].Text() != r.dashBoundary.Text() {
+		return false
+	}
+
+	rest := skipSpace(r.buffer[lineStart+dashed : lineEnd].Text())
+	if r.partsRead == 0 && *rest == "\n" {
+		r.delimiter.Remove(0)
+	}
+
+	return *rest == *r.lineBreak()
+}
+
+// isFinalBoundary reports whether the line from lineStart to lineEnd is
+// the last boundary: --, the boundary and --, then white space and a line
+// break, CR LF or LF alone, or nothing.
+func (r ref Reader<R>) isFinalBoundary(lineStart int, lineEnd int) bool {
+	dashed := len(r.dashBoundary)
+	if lineEnd-lineStart < dashed+2 || r.buffer[lineStart:lineStart+dashed].Text() != r.dashBoundary.Text() {
+		return false
+	}
+
+	if r.buffer[lineStart+dashed] != '-' || r.buffer[lineStart+dashed+1] != '-' {
+		return false
+	}
+
+	rest := skipSpace(r.buffer[lineStart+dashed+2 : lineEnd].Text())
+	return len(rest) == 0 || *rest == "\r\n" || *rest == "\n"
+}
+
+// lineBreak lends the line break the body uses: CR LF, or LF alone.
+func (r ref Reader<R>) lineBreak() ref string {
+	return r.delimiter[:len(r.delimiter)-len(r.dashBoundary)].Text()
+}
+
+// disposition returns the current part's Content-Disposition read, or
+// None when it has none or it is no media type.
+func (r ref Reader<R>) disposition() mime.MediaType? {
+	value := r.header.Get("Content-Disposition")?
+	return mime.ParseMediaType(value).Ok()
+}
+
+// What ends a part's body: not found yet, the delimiter, or the input's
+// end before it.
+enum partEnd impl Copy, Eq {
+	notFound
+	atDelimiter
+	cutOff
+}
+
+// NewReader returns a Reader of the multipart body r holds, whose parts
+// boundary separates, borrowing r mut for as long as the Reader lives. It
+// makes four allocations, its buffer of 4 KiB and the boundary's lines.
+func NewReader<R: io.Reader>(keep r mut R, boundary ref string) Reader<R> {
+	dashBoundary := make([]byte, 0, len(boundary)+2)
+	dashBoundary.Extend(ref []byte("--"))
+	dashBoundary.Extend(boundary.Bytes())
+	delimiter := make([]byte, 0, len(dashBoundary)+2)
+	delimiter.Extend(ref []byte("\r\n"))
+	delimiter.Extend(ref dashBoundary)
+	return Reader<R>{
+		reader: r,
+		buffer: make([]byte, readSize+len(delimiter)),
+		start: 0,
+		end: 0,
+		ended: false,
+		dashBoundary: dashBoundary,
+		delimiter: delimiter,
+		header: Header{text: []byte{}, fields: []field{}},
+		inPart: false,
+		partsRead: 0,
+		available: 0,
+		total: 0,
+		outcome: notFound,
+		finished: false,
+		failure: None,
+	}
+}
+
+// NewHeader returns a header with no field.
+func NewHeader() Header {
+	return Header{text: []byte{}, fields: []field{}}
+}
+
+// scanUntilBoundary returns how many bytes of buffer are the part's body
+// before the delimiter of RFC 2046 section 5.1.1, and what ends it. At
+// the body's start the
+// delimiter may be -- and the boundary with no line break before it; a
+// line break, -- and the boundary is the delimiter when matchAfterPrefix
+// says so; and the bytes from the last line break, which could begin a
+// delimiter the buffer cuts, wait for more input, unless the input ended.
+func scanUntilBoundary(buffer ref []byte, dashBoundary ref []byte, delimiter ref []byte, total int, ended bool) (int, partEnd) {
+	text := buffer.Text()
+	if total == 0 {
+		if text.HasPrefix(dashBoundary.Text()) {
+			verdict := matchAfterPrefix(buffer, len(dashBoundary), ended)
+			match {
+				verdict < 0 => return (len(dashBoundary), notFound),
+				verdict == 0 => return (0, notFound),
+				_ => return (0, atDelimiter),
+			}
+		}
+
+		if dashBoundary.Text().HasPrefix(text) {
+			return (0, waitOrCut(ended))
+		}
+	}
+
+	if at := indexDelimiter(buffer, delimiter) {
+		verdict := matchAfterPrefix(buffer[at:], len(delimiter), ended)
+		match {
+			verdict < 0 => return (at+len(delimiter), notFound),
+			verdict == 0 => return (at, notFound),
+			_ => return (at, atDelimiter),
+		}
+	}
+
+	if delimiter.Text().HasPrefix(text) {
+		return (0, waitOrCut(ended))
+	}
+
+	if last := text.LastIndexByte(delimiter[0]) {
+		if delimiter.Text().HasPrefix(buffer[last:].Text()) {
+			return (last, notFound)
+		}
+	}
+
+	return (len(buffer), waitOrCut(ended))
+}
+
+// indexDelimiter returns where the delimiter, a line break, -- and the
+// boundary, first is in buffer, or None: its first byte found by
+// IndexByte, which skips a body's other bytes many at a time, then the
+// rest compared, since that byte is rare in a body.
+func indexDelimiter(buffer ref []byte, delimiter ref []byte) int? {
+	from := 0
+	for from+len(delimiter) <= len(buffer) {
+		at := from + (buffer[from:].Text().IndexByte(delimiter[0]) ?? return None)
+		if at+len(delimiter) > len(buffer) {
+			return None
+		}
+
+		if buffer[at:at+len(delimiter)].Text() == delimiter.Text() {
+			return Some(at)
+		}
+
+		from = at + 1
+	}
+
+	return None
+}
+
+// matchAfterPrefix reports whether the buffer, which starts with a
+// delimiter's prefix prefix bytes long, is the delimiter: 1 when the
+// prefix is followed by --, white space, a line break or the input's end;
+// -1 when by anything else, --foobar not being --foo; 0 when more input
+// must be read to tell.
+func matchAfterPrefix(buffer ref []byte, prefix int, ended bool) int {
+	if len(buffer) == prefix {
+		return match ended {
+			true => 1,
+			false => 0,
+		}
+	}
+
+	c := buffer[prefix]
+	if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+		return 1
+	}
+
+	if c == '-' {
+		if len(buffer) == prefix+1 {
+			return match ended {
+				true => -1,
+				false => 0,
+			}
+		}
+
+		if buffer[prefix+1] == '-' {
+			return 1
+		}
+	}
+
+	return -1
+}
+
+// waitOrCut returns what the input's end means for a body whose delimiter
+// is not found: more input to read, or a body cut short.
+func waitOrCut(ended bool) partEnd {
+	return match ended {
+		true => cutOff,
+		false => notFound,
+	}
+}
+
+// trimLineBreak returns a line without its LF and the CR before it.
+func trimLineBreak(line ref string) ref string {
+	bytes := line.Bytes()
+	end := len(bytes)
+	if end > 0 && bytes[end-1] == '\n' {
+		end -= 1
+	}
+
+	if end > 0 && bytes[end-1] == '\r' {
+		end -= 1
+	}
+
+	return bytes[:end].Text()
+}
+
+// skipSpace returns s without its leading spaces and tabs.
+func skipSpace(s ref string) ref string {
+	bytes := s.Bytes()
+	i := 0
+	for i < len(bytes) && (bytes[i] == ' ' || bytes[i] == '\t') {
+		i += 1
+	}
+
+	return bytes[i:].Text()
+}
+
+// appendCanonical writes a header name after out in its canonical form:
+// the first letter and each after a - upper-case, the rest lower-case, as
+// RFC 2045 and RFC 7578 write them, Content-Type; a name is compared
+// without case anyway, by RFC 5322 section 1.2.2, and one with a byte no
+// token holds is written as it is.
+func appendCanonical(out mut []byte, name ref string) {
+	bytes := name.Bytes()
+	for _, c := range bytes {
+		if *c <= ' ' || *c >= 0x7f || *c == ':' {
+			out.Extend(bytes)
+			return
+		}
+	}
+
+	upper := true
+	for _, c := range bytes {
+		match {
+			upper && *c >= 'a' && *c <= 'z' => out.Push(*c - ('a' - 'A')),
+			!upper && *c >= 'A' && *c <= 'Z' => out.Push(*c + ('a' - 'A')),
+			_ => out.Push(*c),
+		}
+
+		upper = *c == '-'
+	}
+}
+
+// equalFold reports whether a and b are equal with ASCII letters compared
+// without case.
+func equalFold(a ref string, b ref string) bool {
+	left := a.Bytes()
+	right := b.Bytes()
+	if len(left) != len(right) {
+		return false
+	}
+
+	for i := 0; i < len(left); i++ {
+		if lowerByte(left[i]) != lowerByte(right[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// lowerByte returns the ASCII letter c in lower case, and c otherwise.
+func lowerByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+
+	return c
+}
+
+// failure returns the error of a body that is not multipart.
+func failure(what ref string) io.Error {
+	return io.NewError(operation, "", what.Clone(), io.Other)
+}
+
+// cutShort returns the error of a body that ends before its last
+// boundary.
+func cutShort() io.Error {
+	return io.NewError(operation, "", "unexpected end of input", io.UnexpectedEOF)
+}
+
+// formName returns a disposition's field name when it is form-data.
+func formName(disposition ref mime.MediaType) string? {
+	if *disposition.Type() != "form-data" {
+		return None
+	}
+
+	return match disposition.Param("name") {
+		Some(name) => Some(name.Clone()),
+		None => None,
+	}
+}
+
+// fileName returns a disposition's file name, its last path element alone,
+// None when that is empty, . or ...
+func fileName(disposition ref mime.MediaType) string? {
+	name := disposition.Param("filename")?
+	bytes := name.Bytes()
+	at := len(bytes)
+	for at > 0 && bytes[at-1] != '/' && bytes[at-1] != '\\' {
+		at -= 1
+	}
+
+	last := bytes[at:].Text()
+	if len(last) == 0 || *last == "." || *last == ".." {
+		return None
+	}
+
+	return Some(last.Clone())
+}

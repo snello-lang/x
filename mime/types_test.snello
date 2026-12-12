@@ -1,0 +1,56 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mime
+
+import (
+	"expect"
+	"slices"
+)
+
+// The table's extensions are sorted and lower-case, each with its dot,
+// and every type in it is one ParseMediaType reads.
+func TestTable() {
+	for i := 0; i < len(builtinExtensions); i++ {
+		extension := extensionAt(i)
+		expect.Equal(ref extension, ref builtinExtensions[i])
+		expect.True(extension.HasPrefix("."))
+		if i > 0 {
+			expect.True(builtinExtensions[i-1] < builtinExtensions[i])
+		}
+
+		expect.True(ParseMediaType(ref typeAt(i)).IsOk())
+	}
+}
+
+// An extension's type is found without case; one the table has not is
+// none; a type's extensions are found by its type alone.
+func TestTypeByExtension() {
+	expect.Equal(ref TypeByExtension(".PNG"), ref Some("image/png"))
+	expect.Equal(ref TypeByExtension(".html"), ref Some("text/html; charset=utf-8"))
+	expect.Equal(ref TypeByExtension(".7z"), ref Some("application/x-7z-compressed"))
+	expect.Equal(ref TypeByExtension(".zip"), ref Some("application/zip"))
+	expect.True(TypeByExtension(".nope").IsNone())
+	expect.True(TypeByExtension("png").IsNone())
+	expect.True(slices.Equal(ref ExtensionsByType("text/html; charset=utf-8").Expect("a type"), ref []string{".htm", ".html"}))
+	expect.True(slices.Equal(ref ExtensionsByType("IMAGE/JPEG").Expect("a type"), ref []string{".jpeg", ".jpg"}))
+	expect.Equal(ref len(ExtensionsByType("x/none").Expect("a type")), ref 0)
+	expect.True(ExtensionsByType("not a type").IsErr())
+}
+
+// A program's own table gives its types first, replaces one added again,
+// and refuses an extension with no dot and a type that is none.
+func TestTypes() {
+	types := NewTypes()
+	types.AddExtensionType(".Snello", "text/x-snello; charset=utf-8").Expect("added")
+	types.AddExtensionType(".png", "image/x-own").Expect("added")
+	expect.Equal(ref types.TypeByExtension(".snello"), ref Some("text/x-snello; charset=utf-8"))
+	expect.Equal(ref types.TypeByExtension(".PNG"), ref Some("image/x-own"))
+	expect.Equal(ref types.TypeByExtension(".gif"), ref Some("image/gif"))
+	types.AddExtensionType(".snello", "text/plain").Expect("replaced")
+	expect.Equal(ref types.TypeByExtension(".snello"), ref Some("text/plain"))
+	expect.True(slices.Equal(ref types.ExtensionsByType("text/plain").Expect("a type"), ref []string{".snello", ".txt"}))
+	expect.Equal(ref types.AddExtensionType("snello", "text/plain").Err().Expect("refused").Kind, ref InvalidExtension)
+	expect.True(types.AddExtensionType(".x", "not a type").IsErr())
+}

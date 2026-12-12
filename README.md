@@ -28,6 +28,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 |-------------------------|--------------------------------------------------------------------------------------|
 | [`compress`](compress/) | DEFLATE, gzip and zlib: streaming readers and writers at every level                 |
 | [`log`](log/)           | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines |
+| [`mime`](mime/)         | Media types, types by extension, multipart forms, quoted-printable and encoded words |
 | [`regexp`](regexp/)     | Regular expressions in time linear in the text, RE2's syntax                         |
 | [`url`](url/)           | URLs as RFC 3986 defines them, read, resolved and written, and query strings         |
 

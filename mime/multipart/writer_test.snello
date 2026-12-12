@@ -1,0 +1,80 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package multipart
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"slices"
+)
+
+// A form written reads back, its fields and its file, its names escaped.
+func TestWriteForm() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out).Expect("a writer")
+	expect.Equal(ref len(*w.Boundary()), ref 60)
+	contentType := w.FormDataContentType()
+	w.WriteField("title", "notes").Expect("a field")
+	w.WriteField("quote\"d", "line\r\n--with dashes").Expect("a field")
+	w.CreateFormFile("upload", "a \"b\".bin").Expect("a file")
+	w.Write(ref readFile(testdata + "avatar.png")).Expect("its bytes")
+	w.Close().Expect("closed")
+	expect.True(w.Close().IsOk())
+	boundary := w.Boundary().Clone()
+	expect.Equal(ref contentType, ref "multipart/form-data; boundary="+boundary)
+
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	r := NewReader(mut source, ref boundary)
+	form := r.ReadForm(1 << 20).Expect("the form")
+	expect.Equal(ref form.Value.Get("title"), ref Some("notes"))
+	expect.Equal(ref form.Value.Get("quote%22d"), ref Some("line\r\n--with dashes"))
+	upload := form.Files("upload")
+	expect.Equal(ref upload[0].Filename, ref "a %22b%22.bin")
+	expect.Equal(ref upload[0].Header.Get("Content-Type"), ref Some("application/octet-stream"))
+	expect.True(slices.Equal(ref upload[0].Content().Clone(), ref readFile(testdata+"avatar.png")))
+}
+
+// A boundary is set before a part, one RFC 2046 allows, quoted in the
+// Content-Type when it needs to be; a bad one, or one set late, is
+// refused, as is a write with no part.
+func TestBoundary() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out).Expect("a writer")
+	expect.True(w.Write(ref []byte("x")).IsErr())
+	expect.True(w.SetBoundary("").IsErr())
+	expect.True(w.SetBoundary("trailing ").IsErr())
+	expect.True(w.SetBoundary("bad\"quote").IsErr())
+	w.SetBoundary("my boundary").Expect("a boundary")
+	expect.Equal(ref w.FormDataContentType(), ref "multipart/form-data; boundary=\"my boundary\"")
+	w.WriteField("a", "b").Expect("a field")
+	expect.True(w.SetBoundary("late").IsErr())
+	w.Close().Expect("closed")
+	expect.Equal(ref out.String(), ref "--my boundary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--my boundary--\r\n")
+}
+
+// A name cannot end its string or its header line: a ", a CR and an LF in
+// it are written %22, %0D and %0A, and a part's header with a line break
+// in a value, or a name that is no token, is refused.
+func TestNoInjection() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out).Expect("a writer")
+	w.CreateFormFile("upload", "x\"\r\nContent-Type: text/html\r\n\r\n<script>").Expect("a file")
+	w.Write(ref []byte("data")).Expect("its bytes")
+	header := NewHeader()
+	header.Add("X-Bad", "a\r\nX-Injected: b")
+	expect.True(w.CreatePart(ref header).IsErr())
+	bad := NewHeader()
+	bad.Add("Bad Name", "v")
+	expect.True(w.CreatePart(ref bad).IsErr())
+	w.Close().Expect("closed")
+	boundary := w.Boundary().Clone()
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	r := NewReader(mut source, ref boundary)
+	expect.True(r.NextPart().Expect("the part"))
+	expect.Equal(ref r.Header().Len(), ref 2)
+	expect.Equal(ref r.FileName(), ref Some("html%0D%0A%0D%0A<script>"))
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "data")
+}

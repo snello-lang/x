@@ -1,0 +1,391 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mime
+
+import "encoding/base64"
+
+// An encoded word is at most 75 characters, RFC 2047 section 2; what it
+// carries is that less its frame, =?, the charset, ?q? and ?=.
+const maxWordLength = 75
+const wordFrame = 7
+
+// The bytes that start and end an encoded word.
+const wordStart = "=?"
+const wordEnd = "?="
+
+// The character a byte US-ASCII has not becomes, U+FFFD, in UTF-8.
+const replacementCharacter = "\xef\xbf\xbd"
+
+// A WordDecoder decodes the encoded words of RFC 2047 in UTF-8, US-ASCII
+// and ISO-8859-1.
+//
+//	mime.WordDecoder{}.Decode("=?utf-8?q?caf=C3=A9?=")? // "café"
+struct WordDecoder {}
+
+// Decode decodes one encoded word, =?charset?Q-or-B?text?=; a word that
+// is not one, or whose text is not in its encoding, is an Error of the
+// kind InvalidWord, and one in another charset of the kind
+// UnknownCharset.
+func (d ref WordDecoder) Decode(word ref string) Result<string, Error> {
+	bytes := word.Bytes()
+	if len(bytes) < 8 || !word.HasPrefix(wordStart) || !word.HasSuffix(wordEnd) || countByte(word, '?') != 4 {
+		return Err(Error{Kind: InvalidWord})
+	}
+
+	inner := bytes[2 : len(bytes)-2].Text()
+	question := inner.IndexByte('?') ?? 0
+	charset := inner.Bytes()[:question].Text()
+	if len(charset) == 0 || question+2 >= len(inner) || inner.Bytes()[question+2] != '?' {
+		return Err(Error{Kind: InvalidWord})
+	}
+
+	encoding := inner.Bytes()[question+1]
+	text := inner.Bytes()[question+3:].Text()
+	out := []byte{}
+	decodeWordText(mut out, encoding, text)?
+	return convertCharset(withoutLanguage(charset), ref out)
+}
+
+// DecodeHeader decodes the encoded words of a header: the text between
+// them kept, but white space alone between two words dropped, as RFC 2047
+// section 6.2 says; a word that does not decode, or is in a charset other
+// than the three, kept as it is written. A word is decoded even where no
+// white space sets it apart, which RFC 2047 section 5 asks of a writer and
+// some writers leave out.
+func (d ref WordDecoder) DecodeHeader(header ref string) Result<string, Error> {
+	first := header.Index(wordStart)
+	if first.IsNone() {
+		return Ok(header.Clone())
+	}
+
+	out := []byte{}
+	bytes := header.Bytes()
+	at := first ?? 0
+	out.Extend(ref bytes[:at])
+	betweenWords := false
+	for {
+		rest := bytes[at:].Text()
+		start := rest.Index(wordStart) ?? -1
+		if start < 0 {
+			break
+		}
+
+		cursor := start + 2
+		question := rest.Bytes()[cursor:].Text().IndexByte('?') ?? -1
+		if question < 0 {
+			break
+		}
+
+		charset := rest.Bytes()[cursor : cursor+question].Text()
+		cursor += question + 1
+		if len(rest) < cursor+4 {
+			break
+		}
+
+		encoding := rest.Bytes()[cursor]
+		cursor += 1
+		if rest.Bytes()[cursor] != '?' {
+			break
+		}
+
+		cursor += 1
+		close := rest.Bytes()[cursor:].Text().Index(wordEnd) ?? -1
+		if close < 0 {
+			break
+		}
+
+		text := rest.Bytes()[cursor : cursor+close].Text()
+		end := cursor + close + 2
+		content := []byte{}
+		if decodeWordText(mut content, encoding, text).IsErr() {
+			betweenWords = false
+			out.Extend(ref rest.Bytes()[:start+2])
+			at += start + 2
+			continue
+		}
+
+		gap := rest.Bytes()[:start].Text()
+		if start > 0 && (!betweenWords || len(gap.TrimSpace()) > 0) {
+			out.Extend(gap.Bytes())
+		}
+
+		match convertCharset(withoutLanguage(charset), ref content) {
+			Ok(decoded) => {
+				out.Extend(decoded.Bytes())
+				at += end
+				betweenWords = true
+			},
+			Err(_) => {
+				betweenWords = false
+				out.Extend(ref rest.Bytes()[start:end])
+				at += end
+			},
+		}
+	}
+
+	out.Extend(ref bytes[at:])
+	return Ok(string(out))
+}
+
+// A WordEncoder writes the encoded words of RFC 2047, B or Q encoded: a
+// text that needs no encoding is as it is, and a text in
+// UTF-8 is split into words of at most 75 characters, none splitting a
+// character.
+//
+//	mime.QEncoding.Encode("utf-8", "café") // "=?utf-8?q?caf=C3=A9?="
+enum WordEncoder impl Copy, Eq {
+	// BEncoding writes base64.
+	BEncoding
+	// QEncoding writes ASCII as it is and other bytes =XX, a space as _.
+	QEncoding
+}
+
+// Encode returns s in encoded words of charset, or s itself when it holds
+// no byte that needs encoding.
+func (e WordEncoder) Encode(charset ref string, s ref string) string {
+	if !needsEncoding(s) {
+		return s.Clone()
+	}
+
+	out := []byte{}
+	e.openWord(mut out, charset)
+	match e {
+		BEncoding => e.encodeBase64(mut out, charset, s),
+		QEncoding => e.encodeQ(mut out, charset, s),
+	}
+
+	out.Extend(wordEnd.Bytes())
+	return string(out)
+}
+
+// openWord writes the start of a word: =?, the charset, ? and the
+// encoding, lower-case, and ?.
+func (e WordEncoder) openWord(out mut []byte, charset ref string) {
+	out.Extend(wordStart.Bytes())
+	out.Extend(charset.Bytes())
+	out.Push('?')
+	out.Push(match e {
+		BEncoding => 'b',
+		QEncoding => 'q',
+	})
+
+	out.Push('?')
+}
+
+// splitWord ends a word and starts the next, after a space.
+func (e WordEncoder) splitWord(out mut []byte, charset ref string) {
+	out.Extend(wordEnd.Bytes())
+	out.Push(' ')
+	e.openWord(mut out, charset)
+}
+
+// encodeBase64 writes s in base64, in words whose base64 fits a word's
+// room when it is longer, none splitting a character: a UTF-8 one of several bytes,
+// or, in any other charset, a byte.
+func (e WordEncoder) encodeBase64(out mut []byte, charset ref string, s ref string) {
+	bytes := s.Bytes()
+	utf8 := equalFold(charset, utf8Charset)
+	room := contentRoom(charset)
+	maxBase64Bytes := room / 4 * 3
+	if base64.Std.EncodedLen(len(bytes)) <= room {
+		base64.Std.AppendEncode(mut out, bytes)
+		return
+	}
+
+	current := 0
+	last := 0
+	for i := 0; i < len(bytes); {
+		length := characterLength(bytes, i, utf8)
+		if current+length <= maxBase64Bytes {
+			current += length
+		} else {
+			base64.Std.AppendEncode(mut out, ref bytes[last:i])
+			e.splitWord(mut out, charset)
+			last = i
+			current = length
+		}
+
+		i += length
+	}
+
+	base64.Std.AppendEncode(mut out, ref bytes[last:])
+}
+
+// encodeQ writes s Q-encoded, in words of at most a word's room of text,
+// none splitting a character: a UTF-8 one of several bytes, or, in any
+// other charset, a byte.
+func (e WordEncoder) encodeQ(out mut []byte, charset ref string, s ref string) {
+	bytes := s.Bytes()
+	utf8 := equalFold(charset, utf8Charset)
+	room := contentRoom(charset)
+	current := 0
+	for i := 0; i < len(bytes); {
+		c := bytes[i]
+		length := 1
+		encodedLength := 1
+		if !isQPlain(c) {
+			length = characterLength(bytes, i, utf8)
+			encodedLength = 3 * length
+		}
+
+		if current+encodedLength > room {
+			e.splitWord(mut out, charset)
+			current = 0
+		}
+
+		appendQ(mut out, ref bytes[i:i+length])
+		current += encodedLength
+		i += length
+	}
+}
+
+// decodeWordText writes a word's text decoded after out: B as base64, Q
+// as quoted-printable with _ a space; a text that is not in its encoding
+// is an Error of the kind InvalidWord.
+func decodeWordText(out mut []byte, encoding byte, text ref string) Result<(), Error> {
+	match {
+		encoding == 'B' || encoding == 'b' => {
+			if base64.Std.AppendDecode(mut out, text.Bytes()).IsErr() {
+				return Err(Error{Kind: InvalidWord})
+			}
+		},
+		encoding == 'Q' || encoding == 'q' => {
+			bytes := text.Bytes()
+			for i := 0; i < len(bytes); i++ {
+				c := bytes[i]
+				match {
+					c == '_' => out.Push(' '),
+					c == '=' => {
+						if i+2 >= len(bytes) || hexValue(bytes[i+1]) < 0 || hexValue(bytes[i+2]) < 0 {
+							return Err(Error{Kind: InvalidWord})
+						}
+
+						out.Push(u8(hexValue(bytes[i+1])*16 + hexValue(bytes[i+2])))
+						i += 2
+					},
+					c >= ' ' && c <= '~' || c == '\n' || c == '\r' || c == '\t' => out.Push(c),
+					_ => return Err(Error{Kind: InvalidWord}),
+				}
+			}
+		},
+		_ => return Err(Error{Kind: InvalidWord}),
+	}
+
+	return Ok(())
+}
+
+// convertCharset returns content, in charset, as UTF-8: UTF-8 as it is,
+// US-ASCII with a byte past it U+FFFD, ISO-8859-1 each byte its
+// character; another charset is an Error of the kind UnknownCharset.
+func convertCharset(charset ref string, content ref []byte) Result<string, Error> {
+	return match {
+		equalFold(charset, utf8Charset) => Ok(string(content.Clone())),
+		equalFold(charset, asciiCharset) => {
+			out := make([]byte, 0, len(content))
+			for _, c := range content {
+				if *c >= 0x80 {
+					out.Extend(replacementCharacter.Bytes())
+				} else {
+					out.Push(*c)
+				}
+			}
+
+			Ok(string(out))
+		},
+		equalFold(charset, latin1Charset) => {
+			out := content.Clone()
+			latin1ToUTF8(mut out, 0)
+			Ok(string(out))
+		},
+		_ => Err(Error{Kind: UnknownCharset}),
+	}
+}
+
+// appendQ writes bytes Q-encoded after out: a space _, a printable byte
+// but = ? and _ as it is, any other =XX.
+func appendQ(out mut []byte, bytes ref []byte) {
+	for _, c := range bytes {
+		match {
+			*c == ' ' => out.Push('_'),
+			isQPlain(*c) => out.Push(*c),
+			_ => {
+				out.Push('=')
+				out.Push(upperHex[int(*c>>4)])
+				out.Push(upperHex[int(*c&0xf)])
+			},
+		}
+	}
+}
+
+// isQPlain reports whether Q writes c as it is: a printable byte but =, ?
+// and _, and not a space.
+func isQPlain(c byte) bool {
+	return c > ' ' && c <= '~' && c != '=' && c != '?' && c != '_'
+}
+
+// runeLength returns the bytes of the UTF-8 character at i, one for a
+// byte that starts none, an invalid one counted as one byte.
+func runeLength(bytes ref []byte, i int) int {
+	c := bytes[i]
+	length := match {
+		c < 0x80 => 1,
+		c >= 0xc2 && c <= 0xdf => 2,
+		c >= 0xe0 && c <= 0xef => 3,
+		c >= 0xf0 && c <= 0xf4 => 4,
+		_ => 1,
+	}
+
+	if i+length > len(bytes) {
+		return 1
+	}
+
+	for k := 1; k < length; k++ {
+		if bytes[i+k]&0xc0 != 0x80 {
+			return 1
+		}
+	}
+
+	return length
+}
+
+// countByte returns how many times c is in s.
+func countByte(s ref string, c byte) int {
+	count := 0
+	for _, b := range s.Bytes() {
+		if *b == c {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// characterLength returns the bytes of the character at i: a UTF-8 one's,
+// or one in any other charset this package writes, each byte a character.
+func characterLength(bytes ref []byte, i int, utf8 bool) int {
+	if !utf8 {
+		return 1
+	}
+
+	return runeLength(bytes, i)
+}
+
+// withoutLanguage returns a charset without the language RFC 2231 section
+// 5 lets an encoded word add after a *, US-ASCII*EN.
+func withoutLanguage(charset ref string) ref string {
+	end := charset.IndexByte('*') ?? len(charset)
+	return charset.Bytes()[:end].Text()
+}
+
+// contentRoom returns the characters a word in charset carries: 75 less
+// its frame, at least one escape's three.
+func contentRoom(charset ref string) int {
+	room := maxWordLength - wordFrame - len(charset)
+	if room < 4 {
+		return 4
+	}
+
+	return room
+}

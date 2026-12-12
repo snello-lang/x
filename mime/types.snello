@@ -1,0 +1,393 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mime
+
+// The library's table of types by extension: the common types of the web,
+// as MDN lists them, each registered with IANA by RFC 6838, a text type
+// with its charset, UTF-8; the extensions in byte order, each lower-case with
+// its dot, for a binary search, and the type of each by its index in
+// typeAt and extensionAt, which give them as string literals, static, so
+// that a look-up allocates nothing.
+var builtinExtensions = [77]string{
+	".7z",
+	".aac",
+	".abw",
+	".apng",
+	".arc",
+	".avi",
+	".avif",
+	".azw",
+	".bin",
+	".bmp",
+	".bz",
+	".bz2",
+	".cda",
+	".csh",
+	".css",
+	".csv",
+	".doc",
+	".docx",
+	".eot",
+	".epub",
+	".gif",
+	".gz",
+	".htm",
+	".html",
+	".ico",
+	".ics",
+	".jar",
+	".jpeg",
+	".jpg",
+	".js",
+	".json",
+	".jsonld",
+	".md",
+	".mid",
+	".midi",
+	".mjs",
+	".mp3",
+	".mp4",
+	".mpeg",
+	".mpkg",
+	".odp",
+	".ods",
+	".odt",
+	".oga",
+	".ogv",
+	".ogx",
+	".opus",
+	".otf",
+	".pdf",
+	".php",
+	".png",
+	".ppt",
+	".pptx",
+	".rar",
+	".rtf",
+	".sh",
+	".svg",
+	".tar",
+	".tif",
+	".tiff",
+	".ts",
+	".ttf",
+	".txt",
+	".vsd",
+	".wasm",
+	".wav",
+	".weba",
+	".webm",
+	".webp",
+	".woff",
+	".woff2",
+	".xhtml",
+	".xls",
+	".xlsx",
+	".xml",
+	".xul",
+	".zip",
+}
+
+// Types is a table of types by extension a program adds to: the library's
+// table and the program's own entries, which come first. The library's
+// table is immutable, as every package variable is, so a program that
+// adds a type holds the table it adds to.
+//
+//	types := mime.NewTypes()
+//	types.AddExtensionType(".snello", "text/x-snello; charset=utf-8")?
+//	types.TypeByExtension(".snello") // Some("text/x-snello; charset=utf-8")
+struct Types impl Clone {
+	extensions []string
+	types      []string
+}
+
+// AddExtensionType sets the type of an extension, which starts with a dot
+// and is compared without case, in place of the library's or one added
+// before; a type that ParseMediaType refuses is refused, as is an
+// extension with no dot.
+func (t mut Types) AddExtensionType(extension ref string, mediaType ref string) Result<(), Error> {
+	if !extension.HasPrefix(".") {
+		return Err(Error{Kind: InvalidExtension})
+	}
+
+	ParseMediaType(mediaType)?
+	key := []byte{}
+	appendLower(mut key, extension)
+	lowered := string(key)
+	for i := 0; i < len(t.extensions); i++ {
+		if t.extensions[i] == lowered {
+			t.types[i] = mediaType.Clone()
+			return Ok(())
+		}
+	}
+
+	t.extensions.Push(lowered)
+	t.types.Push(mediaType.Clone())
+	return Ok(())
+}
+
+// TypeByExtension returns the type of an extension, compared without
+// case: the program's, then the library's.
+func (t ref Types) TypeByExtension(extension ref string) string? {
+	for i := 0; i < len(t.extensions); i++ {
+		if equalFold(ref t.extensions[i], extension) {
+			return Some(t.types[i].Clone())
+		}
+	}
+
+	return TypeByExtension(extension)
+}
+
+// ExtensionsByType returns the extensions whose type is mediaType, its
+// parameters left aside, the program's and the library's, sorted; a type
+// ParseMediaType refuses is refused.
+func (t ref Types) ExtensionsByType(mediaType ref string) Result<[]string, Error> {
+	wanted := ParseMediaType(mediaType)?
+	found := ExtensionsByType(mediaType)?
+	for i := 0; i < len(t.extensions); i++ {
+		if matchesType(ref t.types[i], wanted.Type()) && !found.Contains(ref t.extensions[i]) {
+			found.Push(t.extensions[i].Clone())
+		}
+	}
+
+	found.Sort()
+	return Ok(found)
+}
+
+// NewTypes returns a table that holds the library's types and none of
+// the program's yet.
+func NewTypes() Types {
+	return Types{extensions: []string{}, types: []string{}}
+}
+
+// TypeByExtension returns the type the library's table gives an extension,
+// its dot first, compared without case, or None:
+//
+//	mime.TypeByExtension(".PNG") // Some("image/png")
+func TypeByExtension(extension ref string) string? {
+	low := 0
+	high := len(builtinExtensions)
+	for low < high {
+		middle := (low + high) / 2
+		order := compareFold(ref builtinExtensions[middle], extension)
+		match {
+			order == 0 => return Some(typeAt(middle)),
+			order < 0 => low = middle + 1,
+			_ => high = middle,
+		}
+	}
+
+	return None
+}
+
+// ExtensionsByType returns the extensions the library's table gives the
+// type mediaType, its parameters left aside, sorted; a type
+// ParseMediaType refuses is refused.
+//
+//	mime.ExtensionsByType("text/html")? // [".htm", ".html"]
+func ExtensionsByType(mediaType ref string) Result<[]string, Error> {
+	wanted := ParseMediaType(mediaType)?
+	found := []string{}
+	for i := 0; i < len(builtinExtensions); i++ {
+		entry := typeAt(i)
+		if matchesType(ref entry, wanted.Type()) {
+			found.Push(extensionAt(i))
+		}
+	}
+
+	return Ok(found)
+}
+
+// matchesType reports whether a table's type, its parameters left aside,
+// is wanted.
+func matchesType(entry ref string, wanted ref string) bool {
+	end := entry.IndexByte(';') ?? len(entry)
+	return equalFold(entry.Bytes()[:end].Text().TrimSpace(), wanted)
+}
+
+// compareFold compares a lower-case key with s, its ASCII letters
+// lower-cased: below zero, zero or above zero.
+func compareFold(key ref string, s ref string) int {
+	left := key.Bytes()
+	right := s.Bytes()
+	for i := 0; i < len(left) && i < len(right); i++ {
+		c := lower(right[i])
+		if left[i] != c {
+			return int(left[i]) - int(c)
+		}
+	}
+
+	return len(left) - len(right)
+}
+
+// typeAt returns the library's type of the extension at index, a string
+// literal, or "" past the table.
+func typeAt(index int) string {
+	return match index {
+		0 => "application/x-7z-compressed",
+		1 => "audio/aac",
+		2 => "application/x-abiword",
+		3 => "image/apng",
+		4 => "application/x-freearc",
+		5 => "video/x-msvideo",
+		6 => "image/avif",
+		7 => "application/vnd.amazon.ebook",
+		8 => "application/octet-stream",
+		9 => "image/bmp",
+		10 => "application/x-bzip",
+		11 => "application/x-bzip2",
+		12 => "application/x-cdf",
+		13 => "application/x-csh",
+		14 => "text/css; charset=utf-8",
+		15 => "text/csv; charset=utf-8",
+		16 => "application/msword",
+		17 => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		18 => "application/vnd.ms-fontobject",
+		19 => "application/epub+zip",
+		20 => "image/gif",
+		21 => "application/gzip",
+		22 => "text/html; charset=utf-8",
+		23 => "text/html; charset=utf-8",
+		24 => "image/vnd.microsoft.icon",
+		25 => "text/calendar; charset=utf-8",
+		26 => "application/java-archive",
+		27 => "image/jpeg",
+		28 => "image/jpeg",
+		29 => "text/javascript; charset=utf-8",
+		30 => "application/json",
+		31 => "application/ld+json",
+		32 => "text/markdown; charset=utf-8",
+		33 => "audio/midi",
+		34 => "audio/midi",
+		35 => "text/javascript; charset=utf-8",
+		36 => "audio/mpeg",
+		37 => "video/mp4",
+		38 => "video/mpeg",
+		39 => "application/vnd.apple.installer+xml",
+		40 => "application/vnd.oasis.opendocument.presentation",
+		41 => "application/vnd.oasis.opendocument.spreadsheet",
+		42 => "application/vnd.oasis.opendocument.text",
+		43 => "audio/ogg",
+		44 => "video/ogg",
+		45 => "application/ogg",
+		46 => "audio/ogg",
+		47 => "font/otf",
+		48 => "application/pdf",
+		49 => "application/x-httpd-php",
+		50 => "image/png",
+		51 => "application/vnd.ms-powerpoint",
+		52 => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+		53 => "application/vnd.rar",
+		54 => "application/rtf",
+		55 => "application/x-sh",
+		56 => "image/svg+xml",
+		57 => "application/x-tar",
+		58 => "image/tiff",
+		59 => "image/tiff",
+		60 => "video/mp2t",
+		61 => "font/ttf",
+		62 => "text/plain; charset=utf-8",
+		63 => "application/vnd.visio",
+		64 => "application/wasm",
+		65 => "audio/wav",
+		66 => "audio/webm",
+		67 => "video/webm",
+		68 => "image/webp",
+		69 => "font/woff",
+		70 => "font/woff2",
+		71 => "application/xhtml+xml",
+		72 => "application/vnd.ms-excel",
+		73 => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		74 => "text/xml; charset=utf-8",
+		75 => "application/vnd.mozilla.xul+xml",
+		76 => "application/zip",
+		_ => "",
+	}
+}
+
+// extensionAt returns the library's extension at index, a string literal,
+// or "" past the table.
+func extensionAt(index int) string {
+	return match index {
+		0 => ".7z",
+		1 => ".aac",
+		2 => ".abw",
+		3 => ".apng",
+		4 => ".arc",
+		5 => ".avi",
+		6 => ".avif",
+		7 => ".azw",
+		8 => ".bin",
+		9 => ".bmp",
+		10 => ".bz",
+		11 => ".bz2",
+		12 => ".cda",
+		13 => ".csh",
+		14 => ".css",
+		15 => ".csv",
+		16 => ".doc",
+		17 => ".docx",
+		18 => ".eot",
+		19 => ".epub",
+		20 => ".gif",
+		21 => ".gz",
+		22 => ".htm",
+		23 => ".html",
+		24 => ".ico",
+		25 => ".ics",
+		26 => ".jar",
+		27 => ".jpeg",
+		28 => ".jpg",
+		29 => ".js",
+		30 => ".json",
+		31 => ".jsonld",
+		32 => ".md",
+		33 => ".mid",
+		34 => ".midi",
+		35 => ".mjs",
+		36 => ".mp3",
+		37 => ".mp4",
+		38 => ".mpeg",
+		39 => ".mpkg",
+		40 => ".odp",
+		41 => ".ods",
+		42 => ".odt",
+		43 => ".oga",
+		44 => ".ogv",
+		45 => ".ogx",
+		46 => ".opus",
+		47 => ".otf",
+		48 => ".pdf",
+		49 => ".php",
+		50 => ".png",
+		51 => ".ppt",
+		52 => ".pptx",
+		53 => ".rar",
+		54 => ".rtf",
+		55 => ".sh",
+		56 => ".svg",
+		57 => ".tar",
+		58 => ".tif",
+		59 => ".tiff",
+		60 => ".ts",
+		61 => ".ttf",
+		62 => ".txt",
+		63 => ".vsd",
+		64 => ".wasm",
+		65 => ".wav",
+		66 => ".weba",
+		67 => ".webm",
+		68 => ".webp",
+		69 => ".woff",
+		70 => ".woff2",
+		71 => ".xhtml",
+		72 => ".xls",
+		73 => ".xlsx",
+		74 => ".xml",
+		75 => ".xul",
+		76 => ".zip",
+		_ => "",
+	}
+}
