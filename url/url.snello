@@ -1,0 +1,351 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package url reads, builds and writes URLs as RFC 3986 defines them,
+// and query strings as HTML forms encode them.
+//
+//	u := url.Parse("https://ada@example.com:8443/a%20b?q=1&q=2#top")?
+//	u.Scheme             // "https"
+//	u.Hostname()         // "example.com"
+//	u.Port()             // "8443"
+//	u.Path               // "/a b", decoded
+//	u.Query().GetAll("q") // Some(["1", "2"])
+//	u.String()           // the URL written back
+//
+// # What a URL is here
+//
+// A [URL] is read as RFC 3986 defines a URI: a scheme, then either an
+// opaque part, mailto:ada@example.com, or an authority and a path,
+// //user@host:port/path, then a query after ? and a fragment after #.
+// A relative reference, a path with a query or a fragment and no
+// scheme, is read the same way, and [URL.ResolveReference] resolves it
+// against a base.
+//
+// The package follows RFC 3986, which HTTP and the database protocols
+// refer to, and not the URL Standard browsers follow: it does not read
+// a backslash as a slash, trim spaces, map a host through IDNA, or
+// otherwise mend what is not a URL. A control character anywhere is
+// refused; a character RFC 3986 does not allow in a path, a query or a
+// fragment, a space among them, is read as it is and written back
+// escaped.
+//
+// # Parts and escapes
+//
+// [URL.Path] and [URL.Fragment] hold their parts decoded, %20 read as a
+// space; [URL.RawQuery] holds the query as written, since a query's
+// meaning depends on where its escapes are, and [URL.Query] decodes its
+// pairs. Each part is written back escaped as its component allows:
+// [URL.EscapedPath], [URL.EscapedFragment], and [URL.String] for the
+// whole. A path written with escapes it did not need, %41 for A, keeps
+// them, in [URL.RawPath].
+//
+// [PathEscape] and [QueryEscape] escape one path segment and one form
+// value, [PathUnescape] and [QueryUnescape] decode them.
+//
+// # Queries
+//
+// [Values] is a query's keys, each with its values in order: [ParseQuery]
+// reads one, [Values.Encode] writes it, its keys sorted.
+//
+// # Errors
+//
+// Nothing panics. A URL that is not one is an [Error], whose [Kind]
+// says what was wrong and whose message says where:
+//
+//	parse "http://[::1": missing ']' in host
+package url
+
+import "path"
+
+// The password Redacted writes in place of a URL's.
+const redactedPassword = "xxxxx"
+
+// The bytes String makes room for past the parts' own: the separators,
+// and a few escapes.
+const stringRoom = 16
+
+// A URL is a URL or a relative reference, its parts as fields: a
+// program reads them, changes one by assigning it, and writes the URL
+// with String. Path and Fragment hold their parts decoded; RawQuery
+// holds the query as written.
+//
+//	u := url.URL{Scheme: "https", Host: "example.com", Path: "/a b"}
+//	u.String() // "https://example.com/a%20b"
+struct URL impl Clone, Eq {
+	Scheme      string    // the scheme, in lower case: "https"
+	Opaque      string    // the part after the scheme of a URL with no authority or path: "ada@example.com" of mailto:ada@example.com
+	User        Userinfo? // the user name and password before @
+	Host        string    // the host and its port, as written: "example.com:8443", "[::1]:80"
+	Path        string    // the path, decoded: "/a b"
+	RawPath     string    // the path as written, when it holds escapes Path would not be written with; empty otherwise
+	ForceQuery  bool      // a ? with no query after it
+	RawQuery    string    // the query as written, without its ?: "q=1&q=2"
+	Fragment    string    // the fragment, decoded, without its #
+	RawFragment string    // the fragment as written, when it holds escapes Fragment would not be written with
+}
+
+// String writes the URL: the scheme and a colon, then the opaque part,
+// or // with the user information and the host, before a host, user
+// information or a path that starts with /, then the path; a ? and
+// the query; a # and the fragment, each part escaped as its component
+// allows. A path that does not start with / after a host has one put
+// before it, and a relative path whose first segment holds a colon,
+// which would read as a scheme, is written after ./.
+func (u ref URL) String() string {
+	out := make([]byte, 0, len(u.Scheme)+len(u.Opaque)+len(u.Host)+len(u.Path)+len(u.RawQuery)+len(u.Fragment)+stringRoom)
+	if len(u.Scheme) > 0 {
+		out.Extend(u.Scheme.Bytes())
+		out.Push(':')
+	}
+
+	match {
+		len(u.Opaque) > 0 => out.Extend(u.Opaque.Bytes()),
+		_ => {
+			if len(u.Scheme) > 0 || len(u.Host) > 0 || u.User.IsSome() {
+				if len(u.Host) > 0 || u.User.IsSome() || u.Path.HasPrefix("/") {
+					out.Extend("//".Bytes())
+				}
+
+				if user := ref u.User {
+					user.appendTo(mut out)
+					out.Push('@')
+				}
+
+				out.Extend(u.Host.Bytes())
+			}
+
+			if u.writesRawPath() {
+				u.appendPathStart(mut out, ref u.RawPath)
+				out.Extend(u.RawPath.Bytes())
+			} else {
+				u.appendPathStart(mut out, ref u.Path)
+				match {
+					u.Path == "*" => out.Push('*'),
+					_ => appendEscaped(mut out, ref u.Path, pathPart),
+				}
+			}
+		},
+	}
+
+	if u.ForceQuery || len(u.RawQuery) > 0 {
+		out.Push('?')
+		out.Extend(u.RawQuery.Bytes())
+	}
+
+	if len(u.Fragment) > 0 {
+		out.Push('#')
+		match {
+			u.writesRawFragment() => out.Extend(u.RawFragment.Bytes()),
+			_ => appendEscaped(mut out, ref u.Fragment, queryPart),
+		}
+	}
+
+	return out.Text().Clone()
+}
+
+// appendPathStart writes what goes before a path that starts as path
+// does: a / after a host when it has none, or ./ before a relative path
+// whose first segment holds a colon, which would read as a scheme.
+func (u ref URL) appendPathStart(out mut []byte, path ref string) {
+	if len(path) > 0 && path.Bytes()[0] != '/' && len(u.Host) > 0 {
+		out.Push('/')
+	}
+
+	if len(out) == 0 && firstSegmentHasColon(path) {
+		out.Extend("./".Bytes())
+	}
+}
+
+// writesRawPath reports whether RawPath is written for the path: when it
+// is a written form of Path.
+func (u ref URL) writesRawPath() bool {
+	return len(u.RawPath) > 0 && validEncoding(ref u.RawPath, pathPart) && unescapesTo(ref u.RawPath, ref u.Path)
+}
+
+// writesRawFragment reports whether RawFragment is written for the
+// fragment: when it is a written form of Fragment.
+func (u ref URL) writesRawFragment() bool {
+	return len(u.RawFragment) > 0 && validEncoding(ref u.RawFragment, queryPart) && unescapesTo(ref u.RawFragment, ref u.Fragment)
+}
+
+// EscapedPath returns the path as String writes it: RawPath when it is
+// a written form of Path, and Path escaped as a path allows otherwise.
+func (u ref URL) EscapedPath() string {
+	if u.writesRawPath() {
+		return u.RawPath.Clone()
+	}
+
+	if u.Path == "*" {
+		return "*"
+	}
+
+	return escape(ref u.Path, pathPart)
+}
+
+// EscapedFragment returns the fragment as String writes it: RawFragment
+// when it is a written form of Fragment, and Fragment escaped as a
+// fragment allows otherwise.
+func (u ref URL) EscapedFragment() string {
+	if u.writesRawFragment() {
+		return u.RawFragment.Clone()
+	}
+
+	return escape(ref u.Fragment, queryPart)
+}
+
+// Hostname returns the host without its port, and an IPv6 literal
+// without its brackets and with its zone decoded:
+// "[fe80::1%25en0]:80" gives "fe80::1%en0".
+func (u ref URL) Hostname() string {
+	host, _ := splitHostPort(ref u.Host)
+	return host
+}
+
+// Port returns the port of the host, as written, or "" when it has none.
+func (u ref URL) Port() string {
+	_, port := splitHostPort(ref u.Host)
+	return port
+}
+
+// IsAbs reports whether the URL has a scheme.
+func (u ref URL) IsAbs() bool {
+	return len(u.Scheme) > 0
+}
+
+// RequestURI returns what an HTTP request names the URL by: the opaque
+// part, or the escaped path, "/" when it is empty, then a ? and the
+// query when it has one.
+func (u ref URL) RequestURI() string {
+	result := match {
+		len(u.Opaque) == 0 => {
+			path := u.EscapedPath()
+			match {
+				len(path) == 0 => "/",
+				_ => path,
+			}
+		},
+		u.Opaque.HasPrefix("//") => u.Scheme + ":" + u.Opaque,
+		_ => u.Opaque.Clone(),
+	}
+
+	if u.ForceQuery || len(u.RawQuery) > 0 {
+		result = result + "?" + u.RawQuery
+	}
+
+	return result
+}
+
+// Query returns the pairs of the query, decoded, passing over a pair
+// that is not well formed; ParseQuery of RawQuery reports it instead.
+func (u ref URL) Query() Values {
+	return readQuery(ref u.RawQuery, false).Ok() ?? NewValues()
+}
+
+// Redacted returns the URL as String writes it, its password, when it
+// has one, written xxxxx: for a log, which should not hold a password.
+func (u ref URL) Redacted() string {
+	if user := ref u.User {
+		if user.Password.IsSome() {
+			hidden := u.Clone()
+			hidden.User = Some(UserPassword(user.Username.Clone(), redactedPassword))
+			return hidden.String()
+		}
+	}
+
+	return u.String()
+}
+
+// Parse parses s as a reference and resolves it against u, as
+// ResolveReference does.
+//
+//	base := url.Parse("https://example.com/a/b")?
+//	base.Parse("../c")?.String() // "https://example.com/c"
+func (u ref URL) Parse(s ref string) Result<URL, Error> {
+	reference := Parse(s)?
+	return Ok(u.ResolveReference(ref reference))
+}
+
+// JoinPath returns the URL with elements added to its path, each
+// separated by /, the result cleaned of . and .. segments and of
+// repeated slashes; a last element that ends with / keeps it. The
+// elements are written forms, their escapes kept.
+//
+//	base.JoinPath("users", "42") // https://example.com/a/b/users/42
+func (u ref URL) JoinPath(elements ...ref string) URL {
+	joined := u.EscapedPath()
+	if len(joined) > 0 {
+		joined = path.Clean(ref joined)
+	}
+
+	for _, element := range elements {
+		joined = path.Join(ref joined, element)
+	}
+
+	if len(elements) > 0 && elements[len(elements)-1].HasSuffix("/") && !joined.HasSuffix("/") {
+		joined = joined + "/"
+	}
+
+	if !joined.HasPrefix("/") && len(u.Host) > 0 {
+		joined = "/" + joined
+	}
+
+	result := u.Clone()
+	result.setPath(ref joined)
+	return result
+}
+
+// setPath sets Path to p decoded and RawPath to p when p is not how
+// Path would be written; a p that does not decode keeps the path as it
+// was.
+func (u mut URL) setPath(p ref string) {
+	if decoded := unescape(p, false).Ok() {
+		u.Path = decoded
+		u.RawPath = match {
+			escape(ref u.Path, pathPart) == *p => "",
+			_ => p.Clone(),
+		}
+	}
+}
+
+// A Userinfo is the user name and the password of a URL's authority.
+// The password is an option: user@host has none, and user:@host an
+// empty one.
+struct Userinfo impl Clone, Eq {
+	Username string
+	Password string?
+}
+
+// String returns the user information as a URL writes it, escaped:
+// the user name, and a colon and the password when there is one.
+func (u ref Userinfo) String() string {
+	out := []byte{}
+	u.appendTo(mut out)
+	return out.Text().Clone()
+}
+
+// appendTo writes the user information after out, as String writes it.
+func (u ref Userinfo) appendTo(out mut []byte) {
+	appendEscaped(mut out, ref u.Username, userPart)
+	if password := ref u.Password {
+		out.Push(':')
+		appendEscaped(mut out, password, passwordPart)
+	}
+}
+
+// User returns user information of a user name and no password.
+func User(username string) Userinfo {
+	return Userinfo{Username: username, Password: None}
+}
+
+// UserPassword returns user information of a user name and a password.
+func UserPassword(username string, password string) Userinfo {
+	return Userinfo{Username: username, Password: Some(password)}
+}
+
+// firstSegmentHasColon reports whether the first segment of the path p
+// holds a colon, which would read as a scheme were p written first.
+func firstSegmentHasColon(p ref string) bool {
+	end := p.IndexByte('/') ?? len(p)
+	return p.Bytes()[:end].Text().IndexByte(':').IsSome()
+}

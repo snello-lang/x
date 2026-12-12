@@ -1,0 +1,155 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "sort"
+
+// The operation an Error of reading a query names.
+const queryOp = "parse query"
+
+// Values is a query string's keys, each with its values in the order
+// they came, as HTML forms send them and Encode writes them.
+//
+//	v := url.NewValues()
+//	v.Add("tag", "a")
+//	v.Add("tag", "b")
+//	v.Set("page", "2")
+//	v.Encode() // "page=2&tag=a&tag=b"
+struct Values impl Clone {
+	pairs map[string][]string
+}
+
+// NewValues returns values with no key.
+func NewValues() Values {
+	return Values{pairs: map[string][]string{}}
+}
+
+// ParseQuery reads a query string, key=value pairs separated by &, each
+// key and value decoded as a form value, + as a space; a pair with no =
+// is a key with an empty value, and an empty pair is passed over. A ;,
+// which is no separator, and a % not followed by two hexadecimal digits
+// are errors.
+//
+//	v := url.ParseQuery("q=snello+lang&page=2")?
+//	v.Get("q") // Some("snello lang")
+func ParseQuery(query ref string) Result<Values, Error> {
+	return match readQuery(query, true) {
+		Ok(values) => Ok(values),
+		Err(f) => Err(refused(queryOp, query, f)),
+	}
+}
+
+// Get returns the first value of key, or None when key has none.
+func (v ref Values) Get(key ref string) ref string? {
+	return match v.pairs.Get(key) {
+		Some(values) => values.First(),
+		None => None,
+	}
+}
+
+// GetAll returns every value of key, in order, or None when key has
+// none.
+func (v ref Values) GetAll(key ref string) (ref []string)? {
+	return v.pairs.Get(key)
+}
+
+// Has reports whether key has a value.
+func (v ref Values) Has(key ref string) bool {
+	return v.pairs.Contains(key)
+}
+
+// Set makes value the one value of key.
+func (v mut Values) Set(key string, value string) {
+	v.pairs.Insert(key, []string{value})
+}
+
+// Add adds value after the values key has.
+func (v mut Values) Add(key string, value string) {
+	v.pairs.GetOrInsert(key, []string{}).Push(value)
+}
+
+// Del removes key and its values.
+func (v mut Values) Del(key ref string) {
+	_ = v.pairs.Remove(key)
+}
+
+// Keys returns the keys, sorted.
+func (v ref Values) Keys() []string {
+	keys := []string{}
+	for key, _ := range ref v.pairs {
+		keys.Push(key.Clone())
+	}
+
+	sort.Sort(mut keys)
+	return keys
+}
+
+// Encode writes the values as a query string: key=value pairs, each
+// escaped as a form value, separated by &, sorted by key and each key's
+// values in their order, so that the same values always write the same
+// text.
+func (v ref Values) Encode() string {
+	out := []byte{}
+	for _, key := range ref v.Keys() {
+		for _, value := range v.pairs.Get(key).Expect("a key of the values") {
+			if len(out) > 0 {
+				out.Push('&')
+			}
+
+			out.Extend(ref escape(key, formPart).Bytes())
+			out.Push('=')
+			out.Extend(ref escape(value, formPart).Bytes())
+		}
+	}
+
+	return out.Text().Clone()
+}
+
+// readQuery reads a query string into values; strict says whether a
+// pair that is not well formed fails the read or is passed over.
+func readQuery(query ref string, strict bool) Result<Values, failure> {
+	values := NewValues()
+	bytes := query.Bytes()
+	for start := 0; start <= len(bytes); {
+		end := bytes[start:].Text().IndexByte('&').Map(func(at int) int { return start + at }) ?? len(bytes)
+		pair := bytes[start:end].Text()
+		start = end + 1
+		if len(pair) == 0 {
+			continue
+		}
+
+		if pair.IndexByte(';').IsSome() {
+			if strict {
+				return fail(SemicolonInQuery, pair)
+			}
+
+			continue
+		}
+
+		pairBytes := pair.Bytes()
+		equals := pair.IndexByte('=') ?? len(pairBytes)
+		key := unescape(pairBytes[:equals].Text(), true)
+		var value Result<string, failure> = Ok("")
+		if equals < len(pairBytes) {
+			value = unescape(pairBytes[equals+1:].Text(), true)
+		}
+
+		match (key, value) {
+			(Ok(k), Ok(v)) => values.Add(k, v),
+			(Err(f), _) => {
+				if strict {
+					return Err(f)
+				}
+			},
+			(_, Err(f)) => {
+				if strict {
+					return Err(f)
+				}
+			},
+		}
+	}
+
+	return Ok(values)
+}

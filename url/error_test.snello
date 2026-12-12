@@ -1,0 +1,14 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "expect"
+
+// An error's message names the operation, the URL and what was wrong.
+func TestErrorMessage() {
+	expect.Equal(ref Parse("http://[::1").Err().Expect("refused").Error(), ref "parse \"http://[::1\": missing ']' in host")
+	expect.Equal(ref Parse("http://h/%zz").Err().Expect("refused").Error(), ref "parse \"http://h/%zz\": invalid URL escape \"%zz\"")
+	expect.Equal(ref ParseQuery("a;b").Err().Expect("refused").Error(), ref "parse query \"a;b\": invalid semicolon separator in query")
+}

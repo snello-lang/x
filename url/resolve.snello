@@ -1,0 +1,131 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+// ResolveReference resolves reference against u as its base, by RFC
+// 3986 section 5.2: a reference with a scheme is itself, one with an
+// authority takes the base's scheme, an empty path takes the base's path
+// and, with no query of its own, its query, an absolute path replaces
+// the base's, and a relative path is merged with the base's directory;
+// the dot segments of the path are then removed, by section 5.2.4. The
+// fragment is always the reference's. Against an opaque base,
+// mailto:ada@example.com, a reference with an empty path keeps the
+// opaque part, and one with a path is a path of the base's scheme.
+//
+//	base := url.Parse("http://a/b/c/d;p?q")?
+//	base.ResolveReference(ref url.Parse("../g")?).String() // "http://a/b/g"
+func (u ref URL) ResolveReference(reference ref URL) URL {
+	target := reference.Clone()
+	if len(reference.Scheme) > 0 {
+		if len(reference.Opaque) == 0 {
+			target.setPath(ref removeDotSegments(ref reference.EscapedPath()))
+		}
+
+		return target
+	}
+
+	target.Scheme = u.Scheme.Clone()
+	if len(reference.Host) > 0 || reference.User.IsSome() {
+		target.setPath(ref removeDotSegments(ref reference.EscapedPath()))
+		return target
+	}
+
+	target.Host = u.Host.Clone()
+	target.User = match ref u.User {
+		Some(user) => Some(user.Clone()),
+		None => None,
+	}
+
+	path := reference.EscapedPath()
+	if len(path) == 0 && len(u.Opaque) > 0 {
+		target.Opaque = u.Opaque.Clone()
+		return target
+	}
+
+	match {
+		len(path) == 0 => {
+			target.Path = u.Path.Clone()
+			target.RawPath = u.RawPath.Clone()
+			if !reference.ForceQuery && len(reference.RawQuery) == 0 {
+				target.ForceQuery = u.ForceQuery
+				target.RawQuery = u.RawQuery.Clone()
+			}
+		},
+		path.HasPrefix("/") => target.setPath(ref removeDotSegments(ref path)),
+		_ => target.setPath(ref removeDotSegments(ref merge(u, ref path))),
+	}
+
+	return target
+}
+
+// merge joins a relative path to the base's, by RFC 3986 section 5.2.3:
+// after / when the base has an authority and no path, and otherwise
+// after the base's path up to its last /.
+func merge(base ref URL, relative ref string) string {
+	if (len(base.Host) > 0 || base.User.IsSome()) && len(base.Path) == 0 {
+		return "/" + relative
+	}
+
+	basePath := base.EscapedPath()
+	return match basePath.LastIndexByte('/') {
+		Some(at) => basePath.Bytes()[:at+1].Text() + relative,
+		None => relative.Clone(),
+	}
+}
+
+// removeDotSegments removes the . and .. segments of a path, by RFC 3986
+// section 5.2.4: a . is dropped, a .. drops the segment before it, and
+// neither climbs above the root.
+func removeDotSegments(path ref string) string {
+	input := path.Bytes()
+	output := []byte{}
+	for i := 0; i < len(input); {
+		rest := input[i:].Text()
+		match {
+			rest.HasPrefix("../") => i += 3,
+			rest.HasPrefix("./") => i += 2,
+			rest.HasPrefix("/./") => i += 2,
+			*rest == "/." => {
+				output.Push('/')
+				i += 2
+			},
+			rest.HasPrefix("/../") || *rest == "/.." => {
+				dropLastSegment(mut output)
+				match {
+					*rest == "/.." => {
+						output.Push('/')
+						i += 3
+					},
+					_ => i += 3,
+				}
+			},
+			*rest == "." || *rest == ".." => i += len(rest),
+			_ => {
+				end := match input[i+1:].Text().IndexByte('/') {
+					Some(at) => i + 1 + at,
+					None => len(input),
+				}
+
+				if input[i] != '/' {
+					end = input[i:].Text().IndexByte('/').Map(func(at int) int { return i + at }) ?? len(input)
+				}
+
+				output.Extend(ref input[i:end])
+				i = end
+			},
+		}
+	}
+
+	return output.Text().Clone()
+}
+
+// dropLastSegment removes the last segment of the output and the / before
+// it, as a .. does.
+func dropLastSegment(output mut []byte) {
+	match output.Text().LastIndexByte('/') {
+		Some(at) => output.Truncate(at),
+		None => output.Clear(),
+	}
+}

@@ -1,0 +1,42 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "expect"
+
+// A query is read with its repeated keys in order and written sorted.
+func TestParseQuery() {
+	v := ParseQuery("q=snello+lang&tag=a&tag=b&flag&&empty=").Expect("a query")
+	expect.Equal(ref v.Get("q").Expect("q"), ref "snello lang")
+	expect.EqualSlice(v.GetAll("tag").Expect("tags"), ref []string{"a", "b"})
+	expect.Equal(ref v.Get("flag").Expect("flag"), ref "")
+	expect.Equal(ref v.Get("empty").Expect("empty"), ref "")
+	expect.Equal(ref v.Encode(), ref "empty=&flag=&q=snello+lang&tag=a&tag=b")
+}
+
+// A ; and a bad escape are refused.
+func TestParseQueryRefused() {
+	expect.Equal(ref ParseQuery("a=1;b=2").Err().Expect("refused").Kind, ref SemicolonInQuery)
+	expect.Equal(ref ParseQuery("a=%zz").Err().Expect("refused").Kind, ref InvalidEscape)
+}
+
+// Values are set, added, removed and written.
+func TestValues() {
+	v := NewValues()
+	v.Add("tag", "a")
+	v.Add("tag", "b")
+	v.Set("page", "2")
+	expect.True(v.Has("page"))
+	expect.Equal(ref v.Encode(), ref "page=2&tag=a&tag=b")
+	v.Set("tag", "c")
+	v.Del("page")
+	expect.False(v.Has("page"))
+	expect.IsNone(v.Get("page"))
+	expect.Equal(ref v.Encode(), ref "tag=c")
+	expect.EqualSlice(ref v.Keys(), ref []string{"tag"})
+	v.Del("absent")
+	expect.Equal(ref v.Encode(), ref "tag=c")
+	expect.Equal(ref ParseQuery("").Expect("an empty query").Encode(), ref "")
+}

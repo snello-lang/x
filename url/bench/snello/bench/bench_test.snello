@@ -1,0 +1,56 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"testing"
+
+	"x/url"
+)
+
+// urls are the URLs every row reads: the forms a server and a client
+// meet most.
+func urls() []string {
+	return []string{
+		"https://example.com/",
+		"https://api.example.com/v1/items/42?expand=owner&fields=name,price",
+		"http://ada:secret@db.internal:5432/app?sslmode=disable",
+		"https://example.com/search?q=snello+language&page=2#results",
+		"http://[2001:db8::1]:8080/metrics",
+		"/static/css/site.css?v=7",
+	}
+}
+
+func BenchmarkParse() {
+	all := urls()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		for _, s := range ref all {
+			_ = url.Parse(s)
+		}
+	}
+}
+
+func BenchmarkString() {
+	parsed := []url.URL{}
+	for _, s := range ref urls() {
+		parsed.Push(url.Parse(s).Expect("a URL"))
+	}
+
+	testing.ReportAllocs()
+	for testing.Loop() {
+		for _, u := range ref parsed {
+			_ = u.String()
+		}
+	}
+}
+
+func BenchmarkQuery() {
+	u := url.Parse("https://example.com/search?q=snello+language&page=2&tag=a&tag=b&sort=price").Expect("a URL")
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = u.Query()
+	}
+}

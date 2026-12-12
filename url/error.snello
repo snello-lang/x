@@ -1,0 +1,87 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+// A Kind says what was wrong with a URL a function refused.
+enum Kind impl Copy, Eq {
+	// InvalidEscape is a % not followed by two hexadecimal digits.
+	InvalidEscape
+	// InvalidHostCharacter is a character a host name cannot hold.
+	InvalidHostCharacter
+	// InvalidAddress is an IPv6 literal between brackets that is no
+	// IPv6 address.
+	InvalidAddress
+	// InvalidPort is a port that is not digits.
+	InvalidPort
+	// MissingBracket is an IPv6 literal with no closing bracket.
+	MissingBracket
+	// MissingScheme is a URL that starts with a colon.
+	MissingScheme
+	// ColonInFirstSegment is a relative reference whose first path
+	// segment holds a colon, which would read as a scheme.
+	ColonInFirstSegment
+	// InvalidUserinfo is user information holding a character it
+	// cannot hold.
+	InvalidUserinfo
+	// ControlCharacter is a control character, which no URL holds.
+	ControlCharacter
+	// EmptyURL is an empty string where a URL is required.
+	EmptyURL
+	// InvalidRequestTarget is a URL that is no target of a request:
+	// neither absolute nor an absolute path.
+	InvalidRequestTarget
+	// SemicolonInQuery is a ; in a query, which is no separator.
+	SemicolonInQuery
+}
+
+// An Error is a URL refused: the operation, parse or unescape, the URL
+// as it was given, what was wrong, and the text it was wrong at, when
+// there is one.
+//
+//	parse "http://[::1": missing ']' in host
+struct Error impl Error {
+	Op   string
+	URL  string
+	Kind Kind
+	Text string
+}
+
+// Error returns the message: the operation, the URL quoted, and what
+// was wrong.
+func (e ref Error) Error() string {
+	reason := match e.Kind {
+		InvalidEscape => "invalid URL escape \"" + e.Text + "\"",
+		InvalidHostCharacter => "invalid character \"" + e.Text + "\" in host name",
+		InvalidAddress => "invalid IPv6 address \"" + e.Text + "\" in host",
+		InvalidPort => "invalid port \"" + e.Text + "\" after host",
+		MissingBracket => "missing ']' in host",
+		MissingScheme => "missing protocol scheme",
+		ColonInFirstSegment => "first path segment in URL cannot contain colon",
+		InvalidUserinfo => "invalid character \"" + e.Text + "\" in user information",
+		ControlCharacter => "invalid control character in URL",
+		EmptyURL => "empty url",
+		InvalidRequestTarget => "invalid URI for request",
+		SemicolonInQuery => "invalid semicolon separator in query",
+	}
+
+	return e.Op + " \"" + e.URL + "\": " + reason
+}
+
+// A failure is what a part of the parser found wrong, before the
+// operation and the URL are known: the kind and the text.
+struct failure {
+	kind Kind
+	text string
+}
+
+// fail returns a failure of kind at text.
+func fail<T>(kind Kind, text ref string) Result<T, failure> {
+	return Err(failure{kind: kind, text: text.Clone()})
+}
+
+// refused returns the Error of a failure in op on the URL s.
+func refused(op ref string, s ref string, f failure) Error {
+	return Error{Op: op.Clone(), URL: s.Clone(), Kind: f.kind, Text: f.text}
+}

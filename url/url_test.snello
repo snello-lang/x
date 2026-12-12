@@ -1,0 +1,110 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "expect"
+
+// A parsed URL's parts are as the RFC reads them, and it writes back as
+// it was written.
+func TestParts() {
+	u := Parse("HTTPS://ada:se%3Acret@example.com:8443/a%20b/c?q=1&q=2#to%20p").Expect("a URL")
+	expect.Equal(ref u.Scheme, ref "https")
+	match ref u.User {
+		Some(user) => {
+			expect.Equal(ref user.Username, ref "ada")
+			expect.Equal(ref user.Password, ref Some("se:cret"))
+		},
+		None => expect.Fail("no user"),
+	}
+
+	expect.Equal(ref u.Host, ref "example.com:8443")
+	expect.Equal(ref u.Hostname(), ref "example.com")
+	expect.Equal(ref u.Port(), ref "8443")
+	expect.Equal(ref u.Path, ref "/a b/c")
+	expect.Equal(ref u.EscapedPath(), ref "/a%20b/c")
+	expect.Equal(ref u.RawQuery, ref "q=1&q=2")
+	expect.Equal(ref u.Fragment, ref "to p")
+	expect.Equal(ref u.String(), ref "https://ada:se:cret@example.com:8443/a%20b/c?q=1&q=2#to%20p")
+	expect.Equal(ref u.Redacted(), ref "https://ada:xxxxx@example.com:8443/a%20b/c?q=1&q=2#to%20p")
+	expect.True(u.IsAbs())
+	expect.Equal(ref u.RequestURI(), ref "/a%20b/c?q=1&q=2")
+}
+
+// URLs parsed and written back give their own text.
+func TestRoundTrip() {
+	urls := []string{
+		"http://example.com",
+		"http://example.com/",
+		"https://example.com/path?query#fragment",
+		"mailto:ada@example.com",
+		"file:///etc/hosts",
+		"http://[::1]:8080/x",
+		"http://[fe80::1%25en0]/",
+		"http://user@host/",
+		"http://user:@host/",
+		"//example.com/a",
+		"/a/b?c=d",
+		"a/b",
+		"?q",
+		"#f",
+		"http://example.com/a%41b",
+		"http://example.com/a;b=c/d!e*f",
+		"http://example.com?",
+		"postgres://ada:pw@db.internal:5432/app?sslmode=disable",
+	}
+
+	for _, s := range ref urls {
+		expect.Equal(ref Parse(s).Expect("a URL").String(), s)
+	}
+}
+
+// A URL built from a literal writes its parts escaped.
+func TestBuilt() {
+	u := URL{Scheme: "https", Host: "example.com", Path: "/a b", RawQuery: "x=1", Fragment: "c d"}
+	expect.Equal(ref u.String(), ref "https://example.com/a%20b?x=1#c%20d")
+	relative := URL{Path: "a:b/c"}
+	expect.Equal(ref relative.String(), ref "./a:b/c")
+	noSlash := URL{Scheme: "http", Host: "h", Path: "x"}
+	expect.Equal(ref noSlash.String(), ref "http://h/x")
+}
+
+// JoinPath adds segments and cleans the path.
+func TestJoinPath() {
+	base := Parse("https://example.com/a/b").Expect("a URL")
+	expect.Equal(ref base.JoinPath("c", "d").String(), ref "https://example.com/a/b/c/d")
+	expect.Equal(ref base.JoinPath("../c").String(), ref "https://example.com/a/c")
+	expect.Equal(ref base.JoinPath("c/").String(), ref "https://example.com/a/b/c/")
+}
+
+// The smaller accessors: a request's target of an opaque URL, a URL with
+// no password redacted, the host and port of a name and of a literal
+// with no port, and a joined path cleaned with no element.
+func TestAccessors() {
+	expect.Equal(ref Parse("mailto:ada@example.com").Expect("a URL").RequestURI(), ref "ada@example.com")
+	expect.Equal(ref Parse("http://ada@h/").Expect("a URL").Redacted(), ref "http://ada@h/")
+	plain := Parse("http://example.com/").Expect("a URL")
+	expect.Equal(ref plain.Hostname(), ref "example.com")
+	expect.Equal(ref plain.Port(), ref "")
+	literal := Parse("http://[::1]/").Expect("a URL")
+	expect.Equal(ref literal.Hostname(), ref "::1")
+	expect.Equal(ref literal.Port(), ref "")
+	expect.Equal(ref Parse("http://h/a/./b/../c").Expect("a URL").JoinPath().String(), ref "http://h/a/c")
+}
+
+// The user information of a URL is made and written.
+func TestUserinfo() {
+	expect.Equal(ref User("ada").String(), ref "ada")
+	expect.Equal(ref UserPassword("ada", "p@ss:w").String(), ref "ada:p%40ss:w")
+	u := URL{Scheme: "ftp", User: Some(User("a b")), Host: "h"}
+	expect.Equal(ref u.String(), ref "ftp://a%20b@h")
+}
+
+// Query gives the pairs of RawQuery, passing over a malformed one.
+func TestQuery() {
+	u := Parse("http://h/?a=1&b=%zz&a=2").Expect("a URL")
+	q := u.Query()
+	expect.Equal(ref len(q.GetAll("a").Expect("a")), ref 2)
+	expect.False(q.Has("b"))
+}
