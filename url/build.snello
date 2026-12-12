@@ -1,0 +1,344 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+// The bytes the separators of a URL take at most: the scheme's colon,
+// the authority's two slashes, the password's colon and the user's @, a
+// path's leading / or ./, the query's ? and the fragment's #.
+const separatorRoom = 9
+
+// The bytes a zone's % is written as in a host, as RFC 6874 writes it.
+const zoneEscape = "%25"
+
+// A span is a part of a URL, by the offsets of its first byte and of the
+// byte after its last in the URL's text.
+struct span impl Copy, Clone, Eq {
+	from int
+	to   int
+}
+
+// A piece is a part of a URL to write: its written form, escapes in it,
+// as Parse reads it and a URL holds it, or, when decoded is true, its
+// decoded form, as Parts and the setters take it, which is written
+// escaped.
+struct piece {
+	text    ref string
+	decoded bool
+}
+
+// pieces are a URL's parts, as views, which assemble writes into one
+// URL. The scheme, the opaque part and the host are written as they are,
+// the query raw, every % of it kept, and the user information, the path
+// and the fragment are pieces, each written or decoded.
+struct pieces {
+	scheme    ref string
+	opaque    ref string
+	authority bool        // the URL writes // before its host, empty or not
+	username  piece?
+	password  piece?
+	host      ref string
+	path      piece
+	query     ref string?
+	fragment  piece?
+}
+
+// size returns the bytes the pieces take in a URL, its decoded forms
+// included, so that assemble makes one allocation: exactly for a decoded
+// piece, and for a written one by its length, a written piece that holds
+// a byte its part may not, which is no valid URL, growing the buffer.
+func (p ref pieces) size() int {
+	total := len(p.scheme) + len(p.opaque) + len(p.host) + separatorRoom
+	if p.host.Index(zoneEscape).IsSome() {
+		total += len(p.host)
+	}
+
+	total += room(p.path, pathPart)
+	if name := p.username {
+		total += room(name, userPart)
+	}
+
+	if password := p.password {
+		total += room(password, passwordPart)
+	}
+
+	if fragment := p.fragment {
+		total += room(fragment, queryPart)
+	}
+
+	if query := p.query {
+		total += len(query)
+	}
+
+	return total
+}
+
+// assemble writes the pieces into one URL: the URL as String writes it,
+// each part written as its component allows, then the decoded forms of
+// the parts that hold escapes, all in one buffer, which becomes the URL's
+// text. A URL is one allocation.
+//
+// A URL with an opaque part has no user information, host or path. A
+// path that starts with // is written after an authority, empty if need
+// be, so that it does not read as one; a path with no / first, after a
+// scheme and no authority, is the opaque part, as Parse reads it.
+func assemble(p ref pieces) URL {
+	buffer := make([]byte, 0, p.size())
+	u := URL{}
+	if len(p.scheme) > 0 {
+		for _, c := range p.scheme.Bytes() {
+			buffer.Push(lower(*c))
+		}
+
+		u.scheme = span{0, len(buffer)}
+		buffer.Push(':')
+	}
+
+	path := p.path.text
+	rooted := path.HasPrefix("/")
+	authority := p.authority || len(p.host) > 0 || p.username.IsSome() || path.HasPrefix("//")
+	match {
+		len(p.opaque) > 0 => u.opaque = appendSpan(mut buffer, p.opaque),
+		len(p.scheme) > 0 && !authority && len(path) > 0 && !rooted => {
+			u.opaque = appendPiece(mut buffer, p.path, pathPart)
+		},
+		_ => {
+			if authority {
+				buffer.Extend("//".Bytes())
+				if name := p.username {
+					u.username = Some(appendPiece(mut buffer, name, userPart))
+					if password := p.password {
+						buffer.Push(':')
+						u.password = Some(appendPiece(mut buffer, password, passwordPart))
+					}
+
+					buffer.Push('@')
+				}
+
+				u.host = appendSpan(mut buffer, p.host)
+			}
+
+			pathFrom := len(buffer)
+			if len(buffer) == 0 && firstSegmentHasColon(path) {
+				buffer.Extend("./".Bytes())
+			}
+
+			if authority && len(path) > 0 && !rooted {
+				buffer.Push('/')
+			}
+
+			u.escapedPath = match {
+				*path == "*" => appendSpan(mut buffer, path),
+				_ => appendPiece(mut buffer, p.path, pathPart),
+			}
+
+			u.escapedPath.from = pathFrom
+		},
+	}
+
+	if query := p.query {
+		buffer.Push('?')
+		u.query = Some(appendRepaired(mut buffer, query, rawQueryPart))
+	}
+
+	if fragment := p.fragment {
+		buffer.Push('#')
+		u.escapedFragment = appendPiece(mut buffer, fragment, queryPart)
+	}
+
+	u.length = len(buffer)
+	u.path = decodedSpan(mut buffer, u.escapedPath)
+	if p.fragment.IsSome() {
+		u.fragment = Some(decodedSpan(mut buffer, u.escapedFragment))
+	}
+
+	if at := u.username {
+		u.username = Some(decodedSpan(mut buffer, at))
+	}
+
+	if at := u.password {
+		u.password = Some(decodedSpan(mut buffer, at))
+	}
+
+	u.port = portSpan(ref buffer, u.host)
+	u.hostname = hostnameSpan(mut buffer, u.host, u.port)
+	u.text = string(buffer)
+	return u
+}
+
+// written returns a piece of a written form.
+func written(text ref string) piece {
+	return piece{text: text, decoded: false}
+}
+
+// decoded returns a piece of a decoded form.
+func decoded(text ref string) piece {
+	return piece{text: text, decoded: true}
+}
+
+// room returns the bytes a piece takes in a URL: its written form, and
+// its decoded form after the URL when the written form holds an escape.
+func room(q ref piece, part byte) int {
+	if !q.decoded {
+		return match q.text.IndexByte('%') {
+			Some(_) => 2 * len(q.text),
+			None => len(q.text),
+		}
+	}
+
+	length := escapedLength(q.text, part)
+	if length != len(q.text) {
+		length += len(q.text)
+	}
+
+	return length
+}
+
+// escapedLength returns the bytes s takes escaped as part allows.
+func escapedLength(s ref string, part byte) int {
+	length := 0
+	for _, c := range s.Bytes() {
+		match {
+			allowed(*c, part) => length += 1,
+			_ => length += 3,
+		}
+	}
+
+	return length
+}
+
+// appendSpan writes s after buffer as it is, and returns where it went.
+func appendSpan(buffer mut []byte, s ref string) span {
+	from := len(buffer)
+	buffer.Extend(s.Bytes())
+	return span{from, len(buffer)}
+}
+
+// appendPiece writes a piece after buffer as part allows, and returns
+// where it went: a decoded form escaped, and a written one as
+// appendRepaired writes it.
+func appendPiece(buffer mut []byte, q ref piece, part byte) span {
+	if q.decoded {
+		from := len(buffer)
+		appendEscaped(mut buffer, q.text, part)
+		return span{from, len(buffer)}
+	}
+
+	return appendRepaired(mut buffer, q.text, part)
+}
+
+// appendRepaired writes a written form after buffer, and returns where it
+// went: each escape as it is, and each other byte part may not hold, a %
+// with no two hexadecimal digits after it among them, escaped. A valid
+// written form is written as it is.
+func appendRepaired(buffer mut []byte, s ref string, part byte) span {
+	from := len(buffer)
+	if validEncoding(s, part) {
+		buffer.Extend(s.Bytes())
+		return span{from, len(buffer)}
+	}
+
+	bytes := s.Bytes()
+	for i := 0; i < len(bytes); i++ {
+		c := bytes[i]
+		match {
+			isEscapeAt(bytes, i) => {
+				buffer.Extend(ref bytes[i : i+3])
+				i += 2
+			},
+			allowed(c, part) => buffer.Push(c),
+			_ => {
+				buffer.Push('%')
+				buffer.Push(upperHex[int(c>>4)])
+				buffer.Push(upperHex[int(c&0xf)])
+			},
+		}
+	}
+
+	return span{from, len(buffer)}
+}
+
+// decodedSpan returns where the decoded form of the part written at at
+// is: the written part itself when it holds no escape, and otherwise its
+// escapes decoded, written after it into buffer.
+func decodedSpan(buffer mut []byte, at span) span {
+	if buffer[at.from:at.to].Text().IndexByte('%').IsNone() {
+		return at
+	}
+
+	from := len(buffer)
+	appendDecoded(mut buffer, at)
+	return span{from, len(buffer)}
+}
+
+// appendDecoded writes the bytes of buffer at at after it, each escape
+// decoded; a % with no two hexadecimal digits after it is written as it
+// is.
+func appendDecoded(buffer mut []byte, at span) {
+	for i := at.from; i < at.to; {
+		c := buffer[i]
+		if c == '%' && i+2 < at.to && hexValue(buffer[i+1]) >= 0 && hexValue(buffer[i+2]) >= 0 {
+			buffer.Push(byte(hexValue(buffer[i+1])*16 + hexValue(buffer[i+2])))
+			i += 3
+		} else {
+			buffer.Push(c)
+			i += 1
+		}
+	}
+}
+
+// portSpan returns where the port of the host at host is: the digits
+// after the last colon outside brackets, empty for none.
+func portSpan(buffer ref []byte, host span) span {
+	text := buffer[host.from:host.to].Text()
+	bracket := text.LastIndexByte(']')
+	match text.LastIndexByte(':') {
+		Some(colon) => {
+			if bracket.IsNone() || colon > bracket.Expect("a bracket") {
+				return span{host.from + colon + 1, host.to}
+			}
+		},
+		None => {},
+	}
+
+	return span{host.to, host.to}
+}
+
+// hostnameSpan returns where the host without its port is: an IPv6
+// literal without its brackets, and with its zone decoded, written after
+// the URL when it has a zone.
+func hostnameSpan(buffer mut []byte, host span, port span) span {
+	end := host.to
+	if port.from > host.from && port.from <= host.to && port.from > 0 && buffer[port.from-1] == ':' {
+		end = port.from - 1
+	}
+
+	if end > host.from && buffer[host.from] == '[' && buffer[end-1] == ']' {
+		inner := span{host.from + 1, end - 1}
+		if buffer[inner.from:inner.to].Text().Index(zoneEscape).IsNone() {
+			return inner
+		}
+
+		from := len(buffer)
+		appendDecoded(mut buffer, inner)
+		return span{from, len(buffer)}
+	}
+
+	return span{host.from, end}
+}
+
+// isEscapeAt reports whether bytes holds an escape at i: a % and two
+// hexadecimal digits.
+func isEscapeAt(bytes ref []byte, i int) bool {
+	return bytes[i] == '%' && i+2 < len(bytes) && hexValue(bytes[i+1]) >= 0 && hexValue(bytes[i+2]) >= 0
+}
+
+// lower returns the ASCII letter c in lower case, and c otherwise.
+func lower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+
+	return c
+}

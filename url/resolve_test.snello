@@ -69,14 +69,15 @@ func TestRFC3986Examples() {
 }
 
 // Against an opaque base, a reference with an empty path keeps the
-// opaque part and one with a path is a path of the base's scheme.
+// opaque part and the base's query, and one with a path is a path of the
+// base's scheme, the URL Parse reads from its text.
 func TestOpaqueBase() {
-	base := Parse("mailto:ada@example.com").Expect("the base")
-	expect.Equal(ref base.ResolveReference(ref Parse("").Expect("empty")).String(), ref "mailto:ada@example.com")
-	expect.Equal(ref base.ResolveReference(ref Parse("#top").Expect("a fragment")).String(), ref "mailto:ada@example.com#top")
+	base := Parse("mailto:ada@example.com?subject=x").Expect("the base")
+	expect.Equal(ref base.ResolveReference(ref Parse("").Expect("empty")).String(), ref "mailto:ada@example.com?subject=x")
+	expect.Equal(ref base.ResolveReference(ref Parse("#top").Expect("a fragment")).String(), ref "mailto:ada@example.com?subject=x#top")
 	resolved := base.ResolveReference(ref Parse("x").Expect("a path"))
-	expect.Equal(ref resolved.Opaque, ref "")
 	expect.Equal(ref resolved.String(), ref "mailto:x")
+	expect.Equal(ref resolved, ref Parse("mailto:x").Expect("the same URL"))
 }
 
 // Dot segments are removed as RFC 3986 section 5.2.4 says.

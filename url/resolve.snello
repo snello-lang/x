@@ -12,59 +12,64 @@ package url
 // the dot segments of the path are then removed, by section 5.2.4. The
 // fragment is always the reference's. Against an opaque base,
 // mailto:ada@example.com, a reference with an empty path keeps the
-// opaque part, and one with a path is a path of the base's scheme.
+// opaque part, and one with a path is a path of the base's scheme. The
+// URL is written once, in one allocation, and two more when its path
+// is merged.
 //
 //	base := url.Parse("http://a/b/c/d;p?q")?
-//	base.ResolveReference(ref url.Parse("../g")?).String() // "http://a/b/g"
+//	base.ResolveReference(ref url.Parse("../g")?).Text() // "http://a/b/g"
 func (u ref URL) ResolveReference(reference ref URL) URL {
-	target := reference.Clone()
-	if len(reference.Scheme) > 0 {
-		if len(reference.Opaque) == 0 {
-			target.setPath(ref removeDotSegments(ref reference.EscapedPath()))
+	p := reference.pieces()
+	if reference.IsAbs() {
+		if reference.opaque.to > reference.opaque.from {
+			return reference.Clone()
 		}
 
-		return target
+		cleaned := removeDotSegments(reference.EscapedPath())
+		p.path = written(ref cleaned)
+		return assemble(ref p)
 	}
 
-	target.Scheme = u.Scheme.Clone()
-	if len(reference.Host) > 0 || reference.User.IsSome() {
-		target.setPath(ref removeDotSegments(ref reference.EscapedPath()))
-		return target
+	p.scheme = u.Scheme()
+	if reference.hasAuthority() {
+		cleaned := removeDotSegments(reference.EscapedPath())
+		p.path = written(ref cleaned)
+		return assemble(ref p)
 	}
 
-	target.Host = u.Host.Clone()
-	target.User = match ref u.User {
-		Some(user) => Some(user.Clone()),
-		None => None,
-	}
-
+	base := u.pieces()
+	p.authority = base.authority
+	p.username = base.username
+	p.password = base.password
+	p.host = base.host
 	path := reference.EscapedPath()
-	if len(path) == 0 && len(u.Opaque) > 0 {
-		target.Opaque = u.Opaque.Clone()
-		return target
+	if len(path) == 0 {
+		p.opaque = base.opaque
+		p.path = base.path
+		if reference.query.IsNone() {
+			p.query = base.query
+		}
+
+		return assemble(ref p)
 	}
 
-	match {
-		len(path) == 0 => {
-			target.Path = u.Path.Clone()
-			target.RawPath = u.RawPath.Clone()
-			if !reference.ForceQuery && len(reference.RawQuery) == 0 {
-				target.ForceQuery = u.ForceQuery
-				target.RawQuery = u.RawQuery.Clone()
-			}
+	resolved := match {
+		path.HasPrefix("/") => removeDotSegments(path),
+		_ => {
+			merged := merge(u, path)
+			removeDotSegments(ref merged)
 		},
-		path.HasPrefix("/") => target.setPath(ref removeDotSegments(ref path)),
-		_ => target.setPath(ref removeDotSegments(ref merge(u, ref path))),
 	}
 
-	return target
+	p.path = written(ref resolved)
+	return assemble(ref p)
 }
 
 // merge joins a relative path to the base's, by RFC 3986 section 5.2.3:
 // after / when the base has an authority and no path, and otherwise
 // after the base's path up to its last /.
 func merge(base ref URL, relative ref string) string {
-	if (len(base.Host) > 0 || base.User.IsSome()) && len(base.Path) == 0 {
+	if (base.host.to > base.host.from || base.username.IsSome()) && base.escapedPath.to == base.escapedPath.from {
 		return "/" + relative
 	}
 
@@ -118,7 +123,7 @@ func removeDotSegments(path ref string) string {
 		}
 	}
 
-	return output.Text().Clone()
+	return string(output)
 }
 
 // dropLastSegment removes the last segment of the output and the / before

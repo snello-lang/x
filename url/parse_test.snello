@@ -43,7 +43,7 @@ func TestRefused() {
 // that does not is a path.
 func TestColonInFirstSegment() {
 	expect.Equal(ref Parse("1a:b").Err().Expect("refused").Kind, ref ColonInFirstSegment)
-	expect.Equal(ref Parse("./a:b").Expect("a path").Path, ref "./a:b")
+	expect.Equal(ref Parse("./a:b").Expect("a path").Path(), ref "./a:b")
 }
 
 // Hosts and ports are read as written.
@@ -55,32 +55,32 @@ func TestHosts() {
 	expect.Equal(ref empty.Hostname(), ref "host")
 	expect.Equal(ref empty.Port(), ref "")
 	escaped := Parse("http://ex%41mple.com/").Expect("a URL")
-	expect.Equal(ref escaped.Host, ref "ex%41mple.com")
+	expect.Equal(ref escaped.Host(), ref "ex%41mple.com")
 }
 
 // A request's target is absolute or an absolute path, and keeps a #.
 func TestParseRequestURI() {
 	u := ParseRequestURI("/items?id=7#x").Expect("a target")
-	expect.Equal(ref u.Path, ref "/items")
-	expect.Equal(ref u.RawQuery, ref "id=7#x")
+	expect.Equal(ref u.Path(), ref "/items")
+	expect.Equal(ref u.RawQuery(), ref "id=7%23x")
 	expect.Equal(ref ParseRequestURI("items").Err().Expect("refused").Kind, ref InvalidRequestTarget)
 	expect.Equal(ref ParseRequestURI("").Err().Expect("refused").Kind, ref EmptyURL)
-	expect.Equal(ref ParseRequestURI("*").Expect("a target").Path, ref "*")
-	expect.Equal(ref ParseRequestURI("http://h/a").Expect("a target").Host, ref "h")
+	expect.Equal(ref ParseRequestURI("*").Expect("a target").Path(), ref "*")
+	expect.Equal(ref ParseRequestURI("http://h/a").Expect("a target").Host(), ref "h")
 }
 
 // A path RFC 3986 does not allow a character in is read as it is and
 // written back escaped.
 func TestLenientPath() {
 	u := Parse("http://h/a b").Expect("a URL")
-	expect.Equal(ref u.Path, ref "/a b")
+	expect.Equal(ref u.Path(), ref "/a b")
 	expect.Equal(ref u.String(), ref "http://h/a%20b")
 }
 
 // A ? alone keeps an empty query.
 func TestForceQuery() {
 	u := Parse("http://h/p?").Expect("a URL")
-	expect.True(u.ForceQuery)
-	expect.Equal(ref u.RawQuery, ref "")
+	expect.True(u.ForceQuery())
+	expect.Equal(ref u.RawQuery(), ref "")
 	expect.Equal(ref u.String(), ref "http://h/p?")
 }

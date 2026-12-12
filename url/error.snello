@@ -34,6 +34,9 @@ enum Kind impl Copy, Eq {
 	InvalidRequestTarget
 	// SemicolonInQuery is a ; in a query, which is no separator.
 	SemicolonInQuery
+	// AuthorityOnOpaque is a host or user information set on a URL
+	// with an opaque part, mailto:ada@example.com, which has neither.
+	AuthorityOnOpaque
 }
 
 // An Error is a URL refused: the operation, parse or unescape, the URL
@@ -64,6 +67,7 @@ func (e ref Error) Error() string {
 		EmptyURL => "empty url",
 		InvalidRequestTarget => "invalid URI for request",
 		SemicolonInQuery => "invalid semicolon separator in query",
+		AuthorityOnOpaque => "a URL with an opaque part has no host or user information",
 	}
 
 	return e.Op + " \"" + e.URL + "\": " + reason

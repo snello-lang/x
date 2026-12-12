@@ -10,7 +10,10 @@ import "expect"
 func TestParseQuery() {
 	v := ParseQuery("q=snello+lang&tag=a&tag=b&flag&&empty=").Expect("a query")
 	expect.Equal(ref v.Get("q").Expect("q"), ref "snello lang")
-	expect.EqualSlice(v.GetAll("tag").Expect("tags"), ref []string{"a", "b"})
+	tags := v.GetAll("tag")
+	expect.Equal(ref len(tags), ref 2)
+	expect.Equal(ref *tags[0], ref "a")
+	expect.Equal(ref *tags[1], ref "b")
 	expect.Equal(ref v.Get("flag").Expect("flag"), ref "")
 	expect.Equal(ref v.Get("empty").Expect("empty"), ref "")
 	expect.Equal(ref v.Encode(), ref "empty=&flag=&q=snello+lang&tag=a&tag=b")
@@ -35,8 +38,27 @@ func TestValues() {
 	expect.False(v.Has("page"))
 	expect.IsNone(v.Get("page"))
 	expect.Equal(ref v.Encode(), ref "tag=c")
-	expect.EqualSlice(ref v.Keys(), ref []string{"tag"})
+	keys := v.Keys()
+	expect.Equal(ref len(keys), ref 1)
+	expect.Equal(ref *keys[0], ref "tag")
 	v.Del("absent")
 	expect.Equal(ref v.Encode(), ref "tag=c")
 	expect.Equal(ref ParseQuery("").Expect("an empty query").Encode(), ref "")
+}
+
+// Del gives back the text of the pairs it removes, so values set again
+// and again do not grow, and the pairs after them keep their text.
+func TestDelReclaims() {
+	v := NewValues()
+	v.Add("a", "1")
+	for i := 0; i < 1000; i++ {
+		v.Set("page", "12345")
+	}
+
+	v.Add("b", "2")
+	v.Del("a")
+	expect.Equal(ref len(v.text), ref len("page12345b2"))
+	expect.Equal(ref v.Get("page"), ref Some("12345"))
+	expect.Equal(ref v.Get("b"), ref Some("2"))
+	expect.Equal(ref v.Encode(), ref "b=2&page=12345")
 }

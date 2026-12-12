@@ -8,19 +8,16 @@ package url
 // 3986 section 2.1 recommends.
 const upperHex = "0123456789ABCDEF"
 
-// The sub-delimiters of RFC 3986 section 2.2.
-const subDelimiters = "!$&'()*+,;="
-
 // A component is the part of a URL a string is escaped for, each with
-// the characters RFC 3986's grammar lets it hold as they are.
-enum component impl Copy, Eq {
-	pathPart     // a path: pchar and /
-	segmentPart  // one path segment: pchar
-	queryPart    // a query or a fragment: pchar, / and ?
-	userPart     // a user name: unreserved and sub-delimiters
-	passwordPart // a password: those and :
-	formPart     // a form value: letters, digits, * - . _, a space as +
-}
+// the characters RFC 3986's grammar lets it hold as they are, and each a
+// bit of characterParts.
+const pathPart byte = 0x01     // a path: pchar and /
+const segmentPart byte = 0x02  // one path segment: pchar
+const queryPart byte = 0x04    // a query or a fragment: pchar, / and ?
+const rawQueryPart byte = 0x08 // a query as written: those and %, which is left as it is
+const userPart byte = 0x10     // a user name: unreserved and sub-delimiters
+const passwordPart byte = 0x20 // a password: those and :
+const formPart byte = 0x40     // a form value: letters, digits, * - . _, a space as +
 
 // QueryEscape escapes s for a value of a query string, as an HTML form
 // encodes it: the letters, the digits, *, -, . and _ as they are, a
@@ -62,18 +59,18 @@ func PathUnescape(s ref string) Result<string, Error> {
 
 // escape returns s with every byte part does not hold as it is written
 // %XX, and in a form value a space as +.
-func escape(s ref string, part component) string {
+func escape(s ref string, part byte) string {
 	if !needsEscape(s, part) {
 		return s.Clone()
 	}
 
 	out := make([]byte, 0, len(s)+len(s)/2)
 	appendEscaped(mut out, s, part)
-	return out.Text().Clone()
+	return string(out)
 }
 
 // appendEscaped writes s after out, escaped as escape escapes it.
-func appendEscaped(out mut []byte, s ref string, part component) {
+func appendEscaped(out mut []byte, s ref string, part byte) {
 	if !needsEscape(s, part) {
 		out.Extend(s.Bytes())
 		return
@@ -94,7 +91,7 @@ func appendEscaped(out mut []byte, s ref string, part component) {
 
 // needsEscape reports whether escape changes s: whether s holds a byte
 // part does not hold as it is.
-func needsEscape(s ref string, part component) bool {
+func needsEscape(s ref string, part byte) bool {
 	for _, c := range s.Bytes() {
 		if !allowed(*c, part) {
 			return true
@@ -105,37 +102,26 @@ func needsEscape(s ref string, part component) bool {
 }
 
 // allowed reports whether part holds the byte c as it is.
-func allowed(c byte, part component) bool {
-	if isLetter(c) || isDigit(c) {
-		return true
-	}
-
-	if part == formPart {
-		return c == '*' || c == '-' || c == '.' || c == '_'
-	}
-
-	if c == '-' || c == '.' || c == '_' || c == '~' || subDelimiters.IndexByte(c).IsSome() {
-		return true
-	}
-
-	return match part {
-		pathPart => c == ':' || c == '@' || c == '/',
-		segmentPart => c == ':' || c == '@',
-		queryPart => c == ':' || c == '@' || c == '/' || c == '?',
-		passwordPart => c == ':',
-		_ => false,
-	}
+func allowed(c byte, part byte) bool {
+	return characterParts[int(c)]&part != 0
 }
 
 // unescape decodes %XX in s, and + as a space when form is true; a %
 // not followed by two hexadecimal digits fails with the text from it.
 func unescape(s ref string, form bool) Result<string, failure> {
-	bytes := s.Bytes()
-	if !hasEscapes(bytes, form) {
+	if !hasEscapes(s.Bytes(), form) {
 		return Ok(s.Clone())
 	}
 
-	out := make([]byte, 0, len(bytes))
+	out := make([]byte, 0, len(s))
+	appendUnescaped(mut out, s, form)?
+	return Ok(string(out))
+}
+
+// appendUnescaped writes s decoded after out, as unescape decodes it,
+// with no allocation of its own.
+func appendUnescaped(out mut []byte, s ref string, form bool) Result<(), failure> {
+	bytes := s.Bytes()
 	for i := 0; i < len(bytes); {
 		c := bytes[i]
 		match {
@@ -164,7 +150,30 @@ func unescape(s ref string, form bool) Result<string, failure> {
 		}
 	}
 
-	return Ok(out.Text().Clone())
+	return Ok(())
+}
+
+// checkEscapes checks that every % of s is followed by two hexadecimal
+// digits, with no allocation.
+func checkEscapes(s ref string) Result<(), failure> {
+	bytes := s.Bytes()
+	for i := 0; i < len(bytes); i++ {
+		if bytes[i] != '%' {
+			continue
+		}
+
+		if i+2 >= len(bytes) {
+			return fail(InvalidEscape, bytes[i:].Text())
+		}
+
+		if hexValue(bytes[i+1]) < 0 || hexValue(bytes[i+2]) < 0 {
+			return fail(InvalidEscape, bytes[i:i+3].Text())
+		}
+
+		i += 2
+	}
+
+	return Ok(())
 }
 
 // hasEscapes reports whether bytes holds a % to decode, or a + when form
@@ -181,7 +190,7 @@ func hasEscapes(bytes ref []byte, form bool) bool {
 
 // validEncoding reports whether s is written as part allows: every byte
 // one part holds as it is, or a % with two hexadecimal digits.
-func validEncoding(s ref string, part component) bool {
+func validEncoding(s ref string, part byte) bool {
 	bytes := s.Bytes()
 	for i := 0; i < len(bytes); i++ {
 		c := bytes[i]
@@ -199,32 +208,6 @@ func validEncoding(s ref string, part component) bool {
 	}
 
 	return true
-}
-
-// unescapesTo reports whether written decodes to decoded, %XX read as its
-// byte, comparing as it goes, with no allocation; written is a valid
-// written form.
-func unescapesTo(written ref string, decoded ref string) bool {
-	w := written.Bytes()
-	d := decoded.Bytes()
-	j := 0
-	for i := 0; i < len(w); {
-		var c byte = w[i]
-		if c == '%' {
-			c = byte(hexValue(w[i+1])*16 + hexValue(w[i+2]))
-			i += 3
-		} else {
-			i += 1
-		}
-
-		if j >= len(d) || d[j] != c {
-			return false
-		}
-
-		j += 1
-	}
-
-	return j == len(d)
 }
 
 // hexValue returns the value of the hexadecimal digit c, or -1.
@@ -245,4 +228,29 @@ func isLetter(c byte) bool {
 // isDigit reports whether c is an ASCII digit.
 func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
+}
+
+// characterParts holds, for each byte, the components that hold it as it
+// is, a bit each: the letters, the digits, -, . and _ in every one; ~
+// and the sub-delimiters of RFC 3986 section 2.2, !$&'()*+,;=, in all but
+// a form value, which holds * alone of them; : in a path, a segment, a
+// query and a password; @ in a path, a segment and a query; / in a path
+// and a query; ? in a query; and % in a raw query.
+var characterParts = [256]byte{
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x3f, 0x00, 0x00, 0x3f, 0x08, 0x3f, 0x3f, 0x3f, 0x3f, 0x7f, 0x3f, 0x3f, 0x7f, 0x7f, 0x0d,
+	0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x2f, 0x3f, 0x00, 0x3f, 0x00, 0x0c,
+	0x0f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+	0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x7f,
+	0x00, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
+	0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x00, 0x00, 0x00, 0x3f, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 }

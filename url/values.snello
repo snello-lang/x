@@ -4,13 +4,19 @@
 
 package url
 
-import "sort"
-
 // The operation an Error of reading a query names.
 const queryOp = "parse query"
 
-// Values is a query string's keys, each with its values in the order
-// they came, as HTML forms send them and Encode writes them.
+// A pair is a key and a value of a query, by where each is in the
+// values' text.
+struct pair impl Copy, Clone, Eq {
+	key   span
+	value span
+}
+
+// Values is a query string's pairs, each a key and a value, decoded, in
+// the order they came, held in one buffer of text and one list of pairs:
+// reading a query makes two allocations, whatever its pairs.
 //
 //	v := url.NewValues()
 //	v.Add("tag", "a")
@@ -18,12 +24,13 @@ const queryOp = "parse query"
 //	v.Set("page", "2")
 //	v.Encode() // "page=2&tag=a&tag=b"
 struct Values impl Clone {
-	pairs map[string][]string
+	text  []byte // the keys and the values, decoded, one after another
+	pairs []pair // in the order they came
 }
 
-// NewValues returns values with no key.
+// NewValues returns values with no pair.
 func NewValues() Values {
-	return Values{pairs: map[string][]string{}}
+	return Values{text: []byte{}, pairs: []pair{}}
 }
 
 // ParseQuery reads a query string, key=value pairs separated by &, each
@@ -43,46 +50,89 @@ func ParseQuery(query ref string) Result<Values, Error> {
 
 // Get returns the first value of key, or None when key has none.
 func (v ref Values) Get(key ref string) ref string? {
-	return match v.pairs.Get(key) {
-		Some(values) => values.First(),
-		None => None,
+	for _, p := range ref v.pairs {
+		if *v.at(p.key) == *key {
+			return Some(v.at(p.value))
+		}
 	}
+
+	return None
 }
 
-// GetAll returns every value of key, in order, or None when key has
-// none.
-func (v ref Values) GetAll(key ref string) (ref []string)? {
-	return v.pairs.Get(key)
+// GetAll returns every value of key, in order; none when key has none.
+func (v ref Values) GetAll(key ref string) []ref string {
+	values := []ref string{}
+	for _, p := range ref v.pairs {
+		if *v.at(p.key) == *key {
+			values.Push(v.at(p.value))
+		}
+	}
+
+	return values
 }
 
 // Has reports whether key has a value.
 func (v ref Values) Has(key ref string) bool {
-	return v.pairs.Contains(key)
+	return v.Get(key).IsSome()
 }
 
-// Set makes value the one value of key.
-func (v mut Values) Set(key string, value string) {
-	v.pairs.Insert(key, []string{value})
+// Len returns how many pairs the values hold.
+func (v ref Values) Len() int {
+	return len(v.pairs)
 }
 
-// Add adds value after the values key has.
-func (v mut Values) Add(key string, value string) {
-	v.pairs.GetOrInsert(key, []string{}).Push(value)
+// Set makes value the one value of key, after the pairs of other keys.
+func (v mut Values) Set(key ref string, value ref string) {
+	v.Del(key)
+	v.Add(key, value)
 }
 
-// Del removes key and its values.
+// Add adds a pair of key and value after the pairs the values hold.
+func (v mut Values) Add(key ref string, value ref string) {
+	keyAt := appendSpan(mut v.text, key)
+	valueAt := appendSpan(mut v.text, value)
+	v.pairs.Push(pair{key: keyAt, value: valueAt})
+}
+
+// Del removes every pair of key, and the text they held: the pairs after
+// them move forward, so that values set again and again do not grow.
 func (v mut Values) Del(key ref string) {
-	_ = v.pairs.Remove(key)
-}
+	kept := 0
+	end := 0
+	for i := 0; i < len(v.pairs); i++ {
+		p := v.pairs[i]
+		if v.text[p.key.from:p.key.to].Text() == *key {
+			continue
+		}
 
-// Keys returns the keys, sorted.
-func (v ref Values) Keys() []string {
-	keys := []string{}
-	for key, _ := range ref v.pairs {
-		keys.Push(key.Clone())
+		keyAt := v.moveForward(p.key, end)
+		valueAt := v.moveForward(p.value, keyAt.to)
+		v.pairs[kept] = pair{key: keyAt, value: valueAt}
+		end = valueAt.to
+		kept += 1
 	}
 
-	sort.Sort(mut keys)
+	v.pairs.Truncate(kept)
+	v.text.Truncate(end)
+}
+
+// Keys returns the keys, each once, sorted.
+func (v ref Values) Keys() []ref string {
+	keys := []ref string{}
+	for _, p := range ref v.pairs {
+		keys.Push(v.at(p.key))
+	}
+
+	keys.SortBy(func(a ref string, b ref string) bool { return *a < *b })
+	unique := 0
+	for i := 0; i < len(keys); i++ {
+		if i == 0 || *keys[i] != *keys[unique-1] {
+			keys[unique] = keys[i]
+			unique += 1
+		}
+	}
+
+	keys.Truncate(unique)
 	return keys
 }
 
@@ -91,65 +141,109 @@ func (v ref Values) Keys() []string {
 // values in their order, so that the same values always write the same
 // text.
 func (v ref Values) Encode() string {
-	out := []byte{}
-	for _, key := range ref v.Keys() {
-		for _, value := range v.pairs.Get(key).Expect("a key of the values") {
-			if len(out) > 0 {
-				out.Push('&')
-			}
-
-			out.Extend(ref escape(key, formPart).Bytes())
-			out.Push('=')
-			out.Extend(ref escape(value, formPart).Bytes())
+	order := v.pairs.Clone()
+	order.SortBy(func(a ref pair, b ref pair) bool { return *v.at(a.key) < *v.at(b.key) })
+	out := make([]byte, 0, len(v.text)+2*len(v.pairs))
+	for i, p := range ref order {
+		if i > 0 {
+			out.Push('&')
 		}
+
+		appendEscaped(mut out, v.at(p.key), formPart)
+		out.Push('=')
+		appendEscaped(mut out, v.at(p.value), formPart)
 	}
 
-	return out.Text().Clone()
+	return string(out)
 }
 
-// readQuery reads a query string into values; strict says whether a
-// pair that is not well formed fails the read or is passed over.
+// at lends the text of the values at s.
+func (v ref Values) at(s span) ref string {
+	return v.text[s.from:s.to].Text()
+}
+
+// moveForward moves the text at at to start at to, which is not after
+// it, and returns where it went. The pairs are in the order of their
+// text, so a pair moved forward overwrites only text already moved or
+// dropped.
+func (v mut Values) moveForward(at span, to int) span {
+	if to == at.from {
+		return at
+	}
+
+	for i := at.from; i < at.to; i++ {
+		v.text[to+i-at.from] = v.text[i]
+	}
+
+	return span{to, to + at.to - at.from}
+}
+
+// readQuery reads a query string into values, its keys and values
+// decoded into one buffer as large as the query, its pairs into one
+// list; strict says whether a pair that is not well formed fails the
+// read or is passed over.
 func readQuery(query ref string, strict bool) Result<Values, failure> {
-	values := NewValues()
 	bytes := query.Bytes()
+	values := Values{text: make([]byte, 0, len(bytes)), pairs: make([]pair, 0, countByte(bytes, '&')+1)}
 	for start := 0; start <= len(bytes); {
-		end := bytes[start:].Text().IndexByte('&').Map(func(at int) int { return start + at }) ?? len(bytes)
-		pair := bytes[start:end].Text()
+		end := match bytes[start:].Text().IndexByte('&') {
+			Some(at) => start + at,
+			None => len(bytes),
+		}
+
+		piece := bytes[start:end].Text()
 		start = end + 1
-		if len(pair) == 0 {
+		if len(piece) == 0 {
 			continue
 		}
 
-		if pair.IndexByte(';').IsSome() {
+		if piece.IndexByte(';').IsSome() {
 			if strict {
-				return fail(SemicolonInQuery, pair)
+				return fail(SemicolonInQuery, piece)
 			}
 
 			continue
 		}
 
-		pairBytes := pair.Bytes()
-		equals := pair.IndexByte('=') ?? len(pairBytes)
-		key := unescape(pairBytes[:equals].Text(), true)
-		var value Result<string, failure> = Ok("")
-		if equals < len(pairBytes) {
-			value = unescape(pairBytes[equals+1:].Text(), true)
+		equals := piece.IndexByte('=') ?? len(piece)
+		mark := len(values.text)
+		key := appendUnescaped(mut values.text, piece.Bytes()[:equals].Text(), true)
+		keyEnd := len(values.text)
+		var value Result<(), failure> = Ok(())
+		if equals < len(piece) {
+			value = appendUnescaped(mut values.text, piece.Bytes()[equals+1:].Text(), true)
 		}
 
 		match (key, value) {
-			(Ok(k), Ok(v)) => values.Add(k, v),
+			(Ok(_), Ok(_)) => values.pairs.Push(pair{key: span{mark, keyEnd}, value: span{keyEnd, len(values.text)}}),
 			(Err(f), _) => {
 				if strict {
 					return Err(f)
 				}
+
+				values.text.Truncate(mark)
 			},
 			(_, Err(f)) => {
 				if strict {
 					return Err(f)
 				}
+
+				values.text.Truncate(mark)
 			},
 		}
 	}
 
 	return Ok(values)
+}
+
+// countByte returns how many times c is in bytes.
+func countByte(bytes ref []byte, c byte) int {
+	n := 0
+	for _, b := range bytes {
+		if *b == c {
+			n += 1
+		}
+	}
+
+	return n
 }

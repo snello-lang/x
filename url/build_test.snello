@@ -1,0 +1,206 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "expect"
+
+// Every URL a setter writes is the URL Parse reads from its text, for
+// every sample and every setter.
+func TestSettersReparse() {
+	// The URLs the setters are tried on: escapes in every part, an opaque
+	// part, an empty host, a path that starts with //, a rootless path, a
+	// zone, and a query with characters a query may not hold.
+	samples := []string{
+		"http://h/a%2Fb/%3F?q=1#f%23g",
+		"mailto:ada@example.com?subject=x",
+		"http:///x",
+		"//h//x",
+		"file:/etc",
+		"http://ada:se%3Acret@[fe80::1%25en%2F0]:80/p",
+		"",
+		"a",
+		"/x",
+		"http://h/?a b",
+		"http://a#",
+	}
+
+	for _, sample := range ref samples {
+		base := Parse(sample).Expect("a sample")
+		opaque := len(base.Opaque()) > 0
+		reparses(ref base)
+		for step := 0; step < 14; step++ {
+			changed := base.Clone()
+			match step {
+				0 => changed.SetFragment(Some("x y#")),
+				1 => changed.SetFragment(None),
+				2 => changed.SetFragment(Some("")),
+				3 => changed.SetPath("//evil.com/x"),
+				4 => changed.SetPath("a b"),
+				5 => changed.SetPath("/y%"),
+				6 => changed.SetRawQuery(Some("a#b c%zz")),
+				7 => changed.SetRawQuery(None),
+				8 => expect.Equal(ref changed.SetUser(Some("b@b"), Some("p:w")).IsOk(), ref !opaque),
+				9 => expect.Equal(ref changed.SetHost("example.com:8").IsOk(), ref !opaque),
+				10 => expect.True(changed.SetScheme("HTTPS").IsOk()),
+				11 => changed = changed.JoinPath("c d", "%zz/"),
+				12 => changed = changed.JoinPath(),
+				_ => expect.True(changed.SetUser(None, None).IsOk()),
+			}
+
+			reparses(ref changed)
+		}
+	}
+}
+
+// Every shape of Parts builds the URL Parse reads from its text.
+func TestPartsReparse() {
+	shapes := []Parts{
+		Parts{Scheme: "mailto", Opaque: "x", Username: Some("a")},
+		Parts{Scheme: "http", Host: "h", Password: Some("p")},
+		Parts{Path: "//evil.com/x"},
+		Parts{Scheme: "http", Path: "a"},
+		Parts{Scheme: "file", Path: "/etc"},
+		Parts{Scheme: "http", Host: "h", Path: "a b/%", RawQuery: "a#b", Fragment: "f#g"},
+		Parts{Username: Some("a b"), Password: Some("c:d"), Host: "h"},
+		Parts{Path: "a:b"},
+		Parts{Path: "*"},
+		Parts{Scheme: "http", Host: "[fe80::1%25en%2F0]:80"},
+		Parts{ForceQuery: true},
+	}
+
+	for _, shape := range ref shapes {
+		reparses(ref shape.URL())
+	}
+}
+
+// A setter changes its own part and keeps every escape of the others.
+func TestSettersKeepOtherParts() {
+	u := Parse("http://h/a%2Fb/%3F?q=1#f%23g").Expect("a URL")
+	u.SetFragment(Some("x"))
+	expect.Equal(ref u.Text(), ref "http://h/a%2Fb/%3F?q=1#x")
+
+	u = Parse("http://h/a%2Fb#f%23g").Expect("a URL")
+	u.SetUser(Some("ada"), None).Expect("a user")
+	expect.Equal(ref u.Text(), ref "http://ada@h/a%2Fb#f%23g")
+
+	u = Parse("http://h/x#a%23b%2F").Expect("a URL")
+	u.SetPath("/y")
+	expect.Equal(ref u.Text(), ref "http://h/y#a%23b%2F")
+
+	u = Parse("file:/etc").Expect("a URL")
+	u.SetFragment(Some("top"))
+	expect.Equal(ref u.Text(), ref "file:/etc#top")
+}
+
+// A part with a byte it may not hold is escaped where that byte is, its
+// other escapes kept.
+func TestRepaired() {
+	u := Parse("http://h/a%2Fb c").Expect("a URL")
+	expect.Equal(ref u.EscapedPath(), ref "/a%2Fb%20c")
+	expect.Equal(ref u.Path(), ref "/a/b c")
+
+	joined := Parse("http://h/a%2Fb").Expect("a URL").JoinPath("c d")
+	expect.Equal(ref joined.Text(), ref "http://h/a%2Fb/c%20d")
+
+	joined = Parse("http://h/x/%2E%2E/secret").Expect("a URL").JoinPath("a b")
+	expect.Equal(ref joined.Text(), ref "http://h/x/%2E%2E/secret/a%20b")
+
+	joined = Parse("http://h/a").Expect("a URL").JoinPath("%zz")
+	expect.Equal(ref joined.Text(), ref "http://h/a/%25zz")
+	expect.Equal(ref joined.Path(), ref "/a/%zz")
+
+	u = Parse("http://h/?a b&c=%zz").Expect("a URL")
+	expect.Equal(ref u.Text(), ref "http://h/?a%20b&c=%zz")
+}
+
+// A URL is written so that Parse reads the same parts back: a path that
+// starts with // after an empty authority, a rootless path after a scheme
+// as the opaque part, a # of a query escaped.
+func TestWrittenToReadBack() {
+	u := Parts{Path: "//evil.com/x"}.URL()
+	expect.Equal(ref u.Text(), ref "////evil.com/x")
+	expect.Equal(ref u.Host(), ref "")
+
+	u = Parts{Scheme: "http", Path: "a"}.URL()
+	expect.Equal(ref u.Text(), ref "http:a")
+	expect.Equal(ref u.Opaque(), ref "a")
+
+	u = Parse("http:///x").Expect("a URL")
+	u.SetPath("a")
+	expect.Equal(ref u.Text(), ref "http:///a")
+
+	u = Parse("http://h/p").Expect("a URL")
+	u.SetRawQuery(Some("a#b"))
+	expect.Equal(ref u.Text(), ref "http://h/p?a%23b")
+}
+
+// A URL with an opaque part has no user information, host or path, and
+// refuses a host or a user; its path takes the opaque part's place.
+func TestOpaque() {
+	expect.Equal(ref Parts{Scheme: "mailto", Opaque: "x", Username: Some("a")}.URL().Text(), ref "mailto:x")
+	u := Parse("mailto:ada@example.com").Expect("a URL")
+	expect.Equal(ref u.SetUser(Some("bob"), None).Err().Expect("refused").Kind, ref AuthorityOnOpaque)
+	expect.Equal(ref u.SetHost("h").Err().Expect("refused").Kind, ref AuthorityOnOpaque)
+	expect.Equal(ref u.Text(), ref "mailto:ada@example.com")
+	u.SetPath("/y")
+	expect.Equal(ref u.Text(), ref "mailto:/y")
+	expect.Equal(ref u.Path(), ref "/y")
+}
+
+// A password with no user name is none, and an empty scheme is refused.
+func TestUserAndScheme() {
+	expect.Equal(ref Parts{Scheme: "http", Host: "h", Password: Some("p")}.URL().Text(), ref "http://h")
+	u := Parse("http://h/a").Expect("a URL")
+	expect.Equal(ref u.SetScheme("").Err().Expect("refused").Kind, ref MissingScheme)
+	expect.Equal(ref u.Text(), ref "http://h/a")
+}
+
+// An empty fragment is a # with nothing after it, kept as written.
+func TestEmptyFragment() {
+	u := Parse("http://a#").Expect("a URL")
+	expect.Equal(ref u.Text(), ref "http://a#")
+	expect.Equal(ref u.Fragment(), ref "")
+	expect.True(u != Parse("http://a").Expect("a URL"))
+}
+
+// Hostname decodes the whole of a zone, and a zone not written after %25
+// is refused.
+func TestZone() {
+	u := Parse("http://[fe80::2%25eth%2F0]:80/").Expect("a URL")
+	expect.Equal(ref u.Hostname(), ref "fe80::2%eth/0")
+	expect.Equal(ref u.Port(), ref "80")
+	expect.True(Parse("http://[fe80::1%en0]/").IsErr())
+	expect.True(Parse("http://[fe80::1%25]/").IsErr())
+}
+
+// JoinPath with no elements keeps the path's last /.
+func TestJoinPathKeepsSlash() {
+	u := Parse("http://h/a/").Expect("a URL").JoinPath()
+	expect.Equal(ref u.Text(), ref "http://h/a/")
+}
+
+// Escaped parts are counted before the URL is written, so that it is one
+// allocation of the size it takes.
+func TestSize() {
+	all := pieces{
+		scheme: "http",
+		opaque: "",
+		authority: true,
+		username: Some(decoded("a b")),
+		password: Some(written("c%3A")),
+		host: "[fe80::1%25en0]:80",
+		path: decoded("/x y z"),
+		query: Some("q=a b"),
+		fragment: Some(written("f%20")),
+	}
+
+	u := assemble(ref all)
+	expect.Equal(ref all.size() >= len(u.text), ref true)
+}
+
+// reparses checks that Parse reads u's text as u.
+func reparses(u ref URL) {
+	expect.Equal(ref Parse(u.Text()).Expect("the URL's text"), ref *u)
+}
