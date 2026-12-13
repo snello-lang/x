@@ -28,6 +28,9 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 make test     # snello test over every package with tests
 make check    # snello check over every package, and snello fmt -l
 make fmt      # snello fmt over every Snello file
+make bench    # every package's benchmark rows in Snello and in Go, COUNT runs each; BENCHED picks packages
+make bench-http                      # x/http, fasthttp and net/http under wrk
+make bench-silesia SILESIA=DIRECTORY # x/compress and Go on the Silesia corpus, a download
 make release-prepare VERSION=X.Y.Z   # a release's changelog, for its pull request
 make release-dry-run                 # what the release workflow does on a tag, publishing nothing
 ```
