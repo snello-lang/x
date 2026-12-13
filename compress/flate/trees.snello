@@ -929,6 +929,29 @@ func reverseBits(code int, length int) int {
 	return reversed
 }
 
+// idleBlockCoder returns a coder with no buffer, which a Writer holds
+// until its first call that codes replaces it with newBlockCoder's.
+func idleBlockCoder() blockCoder {
+	return blockCoder{
+		literals: []byte{},
+		literalCount: 0,
+		matches: []u32{},
+		matchCount: 0,
+		run: 0,
+		words: []u16{},
+		pending: []byte{},
+		pendingLength: 0,
+		bits: 0,
+		bitCount: 0,
+		optimalLength: 0,
+		fixedLength: 0,
+		heapLength: 0,
+		heapMax: 0,
+		literalMax: 0,
+		distanceMax: 0,
+	}
+}
+
 // newBlockCoder returns a coder with no symbol, in three allocations.
 func newBlockCoder() blockCoder {
 	coder := blockCoder{

@@ -95,7 +95,7 @@ The first error a reader or writer meets is kept, and every call after it return
 ## Memory
 
 - **A reader** makes two allocations: one of bytes, its window and its input buffer, 34 KiB, and one of 32-bit words, its decoding tables, under 6 KiB; 40,592 bytes in all, where Go's makes ten allocations of 40,728.
-- **A writer** makes six: its window, its tables of positions, and its block's literals, matches, codes and output.
+- **A writer** makes six: its window, its tables of positions, and its block's literals, matches, codes and output. It makes them on its first `Write`, `Flush` or `Close`, not when it is made, so that a server that makes one for a response that may be compressed pays nothing when the response is not.
 - **No large value on a task's stack:** every table is a slice, never an array in a struct, so a reader or writer lent to a task costs its stack a few words.
 - **No recursion:** the codes are built with a heap and a loop, so that the packages give no task a large stack.
 - **Memory safe with no collector:** every buffer is a slice whose length bounds each read and write; the borrow rules hold a reader or writer to the stream it was made over.

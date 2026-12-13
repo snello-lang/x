@@ -19,6 +19,10 @@ const BestCompression = 9
 const DefaultCompression = -1
 const HuffmanOnly = -2
 
+// The stream of a Writer closed with nothing written: a last block with
+// the fixed codes holding only the end of the block, bytes 0x03 0x00.
+const emptyFinalBlock = "\x03\x00"
+
 // The level DefaultCompression is.
 const defaultLevel = 6
 
@@ -167,6 +171,20 @@ func (z mut Writer<W>) Close() Result<(), io.Error> {
 		return Err(failure.Clone())
 	}
 
+	// A Writer never written has nothing to code: its stream is one empty
+	// last block with the fixed codes, RFC 1951 section 3.2.6, three bits
+	// of header and the seven of the end of the block, written without
+	// the buffers that coding needs.
+	if len(z.window) == 0 {
+		if e := z.writer.Write(emptyFinalBlock.Bytes()).Err() {
+			z.failure = Some(e.Clone())
+			return Err(e)
+		}
+
+		z.closed = true
+		return Ok(())
+	}
+
 	z.run(ref []byte{}, finish)?
 	z.closed = true
 	return Ok(())
@@ -191,6 +209,21 @@ func (z ref Writer<W>) check() Result<(), io.Error> {
 	return Ok(())
 }
 
+// allocate makes the window, the matcher's tables and the coder's
+// buffers, which a Writer holds from its first call that codes, so that
+// one made and never written costs no more than its struct.
+func (z mut Writer<W>) allocate() {
+	tableSize := match {
+		z.level == BestSpeed => fastPositions,
+		z.level > BestSpeed => chainPositions,
+		_ => 0,
+	}
+
+	z.window = make([]byte, 2*windowSize+windowSlack)
+	z.positions = make([]u16, tableSize)
+	z.coder = newBlockCoder()
+}
+
 // run compresses input as far as flush says, and keeps the error it
 // meets.
 func (z mut Writer<W>) run(input ref []byte, flush flushMode) Result<(), io.Error> {
@@ -207,6 +240,10 @@ func (z mut Writer<W>) run(input ref []byte, flush flushMode) Result<(), io.Erro
 // over the positions that have the lookahead a decision needs, or every
 // one when flushing, and stops early where the block ends.
 func (z mut Writer<W>) compress(input ref []byte, flush flushMode) Result<(), io.Error> {
+	if len(z.window) == 0 {
+		z.allocate()
+	}
+
 	if z.level == NoCompression {
 		return z.compressStored(input, flush)
 	}
@@ -555,8 +592,10 @@ func (s mut search) shouldEnd(length int, remaining int, atStreamEnd bool) bool 
 
 // NewWriter returns a Writer that compresses at level into w, borrowing w
 // mut for as long as the Writer lives; a level that is none of
-// HuffmanOnly, DefaultCompression and 0 to 9 is refused. It makes six
-// allocations, about 470 KiB at level 1 and 595 KiB at the others.
+// HuffmanOnly, DefaultCompression and 0 to 9 is refused. It allocates
+// nothing: the first Write, Flush or Close makes six allocations, about
+// 470 KiB at level 1 and 595 KiB at the others, so that a Writer made in
+// case a body is compressed costs nothing when none is.
 func NewWriter<W: io.Writer>(w mut W, level int) Result<Writer<W>, io.Error> {
 	return NewWriterDict(w, level, ref []byte{})
 }
@@ -574,18 +613,12 @@ func NewWriterDict<W: io.Writer>(keep w mut W, level int, dict ref []byte) Resul
 		effective = defaultLevel
 	}
 
-	tableSize := match {
-		effective == BestSpeed => fastPositions,
-		effective > BestSpeed => chainPositions,
-		_ => 0,
-	}
-
 	z := Writer<W>{
 		writer: w,
 		level: effective,
-		window: make([]byte, 2*windowSize+windowSlack),
-		positions: make([]u16, tableSize),
-		coder: newBlockCoder(),
+		window: []byte{},
+		positions: []u16{},
+		coder: idleBlockCoder(),
 		search: newSearch(effective),
 		start: 0,
 		lookahead: 0,
@@ -596,6 +629,7 @@ func NewWriterDict<W: io.Writer>(keep w mut W, level int, dict ref []byte) Resul
 	}
 
 	if effective > NoCompression && len(dict) > 0 {
+		z.allocate()
 		z.setDictionary(dict)
 	}
 

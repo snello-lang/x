@@ -126,6 +126,43 @@ func TestLevelsAndClose() {
 	expect.True(z.Write(ref []byte("late")).IsErr())
 }
 
+// A Writer made and never written holds no buffer and writes nothing; one
+// only closed writes the empty last block and still makes no buffer; one
+// flushed, at every level, makes its buffers then, and its stream reads
+// back.
+func TestWriterUnusedHoldsNothing() {
+	for _, level := range []int{HuffmanOnly, NoCompression, BestSpeed, DefaultCompression, BestCompression} {
+		out := bytes.NewBuffer([]byte{})
+		{
+			z := NewWriter(mut out, level).Expect("a writer")
+			expect.Equal(len(z.window), 0)
+			expect.Equal(len(z.positions), 0)
+		}
+
+		expect.Equal(out.Len(), 0)
+
+		closed := bytes.NewBuffer([]byte{})
+		{
+			z := NewWriter(mut closed, level).Expect("a writer")
+			z.Close().Expect("the stream's end")
+			expect.Equal(len(z.window), 0)
+		}
+
+		expect.True(slices.Equal(ref closed.Bytes().Clone(), ref []byte{0x03, 0x00}))
+		expect.Equal(len(inflate(closed.Bytes().Clone())), 0)
+
+		flushed := bytes.NewBuffer([]byte{})
+		{
+			z := NewWriter(mut flushed, level).Expect("a writer")
+			z.Flush().Expect("a flush")
+			z.Write(ref []byte("after")).Expect("a write")
+			z.Close().Expect("the stream's end")
+		}
+
+		expect.True(slices.Equal(ref inflate(flushed.Bytes().Clone()), ref []byte("after")))
+	}
+}
+
 // deflate returns the stream a Writer at level writes of input.
 func deflate(input ref []byte, level int) []byte {
 	out := bytes.NewBuffer([]byte{})
