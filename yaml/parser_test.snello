@@ -1,0 +1,168 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"expect"
+	"os"
+	"testing"
+)
+
+// The suite's directory.
+const suiteDirectory = "testdata/yaml-test-suite/"
+
+// The suite's cases: those it gives events for, and those it marks as
+// errors.
+const suiteCases = 402
+const suiteErrors = 94
+
+// suiteCasesIn returns the directories of the suite's cases: each holds
+// in.yaml, or is a case's directory of numbered variants.
+func suiteCasesIn() []string {
+	cases := []string{}
+	for _, entry := range ref expect.IsOk(os.ReadDir(suiteDirectory)) {
+		if !entry.IsDir() {
+			continue
+		}
+
+		base := suiteDirectory + entry.Name() + "/"
+		if os.Stat(base + "in.yaml").IsOk() {
+			cases.Push(base)
+			continue
+		}
+
+		for _, variant := range ref expect.IsOk(os.ReadDir(base)) {
+			if variant.IsDir() {
+				cases.Push(base + variant.Name() + "/")
+			}
+		}
+	}
+
+	return cases
+}
+
+// Every case of the suite read into events: those it marks as errors
+// refused, and the others read to the events its test.event gives.
+func TestEvents() {
+	cases := suiteCasesIn()
+	errors := 0
+	failures := 0
+	for _, directory := range ref cases {
+		text := expect.IsOk(os.ReadFile(directory + "in.yaml"))
+		read := events(ref text)
+		if os.Stat(directory + "error").IsOk() {
+			errors += 1
+			if read.IsOk() {
+				failures += 1
+				testing.Log(directory + ": read, and the suite refuses it")
+			}
+
+			continue
+		}
+
+		wanted := expect.IsOk(os.ReadFile(directory + "test.event"))
+		match read {
+			Ok(lines) => {
+				if lines != wanted.Text() {
+					failures += 1
+					testing.Log(directory + ": read as\n" + lines + "want\n" + wanted.Text())
+				}
+			},
+			Err(e) => {
+				failures += 1
+				testing.Log(directory + ": " + e.Error())
+			},
+		}
+	}
+
+	expect.Equal(len(cases), suiteCases)
+	expect.Equal(errors, suiteErrors)
+	if failures > 0 {
+		expect.Failf("%d of the %d cases fail", failures, len(cases))
+	}
+}
+
+// events reads a stream into its events, written as the suite writes
+// them, a line each.
+func events(text ref []byte) Result<string, Error> {
+	p := newParser(text)
+	out := ""
+	for {
+		e := p.next()?
+		out += eventLine(ref e) + "\n"
+		if e.kind == StreamEndEvent {
+			return Ok(out)
+		}
+	}
+}
+
+// eventLine writes an event as the suite does.
+func eventLine(e ref event) string {
+	return match e.kind {
+		StreamStartEvent => "+STR",
+		StreamEndEvent => "-STR",
+		DocumentStartEvent => if e.explicit { "+DOC ---" } else { "+DOC" },
+		DocumentEndEvent => if e.explicit { "-DOC ..." } else { "-DOC" },
+		MappingStartEvent => "+MAP" + (if e.style == FlowStyle { " {}" } else { "" }) + properties(e),
+		SequenceStartEvent => "+SEQ" + (if e.style == FlowStyle { " []" } else { "" }) + properties(e),
+		MappingEndEvent => "-MAP",
+		SequenceEndEvent => "-SEQ",
+		AliasEvent => "=ALI *" + e.value,
+		ScalarEvent => "=VAL" + properties(e) + " " + styleMark(e.style) + escapedValue(ref e.value),
+	}
+}
+
+// properties writes a node's anchor and tag as the suite does.
+func properties(e ref event) string {
+	out := ""
+	if len(e.anchor) > 0 {
+		out += " &" + e.anchor
+	}
+
+	if len(e.tag) > 0 {
+		out += " <" + e.tag + ">"
+	}
+
+	return out
+}
+
+// styleMark returns the character the suite writes before a scalar of a
+// style.
+func styleMark(style Style) string {
+	return match style {
+		SingleQuotedStyle => "'",
+		DoubleQuotedStyle => "\"",
+		LiteralStyle => "|",
+		FoldedStyle => ">",
+		_ => ":",
+	}
+}
+
+// escapedValue writes a scalar's value as the suite does: a backslash,
+// a newline, a tab, a backspace and a carriage return escaped.
+func escapedValue(value ref string) string {
+	out := ""
+	for _, c := range value.Bytes() {
+		out += match *c {
+			'\\' => "\\\\",
+			'\n' => "\\n",
+			'\t' => "\\t",
+			'\x08' => "\\b",
+			'\r' => "\\r",
+			_ => string([]byte{*c}),
+		}
+	}
+
+	return out
+}
+
+// A %TAG directive's handle stands for its prefix in the document after
+// it, and a handle given twice is refused.
+func TestTagDirectives() {
+	tree := expect.IsOk(Unmarshal<Node>("%TAG !e! tag:example.com,2000:\n--- !e!point x\n"))
+	expect.Equal(tree.Content[0].Tag, "tag:example.com,2000:point")
+	expect.IsErr(Unmarshal<Node>("%TAG !e! a:\n%TAG !e! b:\n--- x\n"))
+	expect.IsErr(Unmarshal<Node>("--- !e!point x\n"))
+}

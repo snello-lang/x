@@ -1,0 +1,280 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"expect"
+	"strconv"
+	"strings"
+)
+
+const serverText = `host: example.com
+port: 8080
+debug: true
+tags: [a, b]
+limits:
+  Requests: 10
+  Ratio: 1
+owner: ~
+labels: {zone: north}
+unknown: [passed, over]
+`
+
+// A configuration of every kind of field.
+struct Limits {
+	Requests int
+	Ratio    f64
+}
+
+struct Server {
+	Host    string                @Name("host")
+	Port    u16                   @Name("port")
+	Debug   bool                  @Name("debug")
+	Tags    []string              @Name("tags")
+	Limits  Limits                @Name("limits")
+	Owner   string?               @Name("owner")
+	Labels  map[string]string     @Name("labels")
+	Secret  string                @Skip
+	Retries int               = 3
+}
+
+// A level read by its own UnmarshalYAML, from its name.
+struct Level impl Unmarshaler { rank int }
+
+func Level.UnmarshalYAML(node ref Node) Result<Level, Error> {
+	return match {
+		node.Value == "low" => Ok(Level{rank: 1}),
+		node.Value == "high" => Ok(Level{rank: 2}),
+		_ => Err(Error.New("a level is low or high")),
+	}
+}
+
+struct Alert {
+	Level Level
+	Raw   Node
+}
+
+// A case of a value refused: its text, the key the error says, and what
+// its message holds.
+struct mismatchCase {
+	text string
+	key  string
+	has  string
+}
+
+// Fields that take their absent values or defaults.
+struct Absent {
+	A string
+	B []int
+	C int    = 7
+}
+
+struct Defaulted { C int = 7 }
+
+// A struct read from a mapping of many keys, through the map of them.
+struct Wide {
+	First int @Name("k0")
+	Last  int @Name("k39")
+}
+
+// A struct read from one key of many.
+struct Narrow {
+	First int @Name("k0")
+}
+
+// A field of one f32, one u64 and one optional f64.
+struct Numbers {
+	Small f32
+	Large u64
+	Maybe f64?
+}
+
+// A struct read with every kind of field.
+func TestUnmarshalStruct() {
+	s := expect.IsOk(Unmarshal<Server>(serverText))
+	expect.Equal(s.Host, "example.com")
+	expect.Equal(s.Port, u16(8080))
+	expect.True(s.Debug)
+	expect.Equal(len(s.Tags), 2)
+	expect.Equal(s.Tags[1], "b")
+	expect.Equal(s.Limits.Requests, 10)
+	expect.Equal(s.Limits.Ratio, 1.0)
+	expect.True(s.Owner.IsNone())
+	expect.Equal(*expect.IsSome(s.Labels.Get("zone")), "north")
+	expect.Equal(s.Secret, "")
+	expect.Equal(s.Retries, 3)
+}
+
+// Aliases read as the nodes their anchors name, each time.
+func TestUnmarshalAliases() {
+	text := "base: &b {Requests: 5, Ratio: 0.5}\nfirst: *b\nsecond: *b\n"
+	m := expect.IsOk(Unmarshal<map[string]Limits>(text))
+	expect.Equal(expect.IsSome(m.Get("second")).Requests, 5)
+	expect.Equal(expect.IsSome(m.Get("first")).Ratio, 0.5)
+}
+
+// A type's own UnmarshalYAML reads it, and a Node field takes its node.
+func TestUnmarshaler() {
+	a := expect.IsOk(Unmarshal<Alert>("Level: high\nRaw: [1, 2] # two\n"))
+	expect.Equal(a.Level.rank, 2)
+	expect.Equal(a.Raw.Kind, SequenceNode)
+	expect.Equal(a.Raw.Len(), 2)
+	expect.Equal(a.Raw.LineComment, "# two")
+	e := expect.IsErr(Unmarshal<Alert>("Level: middle\nRaw: x\n"))
+	expect.Equal(e.Kind, Mismatch)
+	expect.Equal(e.Key, "Level")
+}
+
+// The errors of values say the key, dotted from the root.
+func TestUnmarshalMismatch() {
+	cases := []mismatchCase{
+		{text: "port: 70000\n", key: "port", has: "past the range of u16"},
+		{text: "port: '80'\n", key: "port", has: "wants an integer, and the document gives a string"},
+		{text: "port: ~\n", key: "port", has: "gives null"},
+		{text: "port: 1\ndebug: yes\n", key: "debug", has: "wants a boolean, and the document gives a string"},
+		{text: "port: 1\ndebug: true\ntags: x\n", key: "tags", has: "wants a sequence"},
+		{text: "port: 1\ndebug: true\nlimits: {Requests: x}\n", key: "limits.Requests", has: "wants an integer"},
+		{text: "port: 1\ndebug: true\nlimits: {Ratio: 1}\n", key: "limits.Requests", has: "gives no value"},
+		{text: "port: 1\ndebug: true\n", key: "limits", has: "gives no value"},
+		{text: "port: 1\ndebug: true\nlimits:\n", key: "limits", has: "wants a mapping, and the document gives null"},
+	}
+
+	for _, c := range ref cases {
+		e := expect.IsErr(Unmarshal<Server>(c.text))
+		expect.Equal(e.Kind, Mismatch)
+		expect.Equal(e.Key, c.key)
+		expect.True(e.Error().Contains(c.has))
+	}
+}
+
+// Null and a missing key give a field its default or absent value, and
+// are refused for a field that has neither.
+func TestUnmarshalNull() {
+	s := expect.IsOk(Unmarshal<Limits?>("~"))
+	expect.True(s.IsNone())
+	r := expect.IsOk(Unmarshal<Absent>("A: ~\nB:\n"))
+	expect.Equal(r.A, "")
+	expect.Equal(len(r.B), 0)
+	expect.Equal(r.C, 7)
+	expect.IsErr(Unmarshal<Defaulted>(""))
+	expect.Equal(expect.IsOk(Unmarshal<Defaulted>("{}")).C, 7)
+}
+
+// A key given twice in a mapping is refused for a value, small or large,
+// and kept in a tree; the same text of another type is another key.
+func TestDuplicateKeys() {
+	tree := expect.IsOk(Unmarshal<Node>("a: 1\nb: 2\na: 3\n"))
+	expect.Equal(tree.Len(), 3)
+	e := expect.IsErr(Unmarshal<map[string]int>("a: 1\nb: 2\na: 3\n"))
+	expect.Equal(e.Kind, Syntax)
+	expect.Equal(e.Line, 3)
+	large := ""
+	for i := 0; i < 40; i++ {
+		large += "k" + strconv.Itoa(i) + ": 1\n"
+	}
+
+	expect.IsOk(Unmarshal<Node>(large + "k39: 2\n"))
+	e = expect.IsErr(Unmarshal<map[string]int>(large + "k39: 2\n"))
+	expect.Equal(e.Line, 41)
+	m := expect.IsOk(Unmarshal<map[string]int>(large))
+	expect.Equal(*expect.IsSome(m.Get("k39")), 1)
+	wide := expect.IsOk(Unmarshal<Wide>(large))
+	expect.Equal(wide.Last, 1)
+	e = expect.IsErr(Unmarshal<Wide>(large + "k39: 2\n"))
+	expect.Equal(e.Line, 41)
+	e = expect.IsErr(Unmarshal<Wide>(large + "k7: 2\n"))
+	expect.Equal(e.Kind, Syntax)
+	expect.IsErr(Unmarshal<Server>("port: 1\ndebug: true\nlimits: {Requests: 1, Requests: 2, Ratio: 1}\n"))
+	expect.IsOk(Unmarshal<Node>("1: a\n'1': b\n"))
+	expect.IsErr(Unmarshal<map[string]string>("1: a\n'1': b\n"))
+}
+
+// Aliases that copy nodes in proportion to a document are read, and
+// those that would expand a small document past the bound are refused
+// before they are copied.
+func TestAliasBound() {
+	proportional := "base: &base [" + (strings.Repeat("x, ", 99) ?? "") + "x]\n"
+	for i := 0; i < 200; i++ {
+		proportional += "k" + strconv.Itoa(i) + ": " + strconv.Itoa(i) + "\n"
+	}
+
+	proportional += "copies: [" + (strings.Repeat("*base, ", 149) ?? "") + "*base]\n"
+	expect.IsOk(Unmarshal<Node>(proportional))
+	fewer := "a: &a [x, x, x, x, x, x, x, x, x, x]\nb: &b [" + (strings.Repeat("*a, ", 9) ?? "") + "*a]\nc: [" + (strings.Repeat("*b, ", 9) ?? "") + "*b]\n"
+	expect.IsOk(Unmarshal<Node>(fewer))
+	laughs := "a: &a [x, x, x, x, x, x, x, x, x, x]\n"
+	previous := "a"
+	for _, name := range ref []string{"b", "c", "d", "e", "f", "g", "h", "i"} {
+		laughs += name + ": &" + name + " [" + (strings.Repeat("*"+previous+", ", 9) ?? "") + "*" + previous + "]\n"
+		previous = name.Clone()
+	}
+
+	e := expect.IsErr(Unmarshal<Node>(laughs))
+	expect.Equal(e.Kind, Bound)
+	expect.True(e.Line <= 5)
+}
+
+// Collections nested past maxDepth are refused, in flow and in block.
+func TestDepthBound() {
+	e := expect.IsErr(Unmarshal<Node>(strings.Repeat("[", maxDepth+1) ?? ""))
+	expect.Equal(e.Kind, Bound)
+	block := ""
+	for i := 0; i <= maxDepth; i++ {
+		block += (strings.Repeat(" ", i) ?? "") + "- \n"
+	}
+
+	e = expect.IsErr(Unmarshal<Node>(block))
+	expect.Equal(e.Kind, Bound)
+}
+
+// A Decoder reads a stream's documents one at a time.
+func TestDecoder() {
+	decoder := NewDecoder("--- 1\n--- 2\n...\n--- 3\n")
+	total := 0
+	for {
+		n := expect.IsOk(decoder.Decode<int>()) ?? break
+		total += n
+	}
+
+	expect.Equal(total, 6)
+	expect.True(expect.IsOk(decoder.Decode<int>()).IsNone())
+}
+
+// A syntax error says its line and column.
+func TestSyntaxError() {
+	e := expect.IsErr(Unmarshal<Node>("a: [1, 2\n"))
+	expect.Equal(e.Kind, Syntax)
+	expect.True(e.Line > 0)
+	expect.True(e.Error().HasPrefix("yaml: line "))
+}
+
+// A scalar tagged with no text is refused for a number, not read past
+// its end; an f32 and a u64 are held to their ranges, the whole of a
+// u64's read.
+func TestNumberEdges() {
+	expect.IsErr(Unmarshal<Numbers>("Small: !!float\nLarge: 1\n"))
+	expect.IsErr(Unmarshal<Numbers>("Small: 1\nLarge: 1\nMaybe: !!int \t  \n"))
+	expect.IsErr(Unmarshal<Numbers>("Small: 1e39\nLarge: 1\n"))
+	numbers := expect.IsOk(Unmarshal<Numbers>("Small: 0.5\nLarge: 18446744073709551615\n"))
+	expect.Equal(numbers.Large, u64(18446744073709551615))
+	expect.Equal(expect.IsOk(Unmarshal<u64>(expect.IsOk(Marshal(ref numbers.Large)))), numbers.Large)
+	expect.IsErr(Unmarshal<u64>("18446744073709551616"))
+	expect.IsErr(Unmarshal<u64>("-1"))
+	e := expect.IsErr(Unmarshal<int>("!!int abc"))
+	expect.True(e.Error().Contains("is no integer"))
+}
+
+// Keys of one text and several types are told apart past many keys as
+// among a few.
+func TestTypedKeysMany() {
+	large := ""
+	for i := 0; i < 17; i++ {
+		large += "k" + strconv.Itoa(i) + ": 1\n"
+	}
+
+	expect.IsOk(Unmarshal<Narrow>(large + "1: a\n'1': b\n"))
+	expect.IsErr(Unmarshal<Narrow>(large + "1: a\n'1': b\n'1': c\n"))
+	expect.IsErr(Unmarshal<Narrow>("k0: 1\n1: a\n'1': b\n'1': c\n"))
+}

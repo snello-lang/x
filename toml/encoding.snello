@@ -1,0 +1,328 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import (
+	"math"
+	"strconv"
+	"time"
+)
+
+// Name is the key a field is read and written under, in place of the
+// name it is declared with: Port int @toml.Name("port").
+type Name string impl FieldAttribute
+
+// Skip leaves a field out: it is never written, and read, it takes its
+// default, None for an option, "" for a string, or an empty slice; a
+// skipped field of another type declares a default.
+struct Skip impl FieldAttribute {}
+
+// Marshaler is a type that writes its own value, any of TOML's.
+trait Marshaler { func (v ref Self) MarshalTOML() Result<Value, Error> }
+
+// Unmarshaler is a type that reads its own value from the one the
+// document gives, any of TOML's.
+trait Unmarshaler { func UnmarshalTOML(value ref Value) Result<Self, Error> }
+
+// Unmarshal reads a document into a value of type T: a struct, each
+// field from the key of its name, or the one toml.Name gives; a
+// map[string]V; or a Value, the whole document as a table. A field is a
+// string, a bool, an integer of any width, its range checked, a float,
+// time.Time, read from an offset date-time, time.PlainDateTime,
+// time.PlainDate, time.PlainTime, a Value, a struct, read from a table, a
+// slice, read from an array, of tables for a slice of structs, a
+// map[string]V, an option, None when the key is not there, or a type
+// that implements Unmarshaler. A key no field takes is passed over; a
+// field the document gives no key for takes its default, None, "" or an
+// empty slice, or is refused. Any other type is refused where the
+// program is compiled.
+//
+//	config := toml.Unmarshal<Config>(text)?
+func Unmarshal<T>(text ref string) Result<T, Error> {
+	d := newDocument(text.Bytes())
+	d.parse()?
+	return valueOf<T>(mut d, 0)
+}
+
+// Marshal writes a value of type T as a document: a struct, a
+// map[string]V, or a Value that is a table. The keys that hold values
+// are written first, key = value, then each table, [name], and each
+// array of tables, [[name]], under their parent's name; a None writes
+// nothing.
+//
+//	text := toml.Marshal(ref config)?
+func Marshal<T>(value ref T) Result<string, Error> {
+	w := writer{out: []byte{}, depth: 0, where: []byte{}}
+	match T {
+		struct => writeSection<T>(mut w, value, "")?,
+		Value => writeSection<T>(mut w, value, "")?,
+		map[K]V => match K {
+			string => writeSection<T>(mut w, value, "")?,
+			_ => refuse("toml.Marshal writes a map whose keys are strings"),
+		},
+		_ => refuse("toml.Marshal writes a struct, a map[string]V or a toml.Value as a document"),
+	}
+
+	return Ok(string(w.out))
+}
+
+// valueOf reads a value of type V from the node given of a document, the key it
+// stands under in the document's where, for an error.
+func valueOf<V>(d mut document, node int) Result<V, Error> {
+	return match V {
+		Unmarshaler => match V.UnmarshalTOML(ref d.valueAt(node)) {
+			Ok(v) => Ok(v),
+			Err(e) => Err(valueError(Mismatch, d.where.Text(), e.detail.Clone())),
+		},
+		Value => Ok(d.valueAt(node)),
+		time.Time | time.PlainDateTime | time.PlainDate | time.PlainTime => scalarOf<V>(d, node),
+		struct => {
+			if d.nodes[node].kind != TableNode {
+				return Err(mismatch("a table", d, node))
+			}
+
+			structValue<V>(d, node)
+		},
+		map[K]E => match K {
+			string => {
+				if d.nodes[node].kind != TableNode {
+					return Err(mismatch("a table", d, node))
+				}
+
+				entries := map[string]E{}
+				c := d.nodes[node].first
+				for c >= 0 {
+					k := d.nodes[c].key
+					mark := len(d.where)
+					if mark > 0 {
+						d.where.Push(dot)
+					}
+
+					d.where.Extend(ref d.keys[k.from:k.to])
+					entry := valueOf<E>(d, c)?
+					entries.Insert(string(d.keys[k.from:k.to]), entry)
+					d.where.Truncate(mark)
+					c = d.nodes[c].next
+				}
+
+				Ok(entries)
+			},
+			_ => refuse("toml reads a map whose keys are strings"),
+		},
+		[]E => {
+			if d.nodes[node].kind != ArrayNode {
+				return Err(mismatch("an array", d, node))
+			}
+
+			items := []E{}
+			c := d.nodes[node].first
+			for c >= 0 {
+				items.Push(valueOf<E>(d, c)?)
+				c = d.nodes[c].next
+			}
+
+			Ok(items)
+		},
+		E? => Ok(Some(valueOf<E>(d, node)?)),
+		_ => scalarOf<V>(d, node),
+	}
+}
+
+// structValue reads a struct T from the table node given: each field from its
+// key, or its default, or the value absentValue gives.
+func structValue<T>(d mut document, node int) Result<T, Error> {
+	return match T {
+		struct => Ok(T{ for f := range fields(T) {
+			[f]: match attr(f, Skip) {
+				Some(_) => match missing<f.type>(f.default) {
+					Some(v) => v,
+					None => return Err(valueError(Mismatch, d.where.Text(), "the field "+f.name+", which toml.Skip marks, declares no default and is no option, string or slice")),
+				},
+				None => fieldOf<f.type>(d, node, keyOf(ref attr(f, Name), f.name), f.default)?,
+			}
+		} }),
+		_ => refuse("toml reads a table into a struct"),
+	}
+}
+
+// fieldOf reads a field of type V from the key of the table given, or, when the
+// table has none, its default or the value absentValue gives; the key is
+// added to the document's where while it is read, and left there when
+// it is refused, for the error.
+func fieldOf<V>(d mut document, node int, key ref string, fallback V?) Result<V, Error> {
+	mark := len(d.where)
+	if mark > 0 {
+		d.where.Push(dot)
+	}
+
+	d.where.Extend(key.Bytes())
+	c := d.childNamed(node, key.Bytes())
+	if c < 0 {
+		return match missing<V>(fallback) {
+			Some(v) => {
+				d.where.Truncate(mark)
+				Ok(v)
+			},
+			None => Err(valueError(Mismatch, d.where.Text(), "the document gives no value for this key")),
+		}
+	}
+
+	if d.nodes[c].taken {
+		return Err(valueError(Mismatch, d.where.Text(), "two fields of a struct read this key"))
+	}
+
+	d.nodes[c].taken = true
+	value := valueOf<V>(d, c)?
+	d.where.Truncate(mark)
+	return Ok(value)
+}
+
+// scalarOf reads a value of type V that is no table and no array from
+// the node given, a string taken out of the document, as no other field reads
+// it.
+func scalarOf<V>(d mut document, node int) Result<V, Error> {
+	if d.nodes[node].kind != ScalarNode {
+		return Err(mismatch(wantedOf<V>(), d, node))
+	}
+
+	value := ref d.values[d.nodes[node].value]
+	return match V {
+		string => match value {
+			String(_) => match replace(mut d.values[d.nodes[node].value], Boolean(false)) {
+				String(text) => Ok(text),
+				_ => Err(mismatch("a string", d, node)),
+			},
+			_ => Err(mismatch("a string", d, node)),
+		},
+		bool => match value {
+			Boolean(b) => Ok(b),
+			_ => Err(mismatch("a boolean", d, node)),
+		},
+		i8 => Ok(i8(integerIn(d, node, int(math.MinInt8), int(math.MaxInt8), "i8")?)),
+		i16 => Ok(i16(integerIn(d, node, int(math.MinInt16), int(math.MaxInt16), "i16")?)),
+		i32 => Ok(i32(integerIn(d, node, int(math.MinInt32), int(math.MaxInt32), "i32")?)),
+		i64 | int => Ok(V(integerIn(d, node, math.MinInt, math.MaxInt, "int")?)),
+		u8 => Ok(u8(integerIn(d, node, 0, int(math.MaxUint8), "u8")?)),
+		u16 => Ok(u16(integerIn(d, node, 0, int(math.MaxUint16), "u16")?)),
+		u32 => Ok(u32(integerIn(d, node, 0, int(math.MaxUint32), "u32")?)),
+		u64 | uint => Ok(V(integerIn(d, node, 0, math.MaxInt, "uint")?)),
+		f32 => match value {
+			Float(f) => {
+				if !math.IsInf(f, 0) && math.IsInf(f64(f32(f)), 0) {
+					return Err(valueError(Mismatch, d.where.Text(), "the float "+strconv.FormatFloat(f, -1)+" is past the range of f32"))
+				}
+
+				Ok(f32(f))
+			},
+			_ => Err(mismatch("a float", d, node)),
+		},
+		f64 => match value {
+			Float(f) => Ok(f),
+			_ => Err(mismatch("a float", d, node)),
+		},
+		time.Time => match value {
+			OffsetDateTime(at, _) => Ok(at),
+			_ => Err(mismatch("an offset date-time", d, node)),
+		},
+		time.PlainDateTime => match value {
+			LocalDateTime(dt) => Ok(dt),
+			_ => Err(mismatch("a local date-time", d, node)),
+		},
+		time.PlainDate => match value {
+			LocalDate(date) => Ok(date),
+			_ => Err(mismatch("a local date", d, node)),
+		},
+		time.PlainTime => match value {
+			LocalTime(clock) => Ok(clock),
+			_ => Err(mismatch("a local time", d, node)),
+		},
+		_ => refuse("toml reads a value into a string, a bool, a number, a time of package time, a toml.Value, a struct, a slice, a map[string]V, an option of one, or a type that implements toml.Unmarshaler"),
+	}
+}
+
+// wantedOf says what TOML type a field of type V wants, for a message.
+func wantedOf<V>() string {
+	return match V {
+		string => "a string",
+		bool => "a boolean",
+		i8 | i16 | i32 | i64 | int | u8 | u16 | u32 | u64 | uint => "an integer",
+		f32 | f64 => "a float",
+		time.Time => "an offset date-time",
+		time.PlainDateTime => "a local date-time",
+		time.PlainDate => "a local date",
+		time.PlainTime => "a local time",
+		_ => "a value",
+	}
+}
+
+// integerIn returns the integer of the node given, refusing one outside least
+// and most, which bound the field's type, named for the message.
+func integerIn(d ref document, node int, least int, most int, kind ref string) Result<int, Error> {
+	value := match d.values[d.nodes[node].value] {
+		Integer(i) => i,
+		_ => return Err(mismatch("an integer", d, node)),
+	}
+
+	if value < least || value > most {
+		return Err(valueError(Mismatch, d.where.Text(), "the integer "+strconv.Itoa(value)+" is past the range of "+kind))
+	}
+
+	return Ok(value)
+}
+
+// missing returns the value of a field the document gives no key for:
+// its default, or the value absentValue gives.
+func missing<V>(fallback V?) V? {
+	return match fallback {
+		Some(v) => Some(v),
+		None => absentValue<V>(),
+	}
+}
+
+// absentValue returns the value a field takes when the document gives
+// it none: None for an option, "" for a string, an empty slice; None for
+// any other type, which has no such value.
+func absentValue<V>() V? {
+	return match V {
+		E? => Some(None),
+		string => Some(""),
+		[]E => Some([]E{}),
+		_ => None,
+	}
+}
+
+// mismatch returns the error of a value of another type than the field
+// wants.
+func mismatch(wanted ref string, d ref document, n int) Error {
+	return valueError(Mismatch, d.where.Text(), "the field wants "+wanted+", and the document gives "+kindOf(d, n))
+}
+
+// kindOf says what TOML type the node given holds, for a message.
+func kindOf(d ref document, node int) string {
+	if d.nodes[node].kind != ScalarNode {
+		return describe(ref d.nodes[node])
+	}
+
+	return match d.values[d.nodes[node].value] {
+		String(_) => "a string",
+		Integer(_) => "an integer",
+		Float(_) => "a float",
+		Boolean(_) => "a boolean",
+		OffsetDateTime(_, _) => "an offset date-time",
+		LocalDateTime(_) => "a local date-time",
+		LocalDate(_) => "a local date",
+		LocalTime(_) => "a local time",
+		Array(_) => "an array",
+		Table(_) => "a table",
+	}
+}
+
+// keyOf lends a field's key: the one toml.Name gives, or its name.
+func keyOf(keep given ref (Name?), keep declared ref string) ref string {
+	return match given {
+		Some(name) => name.Bytes().Text(),
+		None => declared,
+	}
+}

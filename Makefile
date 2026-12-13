@@ -21,6 +21,12 @@
 # a download and not in this repository. Each needs go, and bench-http
 # curl and wrk.
 #
+# make xml-suite fetches the W3C XML Conformance Test Suite into
+# XML_SUITE, its archive checked by its SHA-256 and kept beside it: the
+# suite's licence lets it be passed on only as its own archive, so it is
+# not in this repository. make test runs x/xml's test of it once it is
+# there, and skips it otherwise.
+#
 # make examples builds and runs each program of _examples, a module of
 # its own that uses x's packages as a program does, and holds what each
 # prints to its expected.txt. make generate runs each package's
@@ -34,15 +40,26 @@ REGEXP_CORPUS ?= $(patsubst %/,%,$(or $(TMPDIR),/tmp))/x-regexp-corpus.txt
 SILESIA_FILES ?= dickens,mozilla,mr,nci,ooffice,osdb,reymont,samba,sao,webster,x-ray,xml
 SILESIA_LEVELS ?= 1,6,9
 SILESIA_URL = https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
+XML_SUITE ?= $(patsubst %/,%,$(or $(TMPDIR),/tmp))/x-xml-suite/xmlconf
+XML_SUITE_URL = https://www.w3.org/XML/Test/xmlts20130923.tar.gz
+XML_SUITE_SHA256 = 9b61db9f5dbffa545f4b8d78422167083a8568c59bd1129f94138f936cf6fc1f
 GENERATED = $(sort $(patsubst ./%/generate,%,$(shell find . -path '*/generate' -type d -not -path './.git/*')))
 
 PACKAGES = $(shell find . -name '*.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 TESTED = $(shell find . -name '*_test.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 
-.PHONY: test check fmt examples generate bench bench-http bench-silesia release-prepare release-dry-run
+.PHONY: test check fmt examples generate bench bench-http bench-silesia xml-suite release-prepare release-dry-run
 
 test:
-	@status=0; for p in $(TESTED); do $(SNELLO) test $$p || status=1; done; exit $$status
+	@status=0; suite=""; if [ -f "$(XML_SUITE)/xmlconf.xml" ]; then suite="$(XML_SUITE)"; fi; \
+	for p in $(TESTED); do XML_SUITE="$$suite" $(SNELLO) test $$p || status=1; done; exit $$status
+
+xml-suite:
+	@set -e; directory="$$(dirname "$(XML_SUITE)")"; mkdir -p "$$directory"; cd "$$directory"; \
+	curl -fsSL -o xmlts20130923.tar.gz "$(XML_SUITE_URL)"; \
+	echo "$(XML_SUITE_SHA256)  xmlts20130923.tar.gz" | shasum -a 256 -c -; \
+	tar -xzf xmlts20130923.tar.gz; \
+	echo "the W3C XML Conformance Test Suite is in $(XML_SUITE)"
 
 check:
 	@status=0; for p in $(PACKAGES); do $(SNELLO) check $$p || status=1; done; \

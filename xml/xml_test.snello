@@ -1,0 +1,50 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import "expect"
+
+// The characters a document holds, at the edges of each range of the
+// production Char.
+func TestIsChar() {
+	for _, r := range []rune{0x9, 0xa, 0xd, 0x20, 0xd7ff, 0xe000, 0xfffd, 0x10000, 0x10ffff} {
+		expect.True(isChar(r))
+	}
+
+	for _, r := range []rune{0x0, 0x8, 0xb, 0x1f, 0xd800, 0xdfff, 0xfffe, 0xffff, 0x110000} {
+		expect.False(isChar(r))
+	}
+}
+
+// The characters a name begins with and holds, as the fifth edition
+// gives them.
+func TestNameCharacters() {
+	for _, r := range []rune{':', 'A', 'z', '_', 0xc0, 0xf8, 0x370, 0x37f, 0x200c, 0x2070, 0x3001, 0xf900, 0x10000} {
+		expect.True(isNameStart(r))
+	}
+
+	for _, r := range []rune{'-', '.', '0', 0xb7, 0xd7, 0xf7, 0x37e, 0x2000, 0x300, 0xfffe, 0xf0000} {
+		expect.False(isNameStart(r))
+	}
+
+	for _, r := range []rune{'-', '.', '0', '9', 0xb7, 0x300, 0x36f, 0x203f, 0x2040} {
+		expect.True(isNameChar(r))
+	}
+
+	for _, r := range []rune{' ', '<', '&', 0xd7, 0x2041} {
+		expect.False(isNameChar(r))
+	}
+}
+
+// White space is the space, the tab and the two line-break bytes.
+func TestIsSpace() {
+	for _, c := range []byte{' ', '\t', '\n', '\r'} {
+		expect.True(isSpace(c))
+	}
+
+	for _, c := range []byte{'a', 0x0b, 0x0c, 0xa0} {
+		expect.False(isSpace(c))
+	}
+}

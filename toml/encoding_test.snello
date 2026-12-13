@@ -1,0 +1,145 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import (
+	"expect"
+	"time"
+)
+
+// TOML's example document, as its README gives it.
+const example = "# This is a TOML document\n\ntitle = \"TOML Example\"\n\n[owner]\nname = \"Tom Preston-Werner\"\ndob = 1979-05-27T07:32:00-08:00\n\n[database]\nenabled = true\nports = [ 8000, 8001, 8002 ]\ndata = [ [\"delta\", \"phi\"], [3.14] ]\ntemp_targets = { cpu = 79.5, case = 72.0 }\n\n[servers]\n\n[servers.alpha]\nip = \"10.0.0.1\"\nrole = \"frontend\"\n\n[servers.beta]\nip = \"10.0.0.2\"\nrole = \"backend\"\n"
+
+// A temperature that reads and writes its own value, in degrees.
+struct Celsius impl Marshaler, Unmarshaler {
+	degrees f64
+}
+
+func (c ref Celsius) MarshalTOML() Result<Value, Error> {
+	return Ok(Float(c.degrees))
+}
+
+func Celsius.UnmarshalTOML(value ref Value) Result<Celsius, Error> {
+	degrees := value.Float() ?? return Err(Error.New("a temperature is a float"))
+	if degrees < -273.15 {
+		return Err(Error.New("below absolute zero"))
+	}
+
+	return Ok(Celsius{degrees: degrees})
+}
+
+struct Owner {
+	Name string    @Name("name")
+	Born time.Time @Name("dob")
+}
+
+struct Database {
+	Enabled bool               @Name("enabled")
+	Ports   []u16              @Name("ports")
+	Targets map[string]Celsius @Name("temp_targets")
+}
+
+struct Server {
+	IP   string @Name("ip")
+	Role string @Name("role")
+}
+
+struct Example {
+	Title    string                   @Name("title")
+	Owner    Owner                    @Name("owner")
+	Database Database                 @Name("database")
+	Servers  map[string]Server        @Name("servers")
+	Missing  string?                  @Name("missing")
+	Port     int               = 8080
+	Note     string                   @Skip
+}
+
+struct Product {
+	Name  string @Name("name")
+	Sku   int    @Name("sku")
+	Color string @Name("color")
+}
+
+struct Inventory {
+	Products []Product          @Name("products")
+	Opened   time.PlainDate     @Name("opened")
+	Closes   time.PlainTime     @Name("closes")
+	Audit    time.PlainDateTime @Name("audit")
+	Extra    Value              @Name("extra")
+}
+
+// TOML's example read into structs: a table, a nested one, a map of
+// tables, an array, an inline table into a map of a type that reads its
+// own value, an offset date-time, an option not there, a default and a
+// skipped field.
+func TestUnmarshalExample() {
+	e := expect.IsOk(Unmarshal<Example>(example))
+	expect.Equal(e.Title, "TOML Example")
+	expect.Equal(e.Owner.Name, "Tom Preston-Werner")
+	expect.Equal(e.Owner.Born, time.Date(1979, time.May, 27, 15, 32, 0, 0) ?? time.Unix(0, 0))
+	expect.True(e.Database.Enabled)
+	expect.EqualSlice(ref e.Database.Ports, ref []u16{8000, 8001, 8002})
+	cpu := e.Database.Targets.Get("cpu") ?? return expect.Fail("no cpu")
+	expect.Equal(cpu.degrees, 79.5)
+	beta := e.Servers.Get("beta") ?? return expect.Fail("no beta")
+	expect.Equal(beta.Role, "backend")
+	expect.IsNone(e.Missing)
+	expect.Equal(e.Port, 8080)
+	expect.Equal(e.Note, "")
+}
+
+// An array of tables into a slice of structs, the local dates and times,
+// and a value of any shape kept as a Value; written and read back, the
+// values are the same.
+func TestRoundTrip() {
+	text := "opened = 2026-12-13\ncloses = 17:30:00.5\naudit = 2026-12-13T09:00:00\nextra = { list = [1, \"two\"], when = 1979-05-27T00:32:00.999999-07:00 }\n\n[[products]]\nname = \"Hammer\"\nsku = 738594937\ncolor = \"\"\n\n[[products]]\nname = \"Nail\"\nsku = 284758393\ncolor = \"gray\"\n"
+	inventory := expect.IsOk(Unmarshal<Inventory>(text))
+	expect.Equal(len(inventory.Products), 2)
+	expect.Equal(inventory.Products[1].Color, "gray")
+	expect.Equal(inventory.Closes.Nanosecond(), 500000000)
+	written := expect.IsOk(Marshal(ref inventory))
+	expect.Equal(written, "opened = 2026-12-13\ncloses = 17:30:00.5\naudit = 2026-12-13T09:00:00\n\n[[products]]\nname = \"Hammer\"\nsku = 738594937\ncolor = \"\"\n\n[[products]]\nname = \"Nail\"\nsku = 284758393\ncolor = \"gray\"\n\n[extra]\nlist = [1, \"two\"]\nwhen = 1979-05-27T00:32:00.999999-07:00\n")
+	again := expect.IsOk(Unmarshal<Inventory>(written))
+	expect.Equal(again.Products[0].Sku, 738594937)
+	expect.Equal(again.Audit, inventory.Audit)
+}
+
+// A document read as a Value and written back holds the same values,
+// its tables as sections and its arrays of tables as such.
+func TestValueRoundTrip() {
+	tree := expect.IsOk(Unmarshal<Value>(example))
+	database := tree.Get("database") ?? return expect.Fail("no database")
+	ports := database.Get("ports") ?? return expect.Fail("no ports")
+	third := ports.Index(2) ?? return expect.Fail("no third port")
+	expect.Equal(third.Int() ?? 0, 8002)
+	written := expect.IsOk(Marshal(ref tree))
+	again := expect.IsOk(Unmarshal<Value>(written))
+	expect.Equal(expect.IsOk(Marshal(ref again)), written)
+	expect.Contains(written, "[servers.alpha]\nip = \"10.0.0.1\"")
+}
+
+// A value the field's type cannot take, a key the document does not
+// give for a field with no default, an integer past its type's range,
+// and a type's own refusal, each said with its key.
+func TestUnmarshalRefusals() {
+	expect.Contains(expect.IsErr(Unmarshal<Server>("ip = 1\nrole = \"x\"")).Error(), "the key ip: the field wants a string, and the document gives an integer")
+	expect.Contains(expect.IsErr(Unmarshal<Owner>("name = \"x\"")).Error(), "the key dob: the document gives no value")
+	expect.Contains(expect.IsErr(Unmarshal<Database>("enabled = true\nports = [70000]\ntemp_targets = {}")).Error(), "past the range of u16")
+	expect.Contains(expect.IsErr(Unmarshal<Database>("enabled = true\nports = []\ntemp_targets = { cpu = -300.0 }")).Error(), "the key temp_targets.cpu: below absolute zero")
+}
+
+// Floats write so that they read back as floats; a key that is not bare
+// is quoted; a string's escapes are written; None writes nothing.
+func TestMarshalValues() {
+	tree := Table([]Field{
+		Field{Key: "whole", Value: Float(1.0)},
+		Field{Key: "huge", Value: Float(1e300)},
+		Field{Key: "a b", Value: String("tab\there \"q\" \u0001")},
+		Field{Key: "empty", Value: Array([]Value{})},
+	})
+
+	expect.Equal(expect.IsOk(Marshal(ref tree)), "whole = 1.0\nhuge = 1e+300\n\"a b\" = \"tab\\there \\\"q\\\" \\u0001\"\nempty = []\n")
+	expect.Equal(expect.IsOk(Marshal(ref Example{Title: "t".Clone(), Owner: Owner{Name: "".Clone(), Born: time.Unix(0, 0)}, Database: Database{Enabled: false, Ports: []u16{}, Targets: map[string]Celsius{}}, Servers: map[string]Server{}, Missing: None, Port: 1, Note: "n".Clone()})), "title = \"t\"\nPort = 1\n\n[owner]\nname = \"\"\ndob = 1970-01-01T00:00:00Z\n\n[database]\nenabled = false\nports = []\n\n[database.temp_targets]\n\n[servers]\n")
+}

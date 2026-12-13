@@ -1,0 +1,279 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import (
+	"encoding/json"
+	"expect"
+	"os"
+	"strconv"
+	"testing"
+)
+
+// The suite's directory, and the list of its cases of TOML 1.0.0.
+const suiteDirectory = "testdata/toml-test/tests/"
+const suiteList = "testdata/toml-test/tests/files-toml-1.0.0"
+
+// The cases of TOML 1.0.0 the list names: its valid documents, each with
+// the JSON of its values, and its invalid ones.
+const suiteValid = 205
+const suiteInvalid = 474
+
+// A refusal and where: the line and the column of what breaks TOML, and
+// what TOML allows there.
+struct refusal {
+	text   string
+	line   int
+	column int
+	says   string
+}
+
+// Every case of TOML 1.0.0 in toml-test: a valid document reads to the
+// values its JSON gives, compared as toml-test's runner compares them,
+// floats by value and dates and times as the instants or the dates and
+// times they name; an invalid one is refused.
+func TestSuite() {
+	list := expect.IsOk(os.ReadFile(suiteList))
+	valid := 0
+	invalid := 0
+	failures := 0
+	for _, line := range list.Text().Lines() {
+		if !line.HasSuffix(".toml") {
+			continue
+		}
+
+		document := expect.IsOk(os.ReadFile(suiteDirectory + line))
+		read := Unmarshal<Value>(document.Text())
+		if line.HasPrefix("invalid/") {
+			invalid += 1
+			if read.IsOk() {
+				failures += 1
+				testing.Log(line + ": read, and the suite refuses it")
+			}
+
+			continue
+		}
+
+		valid += 1
+		value := match read {
+			Ok(value) => value,
+			Err(e) => {
+				failures += 1
+				testing.Log(line + ": " + e.Error())
+				continue
+			},
+		}
+
+		jsonName := line.TrimSuffix(".toml") + ".json"
+		wanted := expect.IsOk(json.Unmarshal<json.Value>(expect.IsOk(os.ReadFile(suiteDirectory + jsonName)).Text()))
+		if why := differs(ref value, ref wanted, "") {
+			failures += 1
+			testing.Log(line + ": " + why)
+		}
+	}
+
+	expect.Equal(valid, suiteValid)
+	expect.Equal(invalid, suiteInvalid)
+	if failures > 0 {
+		expect.Failf("%d of the %d cases fail", failures, valid+invalid)
+	}
+}
+
+// differs returns how a value read differs from the one the suite's JSON
+// gives, at key, or None when they are the same.
+func differs(have ref Value, want ref json.Value, key ref string) string? {
+	match want {
+		json.Array(items) => {
+			got := match have {
+				Array(got) => got,
+				_ => return Some(key + ": an array is wanted"),
+			}
+
+			if len(got) != len(items) {
+				return Some(key + ": " + strconv.Itoa(len(got)) + " items, " + strconv.Itoa(len(items)) + " wanted")
+			}
+
+			for i := 0; i < len(items); i++ {
+				if why := differs(ref got[i], ref items[i], key) {
+					return Some(why)
+				}
+			}
+
+			return None
+		},
+		json.Object(fields) => {
+			if tagged(fields) {
+				return scalarDiffers(have, fields, key)
+			}
+
+			got := match have {
+				Table(got) => got,
+				_ => return Some(key + ": a table is wanted"),
+			}
+
+			if len(got) != len(fields) {
+				return Some(key + ": " + strconv.Itoa(len(got)) + " keys, " + strconv.Itoa(len(fields)) + " wanted")
+			}
+
+			for _, f := range fields {
+				value := have.Get(ref f.Key) ?? return Some(key + "." + f.Key + ": the key is missing")
+				if why := differs(value, ref f.Value, ref joined(key, ref f.Key)) {
+					return Some(why)
+				}
+			}
+
+			return None
+		},
+		_ => return Some(key + ": the suite's JSON is neither an array nor an object"),
+	}
+}
+
+// tagged reports whether a JSON object is a value as the suite writes
+// one, its type and its value.
+func tagged(fields ref []json.Field) bool {
+	return len(fields) == 2 && (fields[0].Key == "type" && fields[1].Key == "value" || fields[0].Key == "value" && fields[1].Key == "type")
+}
+
+// scalarDiffers compares a value with the suite's, its type and its
+// text.
+func scalarDiffers(have ref Value, fields ref []json.Field, key ref string) string? {
+	kind := ""
+	text := ""
+	for _, f := range fields {
+		match ref f.Value {
+			json.String(s) => {
+				if f.Key == "type" {
+					kind = s.Clone()
+				} else {
+					text = s.Clone()
+				}
+			},
+			_ => {},
+		}
+	}
+
+	same := match {
+		kind == "string" => match have {
+			String(s) => s == text,
+			_ => false,
+		},
+		kind == "integer" => match have {
+			Integer(n) => strconv.Itoa(n) == text,
+			_ => false,
+		},
+		kind == "float" => match have {
+			Float(f) => sameFloat(f, ref text),
+			_ => false,
+		},
+		kind == "bool" => match have {
+			Boolean(b) => (if b { "true" } else { "false" }) == text,
+			_ => false,
+		},
+		_ => sameTime(have, ref kind, ref text),
+	}
+
+	if !same {
+		return Some(key + ": " + kind + " " + text + " is wanted")
+	}
+
+	return None
+}
+
+// sameFloat reports whether a float is the one the suite's text gives,
+// any not-a-number the same.
+func sameFloat(f f64, text ref string) bool {
+	if text.HasSuffix("nan") {
+		return f != f
+	}
+
+	return match strconv.ParseFloat(text.TrimPrefix("+")) {
+		Ok(wanted) => f == wanted,
+		Err(_) => false,
+	}
+}
+
+// sameTime reports whether a date or a time is the one the suite's text
+// gives, read as TOML reads it: an offset date-time the same instant.
+func sameTime(have ref Value, kind ref string, text ref string) bool {
+	wanted := Unmarshal<Value>("v = " + text).Ok() ?? return false
+	value := wanted.Get("v") ?? return false
+	return match have {
+		OffsetDateTime(a, _) => kind == "datetime" && match value {
+			OffsetDateTime(b, _) => a == b,
+			_ => false,
+		},
+		LocalDateTime(a) => kind == "datetime-local" && match value {
+			LocalDateTime(b) => a == b,
+			_ => false,
+		},
+		LocalDate(a) => kind == "date-local" && match value {
+			LocalDate(b) => a == b,
+			_ => false,
+		},
+		LocalTime(a) => kind == "time-local" && match value {
+			LocalTime(b) => a == b,
+			_ => false,
+		},
+		_ => false,
+	}
+}
+
+// Each rule TOML refuses a document by, placed where it breaks.
+func TestRefusalsPlaced() {
+	deep := "a = "
+	for i := 0; i < maxDepth+1; i++ {
+		deep += "["
+	}
+
+	for _, r := range []refusal{
+		{text: "a = 01", line: 1, column: 5, says: "no leading zero"},
+		{text: "a = 1\na = 2", line: 2, column: 1, says: "defined twice"},
+		{text: "[a]\n[a]", line: 2, column: 1, says: "defined already"},
+		{text: "a.b = 1\n[a]", line: 2, column: 1, says: "defined already"},
+		{text: "[a]\nb.c = 1\n[a.b]", line: 3, column: 1, says: "defined already"},
+		{text: "a = \"x\ny\"", line: 1, column: 7, says: "a string ends on its line"},
+		{text: "a = 1 b = 2", line: 1, column: 7, says: "one key and its value"},
+		{text: "a = 1979-02-30", line: 1, column: 5, says: "no day of its month"},
+		{text: "a = [1 2]", line: 1, column: 8, says: "separated by commas"},
+		{text: "a = {b = 1,}", line: 1, column: 12, says: "a key is bare"},
+		{text: "# a\x01", line: 1, column: 4, says: "control character"},
+		{text: "a = 9223372036854775808", line: 1, column: 5, says: "64-bit"},
+		{text: "a = 0x", line: 1, column: 5, says: "base 16"},
+		{text: "a = \"\\q\"", line: 1, column: 6, says: "an escape is"},
+		{text: "a = 1\r", line: 1, column: 6, says: "carriage return"},
+		{text: "a = \xff", line: 1, column: 5, says: "not UTF-8"},
+		{text: deep, line: 1, column: 133, says: "nest deeper than 128"},
+	} {
+		e := expect.IsErr(Unmarshal<Value>(r.text))
+		if e.Line != r.line || e.Column != r.column || !e.Error().Contains(r.says) {
+			expect.Failf("%q: got %q, want line %d, column %d, saying %q", r.text, e.Error(), r.line, r.column, r.says)
+		}
+	}
+}
+
+// A table of many keys finds them through its map: each read, and one
+// given twice refused.
+func TestManyKeys() {
+	text := ""
+	for i := 0; i < 40; i++ {
+		text += "k" + strconv.Itoa(i) + " = " + strconv.Itoa(i) + "\n"
+	}
+
+	read := expect.IsOk(Unmarshal<map[string]int>(text))
+	expect.Equal(len(read), 40)
+	expect.Equal(read.Get("k39") ?? -1, 39)
+	e := expect.IsErr(Unmarshal<Value>(text + "k39 = 1\n"))
+	expect.Equal(e.Line, 41)
+	expect.Contains(e.Error(), "defined twice")
+}
+
+// joined returns the key under path, dotted, as an error names it.
+func joined(path ref string, key ref string) string {
+	if len(path) == 0 {
+		return key.Clone()
+	}
+
+	return path + "." + key
+}

@@ -1,0 +1,505 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"io"
+	"strconv"
+	"unicode/utf8"
+)
+
+// The byte order marks an entity may begin with.
+const utf8Mark = "\xef\xbb\xbf"
+const utf16BigFirst byte = 0xfe
+const utf16BigSecond byte = 0xff
+
+// declarationStart begins an XML declaration, white space after it.
+const declarationStart = "<?xml"
+
+// The bytes a decoder reads before it decides the encoding by them: a
+// byte order mark, or the start of a declaration.
+const sniffLength = 6
+
+// The names of the encodings a Decoder reads, as the declaration gives
+// them, in any case.
+const nameUtf8 = "UTF-8"
+const nameUtf16 = "UTF-16"
+const nameUtf16Big = "UTF-16BE"
+const nameUtf16Little = "UTF-16LE"
+const nameAscii = "US-ASCII"
+const nameLatin1 = "ISO-8859-1"
+
+// The code points of a pair of UTF-16 surrogates.
+const surrogateHighFirst = 0xd800
+const surrogateLowFirst = 0xdc00
+const surrogateLast = 0xdfff
+const surrogateBase = 0x10000
+
+// How a document's bytes are its characters.
+enum encoding impl Copy, Clone, Eq {
+	Utf8
+	Ascii
+	Latin1
+	Utf16Big
+	Utf16Little
+}
+
+// The document's bytes as the Decoder holds them: what was read and
+// checked lies in buffer from start up to end, UTF-8 whatever the
+// input's encoding, its line breaks normalized to newlines, every
+// character one a document may hold. In UTF-8 and US-ASCII the bytes
+// from end up to raw are read and not yet checked; in an encoding
+// converted to UTF-8, pending holds what was read and not converted.
+// The checked text stops before a byte that is no character, which bad
+// says why, for the parse to refuse once it reaches it.
+struct source {
+	buffer   []byte
+	start    int
+	end      int
+	raw      int
+	pending  []byte
+	held     int      // the bytes of pending read and not converted
+	encoding encoding
+	marked   bool     // the input began with a byte order mark
+	ended    bool     // the input has nothing more
+	bad      string?
+	badKind  Kind     // what bad is: a character no document holds, or bytes no text of the encoding
+	refused  Error?   // the encoding the declaration names, which is not read, refused once the declaration is
+	read     int      // the bytes read from the input in all
+	line     int      // the line of buffer[0], counted from 1
+	column   int      // its column
+}
+
+// begin reads the first bytes, decides the encoding by a byte order
+// mark, or by the declaration's name of it, and checks what was read.
+func (s mut source) begin<R: io.Reader>(input mut R) Result<(), Error> {
+	s.buffer = make([]byte, bufferSize)
+	for s.raw < sniffLength && !s.ended {
+		s.readRaw(input)?
+	}
+
+	front := s.buffer[:s.raw]
+	match {
+		front.HasPrefix(utf8Mark.Bytes()) => {
+			s.marked = true
+			s.drop(len(utf8Mark))
+		},
+		s.raw >= 2 && s.buffer[0] == utf16BigFirst && s.buffer[1] == utf16BigSecond => s.convertFrom(Utf16Big),
+		s.raw >= 2 && s.buffer[0] == utf16BigSecond && s.buffer[1] == utf16BigFirst => s.convertFrom(Utf16Little),
+		front.HasPrefix(declarationStart.Bytes()) && s.raw > len(declarationStart) && isSpace(s.buffer[len(declarationStart)]) => {
+			named := s.declaredEncoding(input)?
+			match {
+				named.IsNone() || named == Some(Utf8) => {},
+				named == Some(Ascii) => s.encoding = Ascii,
+				named == Some(Latin1) => {
+					s.encoding = Latin1
+					s.pending = make([]byte, bufferSize)
+					s.pending.Copy(s.buffer[:s.raw])
+					s.held = s.raw
+					s.raw = 0
+				},
+				_ => s.refused = Some(Error{Kind: Encoding, Line: 1, Column: 1, Cause: None, detail: "the document declares UTF-16 and has no byte order mark"}),
+			}
+		},
+		_ => {},
+	}
+
+	s.convert()
+	return Ok(())
+}
+
+// fill moves what is not parsed to the front of the buffer, grows it
+// when it is full, reads more and checks it. Once the text checked
+// stops at a byte that is no character, it reads nothing more.
+func (s mut source) fill<R: io.Reader>(input mut R) Result<(), Error> {
+	if s.bad.IsSome() || s.ended {
+		return Ok(())
+	}
+
+	if s.start > 0 {
+		s.advance(s.start)
+		s.buffer.CopyWithin(s.start, s.raw)
+		s.end -= s.start
+		s.raw -= s.start
+		s.start = 0
+	}
+
+	match s.encoding {
+		Utf8 | Ascii => {
+			if s.raw == len(s.buffer) {
+				s.grow()
+			}
+
+			s.readRaw(input)?
+		},
+		_ => {
+			match input.Read(mut s.pending[s.held:]) {
+				Ok(read) => {
+					if read == 0 {
+						s.ended = true
+					}
+
+					s.held += read
+					s.read += read
+				},
+				Err(e) => return Err(Error{Kind: Input, Line: 0, Column: 0, Cause: Some(e), detail: ""}),
+			}
+		},
+	}
+
+	s.convert()
+	return Ok(())
+}
+
+// more reports whether the text checked may still grow: the input has
+// more, or what was read is not all checked yet.
+func (s ref source) more() bool {
+	return s.bad.IsNone() && (!s.ended || s.raw > s.end || s.held > 0)
+}
+
+// position returns the line and the column of the byte at, counted
+// from 1, the column in characters.
+func (s ref source) position(at int) (int, int) {
+	return lineAndColumn(ref s.buffer[:at], s.line, s.column)
+}
+
+// advance moves the line and the column of the buffer's first byte past
+// the bytes before at, which are about to be dropped.
+func (s mut source) advance(at int) {
+	line, column := lineAndColumn(ref s.buffer[:at], s.line, s.column)
+	s.line = line
+	s.column = column
+}
+
+// readRaw reads into the buffer after what was read, noting the end of
+// the input when the reader gives nothing.
+func (s mut source) readRaw<R: io.Reader>(input mut R) Result<(), Error> {
+	match input.Read(mut s.buffer[s.raw:]) {
+		Ok(read) => {
+			if read == 0 {
+				s.ended = true
+			}
+
+			s.raw += read
+			s.read += read
+		},
+		Err(e) => return Err(Error{Kind: Input, Line: 0, Column: 0, Cause: Some(e), detail: ""}),
+	}
+
+	return Ok(())
+}
+
+// grow doubles the buffer, keeping what it holds.
+func (s mut source) grow() {
+	grown := make([]byte, 2*len(s.buffer))
+	grown.Copy(s.buffer[:s.raw])
+	s.buffer = grown
+}
+
+// drop removes the first n bytes read, a byte order mark.
+func (s mut source) drop(n int) {
+	s.buffer.CopyWithin(n, s.raw)
+	s.raw -= n
+}
+
+// convertFrom moves what was read after a byte order mark of two bytes
+// to the bytes converted to UTF-8, in the encoding given.
+func (s mut source) convertFrom(chosen encoding) {
+	s.marked = true
+	s.encoding = chosen
+	s.pending = make([]byte, bufferSize)
+	s.pending.Copy(s.buffer[2:s.raw])
+	s.held = s.raw - 2
+	s.raw = 0
+}
+
+// declaredEncoding reads on until the declaration at the front ends, or
+// the buffer is full, and returns the encoding it names, None when it
+// names none or one the Decoder does not read, which refused says. The
+// declaration's own parse checks its form, and refuses it first.
+func (s mut source) declaredEncoding<R: io.Reader>(input mut R) Result<encoding?, Error> {
+	for !s.ended && s.raw < len(s.buffer) && s.buffer[:s.raw].Find("?>".Bytes()).IsNone() {
+		s.readRaw(input)?
+	}
+
+	declaration := s.buffer[:s.raw]
+	if close := declaration.Find("?>".Bytes()) {
+		declaration = s.buffer[:close]
+	}
+
+	at := declaration.Find(encodingName.Bytes()) ?? return Ok(None)
+	p := at + len(encodingName)
+	for p < len(declaration) && (isSpace(declaration[p]) || declaration[p] == equals) {
+		p += 1
+	}
+
+	if p == len(declaration) || declaration[p] != quote && declaration[p] != apostrophe {
+		return Ok(None)
+	}
+
+	closing := declaration[p]
+	from := p + 1
+	to := from
+	for to < len(declaration) && declaration[to] != closing {
+		to += 1
+	}
+
+	if !encodingNameValid(ref declaration[from:to]) {
+		return Ok(None) // the declaration's parse refuses the name
+	}
+
+	name := declaration[from:to].ToUpper()
+	return match {
+		name.Text() == nameUtf8 => Ok(Some(Utf8)),
+		name.Text() == nameAscii => Ok(Some(Ascii)),
+		name.Text() == nameLatin1 => Ok(Some(Latin1)),
+		name.Text() == nameUtf16 || name.Text() == nameUtf16Big || name.Text() == nameUtf16Little => Ok(Some(Utf16Big)),
+		_ => {
+			s.refused = Some(Error{Kind: Encoding, Line: 1, Column: from + 1, Cause: None, detail: "the encoding " + strconv.Quote(declaration[from:to].Text()) + " is not one the decoder reads"})
+			Ok(None)
+		},
+	}
+}
+
+// convert converts what pending holds to UTF-8 after the bytes read,
+// in an encoding that needs it, then checks what is new.
+func (s mut source) convert() {
+	var refused string? = match s.encoding {
+		Latin1 => s.fromLatin1(),
+		Utf16Big | Utf16Little => s.fromUtf16(),
+		_ => None,
+	}
+
+	s.check()
+	if s.bad.IsNone() && s.end == s.raw {
+		if why := refused {
+			s.refuse(Encoding, why)
+		}
+	}
+}
+
+// fromLatin1 converts what pending holds from ISO-8859-1, each byte a
+// character, as far as the buffer has room.
+func (s mut source) fromLatin1() string? {
+	if len(s.buffer)-s.raw < 2*s.held {
+		s.growFor(2 * s.held)
+	}
+
+	for i := 0; i < s.held; i++ {
+		c := s.pending[i]
+		if c < asciiLimit {
+			s.buffer[s.raw] = c
+			s.raw += 1
+		} else {
+			s.buffer[s.raw] = 0xc0 | c>>6
+			s.buffer[s.raw+1] = 0x80 | c&0x3f
+			s.raw += 2
+		}
+	}
+
+	s.held = 0
+	return None
+}
+
+// fromUtf16 converts what pending holds from UTF-16, keeping a unit or
+// a pair the input cut for the next read; a surrogate without its pair
+// is refused.
+func (s mut source) fromUtf16() string? {
+	if len(s.buffer)-s.raw < 2*s.held {
+		s.growFor(2 * s.held)
+	}
+
+	i := 0
+	for i+1 < s.held {
+		unit := s.unit(i)
+		if unit >= surrogateHighFirst && unit <= surrogateLast {
+			if unit >= surrogateLowFirst {
+				return s.unconvertible("a UTF-16 low surrogate with no high one before it")
+			}
+
+			if i+3 >= s.held {
+				break
+			}
+
+			low := s.unit(i + 2)
+			if low < surrogateLowFirst || low > surrogateLast {
+				return s.unconvertible("a UTF-16 high surrogate with no low one after it")
+			}
+
+			r := rune(surrogateBase + (unit-surrogateHighFirst)<<10 + (low - surrogateLowFirst))
+			s.raw += utf8.EncodeRune(mut s.buffer[s.raw:], r)
+			i += 4
+		} else {
+			s.raw += utf8.EncodeRune(mut s.buffer[s.raw:], rune(unit))
+			i += 2
+		}
+	}
+
+	s.pending.CopyWithin(i, s.held)
+	s.held -= i
+	if s.ended && s.held > 0 {
+		return Some("the input ends inside a UTF-16 character")
+	}
+
+	return None
+}
+
+// unconvertible returns why the input is not converted further, and
+// reads none of it after: the text converted before the fault is
+// checked to its end, and the fault stands after it.
+func (s mut source) unconvertible(why string) string? {
+	s.held = 0
+	s.ended = true
+	return Some(why)
+}
+
+// unit returns the UTF-16 code unit at i of pending, in the byte order
+// its mark gave.
+func (s ref source) unit(i int) int {
+	return match s.encoding {
+		Utf16Big => int(s.pending[i])<<8 | int(s.pending[i+1]),
+		_ => int(s.pending[i+1])<<8 | int(s.pending[i]),
+	}
+}
+
+// growFor grows the buffer to have room for n more bytes after raw.
+func (s mut source) growFor(n int) {
+	size := len(s.buffer)
+	for size-s.raw < n {
+		size *= 2
+	}
+
+	grown := make([]byte, size)
+	grown.Copy(s.buffer[:s.raw])
+	s.buffer = grown
+}
+
+// check checks the bytes read from end up to raw: each a character a
+// document may hold, in UTF-8, and in US-ASCII below 0x80, its line
+// breaks, a carriage return and a newline or a carriage return alone,
+// made one newline. It stops before a byte that is no character, which
+// bad says why, and before a character or a line break the read cut,
+// which the next read completes.
+func (s mut source) check() {
+	if s.bad.IsSome() {
+		return
+	}
+
+	i := s.end
+	w := s.end
+	for i < s.raw {
+		c := s.buffer[i]
+		if c >= space && c < asciiLimit || c == newline || c == tab {
+			if w != i {
+				s.buffer[w] = c
+			}
+
+			i += 1
+			w += 1
+			continue
+		}
+
+		if c == carriageReturn {
+			if i+1 == s.raw && !s.ended {
+				break
+			}
+
+			s.buffer[w] = newline
+			w += 1
+			i += 1
+			if i < s.raw && s.buffer[i] == newline {
+				i += 1
+			}
+
+			continue
+		}
+
+		if c < space {
+			s.refuse(Syntax, "the character U+"+hexCode(rune(c))+" is not allowed in a document")
+			break
+		}
+
+		if s.encoding == Ascii {
+			s.refuse(Encoding, "the byte 0x"+(strconv.FormatInt(int(c), 16) ?? "").ToUpper()+" is not US-ASCII")
+			break
+		}
+
+		r, n := utf8.DecodeRune(ref s.buffer[i:s.raw])
+		if r == utf8.RuneError && n <= 1 {
+			if !s.ended && !utf8.FullRune(ref s.buffer[i:s.raw]) {
+				break
+			}
+
+			s.refuse(Encoding, "the bytes are not UTF-8")
+			break
+		}
+
+		if !isChar(r) {
+			s.refuse(Syntax, "the character U+"+hexCode(r)+" is not allowed in a document")
+			break
+		}
+
+		s.moveDown(w, i, i+n)
+		i += n
+		w += n
+	}
+
+	if s.bad.IsSome() {
+		s.raw = w
+	} else if w < i {
+		s.moveDown(w, i, s.raw)
+		s.raw -= i - w
+	}
+
+	s.end = w
+}
+
+// moveDown moves the bytes of the buffer from from up to to down to at,
+// where the line breaks made one byte left room; nothing when at is
+// from.
+func (s mut source) moveDown(at int, from int, to int) {
+	if at == from {
+		return
+	}
+
+	for k := from; k < to; k++ {
+		s.buffer[at+k-from] = s.buffer[k]
+	}
+}
+
+// refuse notes why the text checked stops at the byte it reached.
+func (s mut source) refuse(kind Kind, why string) {
+	s.bad = Some(why)
+	s.badKind = kind
+}
+
+// lineAndColumn returns the line and the column after text, which
+// starts on line and at column: the lines it ends, and the characters
+// after the last.
+func lineAndColumn(text ref []byte, line int, column int) (int, int) {
+	breaks := text.Count("\n".Bytes())
+	if breaks == 0 {
+		return (line, column+utf8.RuneCount(text))
+	}
+
+	last := text.FindLast("\n".Bytes()) ?? 0
+	return (line+breaks, 1+utf8.RuneCount(ref text[last+1:]))
+}
+
+// hexCode returns a code point in hexadecimal, at least four digits,
+// upper case, as U+ writes one.
+func hexCode(r rune) string {
+	digits := (strconv.FormatInt(int(r), 16) ?? "").ToUpper()
+	for len(digits) < 4 {
+		digits = "0" + digits
+	}
+
+	return digits
+}
+
+// newSource returns a source with nothing read.
+func newSource() source {
+	return source{buffer: []byte{}, start: 0, end: 0, raw: 0, pending: []byte{}, held: 0, encoding: Utf8, marked: false, ended: false, bad: None, badKind: Encoding, refused: None, read: 0, line: 1, column: 1}
+}

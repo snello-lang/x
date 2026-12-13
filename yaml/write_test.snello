@@ -1,0 +1,343 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"bytes"
+	"expect"
+	"math"
+	"os"
+	"strings"
+	"testing"
+)
+
+// A document's comments, styles, anchors and tags kept through its tree.
+const commented = `# the head
+server: # the server
+  # before the host
+  host: &h example.com # the host
+  ports: [80, 443]
+  alias: *h
+  quoted: 'single'
+  tagged: !!str 12
+  text: |
+    two
+    lines
+# the foot
+`
+
+// The text Marshal writes of a server.
+const serverWritten = `host: example.com
+port: 8080
+debug: true
+tags:
+  - a
+  - b
+limits:
+  Requests: 10
+  Ratio: 1.5
+owner: null
+labels:
+  east: "true"
+  zone: north
+Retries: 3
+`
+
+// A text written by its kind: plain when it reads back the same, literal
+// for lines, double-quoted otherwise.
+struct writtenText {
+	value string
+	text  string
+}
+
+// A value that holds itself past maxDepth is refused, having written
+// nothing.
+struct Chain { Next []Chain }
+
+// A struct two of whose fields are written under one key.
+struct SameNames {
+	A int @Name("k")
+	B int @Name("k")
+}
+
+// A struct written as a mapping of its fields in their order, a map's
+// keys in order, read back the same.
+func TestMarshalStruct() {
+	s := expect.IsOk(Unmarshal<Server>(serverText))
+	s.Limits.Ratio = 1.5
+	s.Labels.Insert("east", "true")
+	s.Secret = "kept out"
+	text := expect.IsOk(Marshal(ref s))
+	expect.Equal(text, serverWritten)
+	back := expect.IsOk(Unmarshal<Server>(text))
+	expect.Equal(back.Limits.Ratio, 1.5)
+	expect.Equal(*expect.IsSome(back.Labels.Get("east")), "true")
+	expect.Equal(back.Secret, "")
+}
+
+func TestMarshalStrings() {
+	cases := []writtenText{
+		{value: "plain words", text: "plain words\n"},
+		{value: "", text: "\"\"\n"},
+		{value: "true", text: "\"true\"\n"},
+		{value: "12", text: "\"12\"\n"},
+		{value: "1.5e3", text: "\"1.5e3\"\n"},
+		{value: "~", text: "\"~\"\n"},
+		{value: " lead", text: "\" lead\"\n"},
+		{value: "a: b", text: "\"a: b\"\n"},
+		{value: "a #b", text: "\"a #b\"\n"},
+		{value: "a#b", text: "a#b\n"},
+		{value: "- a", text: "\"- a\"\n"},
+		{value: "-a", text: "-a\n"},
+		{value: "---", text: "\"---\"\n"},
+		{value: "café", text: "café\n"},
+		{value: "tab\there", text: "\"tab\\there\"\n"},
+		{value: "bell\x07", text: "\"bell\\x07\"\n"},
+		{value: "two\nlines\n", text: "|\n  two\n  lines\n"},
+		{value: "two\nlines", text: "|-\n  two\n  lines\n"},
+		{value: "kept\n\n", text: "|+\n  kept\n\n"},
+		{value: "  indented\nnot\n", text: "|3\n    indented\n  not\n"},
+		{value: "carriage\r\n", text: "\"carriage\\r\\n\"\n"},
+	}
+
+	for _, c := range ref cases {
+		text := expect.IsOk(Marshal(ref c.value))
+		expect.Equal(text, c.text)
+		expect.Equal(expect.IsOk(Unmarshal<string>(text)), c.value)
+	}
+}
+
+// Numbers written as the core schema reads them back.
+func TestMarshalNumbers() {
+	expect.Equal(expect.IsOk(Marshal(ref 1.0)), "1.0\n")
+	expect.Equal(expect.IsOk(Marshal(ref 0.1)), "0.1\n")
+	expect.Equal(expect.IsOk(Marshal(ref 1e21)), "1e+21\n")
+	expect.Equal(expect.IsOk(Marshal(ref math.Inf(-1))), "-.inf\n")
+	expect.Equal(expect.IsOk(Marshal(ref math.NaN())), ".nan\n")
+	expect.Equal(expect.IsOk(Marshal(ref -42)), "-42\n")
+	expect.Equal(expect.IsOk(Marshal(ref u64(18446744073709551615))), "18446744073709551615\n")
+	expect.Equal(expect.IsOk(Unmarshal<f64>("1.0\n")), 1.0)
+}
+
+// Empty collections and nested sequences.
+func TestMarshalCollections() {
+	nested := [][]int{[]int{1, 2}, []int{}, []int{3}}
+	expect.Equal(expect.IsOk(Marshal(ref nested)), "- - 1\n  - 2\n- []\n- - 3\n")
+	servers := []Limits{Limits{Requests: 1, Ratio: 0.5}, Limits{Requests: 2, Ratio: 2.0}}
+	expect.Equal(expect.IsOk(Marshal(ref servers)), "- Requests: 1\n  Ratio: 0.5\n- Requests: 2\n  Ratio: 2.0\n")
+	empty := map[string]int{}
+	expect.Equal(expect.IsOk(Marshal(ref empty)), "{}\n")
+}
+
+func TestNodeKeepsComments() {
+	tree := expect.IsOk(Unmarshal<Node>(commented))
+	expect.Equal(expect.IsOk(Marshal(ref tree)), commented)
+}
+
+// Every case of the suite read as a tree, written, and read back to the
+// same tree, its styles aside.
+func TestNodeRoundTrip() {
+	failures := 0
+	cases := 0
+	for _, directory := range ref suiteCasesIn() {
+		if os.Stat(directory + "error").IsOk() {
+			continue
+		}
+
+		cases += 1
+		text := expect.IsOk(os.ReadFile(directory + "in.yaml"))
+		match roundTrip(ref text) {
+			Ok(_) => {},
+			Err(detail) => {
+				failures += 1
+				testing.Log(directory + ": " + detail)
+			},
+		}
+	}
+
+	expect.Equal(cases, suiteCases-suiteErrors)
+	if failures > 0 {
+		expect.Failf("%d of the %d cases fail", failures, cases)
+	}
+}
+
+// roundTrip reads a stream's documents as trees, writes each, reads it
+// back, and says how the trees differ.
+func roundTrip(text ref []byte) Result<(), string> {
+	c := newComposer(text)
+	for {
+		tree := match c.document() {
+			Ok(Some(d)) => d,
+			Ok(None) => return Ok(()),
+			Err(e) => return Err(e.Error()),
+		}
+
+		written := match Marshal(ref tree) {
+			Ok(w) => w,
+			Err(e) => return Err("written: " + e.Error()),
+		}
+
+		back := match Unmarshal<Node>(written) {
+			Ok(b) => b,
+			Err(e) => return Err("read back: " + e.Error() + "\n" + written),
+		}
+
+		if shape(ref tree) != shape(ref back) {
+			return Err("read back as\n" + shape(ref back) + "want\n" + shape(ref tree) + "written\n" + written)
+		}
+	}
+}
+
+// shape writes a tree's kinds, tags, anchors and values, a line each.
+func shape(n ref Node) string {
+	out := match n.Kind {
+		DocumentNode => "doc",
+		SequenceNode => "seq",
+		MappingNode => "map",
+		ScalarNode => "val",
+		AliasNode => "ali",
+	}
+
+	out += " <" + n.Tag + "> &" + n.Anchor + " " + escapedValue(ref n.Value) + "\n"
+	if n.Kind != AliasNode {
+		for _, child := range ref n.Content {
+			out += shape(child)
+		}
+	}
+
+	return out
+}
+
+// An Encoder writes documents, --- between them, each in one write.
+func TestEncoder() {
+	out := bytes.NewBuffer([]byte{})
+	encoder := NewEncoder(mut out)
+	expect.IsOk(encoder.Encode(ref 1))
+	expect.IsOk(encoder.Encode(ref []string{"a"}))
+	expect.Equal(out.String(), "1\n---\n- a\n")
+}
+
+func TestMarshalDepth() {
+	chain := Chain{Next: []Chain{}}
+	for i := 0; i < maxDepth+1; i++ {
+		chain = Chain{Next: []Chain{chain}}
+	}
+
+	e := expect.IsErr(Marshal(ref chain))
+	expect.Equal(e.Kind, Unwritable)
+}
+
+// A tree a program builds is written as YAML that reads back, or
+// refused: odd content, names no anchor may have, tags of any text,
+// comments without their #, keys that cannot stand before their :.
+func TestWriteBuiltNodes() {
+	odd := emptyNode()
+	odd.Kind = MappingNode
+	odd.Content.Push(emptyNode())
+	expect.Equal(expect.IsErr(Marshal(ref odd)).Kind, Unwritable)
+	named := emptyNode()
+	named.Value = "x"
+	named.Anchor = "a b"
+	expect.IsErr(Marshal(ref named))
+	named.Anchor = "a"
+	named.Tag = "!my tag!"
+	named.LineComment = "no hash\nsecond"
+	named.HeadComment = "first\r# second"
+	text := expect.IsOk(Marshal(ref named))
+	expect.Equal(text, "# first\n# second\n&a !my%20tag%21 x # no hash # second\n")
+	back := expect.IsOk(Unmarshal<Node>(text))
+	expect.Equal(back.Content[0].Tag, "!my tag!")
+	mapping := emptyNode()
+	mapping.Kind = MappingNode
+	key := emptyNode()
+	key.Kind = SequenceNode
+	key.Content.Push(emptyNode())
+	key.Content[0].Value = "k"
+	value := emptyNode()
+	value.Value = "v"
+	mapping.Content.Push(key)
+	mapping.Content.Push(value.Clone())
+	mapping.Content.Push(emptyNode())
+	mapping.Content.Push(value)
+	text = expect.IsOk(Marshal(ref mapping))
+	expect.Equal(text, "? - k\n: v\n?\n: v\n")
+	expect.Equal(shape(ref expect.IsOk(Unmarshal<Node>(text)).Content[0]), shape(ref mapping))
+	small := f32(0.1)
+	expect.Equal(expect.IsOk(Marshal(ref small)), "0.1\n")
+}
+
+// A Decoder's error is returned again by every later call.
+func TestDecoderErrorSticks() {
+	decoder := NewDecoder("--- *missing\n--- 2\n")
+	expect.IsErr(decoder.Decode<int>())
+	expect.IsErr(decoder.Decode<int>())
+}
+
+// Trees a program builds, written so that they read back: an empty item
+// of a flow sequence as null, keys long once quoted written after ?,
+// a head comment of a slice's item before its -; an alias naming no
+// anchor written, a document of two nodes and text that is not UTF-8
+// refused.
+func TestWriteReadsBack() {
+	flow := emptyNode()
+	flow.Kind = SequenceNode
+	flow.Style = FlowStyle
+	flow.Content.Push(emptyNode())
+	item := emptyNode()
+	item.Value = "x"
+	flow.Content.Push(item.Clone())
+	expect.Equal(expect.IsOk(Marshal(ref flow)), "[null, x]\n")
+	alias := emptyNode()
+	alias.Kind = AliasNode
+	alias.Value = "nowhere"
+	expect.IsErr(Marshal(ref alias))
+	two := emptyNode()
+	two.Kind = DocumentNode
+	two.Content.Push(item.Clone())
+	two.Content.Push(item.Clone())
+	expect.IsErr(Marshal(ref two))
+	bad := emptyNode()
+	bad.Value = string([]byte{'a', 0xff})
+	expect.IsErr(Marshal(ref bad))
+	expect.IsErr(Marshal(ref bad.Value))
+	quoted := strings.Repeat("\x01", 300) ?? ""
+	keyed := map[string]int{}
+	keyed.Insert(quoted.Clone(), 1)
+	back := expect.IsOk(Unmarshal<map[string]int>(expect.IsOk(Marshal(ref keyed))))
+	expect.Equal(*expect.IsSome(back.Get(ref quoted)), 1)
+	longFlow := emptyNode()
+	longFlow.Kind = MappingNode
+	longFlow.Style = FlowStyle
+	key := emptyNode()
+	key.Value = strings.Repeat("k", 1100) ?? ""
+	longFlow.Content.Push(key)
+	longFlow.Content.Push(item.Clone())
+	written := expect.IsOk(Marshal(ref longFlow))
+	expect.Equal(expect.IsOk(Unmarshal<Node>(written)).Content[0].Len(), 1)
+	items := expect.IsOk(Unmarshal<[]Node>("- x\n# about y\n- y\n"))
+	text := expect.IsOk(Marshal(ref items))
+	expect.Equal(text, "- x\n-\n  # about y\n  y\n")
+	again := expect.IsOk(Unmarshal<[]Node>(text))
+	expect.Equal(again[1].HeadComment, "# about y")
+	commentedKey := expect.IsOk(Unmarshal<Node>("a: # on a\n  |-\n  one\n  two\nb: c\n"))
+	expect.True(expect.IsOk(Marshal(ref commentedKey)).Contains("# on a"))
+}
+
+// A literal's comments stay with it, its key's and its own, written the
+// same after each round trip; the largest f32 reads back; a struct two
+// of whose fields share a key is refused.
+func TestWriteStable() {
+	first := expect.IsOk(Marshal(ref expect.IsOk(Unmarshal<Node>("a: # on key\n  |- # on value\n  one\n  two\nb: c\n"))))
+	expect.True(first.Contains("# on key") && first.Contains("# on value"))
+	second := expect.IsOk(Marshal(ref expect.IsOk(Unmarshal<Node>(first))))
+	expect.Equal(second, first)
+	header := expect.IsOk(Unmarshal<Node>("a: |- # on a\n  one\nb: c\n"))
+	expect.Equal(expect.IsSome(header.Get("a")).LineComment, "# on a")
+	for _, largest := range ref []f32{math.MaxFloat32, -math.MaxFloat32} {
+		expect.Equal(expect.IsOk(Unmarshal<f32>(expect.IsOk(Marshal(ref *largest)))), *largest)
+	}
+
+	expect.IsErr(Marshal(ref SameNames{A: 1, B: 2}))
+}

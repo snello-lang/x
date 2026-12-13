@@ -1,0 +1,163 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"bytes"
+	"expect"
+	"strings"
+)
+
+// utf16 returns text in UTF-16, big-endian or not, after its byte order
+// mark, each character past the first plane as a pair of surrogates.
+func utf16(text ref string, big bool) []byte {
+	out := []byte{}
+	pushUnit(mut out, 0xfeff, big)
+	for _, r := range text {
+		if int(r) >= surrogateBase {
+			v := int(r) - surrogateBase
+			pushUnit(mut out, surrogateHighFirst+v>>10, big)
+			pushUnit(mut out, surrogateLowFirst+v&0x3ff, big)
+		} else {
+			pushUnit(mut out, int(r), big)
+		}
+	}
+
+	return out
+}
+
+// pushUnit adds a UTF-16 code unit to out, big-endian or not.
+func pushUnit(out mut []byte, u int, big bool) {
+	if big {
+		out.Push(byte(u >> 8))
+		out.Push(byte(u & 0xff))
+	} else {
+		out.Push(byte(u & 0xff))
+		out.Push(byte(u >> 8))
+	}
+}
+
+// readBytes reads every token of a document given as bytes, whole and a
+// byte at a time, which must read alike.
+func readBytes(document []byte) Result<string, Error> {
+	slow := trickle{text: document.Clone(), at: 0}
+	whole := bytes.NewBuffer(document)
+	first := readAll(mut whole)
+	second := readAll(mut slow)
+	expect.Equal(outcome(ref first), outcome(ref second))
+	return first
+}
+
+// outcome writes what a read gave, its tokens or its error.
+func outcome(read ref Result<string, Error>) string {
+	return match read {
+		Ok(text) => "read " + text,
+		Err(e) => "refused " + e.Error(),
+	}
+}
+
+// A document in UTF-16, little- and big-endian, by its byte order mark,
+// a character past the first plane among it, its declaration naming
+// UTF-16 or nothing.
+func TestUtf16() {
+	document := "<?xml version=\"1.0\" encoding=\"UTF-16\"?><a b=\"é\">日本 😀</a>"
+	want := "<?xml version=\"1.0\" encoding=\"UTF-16\"?><a b=\"é\">日本 😀</a>"
+	expect.Equal(expect.IsOk(readBytes(utf16(document, false))), want)
+	expect.Equal(expect.IsOk(readBytes(utf16(document, true))), want)
+	expect.Equal(expect.IsOk(readBytes(utf16("<a/>", true))), "<a></a>")
+}
+
+// ISO-8859-1 and US-ASCII, named by the declaration: each Latin-1 byte
+// a character, and a byte past ASCII refused.
+func TestDeclaredEncodings() {
+	latin := "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>caf".Bytes().Clone()
+	latin.Push(0xe9)
+	latin.Extend("</a>".Bytes())
+	expect.Equal(expect.IsOk(readBytes(latin)), "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>café</a>")
+
+	ascii := "<?xml version='1.0' encoding='us-ascii'?>\n<a>caf".Bytes().Clone()
+	ascii.Push(0xe9)
+	ascii.Extend("</a>".Bytes())
+	e := expect.IsErr(readBytes(ascii))
+	expect.Equal(e.Kind, Encoding)
+	expect.Equal(e.Line, 2)
+	expect.Equal(e.Column, 7)
+}
+
+// An encoding the Decoder does not read is refused once the declaration
+// is read, and so is a declaration that names another encoding than its
+// byte order mark.
+func TestEncodingRefusals() {
+	expect.Equal(expect.IsErr(readBytes("<?xml version=\"1.0\" encoding=\"EBCDIC\"?><a/>".Bytes().Clone())).Kind, Encoding)
+	expect.Equal(expect.IsErr(readBytes("<?xml version=\"1.0\" encoding=\"UTF-16\"?><a/>".Bytes().Clone())).Kind, Encoding)
+	expect.Equal(expect.IsErr(readBytes(utf16("<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>", false))).Kind, Encoding)
+	marked := utf8Mark.Bytes().Clone()
+	marked.Extend("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>".Bytes())
+	expect.Equal(expect.IsErr(readBytes(marked)).Kind, Encoding)
+	expect.Equal(expect.IsErr(readBytes("<?xml version=\"1.0\" encoding=\"UTF 8\"?><a/>".Bytes().Clone())).Kind, Syntax)
+}
+
+// A byte order mark in UTF-8 is no character of the document.
+func TestUtf8Mark() {
+	marked := utf8Mark.Bytes().Clone()
+	marked.Extend("<a>x</a>".Bytes())
+	expect.Equal(expect.IsOk(readBytes(marked)), "<a>x</a>")
+}
+
+// Line breaks, a carriage return and a newline or a carriage return
+// alone, read as one newline, in character data and in an attribute's
+// value, where a newline reads as a space; a character reference to a
+// carriage return is kept.
+func TestLineBreaks() {
+	expect.Equal(expect.IsOk(readBytes("<a b='1\r\n2\r3'>x\r\ny\rz&#13;</a>\r\n".Bytes().Clone())), "<a b=\"1 2 3\">x\ny\nz\r</a>\n")
+}
+
+// Bytes that are no UTF-8, and characters no document holds, are refused
+// where they stand, the column counted in characters.
+func TestBadCharacters() {
+	e := expect.IsErr(readBytes("<a>\nhé\xff</a>".Bytes().Clone()))
+	expect.Equal(e.Kind, Encoding)
+	expect.Equal(e.Line, 2)
+	expect.Equal(e.Column, 3)
+
+	e = expect.IsErr(readBytes("<a>\x01</a>".Bytes().Clone()))
+	expect.Equal(e.Kind, Syntax)
+	expect.Equal(e.Column, 4)
+
+	e = expect.IsErr(readBytes("<!-- \xef\xbf\xbe --><a/>".Bytes().Clone()))
+	expect.Equal(e.Kind, Syntax)
+	expect.Contains(e.Error(), "U+FFFE")
+
+	surrogate := utf16("<a>", false)
+	surrogate.Extend([]byte{0x00, 0xd8, 0x41, 0x00})
+	expect.Equal(expect.IsErr(readBytes(surrogate)).Kind, Encoding)
+}
+
+// The line and the column after a text, and a code point written as U+
+// writes it.
+func TestPositions() {
+	expect.Equal(lineAndColumn("abc".Bytes(), 1, 1), (1, 4))
+	expect.Equal(lineAndColumn("a\nbé".Bytes(), 1, 5), (2, 3))
+	expect.Equal(hexCode(0x1), "0001")
+	expect.Equal(hexCode(0x1f600), "1F600")
+}
+
+// Text before a UTF-16 surrogate without its pair is read once, the
+// fault placed after it; a read that leaves a carriage return waiting
+// does not read it again.
+func TestUtf16FaultAfterText() {
+	document := utf16("<r>a\r", false)
+	document.Extend([]byte{0x00, 0xdc})
+	e := expect.IsErr(readBytes(document))
+	expect.Equal(e.Kind, Encoding)
+	expect.Equal(e.Line, 2)
+}
+
+// An encoding named past the first bytes the Decoder reads to find it
+// is refused, not read as another.
+func TestEncodingNamedLate() {
+	late := "<?xml version='1.0'" + (strings.Repeat(" ", 40000) ?? "") + "encoding='ISO-8859-1'?><a/>"
+	expect.Equal(expect.IsErr(readBytes(late.Bytes().Clone())).Kind, Encoding)
+}

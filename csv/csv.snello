@@ -8,7 +8,8 @@
 // line break or a quote written twice.
 //
 //	r := csv.NewReader(mut file)
-//	for record := r.Read()? {
+//	for {
+//		record := r.Read()? ?? break
 //		name := record.Field(0) ?? continue
 //	}
 //
@@ -19,7 +20,9 @@
 // Records are read into a struct and written from one, a header row
 // naming the columns, as encoding/json reads and writes a struct:
 //
-//	for person := r.Decode<Person>()? { ... }
+//	for {
+//		person := r.Decode<Person>()? ?? break
+//	}
 //	w.Encode(ref person)?
 package csv
 

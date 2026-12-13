@@ -1,0 +1,24 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import "expect"
+
+// The classes of characters the scanner reads by.
+func TestCharacterClasses() {
+	expect.True(isBlank(' ') && isBlank('\t') && !isBlank('\n'))
+	expect.True(isBreak('\n') && isBreak('\r') && !isBreak(' '))
+	for _, c := range ",[]{}".Bytes() {
+		expect.True(isFlowIndicator(*c))
+	}
+
+	expect.True(!isFlowIndicator(':'))
+	expect.True(isWordChar('a') && isWordChar('Z') && isWordChar('7') && isWordChar('-') && isWordChar('_'))
+	expect.True(!isWordChar(':') && !isWordChar('!'))
+	expect.True(isHex('f') && isHex('F') && isHex('9') && !isHex('g'))
+	expect.Equal(hexValue('a'), 10)
+	expect.Equal(hexValue('F'), 15)
+	expect.Equal(hexValue('3'), 3)
+}

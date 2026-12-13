@@ -1,0 +1,24 @@
+Fleet db.internal 5433 2.5
+alpha started 1h30m0s before beta
+title = "Fleet"
+debug = true
+
+[database]
+host = "db.internal"
+alarm = 71.5
+ports = [5432, 5433]
+
+[database.limits]
+connections = 200
+timeout = 2.5
+
+[[servers]]
+name = "alpha"
+started = 2026-12-13T08:30:00Z
+
+[[servers]]
+name = "beta"
+started = 2026-12-13T10:00:00Z
+keys of the database: 4
+toml: line 3, column 1: the key port is defined twice
+toml: the key ports: the integer 70000 is past the range of u16

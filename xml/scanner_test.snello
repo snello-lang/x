@@ -1,0 +1,189 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"expect"
+	"strconv"
+	"strings"
+)
+
+// The examples of Namespaces in XML 1.0, sections 3 to 6: a prefix
+// declared and used, the default namespace, its undeclaring, an
+// attribute with no prefix in no namespace, and the prefix xml bound
+// with no declaration.
+func TestNamespaceExamples() {
+	readCases(ref []readCase{
+		{name: "prefix", input: "<x xmlns:edi='http://ecommerce.example.org/schema'><edi:price units='Euro'>32.18</edi:price></x>", want: "<x {http://www.w3.org/2000/xmlns/}edi=\"http://ecommerce.example.org/schema\"><{http://ecommerce.example.org/schema}price units=\"Euro\">32.18</{http://ecommerce.example.org/schema}price></x>", failure: None, line: 0, column: 0},
+		{name: "default", input: "<book xmlns='urn:loc.gov:books'><title>Cheaper by the Dozen</title></book>", want: "<{urn:loc.gov:books}book {http://www.w3.org/2000/xmlns/}xmlns=\"urn:loc.gov:books\"><{urn:loc.gov:books}title>Cheaper by the Dozen</{urn:loc.gov:books}title></{urn:loc.gov:books}book>", failure: None, line: 0, column: 0},
+		{name: "undeclared default", input: "<a xmlns='urn:a'><b xmlns=''><c/></b></a>", want: "<{urn:a}a {http://www.w3.org/2000/xmlns/}xmlns=\"urn:a\"><b {http://www.w3.org/2000/xmlns/}xmlns=\"\"><c></c></b></{urn:a}a>", failure: None, line: 0, column: 0},
+		{name: "attributes", input: "<x xmlns:n1='http://www.w3.org' xmlns='http://www.w3.org'><good a='1' n1:a='2'/></x>", want: "<{http://www.w3.org}x {http://www.w3.org/2000/xmlns/}n1=\"http://www.w3.org\" {http://www.w3.org/2000/xmlns/}xmlns=\"http://www.w3.org\"><{http://www.w3.org}good a=\"1\" {http://www.w3.org}a=\"2\"></{http://www.w3.org}good></{http://www.w3.org}x>", failure: None, line: 0, column: 0},
+		{name: "xml prefix", input: "<a xml:lang='en'/>", want: "<a {http://www.w3.org/XML/1998/namespace}lang=\"en\"></a>", failure: None, line: 0, column: 0},
+		{name: "scope ends", input: "<a><b xmlns:p='urn:p'><p:c/></b><b/></a>", want: "<a><b {http://www.w3.org/2000/xmlns/}p=\"urn:p\"><{urn:p}c></{urn:p}c></b><b></b></a>", failure: None, line: 0, column: 0},
+	})
+}
+
+// What Namespaces in XML 1.0 refuses: a prefix not declared, one
+// undeclared, xml and xmlns bound otherwise than they are, two
+// attributes of one name in one namespace, two colons in a name.
+func TestNamespaceRefusals() {
+	readCases(ref []readCase{
+		{name: "not declared", input: "<a>\n <p:b/></a>", want: "", failure: Some(Namespace), line: 2, column: 2},
+		{name: "scope ended", input: "<a><b xmlns:p='urn:p'/><p:c/></a>", want: "", failure: Some(Namespace), line: 1, column: 24},
+		{name: "undeclared prefix", input: "<a xmlns:p=''/>", want: "", failure: Some(Namespace), line: 1, column: 1},
+		{name: "xmlns declared", input: "<a xmlns:xmlns='urn:x'/>", want: "", failure: Some(Namespace), line: 1, column: 1},
+		{name: "xml rebound", input: "<a xmlns:xml='urn:x'/>", want: "", failure: Some(Namespace), line: 1, column: 1},
+		{name: "xml namespace for another prefix", input: "<a xmlns:p='http://www.w3.org/XML/1998/namespace'/>", want: "", failure: Some(Namespace), line: 1, column: 1},
+		{name: "one name twice", input: "<x xmlns:n1='http://www.w3.org' xmlns:n2='http://www.w3.org'><bad n1:a='1' n2:a='2'/></x>", want: "", failure: Some(Namespace), line: 1, column: 62},
+		{name: "two colons", input: "<a:b:c xmlns:a='urn:a'/>", want: "", failure: Some(Namespace), line: 1, column: 1},
+		{name: "element prefix xmlns", input: "<xmlns:a/>", want: "", failure: Some(Namespace), line: 1, column: 1},
+	})
+}
+
+// The structure of a document: one root, elements nested, end tags
+// matching, text and references inside the root alone, markup closed,
+// each refused where it stands.
+func TestStructureRefusals() {
+	readCases(ref []readCase{
+		{name: "mismatched end", input: "<a>\n<b></c></a>", want: "", failure: Some(Syntax), line: 2, column: 4},
+		{name: "unclosed", input: "<a><b></b>", want: "", failure: Some(Syntax), line: 1, column: 11},
+		{name: "no root", input: "<!-- c -->", want: "", failure: Some(Syntax), line: 1, column: 11},
+		{name: "two roots", input: "<a/><b/>", want: "", failure: Some(Syntax), line: 1, column: 5},
+		{name: "text before root", input: "x<a/>", want: "", failure: Some(Syntax), line: 1, column: 1},
+		{name: "reference after root", input: "<a/>&amp;", want: "", failure: Some(Syntax), line: 1, column: 5},
+		{name: "cdata after root", input: "<a/><![CDATA[x]]>", want: "", failure: Some(Syntax), line: 1, column: 5},
+		{name: "end closes nothing", input: "</a>", want: "", failure: Some(Syntax), line: 1, column: 1},
+		{name: "attribute twice", input: "<a b='1' b='2'/>", want: "", failure: Some(Syntax), line: 1, column: 10},
+		{name: "no space between attributes", input: "<a b='1'c='2'/>", want: "", failure: Some(Syntax), line: 1, column: 9},
+		{name: "close of a section in text", input: "<a>]]></a>", want: "", failure: Some(Syntax), line: 1, column: 4},
+		{name: "declaration later", input: " <?xml version='1.0'?><a/>", want: "", failure: Some(Syntax), line: 1, column: 4},
+		{name: "unclosed comment", input: "<a><!-- x </a>", want: "", failure: Some(Syntax), line: 1, column: 15},
+		{name: "unclosed tag", input: "<a b='1'", want: "", failure: Some(Syntax), line: 1, column: 9},
+		{name: "version", input: "<?xml version='2.0'?><a/>", want: "", failure: Some(Syntax), line: 1, column: 16},
+	})
+}
+
+// An entity's text holding markup is read as content of its own: its
+// elements nest in it, and one that starts in it ends in it; one that
+// refers to itself is refused at its first reference.
+func TestEntitiesInContent() {
+	readCases(ref []readCase{
+		{name: "markup", input: "<!DOCTYPE a [<!ENTITY e '<b>x&#38;#38;y</b><c/>'>]><a>1&e;2</a>", want: "<!DOCTYPE a [<!ENTITY e '<b>x&#38;#38;y</b><c/>'>]><a>1<b>x&y</b><c></c>2</a>", failure: None, line: 0, column: 0},
+		{name: "nested", input: "<!DOCTYPE a [<!ENTITY f '<i/>'><!ENTITY e '[&f;]'>]><a>&e;&e;</a>", want: "<!DOCTYPE a [<!ENTITY f '<i/>'><!ENTITY e '[&f;]'>]><a>[<i></i>][<i></i>]</a>", failure: None, line: 0, column: 0},
+		{name: "unbalanced", input: "<!DOCTYPE a [<!ENTITY e '<b>'>]>\n<a>&e;</b></a>", want: "", failure: Some(Syntax), line: 2, column: 4},
+		{name: "refers to itself", input: "<!DOCTYPE a [<!ENTITY e '<b>&e;</b>'>]>\n<a>&e;</a>", want: "", failure: Some(Syntax), line: 2, column: 4},
+		{name: "unparsed", input: "<!DOCTYPE a [<!NOTATION n SYSTEM 'n'><!ENTITY e SYSTEM 'e' NDATA n>]><a>&e;</a>", want: "", failure: Some(Syntax), line: 1, column: 73},
+		{name: "external is not read", input: "<!DOCTYPE a [<!ENTITY e SYSTEM 'e.xml'>]><a>&e;</a>", want: "<!DOCTYPE a [<!ENTITY e SYSTEM 'e.xml'>]><a></a>", failure: None, line: 0, column: 0},
+	})
+}
+
+// The billion laughs: entities that expand past the allowance and the
+// factor are refused before the expansion is done, whether in content
+// or in an attribute's value, and a smaller allowance refuses less.
+func TestExpansionLimit() {
+	laughs := "<!DOCTYPE a [<!ENTITY l0 'ha'>"
+	for i := 1; i <= 9; i++ {
+		laughs += "<!ENTITY l" + strconv.Itoa(i) + " '"
+		for j := 0; j < 10; j++ {
+			laughs += "&l" + strconv.Itoa(i-1) + ";"
+		}
+
+		laughs += "'>"
+	}
+
+	laughs += "]>"
+	content := strings.NewReader(laughs + "<a>&l9;</a>")
+	expect.Equal(expect.IsErr(readAll(mut content)).Kind, Expansion)
+	attribute := strings.NewReader(laughs + "<a b='&l9;'/>")
+	expect.Equal(expect.IsErr(readAll(mut attribute)).Kind, Expansion)
+
+	small := strings.NewReader("<!DOCTYPE a [<!ENTITY e 'xxxxxxxxxx'>]><a>&e;&e;</a>".Clone())
+	d := NewDecoder(mut small)
+	d.MaxExpansion = 15
+	d.ExpansionFactor = 0
+	failure := ""
+	for {
+		match d.Token() {
+			Ok(token) => {
+				if token.IsNone() {
+					break
+				}
+			},
+			Err(e) => {
+				failure = e.Error()
+				break
+			},
+		}
+	}
+
+	expect.Contains(failure, "more than 15 bytes")
+}
+
+// A tag of many attributes is checked through a set of their names, and
+// a document of many namespaces through a map of them: one given twice
+// is refused, by its written name or by its namespace and local name; a
+// prefix declared again hides the outer binding until its element ends.
+func TestManyAttributesAndNamespaces() {
+	tag := "<a"
+	for i := 0; i < 40; i++ {
+		tag += " n" + strconv.Itoa(i) + "='" + strconv.Itoa(i) + "'"
+	}
+
+	whole := strings.NewReader(tag + "/>")
+	expect.IsOk(readAll(mut whole))
+	twice := strings.NewReader(tag + " n7='x'/>")
+	expect.Contains(expect.IsErr(readAll(mut twice)).Error(), "the attribute n7 is given twice")
+
+	declarations := ""
+	for i := 0; i < 30; i++ {
+		declarations += " xmlns:p" + strconv.Itoa(i) + "='urn:" + strconv.Itoa(i) + "'"
+	}
+
+	same := strings.NewReader("<a" + declarations + " p3:x='1' p4:y='2' xmlns:q='urn:3' q:x='3'/>")
+	expect.Contains(expect.IsErr(readAll(mut same)).Error(), "has the name of another in one namespace")
+
+	scoped := strings.NewReader("<a" + declarations + "><b xmlns:p0='urn:inner'><p0:c/></b><p0:d/><p29:e/></a>")
+	expect.Equal(expect.IsOk(readAll(mut scoped)).Contains("<{urn:inner}c></{urn:inner}c></b><{urn:0}d></{urn:0}d><{urn:29}e>"), true)
+	ended := strings.NewReader("<r><a" + declarations + "/><p0:b/></r>")
+	expect.Equal(expect.IsErr(readAll(mut ended)).Kind, Namespace)
+}
+
+// Attribute defaults supplied are counted as expanded, as an entity's
+// text is, and found among many given attributes through their set.
+func TestDefaultsExpansion() {
+	document := "<!DOCTYPE r [<!ATTLIST a x CDATA 'ten bytes!' y NMTOKEN #IMPLIED>]><r>"
+	for i := 0; i < 10; i++ {
+		document += "<a/>"
+	}
+
+	source := strings.NewReader(document + "</r>")
+	d := NewDecoder(mut source)
+	d.MaxExpansion = 50
+	d.ExpansionFactor = 0
+	failure := ""
+	for {
+		match d.Token() {
+			Ok(token) => {
+				if token.IsNone() {
+					break
+				}
+			},
+			Err(e) => {
+				failure = e.Error()
+				break
+			},
+		}
+	}
+
+	expect.Contains(failure, "more than 50 bytes")
+
+	tag := "<a"
+	for i := 0; i < 20; i++ {
+		tag += " n" + strconv.Itoa(i) + "='1'"
+	}
+
+	many := strings.NewReader("<!DOCTYPE a [<!ATTLIST a n19 NMTOKEN #IMPLIED d CDATA 'x'>]>" + tag + " y=' p  q '/>")
+	expect.Contains(expect.IsOk(readAll(mut many)), "n19=\"1\" y=\" p  q \" d=\"x\"")
+}

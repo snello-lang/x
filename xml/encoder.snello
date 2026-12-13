@@ -1,0 +1,888 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"io"
+	"strconv"
+	"unicode/utf8"
+)
+
+// The references the Encoder writes for the characters that would not
+// read back as themselves: markup, a quote in an attribute's value, and
+// the white space a reader normalizes.
+const escapedAmpersand = "&amp;"
+const escapedLessThan = "&lt;"
+const escapedGreaterThan = "&gt;"
+const escapedQuote = "&quot;"
+const escapedTab = "&#x9;"
+const escapedNewline = "&#xA;"
+const escapedCarriageReturn = "&#xD;"
+
+// generatedPrefix begins the prefixes the Encoder makes up for a
+// namespace given no prefix that none in scope is bound to.
+const generatedPrefix = "ns"
+
+// What the Encoder escapes in a run of text.
+enum escaping impl Copy, Clone, Eq {
+	// InCharData is character data, where a carriage return would read
+	// back as a newline.
+	InCharData
+	// InAttribute is an attribute's value, where white space would read
+	// back as a space.
+	InAttribute
+}
+
+// An element the Encoder has open: its name as written and its
+// namespace and local part, each in the Encoder's names, the namespaces
+// in scope before it declared its own, and whether it holds an element,
+// which puts its end tag on a line of its own.
+struct openElement impl Copy, Clone {
+	written  span
+	space    span
+	local    span
+	bindings int
+	children bool
+}
+
+// What an Encoder holds before a token or a value is written, which a
+// refusal puts it back to, so that nothing of what it refuses is
+// written.
+struct encoderMark impl Copy, Clone {
+	buffer   int
+	names    int
+	open     int
+	bindings int
+	depth    int
+	pending  bool
+	written  bool
+	text     bool
+	children bool
+}
+
+// The attributes of a start tag the Encoder writes, from a slice or
+// from a token read.
+trait attributes {
+	// count returns how many attributes there are.
+	func (a ref Self) count() int
+
+	// at lends attribute i.
+	func (a ref Self) at(i int) Attr
+}
+
+// A token's attributes, as EncodeToken writes them.
+struct tokenAttrs impl attributes {
+	token ref Token
+}
+
+// count returns how many attributes the token has.
+func (t ref tokenAttrs) count() int {
+	return len(t.token.attrs)
+}
+
+// at lends the token's attribute i.
+func (t ref tokenAttrs) at(i int) Attr {
+	a := t.token.attrs[i]
+	return Attr{Name: Name{Space: t.token.part(a.space), Prefix: t.token.part(a.prefix), Local: t.token.part(a.local)}, Value: t.token.part(a.value)}
+}
+
+// No attributes, the start tag of a value's element.
+struct noAttributes impl attributes {}
+
+// count returns 0.
+func (n ref noAttributes) count() int {
+	return 0
+}
+
+// at is never called, as there is no attribute: it returns an empty
+// one.
+func (n ref noAttributes) at(i int) Attr {
+	return Attr{Name: Name{Local: ""}, Value: ""}
+}
+
+// A slice of attributes, as StartElement is given them.
+struct attrList impl attributes {
+	items ref []Attr
+}
+
+// count returns how many attributes the slice holds.
+func (l ref attrList) count() int {
+	return len(l.items)
+}
+
+// at lends the slice's attribute i.
+func (l ref attrList) at(i int) Attr {
+	a := ref l.items[i]
+	return Attr{Name: Name{Space: a.Name.Space, Prefix: a.Name.Prefix, Local: a.Name.Local}, Value: a.Value}
+}
+
+// An Encoder writes XML to the writer under it, which it holds a mut
+// borrow of for as long as it lives, gathering it in a buffer of its
+// own that goes out once it holds flushAt bytes and at Flush. Its
+// options are its exported fields:
+//
+//   - Prefix and Indent lay the elements out on lines, each begun with
+//     Prefix and one Indent for each element it is in, when either is
+//     set; an element that holds character data keeps its end on its
+//     line.
+//
+// Each token is checked before it is written: a name is a name, an end
+// tag closes the element open last, a comment holds no --, a
+// processing instruction no ?>, and the text holds characters a
+// document may; character data and attribute values are escaped. A
+// namespace an element or an attribute is in is declared where it is
+// not in scope, under the prefix its Name gives, or the default
+// namespace for an element given none, or a prefix made up, ns1, ns2,
+// for an attribute given none, never one in scope for another. An empty
+// element is written <name/>. A token or a value refused writes
+// nothing.
+struct Encoder<W: io.Writer> {
+	Prefix    string
+	Indent    string
+	output    mut W
+	buffer    []byte
+	names     []byte
+	open      []openElement
+	scope     scope           // the namespaces in scope
+	pending   bool            // a start tag waits for its >, or for /> when its end follows
+	written   bool            // a token was written: lines begin after it
+	text      bool            // character data was written since the last tag
+	generated int             // the prefixes made up so far
+	here      int             // the first binding the start tag being written declares
+	tagFrom   int             // where its name as written starts in names
+	tagTo     int             // and ends
+	scratch   []byte          // a value's text, made for a struct's field
+	holding   bool            // a value is being written, which the buffer holds whole until it is
+	depth     int             // how deep the structs being written nest
+	seen      map[string]bool // the names of a tag's many attributes
+}
+
+// StartElement writes a start tag: the element's name and its
+// attributes, the namespaces they are in declared where they are not
+// in scope. An attribute in the namespace http://www.w3.org/2000/xmlns/
+// declares a namespace itself, its Local the prefix, or xmlns for the
+// default namespace.
+//
+//	e.StartElement(xml.Name{Local: "a"}, ref []xml.Attr{{Name: xml.Name{Local: "href"}, Value: "/"}})?
+func (e mut Encoder<W>) StartElement(name Name, attrs ref []Attr) Result<(), Error> {
+	return e.start(name, ref attrList{items: attrs})
+}
+
+// EndElement writes the end tag of the element open last, which name
+// names, in its namespace.
+func (e mut Encoder<W>) EndElement(name Name) Result<(), Error> {
+	top := e.open.Last() ?? return Err(unwritable("the end tag </" + name.Local + "> closes no element"))
+	opened := *top
+	if e.names[opened.local.from:opened.local.to].Text() != name.Local || e.names[opened.space.from:opened.space.to].Text() != name.Space {
+		return Err(unwritable("the element <" + e.names[opened.written.from:opened.written.to].Text() + "> is closed by </" + name.Local + ">"))
+	}
+
+	e.checkLayout()?
+	if e.pending {
+		e.buffer.Extend("/>".Bytes())
+		e.pending = false
+	} else {
+		if opened.children && !e.text {
+			e.lineBreak(len(e.open) - 1)
+		}
+
+		e.buffer.Extend("</".Bytes())
+		e.buffer.Extend(ref e.names[opened.written.from:opened.written.to])
+		e.buffer.Push(greaterThan)
+	}
+
+	e.open.Pop()
+	e.names.Truncate(opened.written.from)
+	e.scope.truncate(opened.bindings)
+	e.text = false
+	return e.flushFull()
+}
+
+// CharData writes character data, escaped: &, <, > and a carriage
+// return as references.
+func (e mut Encoder<W>) CharData(text ref string) Result<(), Error> {
+	checkText(text.Bytes(), "character data")?
+	e.closeStart()
+	escape(mut e.buffer, text.Bytes(), InCharData)
+	e.text = true
+	e.written = true
+	return e.flushFull()
+}
+
+// Comment writes a comment, which holds no -- and does not end with -.
+func (e mut Encoder<W>) Comment(text ref string) Result<(), Error> {
+	checkText(text.Bytes(), "a comment")?
+	if text.Contains("--") || text.HasSuffix("-") {
+		return Err(unwritable("a comment holds no -- and does not end with -"))
+	}
+
+	e.checkLayout()?
+	e.closeStart()
+	e.lineBreak(len(e.open))
+	e.buffer.Extend("<!--".Bytes())
+	e.buffer.Extend(text.Bytes())
+	e.buffer.Extend("-->".Bytes())
+	return e.flushFull()
+}
+
+// ProcInst writes a processing instruction: its target a name with no
+// colon, xml in any case only for the XML declaration, first, and its
+// instruction holding no ?>.
+func (e mut Encoder<W>) ProcInst(target ref string, instruction ref string) Result<(), Error> {
+	checkText(instruction.Bytes(), "a processing instruction")?
+	if !isNCName(target.Bytes()) {
+		return Err(unwritable("a processing instruction's target is a name with no colon, not " + strconv.Quote(target)))
+	}
+
+	if isXmlName(target.Bytes()) && (target != xmlName || e.written) {
+		return Err(unwritable("the target xml is the XML declaration's, which comes first"))
+	}
+
+	if instruction.Contains("?>") {
+		return Err(unwritable("a processing instruction holds no ?>"))
+	}
+
+	e.checkLayout()?
+	e.closeStart()
+	e.lineBreak(len(e.open))
+	e.buffer.Extend("<?".Bytes())
+	e.buffer.Extend(target.Bytes())
+	if len(instruction) > 0 {
+		e.buffer.Push(space)
+		e.buffer.Extend(instruction.Bytes())
+	}
+
+	e.buffer.Extend("?>".Bytes())
+	return e.flushFull()
+}
+
+// Directive writes a directive, <! text >, a document type declaration:
+// its text ends nowhere before its >, its literals, comments and
+// brackets closed.
+func (e mut Encoder<W>) Directive(text ref string) Result<(), Error> {
+	checkText(text.Bytes(), "a directive")?
+	if !balanced(text.Bytes()) {
+		return Err(unwritable("a directive's literals, comments and brackets close before its >"))
+	}
+
+	e.checkLayout()?
+	e.closeStart()
+	e.lineBreak(len(e.open))
+	e.buffer.Extend("<!".Bytes())
+	e.buffer.Extend(text.Bytes())
+	e.buffer.Push(greaterThan)
+	return e.flushFull()
+}
+
+// EncodeToken writes a token a Decoder read, as it was read: a document
+// is copied by reading its tokens and writing each.
+//
+//	for {
+//		token := d.Token()? ?? break
+//		e.EncodeToken(token)?
+//	}
+func (e mut Encoder<W>) EncodeToken(token ref Token) Result<(), Error> {
+	return match token.kind {
+		StartElement => e.start(token.Name(), ref tokenAttrs{token: token}),
+		EndElement => e.EndElement(token.Name()),
+		CharData => e.CharData(token.Text()),
+		Comment => e.Comment(token.Text()),
+		ProcInst => e.ProcInst(token.Name().Local, token.Text()),
+		Directive => e.Directive(token.Text()),
+	}
+}
+
+// Flush writes what the buffer holds to the writer under it, the >
+// of a start tag waiting for it among it, or returns its failure, the
+// bytes the writer took before it failed gone from the buffer, so that
+// a Flush tried again writes the rest.
+func (e mut Encoder<W>) Flush() Result<(), Error> {
+	e.closeStart()
+	if len(e.buffer) == 0 {
+		return Ok(())
+	}
+
+	match e.output.Write(ref e.buffer) {
+		Ok(_) => e.buffer.Clear(),
+		Err(failure) => {
+			taken := min(max(failure.Written(), 0), len(e.buffer))
+			e.buffer.CopyWithin(taken, len(e.buffer))
+			e.buffer.Truncate(len(e.buffer) - taken)
+			return Err(Error{Kind: Output, Line: 0, Column: 0, Cause: Some(failure), detail: ""})
+		},
+	}
+
+	return Ok(())
+}
+
+// Encode writes a value of a struct T as the element its type's
+// xml.Element names, in the namespace its xml.Space names, if it does;
+// each field as its attributes say, as Decode reads them: an element of
+// its own, a struct's holding its fields, a slice's one for each item,
+// an option's none for None; an attribute, left out for None; or the
+// element's character data.
+//
+//	struct Person @xml.Element("person") { Name string @xml.Element("name") }
+//	e.Encode(ref person)?
+func (e mut Encoder<W>) Encode<T>(value ref T) Result<(), Error> {
+	return match T {
+		struct => match attr(T, Element) {
+			Some(element) => e.EncodeElement(Name{Space: spaceOf(attr(T, Space)), Local: string(element)}, value),
+			None => refuse("xml.Encode writes a struct whose type names its element, @xml.Element(\"name\"); EncodeElement names it"),
+		},
+		_ => refuse("xml.Encode writes a struct as an element"),
+	}
+}
+
+// EncodeElement writes a value of a struct T as the element name names,
+// its fields as Encode writes them; a value refused, by a field's
+// Marshaler, a name or a text the Encoder cannot write, or structs
+// nested deeper than 128, writes nothing. The buffer holds a value's
+// text until it is written whole, so a long list of records is written
+// as a stream by one Encode for each, between the StartElement and the
+// EndElement of the element that holds them.
+func (e mut Encoder<W>) EncodeElement<T>(name Name, value ref T) Result<(), Error> {
+	return match T {
+		struct => {
+			before := e.mark()
+			e.holding = true
+			written := writeElement<T, W>(e, name, value)
+			e.holding = false
+			match written {
+				Ok(_) => e.flushFull(),
+				Err(failure) => {
+					e.restore(before)
+					Err(failure)
+				},
+			}
+		},
+		_ => refuse("xml.EncodeElement writes a struct as an element"),
+	}
+}
+
+// start writes a start tag, the attributes from a slice or a token, or
+// nothing when it refuses one.
+func (e mut Encoder<W>) start<A: attributes>(name Name, attrs ref A) Result<(), Error> {
+	e.uniqueAttributes(attrs)?
+	before := e.mark()
+	match e.startTag(name, attrs) {
+		Ok(_) => return Ok(()),
+		Err(failure) => {
+			e.restore(before)
+			return Err(failure)
+		},
+	}
+}
+
+// startTag writes a start tag's name, its attributes and its
+// namespaces.
+func (e mut Encoder<W>) startTag<A: attributes>(name Name, attrs ref A) Result<(), Error> {
+	e.beginTag(name, attrs)?
+	for i := 0; i < attrs.count(); i++ {
+		a := attrs.at(i)
+		if a.Name.Space == xmlnsNamespace {
+			e.writeDeclaration(declaredPrefix(ref a.Name), a.Value)
+		} else {
+			e.writeAttribute(a.Name, a.Value.Bytes())?
+		}
+	}
+
+	e.finishTag(name)
+	return Ok(())
+}
+
+// uniqueAttributes refuses two attributes of one local name in one
+// namespace: compared with each other while they are few, and through a
+// set of their names once they are many.
+func (e mut Encoder<W>) uniqueAttributes<A: attributes>(attrs ref A) Result<(), Error> {
+	count := attrs.count()
+	if count <= manyAttributes {
+		for i := 0; i < count; i++ {
+			a := attrs.at(i)
+			for j := 0; j < i; j++ {
+				b := attrs.at(j)
+				if a.Name.Local == b.Name.Local && a.Name.Space == b.Name.Space {
+					return Err(unwritable("the attribute " + a.Name.Local + " is given twice"))
+				}
+			}
+		}
+
+		return Ok(())
+	}
+
+	e.seen = map[string]bool{}
+	for i := 0; i < count; i++ {
+		a := attrs.at(i)
+		key := a.Name.Space + nameSeparator + a.Name.Local
+		if e.seen.Contains(ref key) {
+			return Err(unwritable("the attribute " + a.Name.Local + " is given twice"))
+		}
+
+		e.seen.Insert(key, true)
+	}
+
+	return Ok(())
+}
+
+// beginTag begins a start tag: it checks the element's name, closes
+// the tag waiting, begins its line, binds the namespaces the attributes
+// declare, and writes < and the element's name, declaring its namespace
+// where it is not in scope. Its attributes follow, then finishTag.
+func (e mut Encoder<W>) beginTag<A: attributes>(name Name, attrs ref A) Result<(), Error> {
+	if !isNCName(name.Local.Bytes()) || len(name.Prefix) > 0 && !isNCName(name.Prefix.Bytes()) {
+		return Err(unwritable("an element's name is a name, its prefix and its local part each with no colon, not " + strconv.Quote(name.Local)))
+	}
+
+	checkPrefix(ref name, "an element")?
+	for i := 0; i < attrs.count(); i++ {
+		a := attrs.at(i)
+		if a.Name.Space == xmlnsNamespace {
+			checkText(a.Value.Bytes(), "a namespace's name")?
+		}
+	}
+
+	e.checkLayout()?
+	e.closeStart()
+	if len(e.open) > 0 {
+		e.open[len(e.open)-1].children = true
+	}
+
+	e.lineBreak(len(e.open))
+	e.here = e.scope.count()
+	for i := 0; i < attrs.count(); i++ {
+		a := attrs.at(i)
+		if a.Name.Space == xmlnsNamespace {
+			e.declare(declaredPrefix(ref a.Name), a.Value)?
+		}
+	}
+
+	e.buffer.Push(lessThan)
+	e.tagFrom = len(e.names)
+	match {
+		len(name.Space) == 0 => {
+			e.writeQualified("", name.Local)
+			if len(e.lookup("")) > 0 {
+				if e.declaredHere("") {
+					return Err(unwritable("the element is in no namespace, and its attributes declare a default one"))
+				}
+
+				e.bind("", "")
+				e.buffer.Extend(" xmlns=\"\"".Bytes())
+			}
+		},
+		name.Space == xmlNamespace => e.writeQualified(xmlName, name.Local),
+		e.lookup(name.Prefix) == name.Space => e.writeQualified(name.Prefix, name.Local),
+		_ => {
+			if e.declaredHere(name.Prefix) {
+				return Err(unwritable("the element's prefix is declared on it for another namespace"))
+			}
+
+			checkText(name.Space.Bytes(), "a namespace's name")?
+			e.bind(name.Prefix, name.Space)
+			e.writeQualified(name.Prefix, name.Local)
+			e.writeDeclaration(name.Prefix, name.Space)
+		},
+	}
+
+	e.tagTo = len(e.names)
+	return Ok(())
+}
+
+// writeAttribute writes an attribute of the start tag begun, its value
+// escaped, its namespace declared where it is not in scope.
+func (e mut Encoder<W>) writeAttribute(name Name, value ref []byte) Result<(), Error> {
+	if !isNCName(name.Local.Bytes()) || len(name.Prefix) > 0 && !isNCName(name.Prefix.Bytes()) {
+		return Err(unwritable("an attribute's name is a name, its prefix and its local part each with no colon, not " + strconv.Quote(name.Local)))
+	}
+
+	checkText(value, "an attribute's value")?
+	if len(name.Space) == 0 && name.Local == xmlnsName {
+		return Err(unwritable("an attribute named xmlns declares a namespace: it is in " + xmlnsNamespace))
+	}
+
+	checkPrefix(ref name, "an attribute")?
+	match {
+		len(name.Space) == 0 => e.buffer.Push(space),
+		name.Space == xmlnsNamespace => return Err(unwritable("a namespace is declared by the attribute that declares it, in a slice of them")),
+		name.Space == xmlNamespace => e.buffer.Extend(" xml:".Bytes()),
+		_ => {
+			if e.scope.count() == 0 || e.lookup(name.Prefix) != name.Space {
+				checkText(name.Space.Bytes(), "a namespace's name")?
+			}
+
+			e.writeAttributePrefix(name.Prefix, name.Space)
+		},
+	}
+
+	e.buffer.Extend(name.Local.Bytes())
+	e.buffer.Extend("=\"".Bytes())
+	escape(mut e.buffer, value, InAttribute)
+	e.buffer.Push(quote)
+	return Ok(())
+}
+
+// finishTag ends the start tag begun: the element is open, its >
+// waiting, for /> when its end follows.
+func (e mut Encoder<W>) finishTag(name Name) {
+	spaceFrom := len(e.names)
+	e.names.Extend(name.Space.Bytes())
+	localFrom := len(e.names)
+	e.names.Extend(name.Local.Bytes())
+	e.open.Push(openElement{written: span{from: e.tagFrom, to: e.tagTo}, space: span{from: spaceFrom, to: localFrom}, local: span{from: localFrom, to: len(e.names)}, bindings: e.here, children: false})
+	e.pending = true
+	e.written = true
+	e.text = false
+}
+
+// writeAttributePrefix writes the space before an attribute in the
+// namespace uri and the prefix it is written with, then a colon: the
+// one given when it is bound to uri, or declared here when it is bound
+// to none in scope; otherwise one in scope bound to uri, or one made up
+// and declared. A prefix in scope for another namespace is never bound
+// again, which would move the element or an attribute written before it
+// to another; an attribute is never in the default namespace, so it
+// always has a prefix.
+func (e mut Encoder<W>) writeAttributePrefix(given ref string, uri ref string) {
+	if len(given) > 0 && e.lookup(given) == uri {
+		e.writePrefix(given)
+		return
+	}
+
+	if len(given) > 0 && len(e.lookup(given)) == 0 {
+		e.bind(given, uri)
+		e.writeDeclaration(given, uri)
+		e.writePrefix(given)
+		return
+	}
+
+	for i := e.scope.count() - 1; i >= 0; i-- {
+		prefix := e.scope.prefix(i)
+		if len(prefix) > 0 && e.scope.uri(i).Text() == uri && e.scope.find(prefix) == i {
+			e.buffer.Push(space)
+			e.buffer.Extend(e.scope.prefix(i))
+			e.buffer.Push(colon)
+			return
+		}
+	}
+
+	made := ""
+	for {
+		e.generated += 1
+		made = generatedPrefix + strconv.Itoa(e.generated)
+		if len(e.lookup(made)) == 0 {
+			break
+		}
+	}
+
+	e.bind(made, uri)
+	e.writeDeclaration(made, uri)
+	e.writePrefix(made)
+}
+
+// writePrefix writes the space before an attribute, its prefix and a
+// colon.
+func (e mut Encoder<W>) writePrefix(prefix ref string) {
+	e.buffer.Push(space)
+	e.buffer.Extend(prefix.Bytes())
+	e.buffer.Push(colon)
+}
+
+// declare binds a prefix, empty for the default namespace, to uri, as
+// an attribute declaring it says, refusing a binding Namespaces in XML
+// 1.0 does not allow.
+func (e mut Encoder<W>) declare(prefix ref string, uri ref string) Result<(), Error> {
+	match {
+		prefix == xmlnsName => return Err(unwritable("the prefix xmlns is never declared")),
+		prefix == xmlName && uri != xmlNamespace => return Err(unwritable("the prefix xml is bound to " + xmlNamespace + " alone")),
+		prefix != xmlName && uri == xmlNamespace => return Err(unwritable(xmlNamespace + " is bound to the prefix xml alone")),
+		uri == xmlnsNamespace => return Err(unwritable(xmlnsNamespace + " is never declared")),
+		len(prefix) > 0 && len(uri) == 0 => return Err(unwritable("the prefix " + prefix + " cannot be undeclared")),
+		_ => {},
+	}
+
+	if e.declaredHere(prefix) {
+		return Err(unwritable("the prefix " + prefix + " is declared twice on one element"))
+	}
+
+	e.bind(prefix, uri)
+	return Ok(())
+}
+
+// declaredHere reports whether the element being written declared
+// prefix already.
+func (e ref Encoder<W>) declaredHere(prefix ref string) bool {
+	return e.scope.boundSince(e.here, prefix.Bytes())
+}
+
+// bind binds prefix to uri until the element being written ends.
+func (e mut Encoder<W>) bind(prefix ref string, uri ref string) {
+	e.scope.bind(prefix.Bytes(), uri.Bytes())
+}
+
+// lookup returns the namespace prefix is bound to, empty for none; the
+// prefix xml is bound to its namespace by the specification.
+func (e ref Encoder<W>) lookup(prefix ref string) ref string {
+	if prefix == xmlName {
+		return xmlNamespace
+	}
+
+	found := e.scope.find(prefix.Bytes())
+	if found < 0 {
+		return ""
+	}
+
+	return e.scope.uri(found).Text()
+}
+
+// mark returns what the Encoder holds, for restore to put back.
+func (e ref Encoder<W>) mark() encoderMark {
+	children := match e.open.Last() {
+		Some(top) => top.children,
+		None => false,
+	}
+
+	return encoderMark{buffer: len(e.buffer), names: len(e.names), open: len(e.open), bindings: e.scope.count(), depth: e.depth, pending: e.pending, written: e.written, text: e.text, children: children}
+}
+
+// restore puts the Encoder back to what it held at the mark, what was
+// written since gone: nothing was flushed since, as a token is written
+// whole before the buffer goes out and a value is held until it is.
+func (e mut Encoder<W>) restore(at encoderMark) {
+	e.buffer.Truncate(at.buffer)
+	e.names.Truncate(at.names)
+	e.open.Truncate(at.open)
+	e.scope.truncate(at.bindings)
+	e.depth = at.depth
+	e.pending = at.pending
+	e.written = at.written
+	e.text = at.text
+	if len(e.open) > 0 {
+		e.open[len(e.open)-1].children = at.children
+	}
+}
+
+// writeQualified writes a name, its prefix before it when it has one,
+// into the start tag and the names of the open elements.
+func (e mut Encoder<W>) writeQualified(prefix ref string, local ref string) {
+	if len(prefix) > 0 {
+		e.names.Extend(prefix.Bytes())
+		e.names.Push(colon)
+		e.buffer.Extend(prefix.Bytes())
+		e.buffer.Push(colon)
+	}
+
+	e.names.Extend(local.Bytes())
+	e.buffer.Extend(local.Bytes())
+}
+
+// writeDeclaration writes the attribute that declares prefix, empty for
+// the default namespace, bound to uri.
+func (e mut Encoder<W>) writeDeclaration(prefix ref string, uri ref string) {
+	e.buffer.Extend(" xmlns".Bytes())
+	if len(prefix) > 0 {
+		e.buffer.Push(colon)
+		e.buffer.Extend(prefix.Bytes())
+	}
+
+	e.buffer.Extend("=\"".Bytes())
+	escape(mut e.buffer, uri.Bytes(), InAttribute)
+	e.buffer.Push(quote)
+}
+
+// closeStart writes the > of a start tag waiting for it.
+func (e mut Encoder<W>) closeStart() {
+	if e.pending {
+		e.buffer.Push(greaterThan)
+		e.pending = false
+	}
+}
+
+// lineBreak begins a line for a tag, a comment or a processing
+// instruction at depth, when the Encoder indents and something was
+// written before it.
+func (e mut Encoder<W>) lineBreak(depth int) {
+	if len(e.Prefix) == 0 && len(e.Indent) == 0 || !e.written {
+		e.written = true
+		return
+	}
+
+	e.buffer.Push(newline)
+	e.buffer.Extend(e.Prefix.Bytes())
+	for i := 0; i < depth; i++ {
+		e.buffer.Extend(e.Indent.Bytes())
+	}
+}
+
+// checkLayout refuses a Prefix or an Indent that is not white space,
+// which would change the content, before a token writes anything.
+func (e ref Encoder<W>) checkLayout() Result<(), Error> {
+	if len(e.Prefix) == 0 && len(e.Indent) == 0 {
+		return Ok(())
+	}
+
+	if skipSpace(e.Prefix.Bytes(), 0, len(e.Prefix)) < len(e.Prefix) || skipSpace(e.Indent.Bytes(), 0, len(e.Indent)) < len(e.Indent) {
+		return Err(unwritable("Prefix and Indent are white space"))
+	}
+
+	return Ok(())
+}
+
+// flushFull writes the buffer out once it holds flushAt bytes, and no
+// start tag or value is waiting.
+func (e mut Encoder<W>) flushFull() Result<(), Error> {
+	if len(e.buffer) >= flushAt && !e.pending && !e.holding {
+		return e.Flush()
+	}
+
+	return Ok(())
+}
+
+// NewEncoder returns an Encoder to w, which it holds a mut borrow of,
+// writing with no indentation.
+func NewEncoder<W: io.Writer>(w mut W) Encoder<W> {
+	return Encoder<W>{Prefix: "", Indent: "", output: w, buffer: make([]byte, 0, bufferSize), names: []byte{}, open: []openElement{}, scope: newScope(), pending: false, written: false, text: false, generated: 0, here: 0, tagFrom: 0, tagTo: 0, scratch: []byte{}, holding: false, depth: 0, seen: map[string]bool{}}
+}
+
+// declaredPrefix returns the prefix an attribute in the namespace
+// http://www.w3.org/2000/xmlns/ declares, "" for the default
+// namespace's, xmlns.
+func declaredPrefix(name ref Name) ref string {
+	if name.Local == xmlnsName && len(name.Prefix) == 0 {
+		return ""
+	}
+
+	return name.Local
+}
+
+// escape writes text into buffer with the characters that would not
+// read back as themselves written as references.
+func escape(buffer mut []byte, text ref []byte, within escaping) {
+	run := 0
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		var replacement string? = match {
+			c == ampersand => Some(escapedAmpersand),
+			c == lessThan => Some(escapedLessThan),
+			c == greaterThan => Some(escapedGreaterThan),
+			c == carriageReturn => Some(escapedCarriageReturn),
+			within == InAttribute && c == quote => Some(escapedQuote),
+			within == InAttribute && c == tab => Some(escapedTab),
+			within == InAttribute && c == newline => Some(escapedNewline),
+			_ => None,
+		}
+
+		if reference := replacement {
+			buffer.Extend(ref text[run:i])
+			buffer.Extend(reference.Bytes())
+			run = i + 1
+		}
+	}
+
+	buffer.Extend(ref text[run:])
+}
+
+// checkText refuses text that is not UTF-8, or holds a character no
+// document may, which no reference writes either.
+func checkText(text ref []byte, what ref string) Result<(), Error> {
+	i := 0
+	for i < len(text) {
+		c := text[i]
+		if c >= space && c < asciiLimit || c == tab || c == newline || c == carriageReturn {
+			i += 1
+			continue
+		}
+
+		r, n := utf8.DecodeRune(ref text[i:])
+		if r == utf8.RuneError && n <= 1 {
+			return Err(unwritable(what + " is not UTF-8"))
+		}
+
+		if !isChar(r) {
+			return Err(unwritable(what + " holds U+" + hexCode(r) + ", a character no document holds"))
+		}
+
+		i += n
+	}
+
+	return Ok(())
+}
+
+// isNCName reports whether text is a name with no colon, as a prefix, a
+// local part and a target are; a name is UTF-8, as nameEnd reads it.
+func isNCName(text ref []byte) bool {
+	return len(text) > 0 && nameEnd(text, 0, len(text)) == len(text) && text.Index(ref colon).IsNone()
+}
+
+// checkPrefix refuses a name whose prefix or namespace is bound by the
+// specification otherwise, xml to its namespace alone, xmlns to none a
+// name is in, and neither namespace to another prefix, and a prefix on
+// a name in no namespace, which would be lost.
+func checkPrefix(name ref Name, what ref string) Result<(), Error> {
+	return match {
+		name.Prefix == xmlnsName => Err(unwritable(what + "'s prefix is never xmlns, which declares a namespace")),
+		name.Space == xmlnsNamespace => Err(unwritable(what + " is never in " + xmlnsNamespace + ", the namespace of declarations")),
+		name.Prefix == xmlName && name.Space != xmlNamespace => Err(unwritable("the prefix xml is bound to " + xmlNamespace + " alone")),
+		name.Space == xmlNamespace && len(name.Prefix) > 0 && name.Prefix != xmlName => Err(unwritable(xmlNamespace + " is bound to the prefix xml alone")),
+		len(name.Space) == 0 && len(name.Prefix) > 0 => Err(unwritable("the prefix " + name.Prefix + " stands for a namespace, and " + what + " has none")),
+		_ => Ok(()),
+	}
+}
+
+// balanced reports whether a directive's text closes its literals,
+// comments, processing instructions, brackets and markup, and holds no
+// > outside them.
+func balanced(text ref []byte) bool {
+	angles := 0
+	brackets := 0
+	var quoted byte = 0
+	i := 0
+	for i < len(text) {
+		c := text[i]
+		match {
+			quoted != 0 => {
+				if c == quoted {
+					quoted = 0
+				}
+			},
+			startsWith(text, i, len(text), commentOpen) => {
+				close := text[i+len(commentOpen):].Find(commentClose.Bytes()) ?? return false
+				i += len(commentOpen) + close + len(commentClose)
+				continue
+			},
+			startsWith(text, i, len(text), instructionOpen) => {
+				close := text[i+len(instructionOpen):].Find(instructionClose.Bytes()) ?? return false
+				i += len(instructionOpen) + close + len(instructionClose)
+				continue
+			},
+			c == quote || c == apostrophe => quoted = c,
+			c == openBracket => brackets += 1,
+			c == closeBracket => {
+				if brackets == 0 {
+					return false
+				}
+
+				brackets -= 1
+			},
+			c == lessThan => angles += 1,
+			c == greaterThan => {
+				if angles == 0 {
+					return false
+				}
+
+				angles -= 1
+			},
+			_ => {},
+		}
+
+		i += 1
+	}
+
+	return quoted == 0 && angles == 0 && brackets == 0
+}
+
+// unwritable returns the error of a token the Encoder cannot write.
+func unwritable(detail string) Error {
+	return Error{Kind: Unwritable, Line: 0, Column: 0, Cause: None, detail: detail}
+}

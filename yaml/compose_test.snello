@@ -1,0 +1,208 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"bytes"
+	"encoding/json"
+	"expect"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The suite's cases that give their values as JSON, an error not.
+const suiteJSONCases = 279
+
+// Every case of the suite that gives its values as JSON read to the same
+// values, by the core schema.
+func TestJSON() {
+	compared := 0
+	failures := 0
+	for _, directory := range ref suiteCasesIn() {
+		wanted := match os.ReadFile(directory + "in.json") {
+			Ok(text) => text,
+			Err(_) => continue,
+		}
+
+		if os.Stat(directory + "error").IsOk() {
+			continue
+		}
+
+		compared += 1
+		text := expect.IsOk(os.ReadFile(directory + "in.yaml"))
+		match sameAsJSON(ref text, ref wanted) {
+			Ok(_) => {},
+			Err(detail) => {
+				failures += 1
+				testing.Log(directory + ": " + detail)
+			},
+		}
+	}
+
+	expect.Equal(compared, suiteJSONCases)
+	if failures > 0 {
+		expect.Failf("%d of the %d cases fail", failures, compared)
+	}
+}
+
+// sameAsJSON reads a stream's documents and the JSON values given, and
+// says how they differ.
+func sameAsJSON(text ref []byte, wanted ref []byte) Result<(), string> {
+	reader := bytes.NewBuffer(wanted.Clone())
+	decoder := json.NewDecoder(mut reader)
+	c := newComposer(text)
+	for {
+		d := match c.document() {
+			Ok(d) => d,
+			Err(e) => return Err(e.Error()),
+		}
+
+		want := match decoder.Decode<json.Value>() {
+			Ok(v) => v,
+			Err(e) => return Err("in.json: " + e.Error()),
+		}
+
+		match d {
+			Some(d) => {
+				w := want ?? return Err("a document more than in.json")
+				got := jsonOf(ref d)
+				if !sameJSON(ref got, ref w) {
+					return Err("read as " + expect.IsOk(json.Marshal(ref got)) + ", want " + expect.IsOk(json.Marshal(ref w)))
+				}
+			},
+			None => {
+				if want.IsSome() {
+					return Err("a document less than in.json")
+				}
+
+				return Ok(())
+			},
+		}
+	}
+}
+
+// jsonOf returns a node's value as JSON, by the core schema.
+func jsonOf(n ref Node) json.Value {
+	r := n.resolved()
+	return match r.Kind {
+		SequenceNode => {
+			items := []json.Value{}
+			for _, item := range ref r.Content {
+				items.Push(jsonOf(item))
+			}
+
+			json.Array(items)
+		},
+		MappingNode => {
+			fields := []json.Field{}
+			for i := 0; i+1 < len(r.Content); i += 2 {
+				fields.Push(json.Field{Key: r.Content[i].resolved().Value.Clone(), Value: jsonOf(ref r.Content[i+1])})
+			}
+
+			json.Object(fields)
+		},
+		_ => scalarJSON(r),
+	}
+}
+
+// scalarJSON returns a scalar's value as JSON, by the core schema.
+func scalarJSON(n ref Node) json.Value {
+	return match typeOf(ref n.Tag, n.Style, ref n.Value) {
+		NullType => json.Null,
+		BooleanType => json.Bool(booleanOf(ref n.Value) ?? false),
+		IntegerType | FloatType => json.Number(n.Value.Clone()),
+		StringType => json.String(n.Value.Clone()),
+	}
+}
+
+// sameJSON reports whether two JSON values are the same, numbers by
+// their value, an object's members in any order.
+func sameJSON(a ref json.Value, b ref json.Value) bool {
+	return match a {
+		json.Array(xs) => match b {
+			json.Array(ys) => {
+				if len(xs) != len(ys) {
+					return false
+				}
+
+				for i := 0; i < len(xs); i++ {
+					if !sameJSON(ref xs[i], ref ys[i]) {
+						return false
+					}
+				}
+
+				true
+			},
+			_ => false,
+		},
+		json.Object(xs) => match b {
+			json.Object(ys) => {
+				if len(xs) != len(ys) {
+					return false
+				}
+
+				for _, x := range ref xs {
+					if !hasMember(ys, x) {
+						return false
+					}
+				}
+
+				true
+			},
+			_ => false,
+		},
+		json.Number(x) => match b {
+			json.Number(y) => {
+				p := floatOf(x) ?? math.NaN()
+				q := floatOf(y) ?? math.NaN()
+				p == q
+			},
+			_ => false,
+		},
+		_ => expect.IsOk(json.Marshal(a)) == expect.IsOk(json.Marshal(b)),
+	}
+}
+
+// hasMember reports whether an object's fields hold a member of the same
+// key and value as the one given.
+func hasMember(fields ref []json.Field, member ref json.Field) bool {
+	for _, f := range fields {
+		if f.Key == member.Key {
+			return sameJSON(ref f.Value, ref member.Value)
+		}
+	}
+
+	return false
+}
+
+// An alias whose node would nest the tree past maxDepth is refused, its
+// node's height counted, so that no value read from a tree recurses
+// past the bound.
+func TestAliasDepth() {
+	text := "k0: &a0 " + (strings.Repeat("[", 600) ?? "") + "x" + (strings.Repeat("]", 600) ?? "") + "\n"
+	text += "k1: &a1 " + (strings.Repeat("[", 600) ?? "") + "*a0" + (strings.Repeat("]", 600) ?? "") + "\n"
+	e := expect.IsErr(Unmarshal<Node>(text))
+	expect.Equal(e.Kind, Bound)
+	expect.Equal(e.Line, 2)
+}
+
+// The copies an anchor's node takes count against the bound, as an
+// alias's do, and so do aliases past the share of the nodes read.
+func TestCopiesCounted() {
+	nested := ""
+	for i := 0; i < 300; i++ {
+		nested += "&a" + strconv.Itoa(i) + " ["
+	}
+
+	nested += (strings.Repeat("x, ", 999) ?? "") + "x" + (strings.Repeat("]", 300) ?? "")
+	expect.Equal(expect.IsErr(Unmarshal<Node>(nested)).Kind, Bound)
+	wide := "a: &a [" + (strings.Repeat("x, ", 19999) ?? "") + "x]\nb: [" + (strings.Repeat("*a, ", 98) ?? "") + "*a]\n"
+	expect.Equal(expect.IsErr(Unmarshal<Node>(wide)).Kind, Bound)
+	few := "a: &a [" + (strings.Repeat("x, ", 1999) ?? "") + "x]\nb: [" + (strings.Repeat("*a, ", 89) ?? "") + "*a]\n"
+	expect.IsOk(Unmarshal<Node>(few))
+}

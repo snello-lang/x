@@ -1,0 +1,645 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+// The prefixes the default tag handles stand for.
+const primaryHandle = "!"
+const secondaryHandle = "!!"
+const secondaryPrefix = "tag:yaml.org,2002:"
+
+// What an event is.
+enum eventKind impl Copy, Clone, Eq {
+	StreamStartEvent
+	StreamEndEvent
+	DocumentStartEvent
+	DocumentEndEvent
+	AliasEvent
+	ScalarEvent
+	SequenceStartEvent
+	SequenceEndEvent
+	MappingStartEvent
+	MappingEndEvent
+}
+
+// What the parser reads next: the state it is in.
+enum state impl Copy, Clone, Eq {
+	StreamStartState
+	ImplicitDocumentStartState
+	DocumentStartState
+	DocumentContentState
+	DocumentEndState
+	BlockNodeState
+	BlockNodeOrIndentlessSequenceState
+	FlowNodeState
+	BlockSequenceFirstEntryState
+	BlockSequenceEntryState
+	IndentlessSequenceEntryState
+	BlockMappingFirstKeyState
+	BlockMappingKeyState
+	BlockMappingValueState
+	FlowSequenceFirstEntryState
+	FlowSequenceEntryState
+	FlowSequenceEntryMappingKeyState
+	FlowSequenceEntryMappingValueState
+	FlowSequenceEntryMappingEndState
+	FlowMappingFirstKeyState
+	FlowMappingKeyState
+	FlowMappingValueState
+	FlowMappingEmptyValueState
+	EndState
+}
+
+// An event of the stream: its kind, where it starts and ends, and what
+// it holds: a node's anchor and tag, its tag resolved to the whole of it,
+// a scalar's value and style, a collection's style, an alias's name, and
+// whether a document's start or end was written, --- or ....
+struct event {
+	kind     eventKind
+	start    mark
+	end      mark
+	anchor   string
+	tag      string
+	value    string
+	style    Style
+	explicit bool
+}
+
+// The parser reads a stream's tokens into events: the state it reads
+// in, a stack of those it returns to once a node is read, so that it
+// reads a node within a node with no recursion, and the tag handles in
+// force, each to the prefix it stands for.
+struct parser {
+	scanner    scanner
+	state      state
+	states     []state
+	marks      []mark
+	handles    map[string]string
+	terminated bool              // the document before ended with ...
+}
+
+// next reads the next event.
+func (p mut parser) next() Result<event, Error> {
+	return match p.state {
+		StreamStartState => p.streamStart(),
+		ImplicitDocumentStartState => p.documentStart(true),
+		DocumentStartState => p.documentStart(false),
+		DocumentContentState => p.documentContent(),
+		DocumentEndState => p.documentEnd(),
+		BlockNodeState => p.node(true, false),
+		BlockNodeOrIndentlessSequenceState => p.node(true, true),
+		FlowNodeState => p.node(false, false),
+		BlockSequenceFirstEntryState => p.blockSequenceEntry(true),
+		BlockSequenceEntryState => p.blockSequenceEntry(false),
+		IndentlessSequenceEntryState => p.indentlessSequenceEntry(),
+		BlockMappingFirstKeyState => p.blockMappingKey(true),
+		BlockMappingKeyState => p.blockMappingKey(false),
+		BlockMappingValueState => p.blockMappingValue(),
+		FlowSequenceFirstEntryState => p.flowSequenceEntry(true),
+		FlowSequenceEntryState => p.flowSequenceEntry(false),
+		FlowSequenceEntryMappingKeyState => p.flowSequenceEntryMappingKey(),
+		FlowSequenceEntryMappingValueState => p.flowSequenceEntryMappingValue(),
+		FlowSequenceEntryMappingEndState => p.flowSequenceEntryMappingEnd(),
+		FlowMappingFirstKeyState => p.flowMappingKey(true),
+		FlowMappingKeyState => p.flowMappingKey(false),
+		FlowMappingValueState => p.flowMappingValue(false),
+		FlowMappingEmptyValueState => p.flowMappingValue(true),
+		EndState => Err(syntaxError(p.scanner.position, "the stream has ended")),
+	}
+}
+
+// streamStart begins the stream.
+func (p mut parser) streamStart() Result<event, Error> {
+	t := p.scanner.next()?
+	p.state = ImplicitDocumentStartState
+	return Ok(p.make(StreamStartEvent, t.start, t.end))
+}
+
+// documentStart begins a document: one with no --- where it may be, or
+// its directives and its ---; or ends the stream.
+func (p mut parser) documentStart(implicit bool) Result<event, Error> {
+	for p.scanner.peek()?.kind == DocumentEndToken {
+		p.scanner.next()?
+		p.terminated = true
+	}
+
+	kind := p.scanner.peek()?.kind
+	if (implicit || p.terminated) && kind != VersionToken && kind != TagDirectiveToken && kind != DocumentStartToken && kind != StreamEndToken {
+		p.defaultDirectives()
+		p.states.Push(DocumentEndState)
+		p.state = BlockNodeState
+		start := p.scanner.peek()?.start
+		return Ok(p.make(DocumentStartEvent, start, start))
+	}
+
+	if kind == StreamEndToken {
+		t := p.scanner.next()?
+		p.state = EndState
+		return Ok(p.make(StreamEndEvent, t.start, t.end))
+	}
+
+	start := p.scanner.peek()?.start
+	if (kind == VersionToken || kind == TagDirectiveToken) && !implicit && !p.terminated {
+		return Err(syntaxError(start, "a directive comes before a document's --- and after the ... of the one before"))
+	}
+
+	p.directivesOfDocument()?
+	t := p.scanner.next()?
+	if t.kind != DocumentStartToken {
+		return Err(syntaxError(t.start, "a document after its directives begins with ---"))
+	}
+
+	p.terminated = false
+	p.states.Push(DocumentEndState)
+	p.state = DocumentContentState
+	e := p.make(DocumentStartEvent, start, t.end)
+	e.explicit = true
+	return Ok(e)
+}
+
+// documentContent reads a document's node, or an empty scalar for a
+// document that holds none.
+func (p mut parser) documentContent() Result<event, Error> {
+	t := p.scanner.peek()?
+	k := t.kind
+	if k == VersionToken || k == TagDirectiveToken || k == DocumentStartToken || k == DocumentEndToken || k == StreamEndToken {
+		start := t.start
+		p.state = p.states.Pop() ?? EndState
+		return Ok(p.emptyScalar(start))
+	}
+
+	return p.node(true, false)
+}
+
+// documentEnd ends a document, at its ... or where the next begins.
+func (p mut parser) documentEnd() Result<event, Error> {
+	t := p.scanner.peek()?
+	start := t.start
+	end := t.start
+	explicit := false
+	if t.kind == DocumentEndToken {
+		end = t.end
+		explicit = true
+		p.scanner.next()?
+		p.terminated = true
+	} else {
+		p.terminated = false
+		k := t.kind
+		if k != DocumentStartToken && k != StreamEndToken {
+			return Err(syntaxError(start, "a document's node is one, and the next document begins with ---"))
+		}
+	}
+
+	p.handles = map[string]string{}
+	p.state = DocumentStartState
+	e := p.make(DocumentEndEvent, start, end)
+	e.explicit = explicit
+	return Ok(e)
+}
+
+// node reads a node: an alias, or its anchor and tag, then its content, a
+// scalar, a collection's start, or an empty scalar for properties with
+// no content. In a block mapping's value, a sequence may stand at the
+// key's indentation.
+func (p mut parser) node(block bool, indentless bool) Result<event, Error> {
+	first := p.scanner.peek()?
+	if first.kind == AliasToken {
+		t := p.scanner.next()?
+		p.state = p.states.Pop() ?? EndState
+		e := p.make(AliasEvent, t.start, t.end)
+		e.value = t.value
+		return Ok(e)
+	}
+
+	start := first.start
+	end := first.start
+	anchor := ""
+	handle := ""
+	suffix := ""
+	tagged := false
+	for round := 0; round < 2; round++ {
+		t := p.scanner.peek()?
+		if t.kind == AnchorToken && len(anchor) == 0 {
+			taken := p.scanner.next()?
+			anchor = taken.value
+			end = taken.end
+		} else if t.kind == TagToken && !tagged {
+			taken := p.scanner.next()?
+			handle = taken.handle
+			suffix = taken.value
+			tagged = true
+			end = taken.end
+		}
+	}
+
+	tag := ""
+	if tagged {
+		tag = p.resolveTag(ref handle, ref suffix, start)?
+	}
+
+	t := p.scanner.peek()?
+	if indentless && t.kind == BlockEntryToken {
+		p.state = IndentlessSequenceEntryState
+		return Ok(p.collection(SequenceStartEvent, start, t.end, anchor, tag, BlockStyle))
+	}
+
+	match t.kind {
+		ScalarToken => {
+			scalar := p.scanner.next()?
+			p.state = p.states.Pop() ?? EndState
+			e := p.make(ScalarEvent, start, scalar.end)
+			e.anchor = anchor
+			e.tag = tag
+			e.value = scalar.value
+			e.style = scalar.style
+			return Ok(e)
+		},
+		FlowSequenceStartToken => {
+			p.state = FlowSequenceFirstEntryState
+			return Ok(p.collection(SequenceStartEvent, start, t.end, anchor, tag, FlowStyle))
+		},
+		FlowMappingStartToken => {
+			p.state = FlowMappingFirstKeyState
+			return Ok(p.collection(MappingStartEvent, start, t.end, anchor, tag, FlowStyle))
+		},
+		BlockSequenceStartToken => {
+			if block {
+				p.state = BlockSequenceFirstEntryState
+				return Ok(p.collection(SequenceStartEvent, start, t.end, anchor, tag, BlockStyle))
+			}
+		},
+		BlockMappingStartToken => {
+			if block {
+				p.state = BlockMappingFirstKeyState
+				return Ok(p.collection(MappingStartEvent, start, t.end, anchor, tag, BlockStyle))
+			}
+		},
+		_ => {},
+	}
+
+	if len(anchor) > 0 || tagged {
+		p.state = p.states.Pop() ?? EndState
+		e := p.emptyScalar(end)
+		e.start = start
+		e.anchor = anchor
+		e.tag = tag
+		return Ok(e)
+	}
+
+	return Err(syntaxError(t.start, if block { "a block node's content is missing" } else { "a flow node's content is missing" }))
+}
+
+// blockSequenceEntry reads a block sequence's entry, - and its node, or
+// its end.
+func (p mut parser) blockSequenceEntry(first bool) Result<event, Error> {
+	if first {
+		t := p.scanner.next()?
+		p.marks.Push(t.start)
+	}
+
+	t := p.scanner.peek()?
+	if t.kind == BlockEntryToken {
+		entry := p.scanner.next()?
+		k := p.scanner.peek()?.kind
+		if k != BlockEntryToken && k != BlockEndToken {
+			p.states.Push(BlockSequenceEntryState)
+			return p.node(true, false)
+		}
+
+		p.state = BlockSequenceEntryState
+		return Ok(p.emptyScalar(entry.end))
+	}
+
+	if t.kind == BlockEndToken {
+		end := p.scanner.next()?
+		p.state = p.states.Pop() ?? EndState
+		p.marks.Pop()
+		return Ok(p.make(SequenceEndEvent, end.start, end.end))
+	}
+
+	return Err(syntaxError(t.start, "a block sequence's entries begin with -, each at its indentation"))
+}
+
+// indentlessSequenceEntry reads an entry of a sequence at its mapping
+// key's indentation, or its end.
+func (p mut parser) indentlessSequenceEntry() Result<event, Error> {
+	t := p.scanner.peek()?
+	if t.kind == BlockEntryToken {
+		entry := p.scanner.next()?
+		k := p.scanner.peek()?.kind
+		if k != BlockEntryToken && k != KeyToken && k != ValueToken && k != BlockEndToken {
+			p.states.Push(IndentlessSequenceEntryState)
+			return p.node(true, false)
+		}
+
+		p.state = IndentlessSequenceEntryState
+		return Ok(p.emptyScalar(entry.end))
+	}
+
+	p.state = p.states.Pop() ?? EndState
+	start := t.start
+	return Ok(p.make(SequenceEndEvent, start, start))
+}
+
+// blockMappingKey reads a block mapping's key, or its end.
+func (p mut parser) blockMappingKey(first bool) Result<event, Error> {
+	if first {
+		t := p.scanner.next()?
+		p.marks.Push(t.start)
+	}
+
+	t := p.scanner.peek()?
+	match t.kind {
+		KeyToken => {
+			key := p.scanner.next()?
+			k := p.scanner.peek()?.kind
+			if k != KeyToken && k != ValueToken && k != BlockEndToken {
+				p.states.Push(BlockMappingValueState)
+				return p.node(true, true)
+			}
+
+			p.state = BlockMappingValueState
+			return Ok(p.emptyScalar(key.end))
+		},
+		BlockEndToken => {
+			end := p.scanner.next()?
+			p.state = p.states.Pop() ?? EndState
+			p.marks.Pop()
+			return Ok(p.make(MappingEndEvent, end.start, end.end))
+		},
+		ValueToken => {
+			p.state = BlockMappingValueState
+			return Ok(p.emptyScalar(t.start))
+		},
+		_ => return Err(syntaxError(t.start, "a block mapping's keys stand each at its indentation")),
+	}
+}
+
+// blockMappingValue reads a block mapping's value, : and its node, or an
+// empty scalar for a key with none.
+func (p mut parser) blockMappingValue() Result<event, Error> {
+	t := p.scanner.peek()?
+	if t.kind == ValueToken {
+		value := p.scanner.next()?
+		k := p.scanner.peek()?.kind
+		if k != KeyToken && k != ValueToken && k != BlockEndToken {
+			p.states.Push(BlockMappingKeyState)
+			return p.node(true, true)
+		}
+
+		p.state = BlockMappingKeyState
+		return Ok(p.emptyScalar(value.end))
+	}
+
+	p.state = BlockMappingKeyState
+	return Ok(p.emptyScalar(t.start))
+}
+
+// flowSequenceEntry reads a flow sequence's entry, a single pair's
+// mapping among them, or its end.
+func (p mut parser) flowSequenceEntry(first bool) Result<event, Error> {
+	if first {
+		t := p.scanner.next()?
+		p.marks.Push(t.start)
+	}
+
+	t := p.scanner.peek()?
+	if t.kind != FlowSequenceEndToken {
+		if !first {
+			if t.kind != FlowEntryToken {
+				return Err(syntaxError(t.start, "a flow sequence's entries are separated by , and closed by ]"))
+			}
+
+			p.scanner.next()?
+		}
+
+		t = p.scanner.peek()?
+		if t.kind == KeyToken || t.kind == ValueToken {
+			start := t.start
+			end := t.end
+			if t.kind == KeyToken {
+				p.scanner.next()?
+			}
+
+			p.state = FlowSequenceEntryMappingKeyState
+			return Ok(p.collection(MappingStartEvent, start, end, "", "", FlowStyle))
+		}
+
+		if t.kind != FlowSequenceEndToken {
+			p.states.Push(FlowSequenceEntryState)
+			return p.node(false, false)
+		}
+	}
+
+	end := p.scanner.next()?
+	p.state = p.states.Pop() ?? EndState
+	p.marks.Pop()
+	return Ok(p.make(SequenceEndEvent, end.start, end.end))
+}
+
+// flowSequenceEntryMappingKey reads the key of a single pair's mapping
+// in a flow sequence.
+func (p mut parser) flowSequenceEntryMappingKey() Result<event, Error> {
+	t := p.scanner.peek()?
+	k := t.kind
+	if k != ValueToken && k != FlowEntryToken && k != FlowSequenceEndToken {
+		p.states.Push(FlowSequenceEntryMappingValueState)
+		return p.node(false, false)
+	}
+
+	p.state = FlowSequenceEntryMappingValueState
+	return Ok(p.emptyScalar(t.start))
+}
+
+// flowSequenceEntryMappingValue reads the value of a single pair's
+// mapping in a flow sequence.
+func (p mut parser) flowSequenceEntryMappingValue() Result<event, Error> {
+	t := p.scanner.peek()?
+	if t.kind == ValueToken {
+		value := p.scanner.next()?
+		k := p.scanner.peek()?.kind
+		if k != FlowEntryToken && k != FlowSequenceEndToken {
+			p.states.Push(FlowSequenceEntryMappingEndState)
+			return p.node(false, false)
+		}
+
+		p.state = FlowSequenceEntryMappingEndState
+		return Ok(p.emptyScalar(value.end))
+	}
+
+	p.state = FlowSequenceEntryMappingEndState
+	return Ok(p.emptyScalar(t.start))
+}
+
+// flowSequenceEntryMappingEnd ends a single pair's mapping.
+func (p mut parser) flowSequenceEntryMappingEnd() Result<event, Error> {
+	p.state = FlowSequenceEntryState
+	start := p.scanner.peek()?.start
+	return Ok(p.make(MappingEndEvent, start, start))
+}
+
+// flowMappingKey reads a flow mapping's key, or its end.
+func (p mut parser) flowMappingKey(first bool) Result<event, Error> {
+	if first {
+		t := p.scanner.next()?
+		p.marks.Push(t.start)
+	}
+
+	t := p.scanner.peek()?
+	if t.kind != FlowMappingEndToken {
+		if !first {
+			if t.kind != FlowEntryToken {
+				return Err(syntaxError(t.start, "a flow mapping's entries are separated by , and closed by }"))
+			}
+
+			p.scanner.next()?
+		}
+
+		t = p.scanner.peek()?
+		if t.kind == KeyToken {
+			key := p.scanner.next()?
+			k := p.scanner.peek()?.kind
+			if k != ValueToken && k != FlowEntryToken && k != FlowMappingEndToken {
+				p.states.Push(FlowMappingValueState)
+				return p.node(false, false)
+			}
+
+			p.state = FlowMappingValueState
+			return Ok(p.emptyScalar(key.end))
+		}
+
+		if t.kind == ValueToken {
+			p.state = FlowMappingValueState
+			return Ok(p.emptyScalar(t.start))
+		}
+
+		if t.kind != FlowMappingEndToken {
+			p.states.Push(FlowMappingEmptyValueState)
+			return p.node(false, false)
+		}
+	}
+
+	end := p.scanner.next()?
+	p.state = p.states.Pop() ?? EndState
+	p.marks.Pop()
+	return Ok(p.make(MappingEndEvent, end.start, end.end))
+}
+
+// flowMappingValue reads a flow mapping's value, or an empty scalar for
+// a key with none.
+func (p mut parser) flowMappingValue(empty bool) Result<event, Error> {
+	t := p.scanner.peek()?
+	start := t.start
+	if empty {
+		p.state = FlowMappingKeyState
+		return Ok(p.emptyScalar(start))
+	}
+
+	if t.kind == ValueToken {
+		value := p.scanner.next()?
+		k := p.scanner.peek()?.kind
+		if k != FlowEntryToken && k != FlowMappingEndToken {
+			p.states.Push(FlowMappingKeyState)
+			return p.node(false, false)
+		}
+
+		p.state = FlowMappingKeyState
+		return Ok(p.emptyScalar(value.end))
+	}
+
+	p.state = FlowMappingKeyState
+	return Ok(p.emptyScalar(start))
+}
+
+// directivesOfDocument reads the directives before a document's ---: at
+// most one %YAML, and each handle's %TAG once, after the default
+// handles.
+func (p mut parser) directivesOfDocument() Result<(), Error> {
+	p.handles = map[string]string{}
+	version := false
+	for {
+		t := p.scanner.peek()?
+		if t.kind == VersionToken {
+			if version {
+				return Err(syntaxError(t.start, "a document has one %YAML directive"))
+			}
+
+			if t.major != 1 {
+				return Err(syntaxError(t.start, "a document of YAML 1 is read, and this one is of another major version"))
+			}
+
+			version = true
+			p.scanner.next()?
+		} else if t.kind == TagDirectiveToken {
+			directive := p.scanner.next()?
+			if p.handles.Get(ref directive.handle).IsSome() {
+				return Err(syntaxError(directive.start, "a %TAG directive gives a handle once"))
+			}
+
+			p.handles.Insert(directive.handle, directive.value)
+		} else {
+			break
+		}
+	}
+
+	p.addDefaultDirectives()
+	return Ok(())
+}
+
+// defaultDirectives sets the default tag handles alone, for a document
+// with no directives.
+func (p mut parser) defaultDirectives() {
+	p.handles = map[string]string{}
+	p.addDefaultDirectives()
+}
+
+// addDefaultDirectives adds ! and !! where no directive gave them.
+func (p mut parser) addDefaultDirectives() {
+	if p.handles.Get(primaryHandle).IsNone() {
+		p.handles.Insert(primaryHandle.Clone(), primaryHandle.Clone())
+	}
+
+	if p.handles.Get(secondaryHandle).IsNone() {
+		p.handles.Insert(secondaryHandle.Clone(), secondaryPrefix.Clone())
+	}
+}
+
+// resolveTag returns a tag whole: a verbatim one as it is, the
+// non-specific ! as it is, a handle's prefix then its suffix.
+func (p ref parser) resolveTag(handle ref string, suffix ref string, at mark) Result<string, Error> {
+	if len(handle) == 0 {
+		return Ok(suffix.Clone())
+	}
+
+	if prefix := p.handles.Get(handle) {
+		return Ok(prefix + suffix)
+	}
+
+	return Err(syntaxError(at, "the tag handle "+handle+" is not declared by a %TAG directive"))
+}
+
+// collection returns a collection's start event.
+func (p ref parser) collection(kind eventKind, start mark, end mark, anchor string, tag string, style Style) event {
+	e := p.make(kind, start, end)
+	e.anchor = anchor
+	e.tag = tag
+	e.style = style
+	return e
+}
+
+// emptyScalar returns the event of a node with no content, an empty
+// plain scalar.
+func (p ref parser) emptyScalar(at mark) event {
+	return p.make(ScalarEvent, at, at)
+}
+
+// make returns an event of the kind given, holding nothing yet.
+func (p ref parser) make(kind eventKind, start mark, end mark) event {
+	return event{kind: kind, start: start, end: end, anchor: "".Clone(), tag: "".Clone(), value: "".Clone(), style: PlainStyle, explicit: false}
+}
+
+// newParser returns a parser of the text given.
+func newParser(text ref []byte) parser {
+	return parser{scanner: newScanner(text), state: StreamStartState, states: []state{}, marks: []mark{}, handles: map[string]string{}, terminated: false}
+}

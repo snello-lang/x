@@ -1,0 +1,20 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import "expect"
+
+// An Error's message says where, then what.
+func TestErrorMessage() {
+	at := syntaxError(mark{at: 10, line: 2, column: 6}, "a mapping's value is indented as its key's")
+	expect.Equal(at.Error(), "yaml: line 3, column 7: a mapping's value is indented as its key's")
+	expect.Equal(at.Kind, Syntax)
+	keyed := valueError(Mismatch, "server.port", "the field wants an integer")
+	expect.Equal(keyed.Error(), "yaml: the key server.port: the field wants an integer")
+	expect.Equal(keyed.Detail(), "the field wants an integer")
+	plain := Error.New("refused")
+	expect.Equal(plain.Error(), "yaml: refused")
+	expect.Equal(plain.Kind, Mismatch)
+}

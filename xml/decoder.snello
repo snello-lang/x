@@ -1,0 +1,332 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"io"
+	"strconv"
+)
+
+// The limits on entity expansion unless a Decoder's fields set others:
+// the bytes expanded before the factor applies, and the factor of the
+// bytes read that expansion may reach, the limits of expat's protection
+// from the billion laughs.
+const defaultMaxExpansion = 8 * 1024 * 1024
+const defaultExpansionFactor = 100
+
+// A Decoder reads the tokens of an XML document from the reader under
+// it, which it holds a mut borrow of for as long as it lives. Its
+// options are its exported fields, set before the first read:
+//
+//   - MaxExpansion is the bytes entities may expand to before
+//     ExpansionFactor limits them, 8 MiB unless set.
+//   - ExpansionFactor is how many times the bytes read entities may
+//     expand to past MaxExpansion, 100 unless set.
+//
+// A document that is not well formed is refused with an Error that
+// says where, and every read after gives that Error again.
+struct Decoder<R: io.Reader> {
+	MaxExpansion    int
+	ExpansionFactor int
+	input           mut R
+	source          source
+	dtd             doctype
+	scan            scanner
+	spend           budget
+	tree            tree
+	started         bool
+	failure         Error?
+}
+
+// Token reads the next token and lends it until the Decoder is asked
+// anything else; None once the document has ended, its root element
+// closed. An empty element's tag gives a StartElement, then its
+// EndElement.
+//
+//	for {
+//		token := d.Token()? ?? break
+//		match token.Kind() {
+//			xml.StartElement => fmt.Println(token.Name().Local),
+//			_ => {},
+//		}
+//	}
+func (d mut Decoder<R>) Token() Result<ref Token?, Error> {
+	if !d.advance()? {
+		return Ok(None)
+	}
+
+	return Ok(Some(ref d.scan.token))
+}
+
+// Decode reads the next element, passing the tokens before it, into a
+// struct T, or None once the document has ended. Each field is read as
+// its attributes say: an element named as the field is or as
+// xml.Element names it, an attribute xml.Attribute names, the
+// element's character data with xml.Text; a field xml.Skip marks is
+// passed. A field is a string, a bool, a number, an option of one,
+// empty for None, a type that implements Unmarshaler, a struct, read
+// from an element of its own, an option of one, None when the element
+// is not there, or a slice of any of these, one for each element of the
+// name. An element or an attribute no field takes is passed over; a
+// field none is there for takes its default, None for an option, "" for
+// a string, an empty slice, or is refused. Any other type of field is
+// refused where the program is compiled.
+//
+//	struct Person { Name string @xml.Element("name"); ID int @xml.Attribute("id") }
+//	person := d.Decode<Person>()? ?? return
+func (d mut Decoder<R>) Decode<T>() Result<T?, Error> {
+	for {
+		if !d.advance()? {
+			return Ok(None)
+		}
+
+		if d.scan.token.kind == StartElement {
+			return Ok(Some(d.DecodeElement<T>()?))
+		}
+	}
+}
+
+// DecodeElement reads the element whose start tag Token returned last
+// into a struct T, as Decode does, and reads on to its end: the form for
+// a document of many records, each read into a value as its tag is met.
+//
+//	for {
+//		token := d.Token()? ?? break
+//		if token.Kind() == xml.StartElement && token.Name().Local == "person" {
+//			person := d.DecodeElement<Person>()?
+//		}
+//	}
+func (d mut Decoder<R>) DecodeElement<T>() Result<T, Error> {
+	return match T {
+		struct => {
+			if !d.started || d.scan.token.kind != StartElement {
+				return Err(Error.New("DecodeElement reads the element whose start tag Token returned last"))
+			}
+
+			d.tree.reset()
+			d.treeElement()?
+			for {
+				if !d.advance()? {
+					return Err(Error.New("the document ends inside the element read"))
+				}
+
+				match d.scan.token.kind {
+					StartElement => d.treeElement()?,
+					EndElement => {
+						if d.tree.endElement() {
+							break
+						}
+					},
+					CharData => d.tree.pending.Extend(d.scan.token.Text().Bytes()),
+					_ => {},
+				}
+			}
+
+			match structValue<T>(ref d.tree, 0) {
+				Ok(value) => Ok(value),
+				Err(detail) => Err(Error.New(detail)),
+			}
+		},
+		_ => refuse("xml.Decode reads an element into a struct"),
+	}
+}
+
+// treeElement adds the element of the start tag read last to the tree
+// DecodeElement reads; its refusal is kept, as a document's is, since
+// the Decoder stands inside the element it could not read.
+func (d mut Decoder<R>) treeElement() Result<(), Error> {
+	match d.tree.startElement(ref d.scan.token) {
+		Ok(_) => return Ok(()),
+		Err(e) => {
+			d.failure = Some(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// advance reads the next token into the scanner's and reports whether
+// there was one, keeping the error a document is refused with to give
+// again.
+func (d mut Decoder<R>) advance() Result<bool, Error> {
+	if failure := ref d.failure {
+		return Err(failure.Clone())
+	}
+
+	match d.next() {
+		Ok(read) => return Ok(read),
+		Err(e) => {
+			d.failure = Some(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// next reads the next token into the scanner's, and reports whether
+// there was one.
+func (d mut Decoder<R>) next() Result<bool, Error> {
+	if !d.started {
+		d.started = true
+		d.source.begin(d.input)?
+	}
+
+	for {
+		if d.scan.closing {
+			d.scan.closeEmpty()
+			return Ok(true)
+		}
+
+		d.spend.allowance = max(d.MaxExpansion, d.ExpansionFactor*d.source.read)
+		if len(d.scan.inputs) > 0 {
+			if d.fromEntity()? {
+				return Ok(true)
+			}
+
+			continue
+		}
+
+		from := d.source.start
+		finished := !d.source.more()
+		if from == d.source.end && finished {
+			if d.source.bad.IsSome() {
+				return Err(d.badText())
+			}
+
+			match d.scan.finish(from) {
+				Ok(_) => return Ok(false),
+				Err(f) => return Err(d.placed(f)),
+			}
+		}
+
+		to := d.scan.findEnd(ref d.source.buffer, from, d.source.end, finished && d.source.bad.IsNone()) ?? {
+			if finished {
+				return Err(d.badText())
+			}
+
+			d.source.fill(d.input)?
+			continue
+		}
+
+		if d.scan.seek.kind == InDoctype {
+			match d.scan.doctype(ref d.source.buffer, from, to) {
+				Ok(_) => {},
+				Err(f) => return Err(d.placed(f)),
+			}
+
+			d.dtd.standalone = d.scan.standalone
+			match d.dtd.parse(ref d.source.buffer, from, to, mut d.spend) {
+				Ok(_) => {},
+				Err(f) => return Err(d.placed(f)),
+			}
+
+			d.source.start = to
+			return Ok(true)
+		}
+
+		consumed := match d.scan.step(ref d.source.buffer, from, to, ref d.dtd, mut d.spend) {
+			Ok(consumed) => consumed,
+			Err(f) => return Err(d.placed(f)),
+		}
+
+		if from == 0 && d.scan.token.kind == ProcInst && d.scan.token.Name().Local == xmlName {
+			d.declaredEncoding(from)?
+		}
+
+		d.source.start = consumed
+		d.enter(consumed)
+		if d.scan.ready {
+			return Ok(true)
+		}
+	}
+}
+
+// fromEntity reads the next token from the text of the entity read
+// last, leaving it once its text has ended, and reports whether there
+// was a token.
+func (d mut Decoder<R>) fromEntity() Result<bool, Error> {
+	top := len(d.scan.inputs) - 1
+	current := d.scan.inputs[top]
+	text := ref d.dtd.general[current.entity].text
+	if current.at >= len(text) {
+		match d.scan.leaving(ref d.dtd) {
+			Ok(_) => {},
+			Err(f) => return Err(d.placed(f)),
+		}
+
+		d.scan.inputs.Pop()
+		return Ok(false)
+	}
+
+	to := d.scan.findEnd(text, current.at, len(text), true) ?? len(text)
+	consumed := match d.scan.step(text, current.at, to, ref d.dtd, mut d.spend) {
+		Ok(consumed) => consumed,
+		Err(f) => return Err(d.placed(f)),
+	}
+
+	d.scan.inputs[top].at = consumed
+	d.enter(current.reference)
+	return Ok(d.scan.ready)
+}
+
+// enter starts reading the entity the last step met a reference to as
+// input of its own, its reference in the document at reference when it
+// is read from the document.
+func (d mut Decoder<R>) enter(reference int) {
+	entity := d.scan.entering ?? return
+	d.scan.entering = None
+	at := if len(d.scan.inputs) == 0 { d.scan.enteredAt } else { reference }
+	d.scan.inputs.Push(entityInput{entity: entity, at: 0, elements: len(d.scan.elements), reference: at})
+}
+
+// declaredEncoding checks the encoding the XML declaration names: one
+// the Decoder reads, and the one the document was read in, which its
+// byte order mark says, UTF-16 for UTF-16's mark, UTF-8 for UTF-8's,
+// or, with no mark, the name read before the parse began, in the first
+// bytes read.
+func (d mut Decoder<R>) declaredEncoding(at int) Result<(), Error> {
+	if refused := ref d.source.refused {
+		return Err(refused.Clone())
+	}
+
+	named := (d.scan.encoding ?? return Ok(())).ToUpper()
+	agrees := match d.source.encoding {
+		Utf16Big => named == nameUtf16 || named == nameUtf16Big,
+		Utf16Little => named == nameUtf16 || named == nameUtf16Little,
+		Ascii => named == nameAscii,
+		Latin1 => named == nameLatin1,
+		Utf8 => named == nameUtf8,
+	}
+
+	if agrees {
+		return Ok(())
+	}
+
+	line, column := d.source.position(at)
+	detail := match d.source.marked {
+		true => "the declaration names " + named + ", and the byte order mark another encoding",
+		false => "the declaration names " + named + " past the first " + strconv.Itoa(bufferSize/1024) + " KiB, where the decoder reads the name",
+	}
+
+	return Err(Error{Kind: Encoding, Line: line, Column: column, Cause: None, detail: detail})
+}
+
+// placed returns the Error of a fault, placed at its byte of the
+// document, or at the reference to the entity it is inside.
+func (d ref Decoder<R>) placed(f fault) Error {
+	at := if len(d.scan.inputs) > 0 { d.scan.inputs[0].reference } else { f.at }
+	line, column := d.source.position(min(at, d.source.end))
+	return Error{Kind: f.kind, Line: line, Column: column, Cause: None, detail: f.detail}
+}
+
+// badText returns the Error of the bytes the text checked stopped
+// before, which are no character of the document's encoding.
+func (d ref Decoder<R>) badText() Error {
+	line, column := d.source.position(d.source.end)
+	return Error{Kind: d.source.badKind, Line: line, Column: column, Cause: None, detail: (d.source.bad ?? "").Clone()}
+}
+
+// NewDecoder returns a Decoder that reads from input.
+func NewDecoder<R: io.Reader>(input mut R) Decoder<R> {
+	return Decoder{MaxExpansion: defaultMaxExpansion, ExpansionFactor: defaultExpansionFactor, input: input, source: newSource(), dtd: newDoctype(), scan: newScanner(), spend: budget{spent: 0, allowance: 0}, tree: newTree(), started: false, failure: None}
+}

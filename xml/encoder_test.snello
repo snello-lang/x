@@ -1,0 +1,205 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"bytes"
+	"expect"
+	"strconv"
+	"strings"
+)
+
+// Tokens written by hand: an element with attributes, nested, its text
+// and attribute values escaped, and an empty one as <name/>.
+func TestEncoderTokens() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	expect.IsOk(e.ProcInst("xml", "version=\"1.0\""))
+	expect.IsOk(e.StartElement(Name{Local: "a"}, ref []Attr{{Name: Name{Local: "x"}, Value: "1 & \"2\"\t<3>"}}))
+	expect.IsOk(e.CharData("t < u & v > w\r"))
+	expect.IsOk(e.StartElement(Name{Local: "b"}, ref []Attr{}))
+	expect.IsOk(e.EndElement(Name{Local: "b"}))
+	expect.IsOk(e.Comment(" note "))
+	expect.IsOk(e.EndElement(Name{Local: "a"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<?xml version=\"1.0\"?><a x=\"1 &amp; &quot;2&quot;&#x9;&lt;3&gt;\">t &lt; u &amp; v &gt; w&#xD;<b/><!-- note --></a>")
+}
+
+// Namespaces are declared where they are not in scope: an element's
+// as the default namespace or under its prefix, an attribute's under
+// its prefix or one made up, and undeclared for an element in none
+// inside one that is in one.
+func TestEncoderNamespaces() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	expect.IsOk(e.StartElement(Name{Space: "urn:a", Local: "root"}, ref []Attr{}))
+	expect.IsOk(e.StartElement(Name{Space: "urn:a", Local: "same"}, ref []Attr{}))
+	expect.IsOk(e.EndElement(Name{Space: "urn:a", Local: "same"}))
+	expect.IsOk(e.StartElement(Name{Space: "urn:b", Prefix: "b", Local: "other"}, ref []Attr{{Name: Name{Space: "urn:c", Local: "c"}, Value: "1"}, {Name: Name{Space: "urn:b", Local: "d"}, Value: "2"}}))
+	expect.IsOk(e.EndElement(Name{Space: "urn:b", Local: "other"}))
+	expect.IsOk(e.StartElement(Name{Local: "none"}, ref []Attr{{Name: Name{Space: xmlNamespace, Local: "lang"}, Value: "en"}}))
+	expect.IsOk(e.EndElement(Name{Local: "none"}))
+	expect.IsOk(e.EndElement(Name{Space: "urn:a", Local: "root"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<root xmlns=\"urn:a\"><same/><b:other xmlns:b=\"urn:b\" xmlns:ns1=\"urn:c\" ns1:c=\"1\" b:d=\"2\"/><none xmlns=\"\" xml:lang=\"en\"/></root>")
+}
+
+// Prefix and Indent put each element on a line of its own, its text on
+// its start's.
+func TestEncoderIndent() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	e.Indent = "  "
+	expect.IsOk(e.StartElement(Name{Local: "a"}, ref []Attr{}))
+	expect.IsOk(e.StartElement(Name{Local: "b"}, ref []Attr{}))
+	expect.IsOk(e.CharData("text"))
+	expect.IsOk(e.EndElement(Name{Local: "b"}))
+	expect.IsOk(e.StartElement(Name{Local: "c"}, ref []Attr{}))
+	expect.IsOk(e.EndElement(Name{Local: "c"}))
+	expect.IsOk(e.EndElement(Name{Local: "a"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<a>\n  <b>text</b>\n  <c/>\n</a>")
+}
+
+// Tokens that would not read back as written are refused, and nothing
+// of them is written.
+func TestEncoderRefusals() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	expect.Equal(expect.IsErr(e.EndElement(Name{Local: "a"})).Kind, Unwritable)
+	expect.IsOk(e.StartElement(Name{Local: "a"}, ref []Attr{}))
+	expect.Equal(expect.IsErr(e.EndElement(Name{Local: "b"})).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.Comment("a--b")).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.Comment("ends-")).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.ProcInst("xml", "version=\"1.0\"")).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.ProcInst("pi", "a ?> b")).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.CharData("bell \x07")).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.CharData("\xff")).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.StartElement(Name{Local: "1a"}, ref []Attr{})).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.StartElement(Name{Local: "x"}, ref []Attr{{Name: Name{Local: "y"}, Value: "1"}, {Name: Name{Local: "y"}, Value: "2"}})).Kind, Unwritable)
+	expect.Equal(expect.IsErr(e.Directive("DOCTYPE a [<!ENTITY e \"x\">] >extra")).Kind, Unwritable)
+	expect.IsOk(e.EndElement(Name{Local: "a"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<a/>")
+}
+
+// A document read token by token and written token by token reads back
+// as the same tokens.
+func TestEncoderRoundTrip() {
+	document := "<?xml version=\"1.0\"?>\n<!DOCTYPE r [<!ENTITY e \"x&#38;#38;y\">]>\n<r xmlns=\"urn:r\" xmlns:p=\"urn:p\" p:a=\"1&#9;2\"><!-- c --><p:e>&e;&lt;</p:e><?pi data?><![CDATA[<raw>]]><empty/></r>"
+	source := strings.NewReader(document.Clone())
+	d := NewDecoder(mut source)
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	for {
+		token := expect.IsOk(d.Token()) ?? break
+		expect.IsOk(e.EncodeToken(token))
+	}
+
+	expect.IsOk(e.Flush())
+	text := out.String()
+	original := strings.NewReader(document.Clone())
+	copied := strings.NewReader(text.Clone())
+	expect.Equal(expect.IsOk(readAll(mut copied)), expect.IsOk(readAll(mut original)))
+}
+
+// A start tag refused partway, by an attribute's value, a prefix bound
+// otherwise on the element, or a Marshaler, writes nothing and binds
+// nothing: what follows is written as if it had not been tried.
+func TestEncoderRefusalWritesNothing() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	expect.IsOk(e.StartElement(Name{Local: "r"}, ref []Attr{}))
+	expect.IsErr(e.StartElement(Name{Local: "x"}, ref []Attr{{Name: Name{Space: xmlnsNamespace, Local: "p"}, Value: "urn:p"}, {Name: Name{Local: "y"}, Value: "\x01"}}))
+	expect.IsErr(e.StartElement(Name{Space: "urn:2", Prefix: "p", Local: "x"}, ref []Attr{{Name: Name{Space: xmlnsNamespace, Prefix: "xmlns", Local: "p"}, Value: "urn:1"}}))
+	expect.IsErr(e.Encode(ref Hot{degrees: Celsius{degrees: -500}}))
+	expect.IsOk(e.StartElement(Name{Space: "urn:p", Prefix: "p", Local: "y"}, ref []Attr{}))
+	expect.IsOk(e.EndElement(Name{Space: "urn:p", Local: "y"}))
+	expect.IsOk(e.EndElement(Name{Local: "r"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<r><p:y xmlns:p=\"urn:p\"/></r>")
+}
+
+// Names Namespaces in XML 1.0 does not allow are refused: the reserved
+// prefixes and namespaces bound otherwise, an attribute named xmlns in
+// no namespace, an element in none that declares a default one, a
+// namespace's name or a name that is no text, and a directive left
+// open.
+func TestEncoderNamespaceRefusals() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	expect.IsOk(e.StartElement(Name{Space: "urn:d", Local: "r"}, ref []Attr{}))
+	expect.IsErr(e.StartElement(Name{Local: "a"}, ref []Attr{{Name: Name{Space: xmlnsNamespace, Local: "xmlns"}, Value: "urn:y"}}))
+	expect.IsErr(e.StartElement(Name{Space: "urn:2", Prefix: "xml", Local: "a"}, ref []Attr{}))
+	expect.IsErr(e.StartElement(Name{Space: xmlnsNamespace, Prefix: "p", Local: "a"}, ref []Attr{}))
+	expect.IsErr(e.StartElement(Name{Local: "a"}, ref []Attr{{Name: Name{Space: "urn:q", Prefix: "xmlns", Local: "c"}, Value: "v"}}))
+	expect.IsErr(e.StartElement(Name{Local: "a"}, ref []Attr{{Name: Name{Local: "xmlns"}, Value: "urn:z"}}))
+	expect.IsErr(e.StartElement(Name{Space: "urn:\x01", Local: "a"}, ref []Attr{}))
+	expect.IsErr(e.StartElement(Name{Local: "a\xff"}, ref []Attr{}))
+	expect.IsErr(e.Directive("DOCTYPE a ["))
+	expect.IsErr(e.StartElement(Name{Prefix: "p", Local: "a"}, ref []Attr{}))
+	expect.IsErr(e.StartElement(Name{Local: "a"}, ref []Attr{{Name: Name{Prefix: "q", Local: "b"}, Value: "1"}}))
+	expect.IsOk(e.EndElement(Name{Space: "urn:d", Local: "r"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<r xmlns=\"urn:d\"/>")
+}
+
+// An attribute given a prefix in scope for another namespace is written
+// with another prefix, so that the element keeps its namespace.
+func TestEncoderKeepsPrefixes() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	expect.IsOk(e.StartElement(Name{Space: "urn:1", Prefix: "p", Local: "a"}, ref []Attr{}))
+	expect.IsOk(e.StartElement(Name{Space: "urn:1", Prefix: "p", Local: "b"}, ref []Attr{{Name: Name{Space: "urn:2", Prefix: "p", Local: "c"}, Value: "v"}}))
+	expect.IsOk(e.EndElement(Name{Space: "urn:1", Local: "b"}))
+	expect.IsOk(e.EndElement(Name{Space: "urn:1", Local: "a"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<p:a xmlns:p=\"urn:1\"><p:b xmlns:ns1=\"urn:2\" ns1:c=\"v\"/></p:a>")
+}
+
+// A tag of many attributes is checked for one given twice through a set
+// of their names; Prefix and Indent are white space.
+func TestEncoderManyAttributesAndLayout() {
+	attrs := []Attr{}
+	names := []string{}
+	for i := 0; i < 40; i++ {
+		names.Push("n" + strconv.Itoa(i))
+	}
+
+	for i := 0; i < 40; i++ {
+		attrs.Push(Attr{Name: Name{Local: names[i]}, Value: "v"})
+	}
+
+	attrs.Push(Attr{Name: Name{Local: names[7]}, Value: "again"})
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	expect.Contains(expect.IsErr(e.StartElement(Name{Local: "a"}, ref attrs)).Error(), "given twice")
+	expect.IsOk(e.StartElement(Name{Local: "a"}, ref []Attr{}))
+	e.Indent = "<"
+	expect.IsErr(e.StartElement(Name{Local: "b"}, ref []Attr{}))
+	expect.IsErr(e.Comment("c"))
+	e.Indent = ""
+	expect.IsOk(e.EndElement(Name{Local: "a"}))
+	expect.IsOk(e.Flush())
+	expect.Equal(out.String(), "<a/>")
+}
+
+// A document type declaration whose processing instructions hold a >
+// and a quote is copied.
+func TestEncoderCopiesDoctype() {
+	for _, document := range []string{"<!DOCTYPE r [<?pi a>b?>]><r/>", "<!DOCTYPE r [<?pi don't?>]><r/>"} {
+		source := strings.NewReader(document.Clone())
+		d := NewDecoder(mut source)
+		out := bytes.NewBuffer([]byte{})
+		e := NewEncoder(mut out)
+		for {
+			token := expect.IsOk(d.Token()) ?? break
+			expect.IsOk(e.EncodeToken(token))
+		}
+
+		expect.IsOk(e.Flush())
+		expect.Equal(out.String(), document.Replace("<r/>", "<r/>", 1))
+	}
+}

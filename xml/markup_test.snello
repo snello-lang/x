@@ -1,0 +1,84 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import "expect"
+
+// A name, a name token and white space end where their characters do,
+// a character past ASCII among them.
+func TestNameEnds() {
+	text := "été:x-1 2".Bytes()
+	expect.Equal(nameEnd(text, 0, len(text)), len("été:x-1"))
+	expect.Equal(nameEnd("-a".Bytes(), 0, 2), 0)
+	expect.Equal(tokenEnd("-a.1 ".Bytes(), 0, 5), 4)
+	expect.Equal(skipSpace(" \t\r\nx".Bytes(), 0, 5), 4)
+}
+
+// A character reference in decimal or hexadecimal, an entity
+// reference, and those that are neither.
+func TestReadReference() {
+	match expect.IsOk(readReference("&#65;".Bytes(), 0, 5)) {
+		Character(r, next) => {
+			expect.Equal(r, 'A')
+			expect.Equal(next, 5)
+		},
+		Named(_, _, _) => expect.Fail("&#65; is a character reference"),
+	}
+
+	match expect.IsOk(readReference("&#x1F600;".Bytes(), 0, 9)) {
+		Character(r, _) => expect.Equal(r, 0x1f600),
+		Named(_, _, _) => expect.Fail("&#x1F600; is a character reference"),
+	}
+
+	match expect.IsOk(readReference("&amp;".Bytes(), 0, 5)) {
+		Named(from, to, next) => expect.Equal((from, to, next), (1, 4, 5)),
+		Character(_, _) => expect.Fail("&amp; is an entity reference"),
+	}
+
+	for _, bad := range []string{"&#;", "&#x;", "&#65", "&#0;", "&#xD800;", "&#99999999999;", "&;", "&1a;", "&a"} {
+		expect.IsErr(readReference(bad.Bytes(), 0, len(bad)))
+	}
+}
+
+// A value's spaces dropped at its ends and each run made one.
+func TestCollapse() {
+	text := "  a   b  ".Bytes().Clone()
+	size := len(text)
+	end := collapse(mut text, 0, size)
+	expect.Equal(text[:end].Text(), "a b")
+	empty := "   ".Bytes().Clone()
+	expect.Equal(collapse(mut empty, 0, 3), 0)
+}
+
+// A comment ends at its -->, and holds no --; a processing instruction
+// names its target, not xml, and ends at its ?>.
+func TestCommentAndInstruction() {
+	expect.Equal(expect.IsOk(commentEnd("<!-- a - b -->x".Bytes(), 0, 15)), 14)
+	expect.IsErr(commentEnd("<!-- a -- b -->".Bytes(), 0, 15))
+	expect.IsErr(commentEnd("<!-- a --->".Bytes(), 0, 11))
+	expect.IsErr(commentEnd("<!-- a ".Bytes(), 0, 7))
+
+	text := "<?pi  data ?>".Bytes()
+	expect.Equal(expect.IsOk(instructionEnd(text, 0, len(text))), (4, 6, 11, 13))
+	expect.IsErr(instructionEnd("<?xml a?>".Bytes(), 0, 9))
+	expect.IsErr(instructionEnd("<?XmL a?>".Bytes(), 0, 9))
+	expect.IsErr(instructionEnd("<? a?>".Bytes(), 0, 6))
+	expect.IsErr(instructionEnd("<?pi\"a?>".Bytes(), 0, 8))
+	expect.Equal(expect.IsErr(instructionEnd("<?a:b?>".Bytes(), 0, 7)).kind, Namespace)
+}
+
+// Attribute values normalized: references replaced, white space made
+// spaces, an entity's text normalized in turn, a < refused, and a
+// reference to an entity being read refused.
+func TestAttributeValues() {
+	readCases(ref []readCase{
+		{name: "normalized", input: "<a b='x&#9;y\tz&#32; &lt;'/>", want: "<a b=\"x\ty z  <\"></a>", failure: None, line: 0, column: 0},
+		{name: "entity", input: "<!DOCTYPE a [<!ENTITY e 'p&#38;#38;q r'>]><a b='[&e;]'/>", want: "<!DOCTYPE a [<!ENTITY e 'p&#38;#38;q r'>]><a b=\"[p&q r]\"></a>", failure: None, line: 0, column: 0},
+		{name: "less than", input: "<a b='<'/>", want: "", failure: Some(Syntax), line: 1, column: 7},
+		{name: "less than in entity", input: "<!DOCTYPE a [<!ENTITY e '&#60;'>]>\n<a b='&e;'/>", want: "", failure: Some(Syntax), line: 2, column: 7},
+		{name: "recursion", input: "<!DOCTYPE a [<!ENTITY e '&f;'><!ENTITY f '&e;'>]>\n<a b='&e;'/>", want: "", failure: Some(Syntax), line: 2, column: 7},
+		{name: "undeclared", input: "<a b='&e;'/>", want: "", failure: Some(Syntax), line: 1, column: 7},
+	})
+}

@@ -1,0 +1,100 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package yaml reads and writes YAML 1.2.2: a stream read into a struct
+// and written from one, as encoding/json reads and writes a struct, or
+// read as a tree of nodes that keep their styles and comments, for a
+// program that does not know its shape or edits a document by hand.
+//
+//	struct Server { Host string @yaml.Name("host"); Port int @yaml.Name("port") }
+//
+//	server := yaml.Unmarshal<Server>(document)?
+//	written := yaml.Marshal(ref server)?
+//
+//	tree := yaml.Unmarshal<yaml.Node>(document)?
+package yaml
+
+// The bytes of YAML's syntax.
+const space byte = ' '
+const tab byte = '\t'
+const newline byte = '\n'
+const carriageReturn byte = '\r'
+const hash byte = '#'
+const colon byte = ':'
+const comma byte = ','
+const dash byte = '-'
+const question byte = '?'
+const openBracket byte = '['
+const closeBracket byte = ']'
+const openBrace byte = '{'
+const closeBrace byte = '}'
+const quote byte = '"'
+const apostrophe byte = '\''
+const backslash byte = '\\'
+const bang byte = '!'
+const ampersand byte = '&'
+const star byte = '*'
+const pipe byte = '|'
+const greater byte = '>'
+const percent byte = '%'
+const at byte = '@'
+const backtick byte = '`'
+const dot byte = '.'
+const plus byte = '+'
+
+// maxDepth is how deep a document's collections may nest, deeper than
+// any written by hand and shallow enough for the stacks it fills.
+const maxDepth = 1000
+
+// The keys a mapping holds past which a struct read from it finds its
+// fields' keys through a map of them rather than by a scan.
+const many = 16
+
+// The bound on aliases: the nodes a document's aliases copy may come to
+// aliasAllowance, and past it a share of all the nodes read, in
+// thousandths, which falls from the highest, for documents of up to
+// fewTotal nodes, to the lowest, for documents of manyTotal and more, so
+// that an alias that names a node holding aliases cannot make a small
+// document a large tree.
+const aliasAllowance = 10000
+const fewTotal = 400000
+const manyTotal = 4000000
+const highestShare = 990
+const lowestShare = 100
+
+// isBlank reports whether c is a space or a tab.
+func isBlank(c byte) bool {
+	return c == space || c == tab
+}
+
+// isBreak reports whether c begins a line break.
+func isBreak(c byte) bool {
+	return c == newline || c == carriageReturn
+}
+
+// isFlowIndicator reports whether c is one of the indicators of a flow
+// collection, which end a plain scalar inside one.
+func isFlowIndicator(c byte) bool {
+	return c == comma || c == openBracket || c == closeBracket || c == openBrace || c == closeBrace
+}
+
+// isWordChar reports whether c may stand in an anchor's name or a tag's
+// handle: a letter, a digit, - or _.
+func isWordChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == dash || c == '_'
+}
+
+// isHex reports whether c is a hexadecimal digit.
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// hexValue returns c's value as a hexadecimal digit.
+func hexValue(c byte) int {
+	return match {
+		c >= '0' && c <= '9' => int(c - '0'),
+		c >= 'a' && c <= 'f' => int(c-'a') + 10,
+		_ => int(c-'A') + 10,
+	}
+}

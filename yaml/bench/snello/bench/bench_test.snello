@@ -1,0 +1,90 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"expect"
+	"strconv"
+	"testing"
+
+	"x/yaml"
+)
+
+// servers is how many servers the document lists.
+const servers = 1000
+
+// A server of the document.
+struct Server {
+	Name    string   @yaml.Name("name")
+	IP      string   @yaml.Name("ip")
+	Port    int      @yaml.Name("port")
+	Enabled bool     @yaml.Name("enabled")
+	Weight  f64      @yaml.Name("weight")
+	Tags    []string @yaml.Name("tags")
+}
+
+// The owner of the document.
+struct Owner {
+	Name  string @yaml.Name("name")
+	Email string @yaml.Name("email")
+}
+
+// The document: a title, an owner and a sequence of servers.
+struct Config {
+	Title   string   @yaml.Name("title")
+	Owner   Owner    @yaml.Name("owner")
+	Servers []Server @yaml.Name("servers")
+}
+
+// document returns the document the rows read, as yaml/bench/go writes
+// it.
+func document() string {
+	out := "title: Fleet\nowner:\n  name: Ada Lovelace\n  email: ada@example.com\nservers:\n"
+	for i := 0; i < servers; i++ {
+		out += "  - name: server-" + strconv.Itoa(i) + "\n    ip: 10.0." + strconv.Itoa(i/256) + "." + strconv.Itoa(i%256) + "\n    port: " + strconv.Itoa(8000+i) + "\n    enabled: " + (if i%2 == 0 { "true" } else { "false" }) + "\n    weight: " + strconv.Itoa(i%10) + ".5\n    tags: [web, zone-" + strconv.Itoa(i%3) + "]\n"
+	}
+
+	return out
+}
+
+// BenchmarkUnmarshal reads the document into the structs.
+func BenchmarkUnmarshal() {
+	text := document()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		config := expect.IsOk(yaml.Unmarshal<Config>(text))
+		_ = config
+	}
+}
+
+// BenchmarkUnmarshalTree reads the document as a tree of nodes.
+func BenchmarkUnmarshalTree() {
+	text := document()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		tree := expect.IsOk(yaml.Unmarshal<yaml.Node>(text))
+		_ = tree
+	}
+}
+
+// BenchmarkMarshal writes the structs as a document.
+func BenchmarkMarshal() {
+	config := expect.IsOk(yaml.Unmarshal<Config>(document()))
+	testing.ReportAllocs()
+	for testing.Loop() {
+		text := expect.IsOk(yaml.Marshal(ref config))
+		_ = text
+	}
+}
+
+// BenchmarkMarshalTree writes the tree of nodes as a document.
+func BenchmarkMarshalTree() {
+	tree := expect.IsOk(yaml.Unmarshal<yaml.Node>(document()))
+	testing.ReportAllocs()
+	for testing.Loop() {
+		text := expect.IsOk(yaml.Marshal(ref tree))
+		_ = text
+	}
+}

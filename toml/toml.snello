@@ -1,0 +1,70 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package toml reads and writes TOML 1.0.0: a document read into a
+// struct and written from one, as encoding/json reads and writes a
+// struct, or read as a tree of values, a toml.Value, for a program that
+// does not know its shape.
+//
+//	struct Server { Host string @toml.Name("host"); Port int @toml.Name("port") }
+//	struct Config { Title string @toml.Name("title"); Server Server @toml.Name("server") }
+//
+//	config := toml.Unmarshal<Config>(document)?
+//	written := toml.Marshal(ref config)?
+//
+//	tree := toml.Unmarshal<toml.Value>(document)?
+//	server := tree.Get("server") ?? return
+//	port := server.Get("port") ?? return
+package toml
+
+// The bytes of TOML's syntax.
+const space byte = ' '
+const tab byte = '\t'
+const newline byte = '\n'
+const carriageReturn byte = '\r'
+const hash byte = '#'
+const equals byte = '='
+const dot byte = '.'
+const comma byte = ','
+const openBracket byte = '['
+const closeBracket byte = ']'
+const openBrace byte = '{'
+const closeBrace byte = '}'
+const quote byte = '"'
+const apostrophe byte = '\''
+const backslash byte = '\\'
+const underscore byte = '_'
+const plus byte = '+'
+const minus byte = '-'
+const colon byte = ':'
+const delete byte = 0x7f
+
+// maxDepth is how deep tables and arrays may nest, in a document read
+// or a value written, so that a document cannot run the stack out: a
+// task's stack does not grow, and reading or writing a struct, or
+// dropping a tree of values, takes a frame of it for each level.
+const maxDepth = 128
+
+// many is how many keys a table has before the reader finds one through
+// a map of them, and not by looking at each: so that a table of many
+// keys is read in time linear in them, and one of few, the most, in the
+// faster way.
+const many = 16
+
+// isBare reports whether c may stand in a bare key: a letter, a digit,
+// an underscore or a hyphen.
+func isBare(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == underscore || c == minus
+}
+
+// isDigit reports whether c is a decimal digit.
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+// isControl reports whether c is a control character TOML allows in no
+// comment and no string: below the space but the tab, and delete.
+func isControl(c byte) bool {
+	return c < space && c != tab || c == delete
+}

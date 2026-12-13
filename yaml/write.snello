@@ -1,0 +1,1083 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"io"
+	"math"
+	"strconv"
+	"unicode/utf8"
+)
+
+// The words the writer writes for null, the booleans, and the floats
+// that are no number.
+const nullWord = "null"
+const trueWord = "true"
+const falseWord = "false"
+const infinityWord = ".inf"
+const negativeInfinityWord = "-.inf"
+const notANumberWord = ".nan"
+
+// The marker between the documents an Encoder writes.
+const documentMarker = "---\n"
+
+// The longest key written as an implicit one, key: value, in bytes; a
+// longer one is written ? key, then : value.
+const longestImplicitKey = 1000
+
+// The digits of hexadecimal, for an escape, and for a tag's escape.
+const hexDigits = "0123456789abcdef"
+const upperHexDigits = "0123456789ABCDEF"
+
+// The writer writes a document's text: whether the line was begun by a
+// - already, a key's comment carried to the end of its line, the anchors
+// written, which an alias may name, and, for an error, the key of the
+// value written, how deep its values nest, and the text met that is not
+// UTF-8, which refuses the document once it is written.
+struct writer {
+	out     []byte
+	inline  bool
+	carried string
+	anchors map[string]bool
+	depth   int
+	where   []byte
+	bad     Error?
+}
+
+// enter counts a struct, a slice or a map within another, refusing one
+// nested past maxDepth, which a type that holds itself would write
+// without end.
+func (w mut writer) enter() Result<(), Error> {
+	w.depth += 1
+	if w.depth > maxDepth {
+		return Err(valueError(Unwritable, w.where.Text(), "values nest deeper than "+strconv.Itoa(maxDepth)))
+	}
+
+	return Ok(())
+}
+
+// lineStart begins a line at a column, unless a - began it.
+func (w mut writer) lineStart(column int) {
+	if w.inline {
+		w.inline = false
+		return
+	}
+
+	for i := 0; i < column; i++ {
+		w.out.Push(space)
+	}
+}
+
+// comment writes a node's comments before it, each line at a column.
+func (w mut writer) comment(text ref string, column int) {
+	if len(text) == 0 {
+		return
+	}
+
+	if w.inline {
+		w.out.Push(newline)
+		w.inline = false
+	}
+
+	for _, line := range commentLines(text) {
+		w.lineStart(column)
+		w.commentLine(line)
+		w.out.Push(newline)
+	}
+}
+
+// commentLine writes a line of a comment, a # and a space before it
+// when it has none.
+func (w mut writer) commentLine(line ref string) {
+	if !line.HasPrefix("#") {
+		w.out.Extend("# ".Bytes())
+	}
+
+	w.out.Extend(line.Bytes())
+}
+
+// lineEnd ends a line, after the comment of the key it is the value of
+// and the node's own comment on it, every line of them on this one, as
+// a line comment is, since a line of its own would end a block scalar
+// whose header it follows.
+func (w mut writer) lineEnd(comment ref string) {
+	if len(comment) == 0 && len(w.carried) == 0 {
+		w.out.Push(newline)
+		return
+	}
+
+	carried := replace(mut w.carried, "")
+	for _, text := range [2]ref string{ref carried, comment} {
+		for _, line := range commentLines(*text) {
+			w.out.Push(space)
+			w.commentLine(line)
+		}
+	}
+
+	w.out.Push(newline)
+}
+
+// key writes a mapping's key that is text, then its :; one too long for
+// an implicit key is written ? key, then : on a line of its own.
+func (w mut writer) key(text ref string, column int) {
+	w.lineStart(column)
+	mark := len(w.out)
+	if isPlainSafe(text, true) {
+		w.out.Extend(text.Bytes())
+	} else {
+		w.doubleQuoted(text)
+	}
+
+	if len(w.out)-mark > longestImplicitKey {
+		w.out.Truncate(mark)
+		w.out.Extend("? ".Bytes())
+		w.doubleQuoted(text)
+		w.out.Push(newline)
+		w.lineStart(column)
+	}
+
+	w.out.Push(colon)
+}
+
+// scalar writes a scalar's text as it is, a space before it after a key.
+func (w mut writer) scalar(text ref string, afterKey bool) {
+	if afterKey {
+		w.out.Push(space)
+	}
+
+	w.out.Extend(text.Bytes())
+	w.out.Push(newline)
+}
+
+// text writes a string as a value: plain when it reads back as the same
+// string, literal when it holds lines, double-quoted otherwise.
+func (w mut writer) text(text ref string, column int, afterKey bool) {
+	if afterKey {
+		w.out.Push(space)
+	}
+
+	match {
+		isPlainSafe(text, false) => w.out.Extend(text.Bytes()),
+		text.IndexByte(newline).IsSome() && hasText(text) && isLiteralSafe(text) => {
+			w.literal(text, column, "")
+			return
+		},
+		_ => w.doubleQuoted(text),
+	}
+
+	w.out.Push(newline)
+}
+
+// literal writes a string of lines as a literal scalar, its lines
+// indented past the column, its chomping kept: |- with no line break at
+// its end, | with one, |+ with more; an indentation indicator when its
+// first line of text begins with a space.
+func (w mut writer) literal(text ref string, column int, comment ref string) {
+	indent := max(column+2, 2)
+	b := text.Bytes()
+	w.out.Push(pipe)
+	first := 0
+	for first < len(b) && b[first] == newline {
+		first += 1
+	}
+
+	if first < len(b) && b[first] == space {
+		parent := if column < 0 { -1 } else { column }
+		w.out.Push('0' + byte(indent-parent))
+	}
+
+	end := len(b)
+	for end > 0 && b[end-1] == newline {
+		end -= 1
+	}
+
+	match {
+		end == len(b) => w.out.Push(dash),
+		end < len(b)-1 => w.out.Push(plus),
+		_ => {},
+	}
+
+	w.lineEnd(comment)
+	line := 0
+	for i := 0; i <= len(b); i++ {
+		if i < len(b) && b[i] != newline {
+			continue
+		}
+
+		if i > line {
+			for j := 0; j < indent; j++ {
+				w.out.Push(space)
+			}
+
+			w.out.Extend(ref b[line:i])
+		}
+
+		if i < len(b) {
+			w.out.Push(newline)
+		}
+
+		line = i + 1
+	}
+
+	if end == len(b) {
+		w.out.Push(newline)
+	}
+}
+
+// doubleQuoted writes a string double-quoted, escaping what is not
+// printable.
+func (w mut writer) doubleQuoted(text ref string) {
+	b := text.Bytes()
+	w.out.Push(quote)
+	i := 0
+	for i < len(b) {
+		c := b[i]
+		match {
+			c == quote || c == backslash => {
+				w.out.Push(backslash)
+				w.out.Push(c)
+			},
+			c == newline => w.out.Extend("\\n".Bytes()),
+			c == tab => w.out.Extend("\\t".Bytes()),
+			c == carriageReturn => w.out.Extend("\\r".Bytes()),
+			c < space || c == 0x7f => w.escape('x', int(c), 2),
+			c < 0x80 => w.out.Push(c),
+			_ => {
+				r, size := utf8.DecodeRune(ref b[i:])
+				if size == 1 {
+					w.notText()
+				} else if !isPrintableRune(r) {
+					w.escape('u', int(r), 4)
+				} else {
+					w.out.Extend(ref b[i : i+size])
+				}
+
+				i += size
+				continue
+			},
+		}
+
+		i += 1
+	}
+
+	w.out.Push(quote)
+}
+
+// notText notes text that is not UTF-8, which no stream holds, for the
+// document to be refused.
+func (w mut writer) notText() {
+	if w.bad.IsNone() {
+		w.bad = Some(valueError(Unwritable, w.where.Text(), "text of YAML is UTF-8"))
+	}
+}
+
+// escape writes \x, \u or \U and a number's hexadecimal digits.
+func (w mut writer) escape(letter byte, value int, digits int) {
+	w.out.Push(backslash)
+	w.out.Push(letter)
+	for shift := (digits - 1) * 4; shift >= 0; shift -= 4 {
+		w.out.Push(hexDigits.Bytes()[(value>>shift)&0xf])
+	}
+}
+
+// float writes a float as the core schema reads one back: a point or an
+// exponent always, .inf, -.inf and .nan; an f32 in the fewest digits that
+// read back as that f32.
+func (w mut writer) float(f f64, single bool, afterKey bool) {
+	if afterKey {
+		w.out.Push(space)
+	}
+
+	match {
+		math.IsNaN(f) => w.out.Extend(notANumberWord.Bytes()),
+		math.IsInf(f, 1) => w.out.Extend(infinityWord.Bytes()),
+		math.IsInf(f, -1) => w.out.Extend(negativeInfinityWord.Bytes()),
+		_ => {
+			from := len(w.out)
+			match single {
+				true => strconv.AppendFloat32(mut w.out, f32(f), -1),
+				false => strconv.AppendFloat(mut w.out, f, -1),
+			}
+
+			if isInteger(w.out[from:].Text()) {
+				w.out.Extend(".0".Bytes())
+			}
+		},
+	}
+
+	w.out.Push(newline)
+}
+
+// integer writes an integer.
+func (w mut writer) integer(n int, afterKey bool) {
+	if afterKey {
+		w.out.Push(space)
+	}
+
+	strconv.AppendInt(mut w.out, n, 10)
+	w.out.Push(newline)
+}
+
+// openBlock begins a block collection after a key, a - or the document's
+// start: after a key its lines begin below, after a - its first on the
+// line the - began.
+func (w mut writer) openBlock(column int, afterKey bool) {
+	match {
+		afterKey => w.out.Push(newline),
+		column >= 0 => w.inline = true,
+		_ => {},
+	}
+}
+
+// emptyCollection writes an empty sequence, [], or mapping, {}.
+func (w mut writer) emptyCollection(mapping bool, afterKey bool) {
+	if afterKey {
+		w.out.Push(space)
+	}
+
+	w.out.Extend(if mapping { "{}".Bytes() } else { "[]".Bytes() })
+	w.out.Push(newline)
+}
+
+// endNode ends a scalar or an alias: with its comment and the line, or,
+// in flow, with nothing.
+func (w mut writer) endNode(comment ref string, endLine bool) {
+	if endLine {
+		w.lineEnd(comment)
+	}
+}
+
+// properties writes a node's anchor and tag, a space between them, and
+// notes the anchor, which the aliases after it may name.
+func (w mut writer) properties(node ref Node) {
+	if len(node.Anchor) > 0 {
+		w.anchors.Insert(node.Anchor.Clone(), true)
+		w.out.Push(ampersand)
+		w.out.Extend(node.Anchor.Bytes())
+		if len(node.Tag) > 0 {
+			w.out.Push(space)
+		}
+	}
+
+	tag := node.Tag.Bytes()
+	if !utf8.Valid(tag) {
+		w.notText()
+	}
+
+	match {
+		len(tag) == 0 => {},
+		node.Tag == primaryHandle => w.out.Push(bang),
+		node.Tag.HasPrefix(secondaryPrefix) && len(tag) > len(secondaryPrefix) => {
+			w.out.Extend(secondaryHandle.Bytes())
+			w.tagText(ref tag[len(secondaryPrefix):], true)
+		},
+		node.Tag.HasPrefix(primaryHandle) => {
+			w.out.Push(bang)
+			w.tagText(ref tag[1:], true)
+		},
+		_ => {
+			w.out.Extend("!<".Bytes())
+			w.tagText(tag, false)
+			w.out.Push(greater)
+		},
+	}
+}
+
+// tagText writes a tag's characters, each one a reader would not take
+// back escaped, % and its two hexadecimal digits: a ! too, which would
+// begin a handle, and in a short tag a flow indicator.
+func (w mut writer) tagText(text ref []byte, short bool) {
+	for _, c := range text {
+		if uriChar(*c) && *c != bang && !(short && isFlowIndicator(*c)) {
+			w.out.Push(*c)
+			continue
+		}
+
+		w.out.Push(percent)
+		w.out.Push(upperHexDigits.Bytes()[*c>>4])
+		w.out.Push(upperHexDigits.Bytes()[*c&0xf])
+	}
+}
+
+// nodeScalar writes a scalar in its style, when that reads back as the
+// same scalar: plain when its characters allow, literal for lines, a
+// folded scalar's too, in a block; otherwise single-quoted when it has
+// no line break, or double-quoted.
+func (w mut writer) nodeScalar(node ref Node, column int, endLine bool) {
+	text := ref node.Value
+	style := node.Style
+	match {
+		style == PlainStyle && isPlainText(text, !endLine) => w.out.Extend(text.Bytes()),
+		(style == LiteralStyle || style == FoldedStyle) && endLine && hasText(text) && isLiteralSafe(text) => {
+			w.literal(text, column, ref node.LineComment)
+			return
+		},
+		style != DoubleQuotedStyle && isSingleSafe(text) => w.singleQuoted(text),
+		_ => w.doubleQuoted(text),
+	}
+
+	w.endNode(ref node.LineComment, endLine)
+}
+
+// singleQuoted writes a string single-quoted, its ' doubled.
+func (w mut writer) singleQuoted(text ref string) {
+	w.out.Push(apostrophe)
+	for _, c := range text.Bytes() {
+		if *c == apostrophe {
+			w.out.Push(apostrophe)
+		}
+
+		w.out.Push(*c)
+	}
+
+	w.out.Push(apostrophe)
+}
+
+// push adds a key to the path of the value written, for an error.
+func (w mut writer) push(key ref string) {
+	if len(w.where) > 0 {
+		w.where.Push(dot)
+	}
+
+	w.where.Extend(key.Bytes())
+}
+
+// A collection of a Node the writer is writing: its node, its next
+// child, the column its entries begin at, whether it is written in flow
+// style, whether its line ends with it, and, in a block mapping, the
+// value of the key being written, written once that key is, and whether
+// that key was written explicit, after ?.
+struct nodeWriting {
+	node     ref Node
+	next     int
+	column   int
+	flow     bool
+	endLine  bool
+	value    int
+	explicit bool
+}
+
+// An Encoder writes values to the writer under it as the documents of a
+// stream, each after the first begun by ---, each in one write. It holds
+// a mut borrow of the writer for as long as it lives.
+//
+//	encoder := yaml.NewEncoder(mut file)
+//	encoder.Encode(ref event)?
+struct Encoder<W: io.Writer> {
+	writer  mut W
+	w       writer
+	written bool
+}
+
+// Encode writes a value as a document, as Marshal writes one; a value
+// Marshal refuses writes nothing, and a writer's failure is returned as
+// an Error that is Unwritable.
+func (e mut Encoder<W>) Encode<T>(value ref T) Result<(), Error> {
+	e.w.out.Clear()
+	e.w.depth = 0
+	e.w.where.Clear()
+	e.w.anchors = map[string]bool{}
+	if e.written {
+		e.w.out.Extend(documentMarker.Bytes())
+	}
+
+	writeValue<T>(mut e.w, value, -2, false)?
+	if failure := take(mut e.w.bad) {
+		return Err(failure)
+	}
+
+	match e.writer.Write(ref e.w.out) {
+		Ok(_) => {},
+		Err(failure) => return Err(Error{Kind: Unwritable, Line: 0, Column: 0, Key: "", detail: failure.Error()}),
+	}
+
+	e.written = true
+	return Ok(())
+}
+
+// writeNode writes a Node, with no recursion, however deep it nests: a
+// document's node and the comments after it, an alias as *name, a
+// scalar in its style when that reads back as the same scalar, a
+// collection in flow style when it is flow or empty, in block style
+// otherwise, a key that cannot stand on its own line before its : as ?
+// key, then : value.
+func writeNode(w mut writer, root ref Node, column int, afterKey bool) Result<(), Error> {
+	node := root
+	if root.Kind == DocumentNode && len(root.Content) > 1 {
+		return Err(valueError(Unwritable, w.where.Text(), "a document holds one node"))
+	}
+
+	if root.Kind == DocumentNode {
+		w.comment(ref root.HeadComment, 0)
+		node = match root.Content.First() {
+			Some(content) => content,
+			None => {
+				w.scalar(nullWord, afterKey)
+				w.comment(ref root.FootComment, 0)
+				return Ok(())
+			},
+		}
+	}
+
+	if !afterKey && len(node.HeadComment) > 0 {
+		if column >= 0 {
+			if w.out.Last() == Some(ref space) {
+				_ = w.out.Pop()
+			}
+
+			w.out.Push(newline)
+			w.comment(ref node.HeadComment, column+2)
+			w.lineStart(column + 2)
+		} else {
+			w.comment(ref node.HeadComment, 0)
+		}
+	}
+
+	stack := []nodeWriting{}
+	beginNode(w, mut stack, node, column, afterKey, true)?
+	for len(stack) > 0 {
+		top := len(stack) - 1
+		n := stack[top].node
+		i := stack[top].next
+		column := stack[top].column
+		flow := stack[top].flow
+		if stack[top].value >= 0 {
+			value := stack[top].value
+			stack[top].value = -1
+			match {
+				stack[top].explicit => w.lineStart(column),
+				n.Content[value-1].Kind == AliasNode => w.out.Push(space),
+				_ => {},
+			}
+
+			stack[top].explicit = false
+			w.out.Push(colon)
+			beginNode(w, mut stack, ref n.Content[value], column, true, true)?
+			continue
+		}
+
+		if i == len(n.Content) {
+			endLine := stack[top].endLine
+			stack.Pop()
+			if flow {
+				w.out.Push(if n.Kind == MappingNode { closeBrace } else { closeBracket })
+				w.endNode(ref n.LineComment, endLine)
+			}
+
+			continue
+		}
+
+		child := ref n.Content[i]
+		match {
+			flow => {
+				stack[top].next += 1
+				match {
+					n.Kind == MappingNode && i%2 == 1 => {
+						if n.Content[i-1].Kind == AliasNode {
+							w.out.Push(space)
+						}
+
+						w.out.Extend(": ".Bytes())
+					},
+					i > 0 => w.out.Extend(", ".Bytes()),
+					_ => {},
+				}
+
+				key := n.Kind == MappingNode && i%2 == 0
+				match {
+					n.Kind == SequenceNode && isEmptyScalar(child) => w.out.Extend(nullWord.Bytes()),
+					key && child.Kind != ScalarNode && child.Kind != AliasNode => {
+						w.out.Extend("? ".Bytes())
+						beginNode(w, mut stack, child, 0, false, false)?
+					},
+					_ => {
+						mark := len(w.out)
+						beginNode(w, mut stack, child, 0, false, false)?
+						if key && len(w.out)-mark > longestImplicitKey {
+							w.out.Truncate(mark)
+							w.out.Extend("? ".Bytes())
+							beginNode(w, mut stack, child, 0, false, false)?
+						}
+					},
+				}
+			},
+			n.Kind == MappingNode => {
+				stack[top].next += 2
+				stack[top].value = i + 1
+				w.comment(ref child.HeadComment, column)
+				w.lineStart(column)
+				match {
+					isImplicitKey(child) => {
+						if len(child.LineComment) > 0 {
+							w.carried = child.LineComment.Clone()
+						}
+
+						mark := len(w.out)
+						if child.Kind == ScalarNode && child.Style == PlainStyle && len(child.Tag) == 0 && len(child.Anchor) == 0 && isPlainText(ref child.Value, true) {
+							w.out.Extend(child.Value.Bytes())
+						} else {
+							beginNode(w, mut stack, child, column, false, false)?
+						}
+
+						if len(w.out)-mark > longestImplicitKey {
+							w.out.Truncate(mark)
+							stack[top].explicit = true
+							w.out.Extend("? ".Bytes())
+							beginNode(w, mut stack, child, column, false, true)?
+						}
+					},
+					isEmptyScalar(child) => {
+						stack[top].explicit = true
+						w.out.Push(question)
+						w.lineEnd(ref child.LineComment)
+					},
+					_ => {
+						stack[top].explicit = true
+						w.out.Extend("? ".Bytes())
+						beginNode(w, mut stack, child, column, false, true)?
+					},
+				}
+			},
+			_ => {
+				stack[top].next += 1
+				w.comment(ref child.HeadComment, column)
+				w.lineStart(column)
+				w.out.Extend("- ".Bytes())
+				beginNode(w, mut stack, child, column, false, true)?
+			},
+		}
+	}
+
+	if root.Kind == DocumentNode {
+		w.comment(ref root.FootComment, 0)
+	}
+
+	return Ok(())
+}
+
+// isImplicitKey reports whether a mapping's key may stand before its :
+// on one line: a scalar or an alias that is not empty, with no line
+// break, short enough for a reader to find its : on its line.
+func isImplicitKey(key ref Node) bool {
+	return match key.Kind {
+		AliasNode => true,
+		ScalarNode => !isEmptyScalar(key) && key.Value.IndexByte(newline).IsNone() && key.Value.IndexByte(carriageReturn).IsNone() && len(key.Value) <= longestImplicitKey,
+		_ => false,
+	}
+}
+
+// isEmptyScalar reports whether a node is a plain scalar of no text and
+// no properties, which is written as nothing.
+func isEmptyScalar(n ref Node) bool {
+	return n.Kind == ScalarNode && n.Style == PlainStyle && len(n.Value) == 0 && len(n.Anchor) == 0 && len(n.Tag) == 0
+}
+
+// beginNode writes a node's properties and, for a scalar or an alias,
+// the node, or begins a collection on the stack; a node in flow, or a
+// key that is a collection, is written on the line it begins with no
+// line break after it.
+func beginNode(w mut writer, stack mut []nodeWriting, keep n ref Node, column int, afterKey bool, endLine bool) Result<(), Error> {
+	if len(stack) >= maxDepth {
+		return Err(valueError(Unwritable, w.where.Text(), "nodes nest deeper than "+strconv.Itoa(maxDepth)))
+	}
+
+	if n.Kind == MappingNode && len(n.Content)%2 != 0 {
+		return Err(valueError(Unwritable, w.where.Text(), "a mapping's content is its keys and values in turn, an even number of nodes"))
+	}
+
+	if len(n.Anchor) > 0 && !isAnchorName(ref n.Anchor) || n.Kind == AliasNode && !isAnchorName(ref n.Value) {
+		return Err(valueError(Unwritable, w.where.Text(), "an anchor's name is printable characters, no space, no line break and no flow indicator"))
+	}
+
+	if n.Kind == AliasNode && w.anchors.Get(ref n.Value).IsNone() {
+		return Err(valueError(Unwritable, w.where.Text(), "the alias *"+n.Value+" names no anchor written before it"))
+	}
+
+	collection := n.Kind == SequenceNode || n.Kind == MappingNode
+	block := collection && endLine && n.Style != FlowStyle && len(n.Content) > 0
+	empty := n.Kind == ScalarNode && n.Style == PlainStyle && len(n.Value) == 0
+	hasProperties := len(n.Anchor) > 0 || len(n.Tag) > 0
+	spaced := afterKey
+	if afterKey && !block && len(n.HeadComment) > 0 {
+		w.lineEnd("")
+		w.comment(ref n.HeadComment, column+2)
+		w.lineStart(column + 2)
+		spaced = false
+	}
+
+	if spaced && (hasProperties || !block && !empty) {
+		w.out.Push(space)
+	}
+
+	if hasProperties {
+		w.properties(n)
+		if !block && (!empty || !endLine) {
+			w.out.Push(space)
+		}
+	}
+
+	match {
+		n.Kind == AliasNode => {
+			w.out.Push(star)
+			w.out.Extend(n.Value.Bytes())
+			w.endNode(ref n.LineComment, endLine)
+		},
+		empty => w.endNode(ref n.LineComment, endLine),
+		n.Kind == ScalarNode => w.nodeScalar(n, column, endLine),
+		!collection => return Err(valueError(Unwritable, w.where.Text(), "a document's node is written only at a document's top")),
+		!block => {
+			w.out.Push(if n.Kind == MappingNode { openBrace } else { openBracket })
+			stack.Push(nodeWriting{node: n, next: 0, column: column, flow: true, endLine: endLine, value: -1, explicit: false})
+		},
+		_ => {
+			match {
+				afterKey || hasProperties || len(n.LineComment) > 0 => w.lineEnd(ref n.LineComment),
+				column >= 0 => w.inline = true,
+				_ => {},
+			}
+
+			if afterKey {
+				w.comment(ref n.HeadComment, column+2)
+			}
+
+			stack.Push(nodeWriting{node: n, next: 0, column: column + 2, flow: false, endLine: true, value: -1, explicit: false})
+		},
+	}
+
+	return Ok(())
+}
+
+// Marshal writes a value of type T as a document in block style: a
+// struct as a mapping of its fields in their order, each under its key,
+// a map[string]V with its keys in order, a slice as a sequence, a None
+// as null, a string plain when it reads back as the same string, literal
+// when it holds lines, double-quoted otherwise, a Node as its kind and
+// style say, and a type that implements Marshaler as the node it gives.
+//
+//	text := yaml.Marshal(ref config)?
+func Marshal<T>(value ref T) Result<string, Error> {
+	w := writer{out: []byte{}, inline: false, carried: "", anchors: map[string]bool{}, depth: 0, where: []byte{}, bad: None}
+	writeValue<T>(mut w, value, -2, false)?
+	if failure := take(mut w.bad) {
+		return Err(failure)
+	}
+
+	return Ok(string(w.out))
+}
+
+// NewEncoder returns an Encoder that writes to w, borrowed mut for as
+// long as the Encoder lives.
+func NewEncoder<W: io.Writer>(w mut W) Encoder<W> {
+	return Encoder<W>{writer: w, w: writer{out: []byte{}, inline: false, carried: "", anchors: map[string]bool{}, depth: 0, where: []byte{}, bad: None}, written: false}
+}
+
+// writeValue writes a value of type V after a key, a - or at the
+// document's start, its entries at the column past the one given.
+func writeValue<V>(w mut writer, value ref V, column int, afterKey bool) Result<(), Error> {
+	return match V {
+		Node => writeNode(w, value, column, afterKey),
+		Marshaler => match value.MarshalYAML() {
+			Ok(node) => writeNode(w, ref node, column, afterKey),
+			Err(e) => Err(valueError(Unwritable, w.where.Text(), e.detail.Clone())),
+		},
+		string => {
+			w.text(value, column, afterKey)
+			Ok(())
+		},
+		bool => {
+			w.scalar(if *value { trueWord } else { falseWord }, afterKey)
+			Ok(())
+		},
+		i8 | i16 | i32 | i64 | int | u8 | u16 | u32 => {
+			w.integer(int(*value), afterKey)
+			Ok(())
+		},
+		u64 | uint => {
+			if afterKey {
+				w.out.Push(space)
+			}
+
+			strconv.AppendUint(mut w.out, uint(*value), 10)
+			w.out.Push(newline)
+			Ok(())
+		},
+		f32 => {
+			w.float(f64(*value), true, afterKey)
+			Ok(())
+		},
+		f64 => {
+			w.float(*value, false, afterKey)
+			Ok(())
+		},
+		E? => match value {
+			Some(v) => writeValue<E>(w, v, column, afterKey),
+			None => {
+				w.scalar(nullWord, afterKey)
+				Ok(())
+			},
+		},
+		[]E => {
+			if len(value) == 0 {
+				w.emptyCollection(false, afterKey)
+				return Ok(())
+			}
+
+			w.enter()?
+			w.openBlock(column, afterKey)
+			for _, item := range value {
+				w.lineStart(column + 2)
+				w.out.Extend("- ".Bytes())
+				writeValue<E>(w, item, column+2, false)?
+			}
+
+			w.depth -= 1
+			Ok(())
+		},
+		map[K]E => match K {
+			string => {
+				if len(value) == 0 {
+					w.emptyCollection(true, afterKey)
+					return Ok(())
+				}
+
+				w.enter()?
+				w.openBlock(column, afterKey)
+				for _, key := range ref sortedKeys(value) {
+					entry := value.Get(key) ?? continue
+					mark := len(w.where)
+					w.push(key)
+					w.key(key, column+2)
+					writeValue<E>(w, entry, column+2, true)?
+					w.where.Truncate(mark)
+				}
+
+				w.depth -= 1
+				Ok(())
+			},
+			_ => refuse("yaml.Marshal writes a map whose keys are strings"),
+		},
+		struct => writeStruct<V>(w, value, column, afterKey),
+		_ => refuse("yaml writes a string, a bool, a number, a yaml.Node, a struct, a slice, a map[string]V, an option of one, or a type that implements yaml.Marshaler"),
+	}
+}
+
+// writeStruct writes a struct as a mapping of its fields in their order,
+// each under its key, yaml.Skip's left out.
+func writeStruct<T>(w mut writer, value ref T, column int, afterKey bool) Result<(), Error> {
+	return match T {
+		struct => {
+			sameNames<T>(w)?
+			written := 0
+			for f := range fields(T) {
+				if attr(f, Skip).IsNone() {
+					written += 1
+				}
+			}
+
+			if written == 0 {
+				w.emptyCollection(true, afterKey)
+				return Ok(())
+			}
+
+			w.enter()?
+			w.openBlock(column, afterKey)
+			for f := range fields(T) {
+				if attr(f, Skip).IsNone() {
+					name := attr(f, Name)
+					key := keyOf(ref name, f.name)
+					mark := len(w.where)
+					w.push(key)
+					w.key(key, column+2)
+					writeValue<f.type>(w, ref value.[f], column+2, true)?
+					w.where.Truncate(mark)
+				}
+			}
+
+			w.depth -= 1
+			Ok(())
+		},
+		_ => refuse("yaml writes a struct as a mapping"),
+	}
+}
+
+// sameNames refuses a struct two of whose fields are written under one
+// key, which a mapping read into the struct would refuse.
+func sameNames<T>(w ref writer) Result<(), Error> {
+	match T {
+		struct => {
+			i := 0
+			for f := range fields(T) {
+				j := 0
+				for g := range fields(T) {
+					if j < i && attr(f, Skip).IsNone() && attr(g, Skip).IsNone() && keyOf(ref attr(f, Name), f.name) == keyOf(ref attr(g, Name), g.name) {
+						return Err(valueError(Unwritable, w.where.Text(), "two fields of the struct are written under the key "+keyOf(ref attr(f, Name), f.name)))
+					}
+
+					j += 1
+				}
+
+				i += 1
+			}
+		},
+		_ => {},
+	}
+
+	return Ok(())
+}
+
+// isPlainSafe reports whether text written plain reads back as the same
+// string: not null, a boolean or a number by the core schema, on one
+// line, no indicator first, no space at either end, no ": " or " #" in
+// it, and, in flow or as a key, no flow indicator.
+func isPlainSafe(text ref string, flow bool) bool {
+	return len(text) > 0 && typeOfPlain(text) == StringType && isPlainText(text, flow)
+}
+
+// isPlainText reports whether text may be written plain, whatever type
+// the core schema gives it.
+func isPlainText(text ref string, flow bool) bool {
+	b := text.Bytes()
+	if len(b) == 0 || isBlank(b[0]) || isBlank(b[len(b)-1]) || b[len(b)-1] == colon {
+		return false
+	}
+
+	first := b[0]
+	if first == dash || first == question || first == colon {
+		if len(b) == 1 || isBlank(b[1]) || isFlowIndicator(b[1]) {
+			return false
+		}
+	} else if first == comma || first == openBracket || first == closeBracket || first == openBrace || first == closeBrace || first == hash || first == ampersand || first == star || first == bang || first == pipe || first == greater || first == apostrophe || first == quote || first == percent || first == at || first == backtick {
+		return false
+	}
+
+	if text.HasPrefix("---") || text.HasPrefix("...") {
+		return false
+	}
+
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c < space || c == 0x7f || flow && isFlowIndicator(c) {
+			return false
+		}
+
+		if c == colon && i+1 < len(b) && (isBlank(b[i+1]) || flow && isFlowIndicator(b[i+1])) {
+			return false
+		}
+
+		if c == hash && isBlank(b[i-1]) {
+			return false
+		}
+	}
+
+	return isPrintableText(b)
+}
+
+// isLiteralSafe reports whether text written literal, or single-quoted
+// when it has no line break, reads back as the same string: every
+// character printable or a tab, no carriage return.
+func isLiteralSafe(text ref string) bool {
+	b := text.Bytes()
+	for _, c := range b {
+		if *c < space && *c != newline && *c != tab || *c == 0x7f {
+			return false
+		}
+	}
+
+	return isPrintableText(b)
+}
+
+// commentLines returns a comment's lines, split at each line break, a
+// carriage return's too, so that no line of it is read as anything but a
+// comment.
+func commentLines(text ref string) []ref string {
+	lines := []ref string{}
+	b := text.Bytes()
+	from := 0
+	for i := 0; i <= len(b); i++ {
+		if i == len(b) || isBreak(b[i]) {
+			if i > from {
+				lines.Push(b[from:i].Text())
+			}
+
+			from = i + 1
+		}
+	}
+
+	return lines
+}
+
+// isAnchorName reports whether a name may follow & or *: printable
+// characters, none blank, a line break or a flow indicator.
+func isAnchorName(name ref string) bool {
+	b := name.Bytes()
+	if len(b) == 0 {
+		return false
+	}
+
+	for _, c := range b {
+		if *c <= space || *c == 0x7f || isFlowIndicator(*c) {
+			return false
+		}
+	}
+
+	return isPrintableText(b)
+}
+
+// hasText reports whether text holds a character that is no line
+// break, which a literal scalar needs to keep its line breaks.
+func hasText(text ref string) bool {
+	for _, c := range text.Bytes() {
+		if *c != newline {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isSingleSafe reports whether text written single-quoted reads back as
+// the same string: on one line, every character printable.
+func isSingleSafe(text ref string) bool {
+	return text.IndexByte(newline).IsNone() && isLiteralSafe(text)
+}
+
+// isPrintableText reports whether the characters past ASCII in b are
+// printable, as YAML allows them in a stream unescaped.
+func isPrintableText(text ref []byte) bool {
+	i := 0
+	for i < len(text) {
+		if text[i] < 0x80 {
+			i += 1
+			continue
+		}
+
+		r, size := utf8.DecodeRune(ref text[i:])
+		if size == 1 || !isPrintableRune(r) {
+			return false
+		}
+
+		i += size
+	}
+
+	return true
+}
+
+// isPrintableRune reports whether a character past ASCII is printable as
+// YAML says: not a C1 control, a surrogate, the byte order mark, or one
+// of the two that are no characters.
+func isPrintableRune(r rune) bool {
+	return r >= 0xa0 && r != 0xfeff && !(r >= 0xd800 && r <= 0xdfff) && r != 0xfffe && r != 0xffff
+}
+
+// sortedKeys returns a map's keys in order.
+func sortedKeys<E>(entries ref map[string]E) []string {
+	keys := make([]string, 0, len(entries))
+	for key, _ := range entries {
+		keys.Push(key.Clone())
+	}
+
+	keys.Sort()
+	return keys
+}

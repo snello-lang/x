@@ -44,7 +44,10 @@ if [ -z "$url" ]; then
     # The release's files: those git tracks or would track, ignored ones
     # left out, copied into a repository of their own and tagged.
     mkdir "$work/x"
-    git ls-files --cached --others --exclude-standard -z | (cd "$(git rev-parse --show-toplevel)" && xargs -0 tar -cf -) | tar -xf - -C "$work/x"
+    # One tar reads the whole list: xargs would split a long one across
+    # several, each writing an archive of its own, and the tar reading
+    # them stops at the first one's end.
+    (cd "$(git rev-parse --show-toplevel)" && git ls-files --cached --others --exclude-standard -z | tar --null -cf - -T -) | tar -xf - -C "$work/x"
     (
         cd "$work/x"
         git init --quiet

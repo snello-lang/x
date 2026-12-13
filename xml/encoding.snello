@@ -1,0 +1,631 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"bytes"
+	"io"
+	"math"
+	"strconv"
+)
+
+// decimal is the base numbers are written and read in; shortest asks
+// strconv for the shortest text that reads back as the same float.
+const decimal = 10
+const shortest = -1
+
+// maxDepth is how deep the elements Decode reads into a value may nest,
+// so that a document cannot run the stack out: a task's stack does not
+// grow, and each level of a struct read takes a frame of it.
+const maxDepth = 128
+
+// Element names the element a field is read from and written as, in
+// place of the field's name, City string @xml.Element("city"); written
+// on a struct type, it names the element Encode and Marshal write the
+// struct as, struct Person @xml.Element("person") { ... }.
+type Element string impl FieldAttribute, TypeAttribute
+
+// Attribute makes a field an attribute of its struct's element, named
+// as it says, or as the field is when it says "": ID int
+// @xml.Attribute("id").
+type Attribute string impl FieldAttribute
+
+// Space puts a field's element or attribute in a namespace, none for
+// "", or, written on a struct type, the element the struct is written
+// as. Without it, a field's element is matched by its local name in any
+// namespace, and written in its struct's element's, as the children of
+// an element in a default namespace are; an attribute, in none.
+type Space string impl FieldAttribute, TypeAttribute
+
+// Text makes a field its struct's element's character data, the runs
+// of it between its child elements joined.
+struct Text impl FieldAttribute {}
+
+// Skip leaves a field out: it is never written, and read, it takes its
+// default, None for an option, "" for a string or an empty slice; a
+// skipped field of another type declares a default.
+struct Skip impl FieldAttribute {}
+
+// Marshaler is a type that writes its own text, the character data of
+// its element or its attribute's value, which is escaped as any is.
+trait Marshaler { func (v ref Self) MarshalXML() Result<string, Error> }
+
+// Unmarshaler is a type that reads its own value from the character
+// data of its element or its attribute's value, references replaced.
+trait Unmarshaler { func UnmarshalXML(text ref string) Result<Self, Error> }
+
+// An element of a tree Decode reads: its namespace, its local part, its
+// attributes, its character data and its children, each a part of the
+// tree.
+struct node impl Copy, Clone {
+	space      span
+	local      span
+	attrsFrom  int
+	attrsTo    int
+	text       span
+	firstChild int
+	lastChild  int
+	next       int
+}
+
+// An attribute of an element of a tree.
+struct treeAttr impl Copy, Clone {
+	space span
+	local span
+	value span
+}
+
+// The elements of an element Decode reads, every string in one text, an
+// element's children linked from it, its character data gathered while
+// its children are read on a stack of the open elements' data: built
+// from the tokens with no recursion, and kept by the Decoder from one
+// Decode to the next.
+struct tree {
+	text     []byte
+	nodes    []node
+	attrs    []treeAttr
+	pending  []byte
+	open     []int
+	openText []int
+}
+
+// reset empties the tree for the next element.
+func (t mut tree) reset() {
+	t.text.Clear()
+	t.nodes.Clear()
+	t.attrs.Clear()
+	t.pending.Clear()
+	t.open.Clear()
+	t.openText.Clear()
+}
+
+// startElement adds the element of a start tag as a child of the one
+// open last, and opens it, refusing one nested past maxDepth.
+func (t mut tree) startElement(token ref Token) Result<(), Error> {
+	if len(t.open) >= maxDepth {
+		return Err(Error.New("an element nested deeper than " + strconv.Itoa(maxDepth) + " is read into no value"))
+	}
+
+	index := len(t.nodes)
+	attrsFrom := len(t.attrs)
+	for _, a := range ref token.attrs {
+		t.attrs.Push(treeAttr{space: t.add(token.part(a.space)), local: t.add(token.part(a.local)), value: t.add(token.part(a.value))})
+	}
+
+	t.nodes.Push(node{space: t.add(token.part(token.space)), local: t.add(token.part(token.local)), attrsFrom: attrsFrom, attrsTo: len(t.attrs), text: noSpan(), firstChild: -1, lastChild: -1, next: -1})
+	if parent := t.open.Last() {
+		p := *parent
+		match t.nodes[p].lastChild {
+			-1 => t.nodes[p].firstChild = index,
+			last => t.nodes[last].next = index,
+		}
+
+		t.nodes[p].lastChild = index
+	}
+
+	t.open.Push(index)
+	t.openText.Push(len(t.pending))
+	return Ok(())
+}
+
+// endElement closes the element open last, moving its character data
+// into the tree's text, and reports whether it was the first.
+func (t mut tree) endElement() bool {
+	index := t.open.Pop() ?? return true
+	from := t.openText.Pop() ?? 0
+	start := len(t.text)
+	t.text.Extend(ref t.pending[from:])
+	t.pending.Truncate(from)
+	t.nodes[index].text = span{from: start, to: len(t.text)}
+	return len(t.open) == 0
+}
+
+// add adds a string to the tree's text and returns where it is.
+func (t mut tree) add(s ref string) span {
+	from := len(t.text)
+	t.text.Extend(s.Bytes())
+	return span{from: from, to: len(t.text)}
+}
+
+// part lends a span of the tree's text.
+func (t ref tree) part(s span) ref string {
+	return t.text[s.from:s.to].Text()
+}
+
+// child returns the first child of element at after the one after,
+// -1 for the first, that is named local in space, any space when space
+// is None; -1 when there is none.
+func (t ref tree) child(at int, after int, local ref string, space ref (string?)) int {
+	c := if after < 0 { t.nodes[at].firstChild } else { t.nodes[after].next }
+	for c >= 0 {
+		n := t.nodes[c]
+		if t.part(n.local) == local && inSpace(t.part(n.space), space) {
+			return c
+		}
+
+		c = n.next
+	}
+
+	return -1
+}
+
+// attribute returns the value of element at's attribute named local in
+// space, "" for none, or None when it has none.
+func (t ref tree) attribute(at int, local ref string, space ref string) ref string? {
+	n := t.nodes[at]
+	for i := n.attrsFrom; i < n.attrsTo; i++ {
+		a := t.attrs[i]
+		if t.part(a.local) == local && t.part(a.space) == space {
+			return Some(t.part(a.value))
+		}
+	}
+
+	return None
+}
+
+// A reader of a string's bytes, lent, which Unmarshal reads.
+struct textReader impl io.Reader {
+	text ref []byte
+	at   int
+}
+
+func (r mut textReader) Read(buf mut []byte) Result<int, io.Error> {
+	n := buf.Copy(r.text[r.at:])
+	r.at += n
+	return Ok(n)
+}
+
+// Unmarshal reads the root element of a document into a struct T, as
+// Decode reads an element, and refuses a document that is not well
+// formed after it.
+//
+//	person := xml.Unmarshal<Person>("<person id=\"7\"><name>Ada</name></person>")?
+func Unmarshal<T>(text ref string) Result<T, Error> {
+	source := textReader{text: text.Bytes(), at: 0}
+	d := NewDecoder(mut source)
+	value := d.Decode<T>()? ?? return Err(Error.New("the document has no root element"))
+	for d.advance()? {
+	}
+
+	return Ok(value)
+}
+
+// Marshal writes a value of a struct T as a document, the element
+// Encode writes it as.
+//
+//	text := xml.Marshal(ref person)?
+func Marshal<T>(value ref T) Result<string, Error> {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	e.Encode(value)?
+	e.Flush()?
+	return Ok(out.String())
+}
+
+// newTree returns an empty tree.
+func newTree() tree {
+	return tree{text: []byte{}, nodes: []node{}, attrs: []treeAttr{}, pending: []byte{}, open: []int{}, openText: []int{}}
+}
+
+// structValue builds a struct T from element at of a tree, each field as
+// its attributes say, or says what is wrong.
+func structValue<T>(t ref tree, at int) Result<T, string> {
+	return match T {
+		struct => Ok(T{ for f := range fields(T) {
+			[f]: match attr(f, Skip) {
+				Some(_) => match missing<f.type>(f.default) {
+					Some(v) => v,
+					None => return Err("the field " + f.name + ", which xml.Skip marks, declares no default and is no option, string or slice"),
+				},
+				None => match attr(f, Attribute) {
+					Some(given) => match attributeValueOf<f.type>(t, at, nameOf(string(given), f.name), spaceOf(attr(f, Space)), f.default) {
+						Ok(v) => v,
+						Err(detail) => return Err(detail),
+					},
+					None => match attr(f, Text) {
+						Some(_) => match textValue<f.type>(t.part(t.nodes[at].text)) {
+							Ok(v) => v,
+							Err(detail) => return Err("the text of " + f.name + ": " + detail),
+						},
+						None => match fieldElements<f.type>(t, at, elementName(attr(f, Element), f.name), spaceIn(attr(f, Space)), f.default) {
+							Ok(v) => v,
+							Err(detail) => return Err(detail),
+						},
+					},
+				},
+			}
+		} }),
+		_ => refuse("xml reads an element into a struct"),
+	}
+}
+
+// fieldElements reads a field of type V from the children of element at
+// named local in space: each of them for a slice, the first for any
+// other type, and for none, the field's default or the value
+// absentValue gives.
+func fieldElements<V>(t ref tree, at int, local string, space string?, fallback V?) Result<V, string> {
+	return match V {
+		[]E => {
+			items := []E{}
+			c := t.child(at, -1, ref local, ref space)
+			for c >= 0 {
+				match elementValue<E>(t, c) {
+					Ok(item) => items.Push(item),
+					Err(detail) => return Err("element " + local + ": " + detail),
+				}
+
+				c = t.child(at, c, ref local, ref space)
+			}
+
+			Ok(items)
+		},
+		_ => {
+			c := t.child(at, -1, ref local, ref space)
+			if c < 0 {
+				return match missing<V>(fallback) {
+					Some(v) => Ok(v),
+					None => Err("no element " + local),
+				}
+			}
+
+			match elementValue<V>(t, c) {
+				Ok(v) => Ok(v),
+				Err(detail) => Err("element " + local + ": " + detail),
+			}
+		},
+	}
+}
+
+// elementValue reads a value of type V from element at: a struct from
+// its parts, an option of one as Some of it, any other value from its
+// character data.
+func elementValue<V>(t ref tree, at int) Result<V, string> {
+	return match V {
+		Unmarshaler => parseValue<V>(t.part(t.nodes[at].text)),
+		struct => structValue<V>(t, at),
+		E? => match E {
+			Unmarshaler => parseValue<V>(t.part(t.nodes[at].text)),
+			struct => Ok(Some(structValue<E>(t, at)?)),
+			_ => parseValue<V>(t.part(t.nodes[at].text)),
+		},
+		_ => parseValue<V>(t.part(t.nodes[at].text)),
+	}
+}
+
+// attributeValueOf reads a field of type V from element at's attribute
+// named local in space, "" for none, or, for no attribute, the field's
+// default or the value absentValue gives.
+func attributeValueOf<V>(t ref tree, at int, local string, space string, fallback V?) Result<V, string> {
+	match t.attribute(at, ref local, ref space) {
+		Some(text) => return match parseValue<V>(text) {
+			Ok(v) => Ok(v),
+			Err(detail) => Err("attribute " + local + ": " + detail),
+		},
+		None => return match missing<V>(fallback) {
+			Some(v) => Ok(v),
+			None => Err("no attribute " + local),
+		},
+	}
+}
+
+// textValue reads a field of type V from an element's character data.
+func textValue<V>(text ref string) Result<V, string> {
+	return match V {
+		[]E => refuse("xml.Text marks a field of one value, not a slice"),
+		_ => parseValue<V>(text),
+	}
+}
+
+// missing returns the value of a field its document gives none: its
+// default, or the value absentValue gives.
+func missing<V>(fallback V?) V? {
+	return match fallback {
+		Some(v) => Some(v),
+		None => absentValue<V>(),
+	}
+}
+
+// absentValue returns the value a field of type V takes when its
+// document gives it none: None for an option, "" for a string, an empty
+// slice; None for any other type, which has no such value.
+func absentValue<V>() V? {
+	return match V {
+		E? => Some(None),
+		string => Some(""),
+		[]E => Some([]E{}),
+		_ => None,
+	}
+}
+
+// parseValue reads a value of type V from text, or says what is wrong
+// with it; a bool and a number may stand between white space.
+func parseValue<V>(text ref string) Result<V, string> {
+	return match V {
+		Unmarshaler => match V.UnmarshalXML(text) {
+			Ok(v) => Ok(v),
+			Err(e) => Err(e.detail.Clone()),
+		},
+		string => Ok(text.Clone()),
+		bool => match strconv.ParseBool(trimmed(text)) {
+			Ok(b) => Ok(b),
+			Err(e) => Err(e.Error()),
+		},
+		i8 => Ok(i8(parseInt(trimmed(text), int(math.MinInt8), int(math.MaxInt8))?)),
+		i16 => Ok(i16(parseInt(trimmed(text), int(math.MinInt16), int(math.MaxInt16))?)),
+		i32 => Ok(i32(parseInt(trimmed(text), int(math.MinInt32), int(math.MaxInt32))?)),
+		i64 | int => Ok(V(parseInt(trimmed(text), math.MinInt, math.MaxInt)?)),
+		u8 => Ok(u8(parseUint(trimmed(text), uint(math.MaxUint8))?)),
+		u16 => Ok(u16(parseUint(trimmed(text), uint(math.MaxUint16))?)),
+		u32 => Ok(u32(parseUint(trimmed(text), uint(math.MaxUint32))?)),
+		u64 | uint => Ok(V(parseUint(trimmed(text), math.MaxUint)?)),
+		f32 => match strconv.ParseFloat32(trimmed(text)) {
+			Ok(f) => Ok(f),
+			Err(e) => Err(e.Error()),
+		},
+		f64 => match strconv.ParseFloat(trimmed(text)) {
+			Ok(f) => Ok(f),
+			Err(e) => Err(e.Error()),
+		},
+		E? => match len(text) {
+			0 => Ok(None),
+			_ => Ok(Some(parseValue<E>(text)?)),
+		},
+		_ => refuse("xml reads a value into a string, a bool, a number, an option of one, a struct, a slice of these, or a type that implements xml.Unmarshaler"),
+	}
+}
+
+// parseInt reads a decimal integer from text, between least and most.
+func parseInt(text ref string, least int, most int) Result<int, string> {
+	n := match strconv.ParseInt(text, decimal) {
+		Ok(n) => n,
+		Err(e) => return Err(e.Error()),
+	}
+
+	if n < least || n > most {
+		return Err("value " + text + " out of range")
+	}
+
+	return Ok(n)
+}
+
+// parseUint reads a decimal unsigned integer from text, up to most.
+func parseUint(text ref string, most uint) Result<uint, string> {
+	n := match strconv.ParseUint(text, decimal) {
+		Ok(n) => n,
+		Err(e) => return Err(e.Error()),
+	}
+
+	if n > most {
+		return Err("value " + text + " out of range")
+	}
+
+	return Ok(n)
+}
+
+// trimmed returns text without the white space it begins and ends with.
+func trimmed(text ref string) ref string {
+	from := skipSpace(text.Bytes(), 0, len(text))
+	to := len(text)
+	for to > from && isSpace(text.Bytes()[to-1]) {
+		to -= 1
+	}
+
+	return text[from:to]
+}
+
+// writeElement writes a value of type V as the element name names: a
+// struct's fields as their attributes say, a slice as one element for
+// each item, an option as none for None, any other value as the
+// element's character data.
+func writeElement<V, W: io.Writer>(e mut Encoder<W>, name Name, value ref V) Result<(), Error> {
+	return match V {
+		Marshaler => {
+			e.beginTag(name, ref noAttributes{})?
+			e.finishTag(name)
+			writeText<V, W>(e, value)?
+			e.EndElement(name)
+		},
+		struct => writeStruct<V, W>(e, name, value),
+		[]E => {
+			for _, item := range value {
+				writeElement<E, W>(e, name, item)?
+			}
+
+			Ok(())
+		},
+		E? => match value {
+			Some(inner) => writeElement<E, W>(e, name, inner),
+			None => Ok(()),
+		},
+		_ => {
+			e.beginTag(name, ref noAttributes{})?
+			e.finishTag(name)
+			writeText<V, W>(e, value)?
+			e.EndElement(name)
+		},
+	}
+}
+
+// writeStruct writes a struct T as the element name names: the fields
+// xml.Attribute marks as its attributes, the one xml.Text marks as its
+// character data, then each other field as an element of its own, in
+// the order they are declared. Two fields that name one attribute are
+// refused, and so are structs nested deeper than maxDepth, which a type
+// that holds itself would write without end.
+func writeStruct<T, W: io.Writer>(e mut Encoder<W>, name Name, value ref T) Result<(), Error> {
+	return match T {
+		struct => {
+			for f := range fields(T) {
+				same := 0
+				for g := range fields(T) {
+					if attr(f, Attribute).IsSome() && attr(g, Attribute).IsSome() && attr(f, Skip).IsNone() && attr(g, Skip).IsNone() && nameOf(string(attr(f, Attribute) ?? Attribute("")), f.name) == nameOf(string(attr(g, Attribute) ?? Attribute("")), g.name) && spaceOf(attr(f, Space)) == spaceOf(attr(g, Space)) {
+						same += 1
+					}
+				}
+
+				if same > 1 {
+					return Err(unwritable("two fields of a struct are the attribute " + f.name))
+				}
+			}
+
+			if e.depth >= maxDepth {
+				return Err(unwritable("a struct nested deeper than " + strconv.Itoa(maxDepth) + " is written as no element"))
+			}
+
+			e.depth += 1
+			e.beginTag(name, ref noAttributes{})?
+			for f := range fields(T) {
+				if attr(f, Skip).IsNone() {
+					match attr(f, Attribute) {
+						Some(given) => writeAttributeValue<f.type, W>(e, Name{Space: spaceOf(attr(f, Space)), Local: nameOf(string(given), f.name)}, ref value.[f])?,
+						None => {},
+					}
+				}
+			}
+
+			e.finishTag(name)
+			for f := range fields(T) {
+				if attr(f, Skip).IsNone() && attr(f, Attribute).IsNone() {
+					match attr(f, Text) {
+						Some(_) => writeText<f.type, W>(e, ref value.[f])?,
+						None => writeElement<f.type, W>(e, Name{Space: elementSpace(attr(f, Space), name.Space), Local: elementName(attr(f, Element), f.name)}, ref value.[f])?,
+					}
+				}
+			}
+
+			e.depth -= 1
+			e.EndElement(name)
+		},
+		_ => refuse("xml writes a struct as an element"),
+	}
+}
+
+// writeText writes a value as character data, nothing for an option's
+// None, a number's text made in the Encoder's scratch.
+func writeText<V, W: io.Writer>(e mut Encoder<W>, value ref V) Result<(), Error> {
+	return match V {
+		Marshaler => e.CharData(value.MarshalXML()?),
+		string => e.CharData(value),
+		E? => match value {
+			Some(inner) => writeText<E, W>(e, inner),
+			None => Ok(()),
+		},
+		_ => {
+			scratch := take(mut e.scratch)
+			scratch.Clear()
+			appendScalar<V>(mut scratch, value)
+			written := e.CharData(scratch.Text())
+			e.scratch = scratch
+			written
+		},
+	}
+}
+
+// writeAttributeValue writes a value as the attribute name names,
+// nothing for an option's None, a number's text made in the Encoder's
+// scratch.
+func writeAttributeValue<V, W: io.Writer>(e mut Encoder<W>, name Name, value ref V) Result<(), Error> {
+	return match V {
+		Marshaler => e.writeAttribute(name, value.MarshalXML()?.Bytes()),
+		string => e.writeAttribute(name, value.Bytes()),
+		E? => match value {
+			Some(inner) => writeAttributeValue<E, W>(e, name, inner),
+			None => Ok(()),
+		},
+		_ => {
+			scratch := take(mut e.scratch)
+			scratch.Clear()
+			appendScalar<V>(mut scratch, value)
+			written := e.writeAttribute(name, ref scratch)
+			e.scratch = scratch
+			written
+		},
+	}
+}
+
+// appendScalar adds the text of a bool or a number to out.
+func appendScalar<V>(out mut []byte, value ref V) {
+	match V {
+		bool => strconv.AppendBool(out, *value),
+		i8 | i16 | i32 | i64 | int => _ = strconv.AppendInt(out, int(*value), decimal),
+		u8 | u16 | u32 | u64 | uint => _ = strconv.AppendUint(out, uint(*value), decimal),
+		f32 => strconv.AppendFloat32(out, *value, shortest),
+		f64 => strconv.AppendFloat(out, *value, shortest),
+		_ => refuse("xml writes a value from a string, a bool, a number, an option of one, a struct, a slice of these, or a type that implements xml.Marshaler"),
+	}
+}
+
+// nameOf returns the name an attribute gives, or the field's when it
+// gives "".
+func nameOf(given string, declared string) string {
+	if len(given) == 0 {
+		return declared
+	}
+
+	return given
+}
+
+// elementName returns the name of a field's element: the one
+// xml.Element gives, or the field's.
+func elementName(given Element?, declared string) string {
+	return match given {
+		Some(name) => string(name),
+		None => declared,
+	}
+}
+
+// spaceIn returns the namespace xml.Space gives, None for any.
+func spaceIn(given Space?) string? {
+	return match given {
+		Some(uri) => Some(string(uri)),
+		None => None,
+	}
+}
+
+// inSpace reports whether a name's namespace is the one a field gives,
+// any for None.
+func inSpace(name ref string, space ref (string?)) bool {
+	return match space {
+		Some(wanted) => name == wanted,
+		None => true,
+	}
+}
+
+// elementSpace returns the namespace a field's element is written in:
+// the one xml.Space gives, or its struct's element's.
+func elementSpace(given Space?, parent ref string) string {
+	return match given {
+		Some(uri) => string(uri),
+		None => parent.Clone(),
+	}
+}
+
+// spaceOf returns the namespace xml.Space gives, "" for none.
+func spaceOf(given Space?) string {
+	return match given {
+		Some(uri) => string(uri),
+		None => "",
+	}
+}

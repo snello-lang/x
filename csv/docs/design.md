@@ -28,7 +28,8 @@ RFC 4180, with what files in use hold beyond it:
 ```go
 r := csv.NewReader(mut file)
 r.Comma = ';'
-for record := r.Read()? {
+for {
+	record := r.Read()? ?? break
 	name := record.Field(0) ?? continue
 }
 ```

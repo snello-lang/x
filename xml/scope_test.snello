@@ -1,0 +1,40 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"expect"
+	"strconv"
+)
+
+// A prefix bound again hides its outer binding until the inner one is
+// dropped, whether the scope holds few bindings, looked at one by one,
+// or many, found through the map; a prefix never bound is found
+// nowhere, and the default namespace's prefix is "".
+func TestScope() {
+	for _, outer := range []int{0, 40} {
+		s := newScope()
+		for i := 0; i < outer; i++ {
+			s.bind(("q" + strconv.Itoa(i)).Bytes(), "urn:q".Bytes())
+		}
+
+		s.bind("p".Bytes(), "urn:outer".Bytes())
+		s.bind("".Bytes(), "urn:default".Bytes())
+		mark := s.count()
+		s.bind("p".Bytes(), "urn:inner".Bytes())
+		expect.Equal(s.uri(s.find("p".Bytes())).Text(), "urn:inner")
+		expect.True(s.boundSince(mark, "p".Bytes()))
+		expect.False(s.boundSince(mark, "".Bytes()))
+		expect.Equal(s.uri(s.find("".Bytes())).Text(), "urn:default")
+		expect.Equal(s.find("none".Bytes()), -1)
+
+		s.truncate(mark)
+		expect.Equal(s.count(), mark)
+		expect.Equal(s.uri(s.find("p".Bytes())).Text(), "urn:outer")
+		s.truncate(0)
+		expect.Equal(s.find("p".Bytes()), -1)
+		expect.Equal(s.find("".Bytes()), -1)
+	}
+}

@@ -1,0 +1,103 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command toml reads a service's configuration into structs, changes it
+// and writes it back, reads it again as a tree of values, and shows
+// where a broken document and a wrong value are refused.
+package main
+
+import (
+	"fmt"
+	"time"
+
+	"x/toml"
+)
+
+// A configuration as a service keeps it: a title, a table of the
+// database with an array and an inline table, and an array of tables
+// of the servers, each with an offset date-time.
+const configuration = "# The fleet's configuration\n" +
+	"title = \"Fleet\"\n\n" +
+	"[database]\n" +
+	"host = \"db.internal\"\n" +
+	"alarm = 71.5\n" +
+	"ports = [ 5432, 5433 ]\n" +
+	"limits = { connections = 100, timeout = 2.5 }\n\n" +
+	"[[servers]]\n" +
+	"name = \"alpha\"\n" +
+	"started = 2026-12-13T09:30:00+01:00\n\n" +
+	"[[servers]]\n" +
+	"name = \"beta\"\n" +
+	"started = 2026-12-13T10:00:00Z\n"
+
+struct Limits {
+	Connections int @toml.Name("connections")
+	Timeout     f64 @toml.Name("timeout")
+}
+
+// A temperature, which reads and writes itself as a float of degrees.
+struct Celsius impl toml.Marshaler, toml.Unmarshaler {
+	degrees f64
+}
+
+func (c ref Celsius) MarshalTOML() Result<toml.Value, toml.Error> {
+	return Ok(toml.Float(c.degrees))
+}
+
+func Celsius.UnmarshalTOML(value ref toml.Value) Result<Celsius, toml.Error> {
+	degrees := value.Float() ?? return Err(toml.Error.New("a temperature is a float"))
+	return Ok(Celsius{degrees: degrees})
+}
+
+struct Database {
+	Host   string  @toml.Name("host")
+	Alarm  Celsius @toml.Name("alarm")
+	Ports  []u16   @toml.Name("ports")
+	Limits Limits  @toml.Name("limits")
+}
+
+struct Server {
+	Name    string    @toml.Name("name")
+	Started time.Time @toml.Name("started")
+}
+
+struct Config {
+	Title    string   @toml.Name("title")
+	Database Database @toml.Name("database")
+	Servers  []Server @toml.Name("servers")
+	Debug    bool?    @toml.Name("debug")
+}
+
+func main() {
+	config := match toml.Unmarshal<Config>(configuration) {
+		Ok(config) => config,
+		Err(e) => {
+			fmt.Println(e.Error())
+			return
+		},
+	}
+
+	fmt.Println(config.Title, config.Database.Host, config.Database.Ports[1], config.Database.Limits.Timeout)
+	fmt.Println(config.Servers[0].Name, "started", config.Servers[1].Started.Sub(config.Servers[0].Started), "before", config.Servers[1].Name)
+	config.Database.Limits.Connections = 200
+	config.Debug = Some(true)
+	match toml.Marshal(ref config) {
+		Ok(text) => fmt.Printf("%s", text),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	tree := toml.Unmarshal<toml.Value>(configuration) ?? return
+	database := tree.Get("database") ?? return
+	fmt.Println("keys of the database:", database.Len())
+
+	match toml.Unmarshal<toml.Value>("[server]\nport = 8080\nport = 8081\n") {
+		Ok(_) => fmt.Println("read a key given twice"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	match toml.Unmarshal<Database>("host = \"h\"\nalarm = 20.0\nports = [70000]\nlimits = {connections = 1, timeout = 1.0}\n") {
+		Ok(_) => fmt.Println("read a port past u16"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+}

@@ -1,0 +1,145 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package xml reads and writes XML 1.0, fifth edition, with Namespaces
+// in XML 1.0: a streaming reader of tokens, a writer of them, and
+// values read into a struct and written from one.
+//
+// The reader is a non-validating processor: it checks that a document
+// is well formed and namespace-well-formed, reads its internal DTD
+// subset, expands the entities declared there, supplies attributes'
+// default values, and never reads an external entity.
+//
+//	d := xml.NewDecoder(mut file)
+//	for {
+//		token := d.Token()? ?? break
+//		if token.Kind() == xml.StartElement {
+//			fmt.Println(token.Name().Local)
+//		}
+//	}
+//
+//	e := xml.NewEncoder(mut out)
+//	e.StartElement(xml.Name{Local: "greeting"}, ref []xml.Attr{})?
+//	e.CharData("hello")?
+//	e.EndElement(xml.Name{Local: "greeting"})?
+//	e.Flush()?
+//
+// Elements are read into a struct and written from one, each field an
+// element, an attribute or the element's text as its attributes say:
+//
+//	struct Person @xml.Element("person") { ID int @xml.Attribute("id"); Name string @xml.Element("name") }
+//	person := xml.Unmarshal<Person>(text)?
+//	text := xml.Marshal(ref person)?
+package xml
+
+// The bytes of markup and of the characters a document is made of.
+const lessThan byte = '<'
+const greaterThan byte = '>'
+const ampersand byte = '&'
+const semicolon byte = ';'
+const quote byte = '"'
+const apostrophe byte = '\''
+const equals byte = '='
+const slash byte = '/'
+const question byte = '?'
+const exclamation byte = '!'
+const hyphen byte = '-'
+const openBracket byte = '['
+const closeBracket byte = ']'
+const percent byte = '%'
+const hash byte = '#'
+const colon byte = ':'
+const space byte = ' '
+const tab byte = '\t'
+const newline byte = '\n'
+const carriageReturn byte = '\r'
+const asciiLimit byte = 0x80
+
+// The namespaces the prefixes xml and xmlns are bound to, by the
+// specification of namespaces, and no other prefix may be.
+const xmlNamespace = "http://www.w3.org/XML/1998/namespace"
+const xmlnsNamespace = "http://www.w3.org/2000/xmlns/"
+
+// bufferSize is the bytes a Decoder reads from its input at a time and
+// an Encoder holds, as x/csv measured them for a file; flushAt is what
+// an Encoder gathers before it writes to its output, so that a token of
+// up to a quarter of the buffer never grows it.
+const bufferSize = 32 * 1024
+const flushAt = bufferSize - bufferSize/4
+
+// The classes of an ASCII byte in a document, bits of one table.
+const classNameStart byte = 1
+const className byte = 2
+const classSpace byte = 4
+const classPublicId byte = 8
+
+// asciiClasses is the class of each ASCII byte.
+var asciiClasses = classTable()
+
+// classTable returns the classes of the ASCII bytes: the name
+// characters, the white space and the characters of a public
+// identifier, as the productions NameStartChar, NameChar, S and
+// PubidChar give them.
+func classTable() [128]byte {
+	var classes [128]byte
+	for c := 'a'; c <= 'z'; c++ {
+		classes[c] = classNameStart | className | classPublicId
+	}
+
+	for c := 'A'; c <= 'Z'; c++ {
+		classes[c] = classNameStart | className | classPublicId
+	}
+
+	for c := '0'; c <= '9'; c++ {
+		classes[c] = className | classPublicId
+	}
+
+	classes[colon] = classNameStart | className | classPublicId
+	classes['_'] = classNameStart | className | classPublicId
+	classes[hyphen] = className | classPublicId
+	classes['.'] = className | classPublicId
+	classes[space] = classSpace | classPublicId
+	classes[tab] = classSpace
+	classes[newline] = classSpace | classPublicId
+	classes[carriageReturn] = classSpace | classPublicId
+	for _, c := range "'()+,/=?;!*#@$%" {
+		classes[c] = classPublicId
+	}
+
+	return classes
+}
+
+// isSpace reports whether c is white space, the production S.
+func isSpace(c byte) bool {
+	return c < asciiLimit && asciiClasses[c]&classSpace != 0
+}
+
+// isChar reports whether r is a character a document may hold, the
+// production Char.
+func isChar(r rune) bool {
+	return match {
+		r >= 0x20 => r <= 0xd7ff || r >= 0xe000 && r <= 0xfffd || r >= 0x10000 && r <= 0x10ffff,
+		_ => r == 0x9 || r == 0xa || r == 0xd,
+	}
+}
+
+// isNameStart reports whether r may begin a name, the production
+// NameStartChar.
+func isNameStart(r rune) bool {
+	if r < 0x80 {
+		return asciiClasses[r]&classNameStart != 0
+	}
+
+	return r >= 0xc0 && r <= 0xd6 || r >= 0xd8 && r <= 0xf6 || r >= 0xf8 && r <= 0x2ff || r >= 0x370 && r <= 0x37d || r >= 0x37f && r <= 0x1fff || r >= 0x200c && r <= 0x200d || r >= 0x2070 && r <= 0x218f || r >= 0x2c00 && r <= 0x2fef || r >= 0x3001 && r <= 0xd7ff || r >= 0xf900 && r <= 0xfdcf || r >= 0xfdf0 && r <= 0xfffd || r >= 0x10000 && r <= 0xeffff
+}
+
+// isNameChar reports whether r may stand in a name after its first
+// character, the production NameChar.
+func isNameChar(r rune) bool {
+	if r < 0x80 {
+		return asciiClasses[r]&className != 0
+	}
+
+	return isNameStart(r) || r == 0xb7 || r >= 0x300 && r <= 0x36f || r >= 0x203f && r <= 0x2040
+}

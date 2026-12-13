@@ -1,0 +1,19 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import "expect"
+
+// A document's error says its line and column, a value's its key, and a
+// type's own its message.
+func TestErrorMessages() {
+	expect.Equal(Error{Kind: Syntax, Line: 3, Column: 9, Key: "", detail: "a"}.Error(), "toml: line 3, column 9: a")
+	expect.Equal(Error{Kind: Mismatch, Line: 0, Column: 0, Key: "server.port", detail: "b"}.Error(), "toml: the key server.port: b")
+	e := Error.New("c")
+	expect.Equal(e.Kind, Mismatch)
+	expect.Equal(e.Detail(), "c")
+	expect.Equal(e.Error(), "toml: c")
+	expect.Equal(valueError(Unwritable, "k", "d".Clone()).Error(), "toml: the key k: d")
+}

@@ -1,0 +1,145 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+// What a Token is.
+enum TokenKind impl Copy, Clone, Eq {
+	// StartElement is a start tag, or an empty element's tag, which an
+	// EndElement of the same name follows.
+	StartElement
+	// EndElement is an end tag.
+	EndElement
+	// CharData is character data, its references replaced, a CDATA
+	// section's text among it.
+	CharData
+	// Comment is a comment.
+	Comment
+	// ProcInst is a processing instruction, the XML declaration among
+	// them: its target is the Name's Local, its instruction the Text.
+	ProcInst
+	// Directive is a document type declaration, its text what stands
+	// between <! and >.
+	Directive
+}
+
+// A Name is an element's or an attribute's name: the namespace it is
+// in, empty for none, the prefix it was written with, empty for none,
+// and its local part. The prefix is kept so that a document is written
+// back as it was read; the namespace is what the name means.
+//
+//	xml.Name{Local: "greeting"}
+//	xml.Name{Space: "http://www.w3.org/2005/Atom", Local: "feed"}
+struct Name {
+	Space  ref string = ""
+	Prefix ref string = ""
+	Local  ref string
+}
+
+// An Attr is an attribute: its name and its value, normalized as the
+// specification says and its references replaced.
+struct Attr {
+	Name  Name
+	Value ref string
+}
+
+// The bytes of a part of a token's text, from and to.
+struct span impl Copy, Clone {
+	from int
+	to   int
+}
+
+// An attribute as a token holds it: its name as written, its namespace,
+// its prefix, its local part and its value, each a span of the token's
+// text.
+struct attribute impl Copy, Clone {
+	written span
+	space   span
+	prefix  span
+	local   span
+	value   span
+}
+
+// A Token is what a Decoder read last, which it lends from Token until
+// it is asked anything else: its kind, and the names and the text it
+// holds, each lent. A program copies what it keeps.
+struct Token {
+	kind   TokenKind
+	text   []byte      // every string of the token, back to back
+	space  span
+	prefix span
+	local  span
+	data   span
+	attrs  []attribute
+}
+
+// Kind returns what the token is.
+func (t ref Token) Kind() TokenKind {
+	return t.kind
+}
+
+// Name returns an element's name, or a processing instruction's target
+// as its Local; empty for any other token.
+func (t ref Token) Name() Name {
+	return Name{Space: t.part(t.space), Prefix: t.part(t.prefix), Local: t.part(t.local)}
+}
+
+// Attrs walks a start tag's attributes in the order they were written,
+// then those an attribute list declared a default value for. The
+// declarations of namespaces are among them, in the namespace
+// http://www.w3.org/2000/xmlns/, their Local the prefix, or xmlns for
+// the default namespace, and their Prefix xmlns for a prefix's.
+//
+//	for attr := range token.Attrs() {
+//		fmt.Println(attr.Name.Local, attr.Value)
+//	}
+func (t ref Token) Attrs() Attrs {
+	return Attrs{token: t, at: 0}
+}
+
+// Attr returns the value of the attribute of a start tag named space
+// and local, or None when it has none.
+func (t ref Token) Attr(space ref string, local ref string) ref string? {
+	for _, a := range t.attrs {
+		if t.part(a.local) == local && t.part(a.space) == space {
+			return Some(t.part(a.value))
+		}
+	}
+
+	return None
+}
+
+// Text returns character data, a comment's text, a processing
+// instruction's instruction or a directive's text; empty for an
+// element's tag.
+func (t ref Token) Text() ref string {
+	return t.part(t.data)
+}
+
+// part lends the bytes of a span as a string.
+func (t ref Token) part(s span) ref string {
+	return t.text[s.from:s.to].Text()
+}
+
+// Attrs walks a token's attributes, as Token.Attrs gives them.
+struct Attrs {
+	token ref Token
+	at    int
+}
+
+// Next returns the next attribute, or None after the last.
+func (it mut Attrs) Next() Attr? {
+	if it.at >= len(it.token.attrs) {
+		return None
+	}
+
+	a := it.token.attrs[it.at]
+	it.at += 1
+	return Some(Attr{Name: Name{Space: it.token.part(a.space), Prefix: it.token.part(a.prefix), Local: it.token.part(a.local)}, Value: it.token.part(a.value)})
+}
+
+// noSpan returns the span of nothing.
+func noSpan() span {
+	return span{from: 0, to: 0}
+}

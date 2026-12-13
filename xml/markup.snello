@@ -1,0 +1,438 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"strconv"
+	"unicode/utf8"
+)
+
+// The entities every document has, and the character each stands for.
+const predefinedLt = "lt"
+const predefinedGt = "gt"
+const predefinedAmp = "amp"
+const predefinedApos = "apos"
+const predefinedQuot = "quot"
+
+// The radixes of a character reference, decimal and after an x
+// hexadecimal.
+const decimalRadix = 10
+const hexRadix = 16
+
+// What a reference at an ampersand is.
+enum reference {
+	// Character is a character reference, the character, and the byte
+	// after it.
+	Character(r rune, next int)
+	// Named is an entity reference, where its name lies and the byte
+	// after it.
+	Named(from int, to int, next int)
+}
+
+// What a step through an attribute's value met.
+enum valueStep {
+	// Advanced is a run of characters or a reference added to the value,
+	// and the byte after it.
+	Advanced(next int)
+	// Enter is an entity whose text is read next, and the byte after the
+	// reference to it.
+	Enter(entity int, next int)
+}
+
+// A fault is what was wrong with a document and where: the byte, in the
+// text the parse was reading, that its Error is placed at.
+struct fault impl Error {
+	kind   Kind
+	at     int
+	detail string
+}
+
+// Error returns what was wrong, without where.
+func (f ref fault) Error() string {
+	return f.detail.Clone()
+}
+
+// An entity's text an attribute's value is read from, and how far.
+struct frame impl Copy, Clone {
+	entity int
+	at     int
+}
+
+// The bytes the entities of a document expanded to, and how many they
+// may.
+struct budget {
+	spent     int
+	allowance int
+}
+
+// spend counts n bytes expanded, refusing them past the allowance.
+func (b mut budget) spend(n int, at int) Result<(), fault> {
+	b.spent += n
+	if b.spent > b.allowance {
+		return Err(fault{kind: Expansion, at: at, detail: "the entities expand to more than " + strconv.Itoa(b.allowance) + " bytes"})
+	}
+
+	return Ok(())
+}
+
+// syntax returns the fault of a document that is not well formed.
+func syntax(at int, detail string) fault {
+	return fault{kind: Syntax, at: at, detail: detail}
+}
+
+// nameEnd returns where the name starting at at ends, at itself when
+// no name starts there; a name is a NameStartChar, then any NameChar,
+// in UTF-8, a byte that is no UTF-8 ending it.
+func nameEnd(text ref []byte, at int, limit int) int {
+	p := at
+	for p < limit {
+		c := text[p]
+		if c < asciiLimit {
+			wanted := if p == at { classNameStart } else { className }
+			if asciiClasses[c]&wanted == 0 {
+				break
+			}
+
+			p += 1
+			continue
+		}
+
+		r, n := utf8.DecodeRune(ref text[p:limit])
+		if r == utf8.RuneError && n <= 1 || p == at && !isNameStart(r) || p > at && !isNameChar(r) {
+			break
+		}
+
+		p += n
+	}
+
+	return p
+}
+
+// tokenEnd returns where the name token starting at at ends, at itself
+// when none starts there; a name token is any NameChar, the production
+// Nmtoken.
+func tokenEnd(text ref []byte, at int, limit int) int {
+	p := at
+	for p < limit {
+		c := text[p]
+		if c < asciiLimit {
+			if asciiClasses[c]&className == 0 {
+				break
+			}
+
+			p += 1
+			continue
+		}
+
+		r, n := utf8.DecodeRune(ref text[p:limit])
+		if r == utf8.RuneError && n <= 1 || !isNameChar(r) {
+			break
+		}
+
+		p += n
+	}
+
+	return p
+}
+
+// skipSpace returns where the white space starting at at ends.
+func skipSpace(text ref []byte, at int, limit int) int {
+	p := at
+	for p < limit && isSpace(text[p]) {
+		p += 1
+	}
+
+	return p
+}
+
+// startsWith reports whether the text at at, before limit, starts with
+// word.
+func startsWith(text ref []byte, at int, limit int, word ref string) bool {
+	return at+len(word) <= limit && text[at:at+len(word)].Text() == word
+}
+
+// readReference reads the reference at the ampersand at at: a character
+// reference, the character a Char, or an entity reference, its name a
+// name.
+func readReference(text ref []byte, at int, limit int) Result<reference, fault> {
+	p := at + 1
+	if p < limit && text[p] == hash {
+		p += 1
+		radix := decimalRadix
+		if p < limit && text[p] == 'x' {
+			radix = hexRadix
+			p += 1
+		}
+
+		digits := p
+		value := 0
+		for p < limit && digitOf(text[p], radix) >= 0 {
+			value = value*radix + digitOf(text[p], radix)
+			if value > 0x10ffff {
+				value = 0x110000
+			}
+
+			p += 1
+		}
+
+		if p == digits || p == limit || text[p] != semicolon {
+			return Err(syntax(at, "a character reference is &# and digits, or &#x and hexadecimal digits, then ;"))
+		}
+
+		if !isChar(rune(value)) {
+			return Err(syntax(at, "a character reference to a character a document may not hold"))
+		}
+
+		return Ok(Character(rune(value), p+1))
+	}
+
+	end := nameEnd(text, p, limit)
+	if end == p || end == limit || text[end] != semicolon {
+		return Err(syntax(at, "an & begins a reference, a name or # and a number between & and ;"))
+	}
+
+	return Ok(Named(p, end, end+1))
+}
+
+// digitOf returns the value of c as a digit of radix, or -1.
+func digitOf(c byte, radix int) int {
+	return match {
+		c >= '0' && c <= '9' => int(c - '0'),
+		radix == hexRadix && c >= 'a' && c <= 'f' => int(c-'a') + 10,
+		radix == hexRadix && c >= 'A' && c <= 'F' => int(c-'A') + 10,
+		_ => -1,
+	}
+}
+
+// predefined returns the character a predefined entity's name stands
+// for, or None for any other name.
+func predefined(name ref []byte) byte? {
+	word := name.Text()
+	return match {
+		word == predefinedLt => Some(lessThan),
+		word == predefinedGt => Some(greaterThan),
+		word == predefinedAmp => Some(ampersand),
+		word == predefinedApos => Some(apostrophe),
+		word == predefinedQuot => Some(quote),
+		_ => None,
+	}
+}
+
+// attributeValue adds to out the value of the attribute literal
+// text[from:to], its quotes left out, normalized as section 3.3.3
+// says: a character reference adds its character, an entity reference
+// its entity's text, normalized in turn, and white space a space. A <
+// is refused, and so is a reference to an entity not declared where
+// the document must declare it, to an external or unparsed entity, or
+// to one already being read, in frames or open as content. Entities are
+// read from a stack of frames, not by recursion.
+func attributeValue(out mut []byte, text ref []byte, from int, to int, dtd ref doctype, frames mut []frame, open ref []entityInput, spend mut budget) Result<(), fault> {
+	frames.Clear()
+	p := from
+	entered := from
+	for {
+		if len(frames) == 0 {
+			if p >= to {
+				return Ok(())
+			}
+
+			match valueAt(out, text, p, to, dtd)? {
+				Advanced(next) => p = next,
+				Enter(entity, next) => {
+					entered = p
+					p = next
+					enter(frames, open, entity, dtd, spend, entered)?
+				},
+			}
+
+			continue
+		}
+
+		top := len(frames) - 1
+		current := frames[top]
+		replacement := ref dtd.general[current.entity].text
+		if current.at >= len(replacement) {
+			frames.Pop()
+			continue
+		}
+
+		step := match valueAt(out, replacement, current.at, len(replacement), dtd) {
+			Ok(step) => step,
+			Err(f) => return Err(fault{kind: f.kind, at: entered, detail: f.detail}),
+		}
+
+		match step {
+			Advanced(next) => frames[top].at = next,
+			Enter(entity, next) => {
+				frames[top].at = next
+				enter(frames, open, entity, dtd, spend, entered)?
+			},
+		}
+	}
+}
+
+// enter begins reading an entity's text for an attribute's value,
+// refusing one already being read, in frames or open as content, and
+// one that expands past the allowance.
+func enter(frames mut []frame, open ref []entityInput, entity int, dtd ref doctype, spend mut budget, at int) Result<(), fault> {
+	for _, f := range ref frames {
+		if f.entity == entity {
+			return Err(syntax(at, "the entity &"+dtd.general[entity].name+"; refers to itself"))
+		}
+	}
+
+	for _, input := range open {
+		if input.entity == entity {
+			return Err(syntax(at, "the entity &"+dtd.general[entity].name+"; refers to itself"))
+		}
+	}
+
+	spend.spend(len(dtd.general[entity].text), at)?
+	frames.Push(frame{entity: entity, at: 0})
+	return Ok(())
+}
+
+// valueAt adds to out the run of characters at at of an attribute's
+// value, or the reference there, or says which entity to read.
+func valueAt(out mut []byte, text ref []byte, at int, limit int, dtd ref doctype) Result<valueStep, fault> {
+	c := text[at]
+	if c == lessThan {
+		return Err(syntax(at, "an attribute's value cannot hold a <"))
+	}
+
+	if c != ampersand {
+		p := at
+		for p < limit {
+			b := text[p]
+			if b == ampersand || b == lessThan {
+				break
+			}
+
+			out.Push(if isSpace(b) { space } else { b })
+			p += 1
+		}
+
+		return Ok(Advanced(p))
+	}
+
+	match readReference(text, at, limit)? {
+		Character(r, next) => {
+			utf8.AppendRune(out, r)
+			return Ok(Advanced(next))
+		},
+		Named(from, to, next) => {
+			name := text[from:to]
+			if c := predefined(name) {
+				out.Push(c)
+				return Ok(Advanced(next))
+			}
+
+			index := dtd.generalIndex.Get(name.Text()) ?? {
+				if dtd.mustDeclare() {
+					return Err(syntax(at, "the entity &"+name.Text()+"; is not declared"))
+				}
+
+				return Ok(Advanced(next))
+			}
+
+			e := ref dtd.general[*index]
+			if e.unparsed {
+				return Err(syntax(at, "an attribute's value cannot refer to the unparsed entity &"+name.Text()+";"))
+			}
+
+			if e.external {
+				return Err(syntax(at, "an attribute's value cannot refer to the external entity &"+name.Text()+";"))
+			}
+
+			return Ok(Enter(*index, next))
+		},
+	}
+}
+
+// collapse drops the spaces a value begins and ends with and makes each
+// run of them one, in place in text from from up to to, and returns
+// where the value now ends: the normalization of a value its attribute
+// list declares as other than CDATA.
+func collapse(text mut []byte, from int, to int) int {
+	w := from
+	spaced := true
+	for i := from; i < to; i++ {
+		c := text[i]
+		if c == space {
+			if spaced {
+				continue
+			}
+
+			spaced = true
+		} else {
+			spaced = false
+		}
+
+		text[w] = c
+		w += 1
+	}
+
+	if w > from && text[w-1] == space {
+		w -= 1
+	}
+
+	return w
+}
+
+// commentEnd checks the comment whose <!-- is at at, which the text
+// holds up to limit, and returns where it ends: its text holds no --,
+// and does not end with a -.
+func commentEnd(text ref []byte, at int, limit int) Result<int, fault> {
+	p := at + len("<!--")
+	for p+1 < limit {
+		if text[p] == hyphen && text[p+1] == hyphen {
+			if p+2 < limit && text[p+2] == greaterThan {
+				return Ok(p + 3)
+			}
+
+			return Err(syntax(p, "a comment cannot hold --"))
+		}
+
+		p += 1
+	}
+
+	return Err(syntax(limit, "the text ends inside a comment"))
+}
+
+// instructionEnd checks the processing instruction whose <? is at at,
+// which the text holds up to limit, and returns where its target ends,
+// where its instruction starts and ends, and where it ends: its target
+// a name with no colon, not xml in any case, white space after it
+// unless ?> follows.
+func instructionEnd(text ref []byte, at int, limit int) Result<(int, int, int, int), fault> {
+	from := at + len("<?")
+	target := nameEnd(text, from, limit)
+	if target == from {
+		return Err(syntax(from, "a processing instruction begins with its target, a name"))
+	}
+
+	if isXmlName(ref text[from:target]) {
+		return Err(syntax(from, "the target xml is reserved; an XML declaration comes first in the document"))
+	}
+
+	if text[from:target].Find(":".Bytes()).IsSome() {
+		return Err(fault{kind: Namespace, at: from, detail: "a processing instruction's target cannot hold a colon"})
+	}
+
+	close := text[target:limit].Find("?>".Bytes()) ?? return Err(syntax(limit, "the text ends inside a processing instruction"))
+	end := target + close
+	if end > target && !isSpace(text[target]) {
+		return Err(syntax(target, "white space comes between a processing instruction's target and its instruction"))
+	}
+
+	inside := skipSpace(text, target, end)
+	return Ok((target, inside, end, end+2))
+}
+
+// isXmlName reports whether a name is xml in any case, the target the
+// XML declaration alone has.
+func isXmlName(name ref []byte) bool {
+	return len(name) == 3 && name[0]|0x20 == 'x' && name[1]|0x20 == 'm' && name[2]|0x20 == 'l'
+}

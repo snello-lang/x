@@ -1,0 +1,14 @@
+book b1 in urn:example:books
+book b2 in urn:example:books
+book b3 in urn:example:books
+<cheap xmlns="urn:example:books">
+  <book id="b1" price="9.99">
+    <title>Middlemarch</title>
+    <publisher>Penguin &amp; Co</publisher>
+  </book>
+  <book id="b3" price="7.25">
+    <title>Ficciones — Borges</title>
+  </book>
+</cheap>
+xml: syntax error on line 1, column 61: the element <title> is closed by </book>
+xml: entity expansion on line 1, column 531: the entities expand to more than 8388608 bytes

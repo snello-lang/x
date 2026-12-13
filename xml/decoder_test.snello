@@ -1,0 +1,458 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+// suiteVariable names the directory the W3C XML Conformance Test Suite
+// is unpacked in, its xmlconf directory, which make xml-suite fetches.
+const suiteVariable = "XML_SUITE"
+
+// The cases of the suite, those that apply to this reader, and those
+// of them read and held to the output the suite gives: the counts the
+// design note gives, which the filter is held to.
+const suiteCases = 2585
+const suiteApplicable = 1899
+const suiteCompared = 250
+
+// suiteCatalogues are the catalogues of the suite's cases, as the
+// suite's xmlconf.xml includes them, each beside the cases it lists.
+var suiteCatalogues = []string{
+	"xmltest/xmltest.xml",
+	"japanese/japanese.xml",
+	"sun/sun-valid.xml",
+	"sun/sun-invalid.xml",
+	"sun/sun-not-wf.xml",
+	"sun/sun-error.xml",
+	"oasis/oasis.xml",
+	"ibm/ibm_oasis_invalid.xml",
+	"ibm/ibm_oasis_not-wf.xml",
+	"ibm/ibm_oasis_valid.xml",
+	"ibm/xml-1.1/ibm_invalid.xml",
+	"ibm/xml-1.1/ibm_not-wf.xml",
+	"ibm/xml-1.1/ibm_valid.xml",
+	"eduni/errata-2e/errata2e.xml",
+	"eduni/xml-1.1/xml11.xml",
+	"eduni/namespaces/1.0/rmt-ns10.xml",
+	"eduni/namespaces/1.1/rmt-ns11.xml",
+	"eduni/errata-3e/errata3e.xml",
+	"eduni/errata-4e/errata4e.xml",
+	"eduni/namespaces/errata-1e/errata1e.xml",
+	"eduni/misc/ht-bh.xml",
+}
+
+// A reader that gives one byte a call, so that every token is cut by
+// the end of the buffer and scanned on once more is read.
+struct trickle impl io.Reader {
+	text []byte
+	at   int
+}
+
+func (t mut trickle) Read(buf mut []byte) Result<int, io.Error> {
+	if t.at == len(t.text) || len(buf) == 0 {
+		return Ok(0)
+	}
+
+	buf[0] = t.text[t.at]
+	t.at += 1
+	return Ok(1)
+}
+
+// A reader that gives its pieces, one a call.
+struct pieces impl io.Reader {
+	parts []string
+	at    int
+}
+
+func (p mut pieces) Read(buf mut []byte) Result<int, io.Error> {
+	if p.at == len(p.parts) {
+		return Ok(0)
+	}
+
+	n := buf.Copy(p.parts[p.at].Bytes())
+	p.at += 1
+	return Ok(n)
+}
+
+// A case: a document and the tokens it reads as, written as describe
+// writes them, or the error it is refused with and where.
+struct readCase {
+	name    string
+	input   string
+	want    string
+	failure Kind?
+	line    int
+	column  int
+}
+
+// A document read for the suite: the error it was refused with, or its
+// canonical form, and whether it reads an external subset or a parameter
+// entity this reader does not, whose declarations the suite's output
+// holds and the form does not.
+struct suiteRead {
+	failure  string?
+	form     string
+	external bool
+}
+
+// A case of the suite, as its catalogue's TEST element gives it.
+struct suiteCase {
+	id             string
+	kind           string
+	path           string
+	entities       string
+	version        string
+	recommendation string
+	namespace      string
+	edition        string
+	output         string
+}
+
+// describe writes a token as text: a tag with its namespace in braces
+// before each name, character data as it is, a comment, a processing
+// instruction and a directive as they are written.
+func describe(out mut string, token ref Token) {
+	match token.Kind() {
+		StartElement => {
+			*out += "<" + qualified(token.Name())
+			for attr := range token.Attrs() {
+				*out += " " + qualified(attr.Name) + "=\"" + attr.Value + "\""
+			}
+
+			*out += ">"
+		},
+		EndElement => *out += "</" + qualified(token.Name()) + ">",
+		CharData => *out += token.Text().Clone(),
+		Comment => *out += "<!--" + token.Text() + "-->",
+		ProcInst => *out += "<?" + token.Name().Local + " " + token.Text() + "?>",
+		Directive => *out += "<!" + token.Text() + ">",
+	}
+}
+
+// qualified writes a name with its namespace in braces before it.
+func qualified(name Name) string {
+	if len(name.Space) == 0 {
+		return name.Local.Clone()
+	}
+
+	return "{" + name.Space + "}" + name.Local
+}
+
+// readAll reads every token of a document from input, described.
+func readAll<R: io.Reader>(input mut R) Result<string, Error> {
+	d := NewDecoder(input)
+	out := ""
+	for {
+		token := d.Token()? ?? break
+		describe(mut out, token)
+	}
+
+	return Ok(out)
+}
+
+// readCases reads each case whole and a byte at a time, and checks both
+// against what it wants.
+func readCases(cases ref []readCase) {
+	for _, c := range cases {
+		whole := strings.NewReader(c.input.Clone())
+		expectRead(c, readAll(mut whole), "whole")
+		slow := trickle{text: c.input.Bytes().Clone(), at: 0}
+		expectRead(c, readAll(mut slow), "a byte at a time")
+	}
+}
+
+// expectRead checks what a case read as.
+func expectRead(c ref readCase, got Result<string, Error>, how string) {
+	match got {
+		Ok(text) => match c.failure {
+			Some(_) => expect.Failf("%s (%s): read %q, want an error", c.name, how, text),
+			None => {
+				if text != c.want {
+					expect.Failf("%s (%s): read\n\t%q\nwant\n\t%q", c.name, how, text, c.want)
+				}
+			},
+		},
+		Err(e) => match c.failure {
+			Some(kind) => {
+				if e.Kind != kind || e.Line != c.line || e.Column != c.column {
+					expect.Failf("%s (%s): got %q, line %d, column %d; want line %d, column %d", c.name, how, e.Error(), e.Line, e.Column, c.line, c.column)
+				}
+			},
+			None => expect.Failf("%s (%s): unexpected %q", c.name, how, e.Error()),
+		},
+	}
+}
+
+// A document of every kind of token reads as written.
+func TestTokens() {
+	readCases(ref []readCase{
+		{name: "element", input: "<a/>", want: "<a></a>", failure: None, line: 0, column: 0},
+		{name: "text", input: "<a>hello</a>", want: "<a>hello</a>", failure: None, line: 0, column: 0},
+		{name: "attributes", input: "<a x='1' y=\"2\">t</a>", want: "<a x=\"1\" y=\"2\">t</a>", failure: None, line: 0, column: 0},
+		{name: "declaration", input: "<?xml version=\"1.0\"?>\n<a/>", want: "<?xml version=\"1.0\"?>\n<a></a>", failure: None, line: 0, column: 0},
+		{name: "comment and instruction", input: "<!-- c --><?pi data?><a/>", want: "<!-- c --><?pi data?><a></a>", failure: None, line: 0, column: 0},
+		{name: "references", input: "<a>&lt;&#65;&#x42;&amp;</a>", want: "<a><AB&</a>", failure: None, line: 0, column: 0},
+		{name: "cdata", input: "<a><![CDATA[<x>&]]></a>", want: "<a><x>&</a>", failure: None, line: 0, column: 0},
+		{name: "entity", input: "<!DOCTYPE a [<!ENTITY e \"<b>x</b>\">]><a>&e;</a>", want: "<!DOCTYPE a [<!ENTITY e \"<b>x</b>\">]><a><b>x</b></a>", failure: None, line: 0, column: 0},
+		{name: "namespaces", input: "<a xmlns='u' xmlns:p='v'><p:b p:c='1'/></a>", want: "<{u}a {http://www.w3.org/2000/xmlns/}xmlns=\"u\" {http://www.w3.org/2000/xmlns/}p=\"v\"><{v}b {v}c=\"1\"></{v}b></{u}a>", failure: None, line: 0, column: 0},
+		{name: "unclosed", input: "<a><b></a>", want: "", failure: Some(Syntax), line: 1, column: 7},
+	})
+}
+
+// A read that ends where a token does, the buffer's byte after it a <
+// left from a longer read before, which is not read as the next token's.
+func TestReadEndingAtToken() {
+	parts := pieces{parts: []string{"<a><b></b>", "<c>", "</c>", "</a>"}, at: 0}
+	expect.Equal(expect.IsOk(readAll(mut parts)), "<a><b></b><c></c></a>")
+}
+
+// A document refused is refused again on every read after, with the
+// same error.
+func TestErrorGivenAgain() {
+	source := strings.NewReader("<a></b>".Clone())
+	d := NewDecoder(mut source)
+	_ = d.Token()
+	first := expect.IsErr(d.Token())
+	second := expect.IsErr(d.Token())
+	expect.Equal(first.Error(), second.Error())
+	expect.Equal(expect.IsErr(d.Decode<Paragraph>()).Error(), first.Error())
+}
+
+// The suite's cases that apply to a non-validating processor of XML 1.0,
+// fifth edition, with namespaces, that reads no external entity: those
+// not well formed are refused, the others read.
+func TestW3CSuite() {
+	root := os.LookupEnv(suiteVariable) ?? ""
+	if len(root) == 0 {
+		testing.Skip("the W3C suite is not here: make xml-suite fetches it, and make test reads it")
+		return
+	}
+
+	cases := []suiteCase{}
+	for _, catalogue := range ref suiteCatalogues {
+		readCatalogue(mut cases, ref root, catalogue)
+	}
+
+	expect.Equal(len(cases), suiteCases)
+	applicable := 0
+	compared := 0
+	failures := 0
+	for _, c := range ref cases {
+		if !applies(c) {
+			continue
+		}
+
+		applicable += 1
+		data := match os.ReadFile(c.path) {
+			Ok(data) => data,
+			Err(e) => {
+				expect.Failf("%s: %s", c.id, e.Error())
+				continue
+			},
+		}
+
+		input := bytes.NewBuffer(data)
+		outcome := readDocument(mut input)
+		match {
+			c.kind == "not-wf" && outcome.failure.IsNone() => {
+				failures += 1
+				testing.Log(c.id + " (not-wf): read with no error: " + c.path)
+			},
+			c.kind != "not-wf" && outcome.failure.IsSome() => {
+				failures += 1
+				testing.Log(c.id + " (" + c.kind + "): " + (outcome.failure ?? "") + ": " + c.path)
+			},
+			outcome.failure.IsNone() && len(c.output) > 0 && !outcome.external => {
+				compared += 1
+				want := match os.ReadFile(c.output) {
+					Ok(want) => want,
+					Err(e) => {
+						expect.Failf("%s: %s", c.id, e.Error())
+						continue
+					},
+				}
+
+				if want.Find("<!DOCTYPE".Bytes()).IsSome() {
+					compared -= 1 // the second canonical form, which holds the notations the tokens do not give
+					continue
+				}
+
+				if !outcome.form.Bytes().Equal(ref want) {
+					failures += 1
+					testing.Log(c.id + ": read as\n\t" + outcome.form + "\nwant\n\t" + want.Text() + "\n" + c.path)
+				}
+			},
+			_ => {},
+		}
+	}
+
+	expect.Equal(applicable, suiteApplicable)
+	expect.Equal(compared, suiteCompared)
+	if failures > 0 {
+		expect.Failf("%d of the %d cases that apply fail", failures, applicable)
+	}
+}
+
+// readDocument reads every token of a document into its canonical
+// form, the first of James Clark's, which the suite's outputs are
+// written in: the root element and the processing instructions around
+// it, its declaration, comments and document type declaration left
+// out, attributes in the order of their names, and &, <, >, ", tab,
+// newline and carriage return written as references.
+func readDocument(input mut bytes.Buffer) suiteRead {
+	d := NewDecoder(input)
+	form := ""
+	depth := 0
+	for {
+		token := match d.Token() {
+			Ok(token) => token ?? break,
+			Err(e) => return suiteRead{failure: Some(e.Error()), form: "", external: false},
+		}
+
+		match token.Kind() {
+			StartElement => {
+				depth += 1
+				form += "<" + written(token.Name())
+				attrs := []Attr{}
+				for attr := range token.Attrs() {
+					attrs.Push(attr)
+				}
+
+				attrs.SortBy(func(a ref Attr, b ref Attr) bool { return written(a.Name) < written(b.Name) })
+				for _, attr := range ref attrs {
+					form += " " + written(attr.Name) + "=\"" + escaped(attr.Value) + "\""
+				}
+
+				form += ">"
+			},
+			EndElement => {
+				depth -= 1
+				form += "</" + written(token.Name()) + ">"
+			},
+			CharData => {
+				if depth > 0 {
+					form += escaped(token.Text())
+				}
+			},
+			ProcInst => {
+				if token.Name().Local != xmlName {
+					form += "<?" + token.Name().Local + " " + token.Text() + "?>"
+				}
+			},
+			_ => {},
+		}
+	}
+
+	return suiteRead{failure: None, form: form, external: d.dtd.external || d.dtd.skipped || d.scan.unread}
+}
+
+// written returns a name as it was written, its prefix before it.
+func written(name ref Name) string {
+	if len(name.Prefix) == 0 {
+		return name.Local.Clone()
+	}
+
+	return name.Prefix + ":" + name.Local
+}
+
+// escaped returns text as the canonical form writes it.
+func escaped(text ref string) string {
+	out := ""
+	for _, c := range text.Bytes() {
+		out += match *c {
+			'&' => "&amp;",
+			'<' => "&lt;",
+			'>' => "&gt;",
+			'"' => "&quot;",
+			'\t' => "&#9;",
+			'\n' => "&#10;",
+			'\r' => "&#13;",
+			_ => string([]byte{*c}),
+		}
+	}
+
+	return out
+}
+
+// applies reports whether a case tests what this reader is: XML 1.0 of
+// the fifth edition with namespaces, an error a processor must report,
+// and not one only inside an external entity, which it does not read.
+func applies(c ref suiteCase) bool {
+	return match {
+		c.version.HasPrefix("1.1") || c.recommendation.HasPrefix("XML1.1") || c.recommendation.HasPrefix("NS1.1") => false,
+		len(c.edition) > 0 && !c.edition.Fields().Contains("5") => false,
+		c.namespace == "no" => false,
+		c.kind == "error" => false,
+		c.entities != "none" && c.kind == "not-wf" => false,
+		_ => true,
+	}
+}
+
+// readCatalogue adds the cases a catalogue lists, read with this
+// package, each with the path of its document.
+func readCatalogue(cases mut []suiteCase, root ref string, catalogue ref string) {
+	path := root + "/" + catalogue
+	directory := path[:path.LastIndexByte('/') ?? 0]
+	data := match os.ReadFile(path) {
+		Ok(data) => data,
+		Err(e) => {
+			expect.Failf("%s: %s", path, e.Error())
+			return
+		},
+	}
+
+	input := bytes.NewBuffer(wrapped(data))
+	d := NewDecoder(mut input)
+	for {
+		token := match d.Token() {
+			Ok(token) => token ?? return,
+			Err(e) => {
+				expect.Failf("%s: %s", path, e.Error())
+				return
+			},
+		}
+
+		if token.Kind() != StartElement || token.Name().Local != "TEST" {
+			continue
+		}
+
+		cases.Push(suiteCase{
+			id: (token.Attr("", "ID") ?? "").Clone(),
+			kind: (token.Attr("", "TYPE") ?? "").Clone(),
+			path: directory + "/" + (token.Attr("", "URI") ?? ""),
+			entities: (token.Attr("", "ENTITIES") ?? "none").Clone(),
+			version: (token.Attr("", "VERSION") ?? "").Clone(),
+			recommendation: (token.Attr("", "RECOMMENDATION") ?? "").Clone(),
+			namespace: (token.Attr("", "NAMESPACE") ?? "").Clone(),
+			edition: (token.Attr("", "EDITION") ?? "").Clone(),
+			output: match token.Attr("", "OUTPUT") {
+				Some(output) => directory + "/" + output,
+				None => "",
+			},
+		})
+	}
+}
+
+// wrapped returns a catalogue as a document: one that lists its cases
+// with no root element, an entity the suite includes, inside one, its
+// text declaration left out.
+func wrapped(data []byte) []byte {
+	if data.Find("<TESTCASES".Bytes()).IsSome() {
+		return data
+	}
+
+	body := data[(data.Find("?>".Bytes()) ?? -2)+2:]
+	document := "<TESTCASES>".Bytes().Clone()
+	document.Extend(body)
+	document.Extend("</TESTCASES>".Bytes())
+	return document
+}
