@@ -14,8 +14,8 @@ const openBrace byte = '{'
 const closeBrace byte = '}'
 
 // greatestDigit is the greatest value of a digit; digitValues maps a
-// byte that is no digit above it. lowerCase is the bit that makes an ASCII
-// letter lower case.
+// byte that is no digit above it. lowerCase is the bit that makes an
+// ASCII letter lower case.
 const greatestDigit byte = 0x0f
 const lowerCase byte = 0x20
 
@@ -88,8 +88,8 @@ func FromBytes(bytes ref []byte) Result<UUID, Error> {
 
 // readText reads the text form at text[start:]. It reads every digit
 // first and checks once, through the values' bits or'ed together, since
-// no digit's value is above greatestDigit; only text that fails is gone over
-// again for the byte at fault.
+// no digit's value is above greatestDigit; only text that fails is gone
+// over again for the byte at fault.
 func readText(text ref []byte, start int) Result<UUID, Error> {
 	first, firstMarks := readDigitsAt(text, start+firstGroup, longGroupDigits)
 	second, secondMarks := readDigitsAt(text, start+secondGroup, shortGroupDigits)
@@ -158,8 +158,9 @@ func readDigits(text ref []byte) Result<UUID, Error> {
 }
 
 // readDigitsAt returns the number count digits at text[at:] stand for,
-// and the values of the digits or'ed together, which are above greatestDigit
-// when one of them is no digit and the number is then nothing.
+// and the values of the digits or'ed together, which are above
+// greatestDigit when one of them is no digit and the number is then
+// nothing.
 func readDigitsAt(text ref []byte, at int, count int) (u64, byte) {
 	word := u64(0)
 	marks := byte(0)

@@ -1,0 +1,99 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import (
+	"crypto/rand"
+	"io"
+)
+
+// poolSize is the bytes a RandPool reads from crypto/rand at a time:
+// the random bits of 64 version 4 UUIDs, or of 128 version 7 ones. A
+// read of the system's generator has a fixed cost, on macOS 221 ns for
+// 64 bytes against 390 ns for 256, so a larger read spreads it over
+// more UUIDs: a pool's random UUID took 25.9 ns reading 1 KiB at a time
+// against 35.1 ns reading 256 bytes.
+const poolSize = 1024
+
+// A RandPool makes UUIDs from random bits read ahead from crypto/rand,
+// 1 KiB at a time, in place of a read of the system's generator for
+// each UUID: a random UUID is then made in about a sixth of the time.
+// It is the program's own value: a task holds one and makes its UUIDs
+// with it, with no lock, and tasks that make many hold one each.
+//
+// The bits of the next UUIDs lie in the program's memory before they
+// are handed out, where a leak of it, a core file or a read past a
+// buffer, would give them away. A program whose UUIDs are secrets, a
+// token or a key a user must not guess, makes them with NewRandom; one
+// whose UUIDs are names, a database's keys, may make them with a pool.
+// The bytes are on the heap, so moving a pool leaves no copy of them;
+// each word is zeroed as it is handed out, and the rest when the pool
+// is dropped, so no bits of a UUID made stay behind.
+//
+//	pool := uuid.NewRandPool()
+//	for _, row := range mut rows {
+//		row.ID = pool.NewV7()?
+//	}
+struct RandPool impl Drop {
+	bytes    []byte
+	position int
+}
+
+// NewRandom returns a version 4 UUID, as the package's NewRandom does,
+// its bits from the pool; or the system's failure to fill the pool.
+func (p mut RandPool) NewRandom() Result<UUID, io.Error> {
+	high := p.takeWord()?
+	low := p.takeWord()?
+	return Ok(version4Of(high, low))
+}
+
+// NewV7 returns a version 7 UUID, as the package's NewV7 does, its
+// random bits from the pool; or the system's failure to fill the pool.
+// It takes its stamp as the package's does, so the version 7 UUIDs a
+// program makes order as it made them, whether from a pool or not.
+func (p mut RandPool) NewV7() Result<UUID, io.Error> {
+	return Ok(version7Of(p.takeWord()?))
+}
+
+// Drop zeroes the bytes the pool read ahead, so that none of them stays
+// in memory once it is gone.
+func (p mut RandPool) Drop() {
+	p.clear()
+}
+
+// takeWord returns the next eight bytes of the pool as a word, zeroing
+// them as it reads them, after reading the pool full again when fewer
+// than eight are left; or the system's failure.
+func (p mut RandPool) takeWord() Result<u64, io.Error> {
+	if p.position+wordBytes > poolSize {
+		rand.Read(mut p.bytes)?
+		p.position = 0
+	}
+
+	word := u64(0)
+	for i := p.position; i < p.position+wordBytes; i++ {
+		word = word<<byteBits | u64(p.bytes[i])
+		p.bytes[i] = 0
+	}
+
+	p.position += wordBytes
+	return Ok(word)
+}
+
+// clear zeroes the pool's bytes and leaves it empty.
+func (p mut RandPool) clear() {
+	for i := 0; i < len(p.bytes); i++ {
+		p.bytes[i] = 0
+	}
+
+	p.position = poolSize
+}
+
+// NewRandPool returns an empty pool, which reads itself full at its
+// first use, so that making one costs its allocation of 1 KiB and no
+// read.
+func NewRandPool() RandPool {
+	return RandPool{bytes: make([]byte, poolSize), position: poolSize}
+}

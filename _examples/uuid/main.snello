@@ -38,6 +38,10 @@ func main() {
 
 	fmt.Println("keys made:", len(made), "in order:", ordered, "version:", made[0].Version())
 
+	pool := uuid.NewRandPool()
+	pooled := pool.NewV7() ?? return
+	fmt.Println("from a pool, after the last key:", pooled.Cmp(ref made[len(made)-1]) == Greater)
+
 	token := uuid.NewRandom() ?? return
 	fmt.Println("token version:", token.Version(), "variant RFC 4122:", token.Variant() == uuid.RFC4122)
 

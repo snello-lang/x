@@ -29,6 +29,23 @@ func BenchmarkNewV7() {
 	}
 }
 
+// The pool rows make their UUIDs with a pool the row holds.
+func BenchmarkNewRandomPool() {
+	pool := uuid.NewRandPool()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = pool.NewRandom()
+	}
+}
+
+func BenchmarkNewV7Pool() {
+	pool := uuid.NewRandPool()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = pool.NewV7()
+	}
+}
+
 func BenchmarkParse() {
 	testing.ReportAllocs()
 	for testing.Loop() {

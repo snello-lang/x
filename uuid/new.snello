@@ -39,23 +39,24 @@ var lastStamp = sync.NewAtomic(u64(0))
 // system's secure generator, and the version and variant bits. The bits
 // are read as two words, since a system's generator serves a read of up
 // to eight bytes the fastest: on macOS two take a third of the time of
-// one read of sixteen, and on Linux about the time of one. Two of
-// them are the same with a chance no program meets. It returns the
-// system's failure to give random bits, which a system that has started
-// does not have.
+// one read of sixteen, and on Linux about the time of one; a RandPool
+// makes them from bits read ahead. Two of them are the same with a
+// chance no program meets. It returns the system's failure to give
+// random bits, which a system that has started does not have.
 //
 //	token := uuid.NewRandom()?
 func NewRandom() Result<UUID, io.Error> {
 	high := rand.Uint64()?
 	low := rand.Uint64()?
-	return Ok(UUID{high: high&^versionPlace | version4, low: low&variantClear | variantBits})
+	return Ok(version4Of(high, low))
 }
 
 // NewV7 returns a version 7 UUID: the milliseconds since the start of
 // 1970 in UTC in its first 48 bits, so that UUIDs made later order
 // after, as the keys of a database's index are best kept; the next 12
 // bits the fraction of the millisecond, the finer time RFC 9562's
-// section 6.2 lets a maker put there; and 62 bits from crypto/rand.
+// section 6.2 lets a maker put there; and 62 bits from crypto/rand, or
+// from a RandPool's bits read ahead with its NewV7.
 //
 // The UUIDs a program makes order as it made them, in every task: each
 // takes a stamp, the 60 bits of time, above the one made before it, one
@@ -68,9 +69,21 @@ func NewRandom() Result<UUID, io.Error> {
 //
 //	id := uuid.NewV7()?
 func NewV7() Result<UUID, io.Error> {
-	random := rand.Uint64()?
+	return Ok(version7Of(rand.Uint64()?))
+}
+
+// version4Of returns the version 4 UUID of 128 random bits, high and
+// low, six of them replaced by the version and the variant.
+func version4Of(high u64, low u64) UUID {
+	return UUID{high: high&^versionPlace | version4, low: low&variantClear | variantBits}
+}
+
+// version7Of returns a version 7 UUID of 62 of the bits of random and
+// the next stamp, which it takes, so that the UUID orders after every
+// one the program made before it.
+func version7Of(random u64) UUID {
 	stamp := nextStamp(clockStamp(time.Now()))
-	return Ok(UUID{high: stamp>>fractionBits<<millisecondShift | version7 | stamp&twelveBits, low: random&variantClear | variantBits})
+	return UUID{high: stamp>>fractionBits<<millisecondShift | version7 | stamp&twelveBits, low: random&variantClear | variantBits}
 }
 
 // clockStamp returns the stamp of the moment now: its milliseconds since
