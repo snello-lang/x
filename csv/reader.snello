@@ -1,0 +1,745 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import "io"
+
+// The byte order mark a spreadsheet may write first, which is no
+// field's: its three bytes in UTF-8.
+const markFirst byte = 0xef
+const markSecond byte = 0xbb
+const markThird byte = 0xbf
+const markLength = 3
+
+// newlineBytes is a line break as text, which a run's line breaks are
+// counted and found by.
+const newlineBytes = "\n"
+
+// What parse found at the front of the buffer.
+enum step {
+	// Parsed is a record, now the Reader's own.
+	Parsed
+	// Ended is no record: the input has none left.
+	Ended
+	// Short is a record the buffer ends inside, which goes on once
+	// more is read, from where it stopped.
+	Short
+	// Refused is a record that broke the format, and why.
+	Refused(e Error)
+}
+
+// Where the record being parsed stands, kept across reads, so that a
+// record the end of the buffer cuts goes on from the byte it stopped at
+// and no byte is looked at twice, however the input arrives.
+enum standing {
+	// FieldStart is a field's beginning: its leading space, then a
+	// quote or its text.
+	FieldStart
+	// Unquoted is inside a field not between quotes.
+	Unquoted
+	// UnquotedReturn is after a carriage return in a field not between
+	// quotes: a line break with a newline after it, text without.
+	UnquotedReturn
+	// Quoted is inside a quoted field, before its next quote.
+	Quoted
+	// AfterQuote is after a quote in a quoted field: doubled, or the
+	// field's end.
+	AfterQuote
+	// AfterQuoteReturn is after a closing quote and a carriage return.
+	AfterQuoteReturn
+}
+
+// How a record's parse stopped, as advance found it.
+enum fieldEnd {
+	// Last is the record's end.
+	Last
+	// More is the buffer ending first.
+	More
+	// Bad is a field breaking the format, and why.
+	Bad(e Error)
+}
+
+// A Record is one record's fields, which a Reader lends from Read: the
+// unquoted bytes of every field in one slice and where each ends, kept
+// from record to record so that reading allocates nothing once they
+// have grown to the longest record.
+struct Record {
+	text   []byte
+	ends   []int
+	line   int
+	number int
+}
+
+// Len returns the number of fields.
+func (r ref Record) Len() int {
+	return len(r.ends)
+}
+
+// Field lends field i as a string, with nothing copied, for as long as
+// the record is lent; None for an i past the fields.
+//
+//	name := record.Field(0) ?? continue
+func (r ref Record) Field(i int) ref string? {
+	if i < 0 || i >= len(r.ends) {
+		return None
+	}
+
+	from := 0
+	if i > 0 {
+		from = r.ends[i-1]
+	}
+
+	return Some(r.text[from:r.ends[i]].Text())
+}
+
+// Strings returns a copy of every field, which the caller owns.
+func (r ref Record) Strings() []string {
+	fields := make([]string, 0, len(r.ends))
+	from := 0
+	for _, end := range r.ends {
+		fields.Push(string(r.text[from:*end]))
+		from = *end
+	}
+
+	return fields
+}
+
+// Line returns the line the record starts on, counted from 1.
+func (r ref Record) Line() int {
+	return r.line
+}
+
+// Number returns the record's number, counted from 1, a header among
+// them.
+func (r ref Record) Number() int {
+	return r.number
+}
+
+// A Reader reads records from the reader under it, which it holds a mut
+// borrow of for as long as it lives. Its options are its exported
+// fields, set before the first read, which takes Comma and Comment:
+//
+//   - Comma separates the fields, ',' unless set; an ASCII byte that is
+//     no quote and no line break.
+//   - Comment begins a line that is no record, when set; it is not the
+//     Comma.
+//   - FieldsPerRecord is the fields each record must have: above 0, that
+//     many; 0, as many as the first record, which sets it; below 0, any
+//     number.
+//   - LazyQuotes lets a quote stand in a field not between quotes, and a
+//     quote in a quoted field stand without being doubled.
+//   - TrimLeadingSpace drops the spaces and tabs a field starts with.
+struct Reader<R: io.Reader> {
+	Comma            byte
+	Comment          byte?
+	FieldsPerRecord  int
+	LazyQuotes       bool
+	TrimLeadingSpace bool
+	input            mut R
+	buffer           []byte    // what was read and not parsed lies from start up to end
+	start            int
+	end              int
+	ended            bool
+	started          bool
+	discarding       bool
+	separator        byte      // the Comma the first read took
+	comment          byte?     // the Comment the first read took
+	stops            [256]bool
+	line             int
+	records          int
+	record           Record
+	inRecord         bool      // a record is being parsed, standing where the fields below say
+	standing         standing  // where in its current field
+	resume           int       // the byte it goes on from, counted from start
+	resumeLine       int       // the line that byte is on
+	lineStart        int       // where that line starts, counted from start, before it when the line began in bytes already parsed
+	quoteColumn      int       // the column of the last quote in a quoted field, for its refusal
+	columns          []int
+	headed           bool
+	headerFailure    Error?    // why the header was refused, given again by every Decode
+}
+
+// Read parses the next record and lends it until the Reader is asked
+// anything else; None once the input has no record left. A record
+// refused is an Error that says where, and the next Read reads the
+// record after it.
+//
+//	for record := r.Read()? {
+//		fmt.Println(record.Field(0) ?? "")
+//	}
+func (r mut Reader<R>) Read() Result<ref Record?, Error> {
+	if !r.next()? {
+		return Ok(None)
+	}
+
+	return Ok(Some(ref r.record))
+}
+
+// ReadAll reads every record left, each a slice of strings the caller
+// owns: the form for a file a program takes whole.
+func (r mut Reader<R>) ReadAll() Result<[][]string, Error> {
+	all := [][]string{}
+	for r.next()? {
+		all.Push(r.record.Strings())
+	}
+
+	return Ok(all)
+}
+
+// Decode reads the next record into a struct T, or None once the input
+// has no record left. The first call reads the header, a record naming
+// the columns, and matches each field of T to the column of its name,
+// or of the name csv.Name gives it, once; a column no field takes is
+// passed over. A field the header names no column for takes its
+// default, None when it is an option, or "" when it is a string, and
+// the header is refused, with no record read, when it has none of
+// those, or when it gives a column a field takes twice; every Decode
+// after gives that refusal again. A field is a string, a bool, a
+// number, an option of one, empty for None, or a type that implements
+// Unmarshaler; any other type is refused where the program is
+// compiled.
+//
+//	struct City { Name string @csv.Name("name"); Population int @csv.Name("population") }
+//	for city := r.Decode<City>()? { ... }
+func (r mut Reader<R>) Decode<T>() Result<T?, Error> {
+	return match T {
+		struct => {
+			if failure := ref r.headerFailure {
+				return Err(failure.Clone())
+			}
+
+			if !r.headed {
+				match r.readHeader<T>() {
+					Ok(_) => {},
+					Err(e) => {
+						r.headerFailure = Some(e.Clone())
+						return Err(e)
+					},
+				}
+			}
+
+			if !r.next()? {
+				return Ok(None)
+			}
+
+			cursor := 0
+			value := T{ for f := range fields(T) {
+				[f]: match decodeField<f.type>(ref r.record, nextColumn(ref r.columns, mut cursor), f.default) {
+					Ok(v) => v,
+					Err(detail) => return Err(r.valueError(columnName(attr(f, Name), f.name), detail)),
+				}
+			} }
+
+			Ok(Some(value))
+		},
+		_ => refuse("csv.Decode reads a record into a struct"),
+	}
+}
+
+// readHeader reads the header and matches the fields of T to its
+// columns, into the table of the column each field reads, or -1.
+func (r mut Reader<R>) readHeader<T>() Result<(), Error> {
+	if !r.next()? {
+		r.headed = true
+		return Ok(())
+	}
+
+	r.columns.Clear()
+	match T {
+		struct => {
+			for f := range fields(T) {
+				name := columnName(attr(f, Name), f.name)
+				column := match attr(f, Skip) {
+					Some(_) => -1,
+					None => findColumn(ref r.record, ref name),
+				}
+
+				if column >= 0 && countColumns(ref r.record, ref name) > 1 {
+					return Err(r.headerError("column \"" + name + "\" given twice"))
+				}
+
+				if column < 0 && f.default.IsNone() && absentValue<f.type>().IsNone() {
+					return Err(r.headerError("no column \"" + name + "\" for the field " + f.name + ", which has no default"))
+				}
+
+				r.columns.Push(column)
+			}
+		},
+		_ => refuse("csv.Decode reads a record into a struct"),
+	}
+
+	r.headed = true
+	return Ok(())
+}
+
+// next parses the next record into the Reader's own and reports whether
+// there was one.
+func (r mut Reader<R>) next() Result<bool, Error> {
+	if !r.started {
+		r.begin()?
+	}
+
+	for {
+		match r.parse() {
+			Parsed => return Ok(true),
+			Ended => return Ok(false),
+			Short => r.fill()?,
+			Refused(e) => return Err(e),
+		}
+	}
+}
+
+// begin checks the options, refusing them again on every read until
+// they are right; takes Comma and Comment, so that a change after the
+// first read changes nothing; makes the buffer and the table of the
+// bytes that end a run of text; and passes a byte order mark.
+func (r mut Reader<R>) begin() Result<(), Error> {
+	marked := r.Comment ?? defaultComma
+	if !validDelimiter(r.Comma) || r.Comment.IsSome() && (!validDelimiter(marked) || marked == r.Comma) {
+		return Err(Error{Kind: InvalidDelimiter, Record: 0, StartLine: 0, Line: 0, Column: 0, Field: "", Cause: None, detail: ""})
+	}
+
+	r.started = true
+	r.separator = r.Comma
+	r.comment = r.Comment
+	r.stops = stopTable(r.separator)
+	r.buffer = make([]byte, bufferSize)
+	for r.end < markLength && !r.ended {
+		r.fill()?
+	}
+
+	if r.end >= markLength && r.buffer[0] == markFirst && r.buffer[1] == markSecond && r.buffer[2] == markThird {
+		r.start = markLength
+	}
+
+	return Ok(())
+}
+
+// fill moves what is left to the front of the buffer, grows it when it
+// is full, and reads more after it, noting the end of the input when
+// the reader gives nothing. A record being parsed keeps only its bytes
+// not yet parsed, its place counted from start, so the buffer never
+// grows for a record.
+func (r mut Reader<R>) fill() Result<(), Error> {
+	if r.start > 0 {
+		r.buffer.CopyWithin(r.start, r.end)
+		r.end -= r.start
+		r.start = 0
+	}
+
+	if r.end == len(r.buffer) {
+		grown := make([]byte, 2*len(r.buffer))
+		grown.Copy(r.buffer[:r.end])
+		r.buffer = grown
+	}
+
+	match r.input.Read(mut r.buffer[r.end:]) {
+		Ok(read) => {
+			if read == 0 {
+				r.ended = true
+			}
+
+			r.end += read
+		},
+		Err(e) => return Err(Error{Kind: Input, Record: r.records + 1, StartLine: r.line, Line: r.line, Column: 0, Field: "", Cause: Some(e), detail: ""}),
+	}
+
+	return Ok(())
+}
+
+// parse parses the record at the front of the buffer into the Reader's
+// own, going on from where it stopped when the end of the buffer cut it,
+// or says that the buffer ends first, that the input has no record
+// left, or why the record is refused.
+func (r mut Reader<R>) parse() step {
+	if r.discarding {
+		match r.buffer[r.start:r.end].Index(ref newline) {
+			Some(at) => {
+				r.start += at + 1
+				r.line += 1
+				r.discarding = false
+			},
+			None => {
+				r.start = r.end
+				return r.shortOrEnded()
+			},
+		}
+	}
+
+	if !r.inRecord {
+		if s := r.skipBlank() {
+			return s
+		}
+
+		r.record.text.Clear()
+		r.record.ends.Clear()
+		r.inRecord = true
+		r.standing = FieldStart
+		r.resume = 0
+		r.resumeLine = r.line
+		r.lineStart = 0
+	}
+
+	at := r.start + r.resume
+	line := r.resumeLine
+	lineStart := r.start + r.lineStart
+	match r.advance(mut at, mut line, mut lineStart) {
+		Last => return r.finish(at, line),
+		More => { // what the record parsed is in its text: only the bytes after at are kept, so a long record never grows the buffer
+			r.lineStart = lineStart - at
+			r.resumeLine = line
+			r.start = at
+			r.resume = 0
+			return Short
+		},
+		Bad(e) => {
+			r.inRecord = false
+			r.records += 1
+			r.start = at
+			r.line = e.Line
+			r.discarding = true
+			return Refused(e)
+		},
+	}
+}
+
+// skipBlank passes the empty lines and the comments before a record,
+// and says when the buffer ends first or the input has no record left;
+// None when a record starts at the front of the buffer. A comment the
+// buffer cuts is passed as a refused record's rest is, without growing
+// the buffer.
+func (r mut Reader<R>) skipBlank() step? {
+	for {
+		if r.start == r.end {
+			return Some(r.shortOrEnded())
+		}
+
+		c := r.buffer[r.start]
+		match {
+			c == newline => {
+				r.start += 1
+				r.line += 1
+			},
+			c == carriageReturn => {
+				if r.start+1 == r.end && !r.ended {
+					return Some(Short)
+				}
+
+				if r.start+1 < r.end && r.buffer[r.start+1] != newline {
+					return None // a carriage return alone is a field's text
+				}
+
+				r.start = min(r.start+2, r.end) // a line break, or a carriage return ending the input
+				r.line += 1
+			},
+			r.comment.IsSome() && r.comment == Some(c) => match r.buffer[r.start:r.end].Index(ref newline) {
+				Some(at) => {
+					r.start += at + 1
+					r.line += 1
+				},
+				None => {
+					r.start = r.end
+					r.discarding = !r.ended
+					return Some(r.shortOrEnded())
+				},
+			},
+			_ => return None,
+		}
+	}
+}
+
+// advance parses the record from where it stands until it ends, the
+// buffer ends or the format breaks: it adds each field's text to the
+// record's and its end to the ends, goes from one field to the next
+// itself, and keeps where it stands, its byte, line and state, in
+// locals, written back only when the buffer ends inside the record.
+// line and lineStart follow the line breaks a quoted field holds.
+func (r mut Reader<R>) advance(at mut int, line mut int, lineStart mut int) fieldEnd {
+	p := *at
+	state := r.standing
+	for {
+		match state {
+			FieldStart | Unquoted => {
+				if state == FieldStart { // a field's beginning, then, not quoted, straight into its text
+					if r.TrimLeadingSpace {
+						for p < r.end && (r.buffer[p] == space || r.buffer[p] == tab) {
+							p += 1
+						}
+					}
+
+					if p == r.end {
+						if !r.ended {
+							return r.pause(at, p, FieldStart)
+						}
+
+						r.record.ends.Push(len(r.record.text)) // an empty field at the end of the input
+						*at = p
+						return Last
+					}
+
+					if r.buffer[p] == quote {
+						p += 1
+						state = Quoted
+						continue
+					}
+
+					state = Unquoted
+				}
+
+				i := p
+				for i < r.end && !r.stops[r.buffer[i]] {
+					i += 1
+				}
+
+				r.record.text.Extend(r.buffer[p:i])
+				if i == r.end {
+					if !r.ended {
+						return r.pause(at, i, Unquoted)
+					}
+
+					r.record.ends.Push(len(r.record.text))
+					*at = i
+					return Last
+				}
+
+				c := r.buffer[i]
+				p = i + 1
+				match {
+					c == r.separator => {
+						r.record.ends.Push(len(r.record.text))
+						state = FieldStart
+					},
+					c == newline => {
+						r.record.ends.Push(len(r.record.text))
+						*line += 1
+						*at = p
+						return Last
+					},
+					c == carriageReturn => state = UnquotedReturn,
+					r.LazyQuotes => r.record.text.Push(c),
+					_ => {
+						*at = p
+						return Bad(r.parseError(BareQuote, *line, i-*lineStart+1))
+					},
+				}
+			},
+			UnquotedReturn => {
+				if p == r.end {
+					if !r.ended {
+						return r.pause(at, p, UnquotedReturn)
+					}
+
+					r.record.ends.Push(len(r.record.text)) // a carriage return ending the input ends the record
+					*at = p
+					return Last
+				}
+
+				if r.buffer[p] == newline {
+					r.record.ends.Push(len(r.record.text))
+					*line += 1
+					*at = p + 1
+					return Last
+				}
+
+				r.record.text.Push(carriageReturn) // alone, it is text
+				state = Unquoted
+			},
+			Quoted => match r.buffer[p:r.end].Index(ref quote) {
+				None => {
+					r.copyRun(p, r.end, line, lineStart) // the line breaks before the end counted, for where a refusal is
+					if !r.ended {
+						return r.pause(at, r.end, Quoted)
+					}
+
+					*at = r.end
+					if !r.LazyQuotes {
+						return Bad(r.parseError(Quote, *line, r.end-*lineStart+1))
+					}
+
+					r.record.ends.Push(len(r.record.text))
+					return Last
+				},
+				Some(offset) => {
+					q := p + offset
+					r.copyRun(p, q, line, lineStart)
+					r.quoteColumn = q - *lineStart + 1
+					p = q + 1
+					state = AfterQuote
+				},
+			},
+			AfterQuote => {
+				if p == r.end {
+					if !r.ended {
+						return r.pause(at, p, AfterQuote)
+					}
+
+					r.record.ends.Push(len(r.record.text))
+					*at = p
+					return Last
+				}
+
+				c := r.buffer[p]
+				match {
+					c == quote => {
+						r.record.text.Push(quote)
+						p += 1
+						state = Quoted
+					},
+					c == r.separator => {
+						r.record.ends.Push(len(r.record.text))
+						p += 1
+						state = FieldStart
+					},
+					c == newline => {
+						r.record.ends.Push(len(r.record.text))
+						*line += 1
+						*at = p + 1
+						return Last
+					},
+					c == carriageReturn => {
+						p += 1
+						state = AfterQuoteReturn
+					},
+					r.LazyQuotes => {
+						r.record.text.Push(quote) // the quote was text, and the byte after it is read as the field's
+						state = Quoted
+					},
+					_ => {
+						*at = p
+						return Bad(r.parseError(Quote, *line, r.quoteColumn))
+					},
+				}
+			},
+			AfterQuoteReturn => {
+				if p == r.end {
+					if !r.ended {
+						return r.pause(at, p, AfterQuoteReturn)
+					}
+
+					r.record.ends.Push(len(r.record.text)) // a carriage return ending the input ends the record
+					*at = p
+					return Last
+				}
+
+				if r.buffer[p] == newline {
+					r.record.ends.Push(len(r.record.text))
+					*line += 1
+					*at = p + 1
+					return Last
+				}
+
+				if !r.LazyQuotes {
+					*at = p
+					return Bad(r.parseError(Quote, *line, r.quoteColumn))
+				}
+
+				r.record.text.Push(quote)
+				r.record.text.Push(carriageReturn)
+				state = Quoted
+			},
+		}
+	}
+}
+
+// pause keeps where the record stands when the buffer ends inside it:
+// the byte to go on from, p, and the state there.
+func (r mut Reader<R>) pause(at mut int, p int, state standing) fieldEnd {
+	*at = p
+	r.standing = state
+	return More
+}
+
+// copyRun adds the bytes from from up to to to the record's text, and
+// counts the line breaks among them, as a quoted field holds them.
+func (r mut Reader<R>) copyRun(from int, to int, line mut int, lineStart mut int) {
+	run := r.buffer[from:to]
+	r.record.text.Extend(run)
+	breaks := run.Count(newlineBytes.Bytes())
+	if breaks > 0 {
+		*line += breaks
+		*lineStart = from + (run.FindLast(newlineBytes.Bytes()) ?? 0) + 1
+	}
+}
+
+// finish takes the record parsed up to next, its last line line, as the
+// Reader's own: counted, and held to FieldsPerRecord.
+func (r mut Reader<R>) finish(next int, line int) step {
+	r.inRecord = false
+	r.start = next
+	r.records += 1
+	r.record.line = r.line
+	r.record.number = r.records
+	startLine := r.line
+	r.line = line
+	count := len(r.record.ends)
+	match {
+		r.FieldsPerRecord == 0 => r.FieldsPerRecord = count,
+		r.FieldsPerRecord > 0 && count != r.FieldsPerRecord => return Refused(Error{Kind: FieldCount, Record: r.records, StartLine: startLine, Line: startLine, Column: 1, Field: "", Cause: None, detail: ""}),
+		_ => {},
+	}
+
+	return Parsed
+}
+
+// shortOrEnded says that the buffer ends before a record does, or, at
+// the end of the input, that no record is left.
+func (r ref Reader<R>) shortOrEnded() step {
+	return match {
+		r.ended => Ended,
+		_ => Short,
+	}
+}
+
+// parseError returns the Error of kind at line and column in the record
+// being parsed.
+func (r ref Reader<R>) parseError(kind Kind, line int, column int) Error {
+	return Error{Kind: kind, Record: r.records + 1, StartLine: r.line, Line: line, Column: column, Field: "", Cause: None, detail: ""}
+}
+
+// headerError returns the Header Error of the record just read, which
+// detail says.
+func (r ref Reader<R>) headerError(detail string) Error {
+	return Error{Kind: Header, Record: r.record.number, StartLine: r.record.line, Line: r.record.line, Column: 0, Field: "", Cause: None, detail: detail}
+}
+
+// valueError returns the Value Error of the field field of the record
+// just read, which detail says.
+func (r ref Reader<R>) valueError(field string, detail string) Error {
+	return Error{Kind: Value, Record: r.record.number, StartLine: r.record.line, Line: r.record.line, Column: 0, Field: field, Cause: None, detail: detail}
+}
+
+// NewReader returns a Reader of r, which it holds a mut borrow of, its
+// options at their defaults: Comma ',', no Comment, FieldsPerRecord 0.
+func NewReader<R: io.Reader>(r mut R) Reader<R> {
+	return Reader<R>{
+		Comma: defaultComma,
+		Comment: None,
+		FieldsPerRecord: 0,
+		LazyQuotes: false,
+		TrimLeadingSpace: false,
+		input: r,
+		buffer: []byte{},
+		start: 0,
+		end: 0,
+		ended: false,
+		started: false,
+		discarding: false,
+		separator: defaultComma,
+		comment: None,
+		stops: [256]bool{},
+		line: 1,
+		records: 0,
+		record: Record{text: []byte{}, ends: []int{}, line: 0, number: 0},
+		inRecord: false,
+		standing: FieldStart,
+		resume: 0,
+		resumeLine: 1,
+		lineStart: 0,
+		quoteColumn: 0,
+		columns: []int{},
+		headed: false,
+		headerFailure: None,
+	}
+}

@@ -27,6 +27,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | Package                 | Description                                                                                                               |
 |-------------------------|---------------------------------------------------------------------------------------------------------------------------|
 | [`compress`](compress/) | DEFLATE, gzip and zlib: streaming readers and writers at every level                                                      |
+| [`csv`](csv/)           | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            |
 | [`html`](html/)         | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      |
 | [`http`](http/)         | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` |
 | [`log`](log/)           | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      |

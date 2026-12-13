@@ -1,0 +1,287 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"io"
+	"unicode"
+	"unicode/utf8"
+)
+
+// The one field quoted though it holds no special byte: PostgreSQL's
+// COPY reads a line of it alone as the end of the data.
+const endOfData = "\\."
+
+// A Writer writes records to the writer under it, which it holds a mut
+// borrow of for as long as it lives, gathering them in a buffer of its
+// own that goes out once it holds flushAt bytes and at Flush. Its
+// options are its exported fields, set before the first write, which
+// takes Comma:
+//
+//   - Comma separates the fields, ',' unless set, as a Reader's does.
+//   - UseCRLF ends each record with \r\n, as RFC 4180 writes it; \n
+//     otherwise.
+//
+// A field is written between quotes when it must be: when it holds the
+// separator, a quote or a line break, starts with a space, any
+// character Unicode counts as one, which a reader trimming space would
+// lose, or is \. alone; a quote in it is written twice. A record of one
+// empty field is written "", which a reader would otherwise pass as an
+// empty line.
+struct Writer<W: io.Writer> {
+	Comma     byte
+	UseCRLF   bool
+	output    mut W
+	buffer    []byte
+	scratch   []byte
+	separator byte      // the Comma the first write took
+	stops     [256]bool
+	checked   bool
+	headed    bool
+}
+
+// Write writes one record, each field quoted when it must be, or the
+// error of an invalid Comma or of the writer under it. The record is in
+// the buffer even when writing the buffer out fails, and a later Flush
+// writes it.
+//
+//	w.Write(ref []string{"Ada", "London"})?
+func (w mut Writer<W>) Write(record ref []string) Result<(), Error> {
+	w.check()?
+	for i, field := range record {
+		if i > 0 {
+			w.buffer.Push(w.separator)
+		}
+
+		writeField(mut w.buffer, field.Bytes(), ref w.stops)
+	}
+
+	if len(record) == 1 && len(record[0]) == 0 {
+		w.buffer.Push(quote)
+		w.buffer.Push(quote)
+	}
+
+	return w.endRecord()
+}
+
+// WriteRecord writes a record a Reader lent, field for field, with
+// nothing copied but into the buffer: a program filtering a file
+// writes what it keeps as it reads it.
+func (w mut Writer<W>) WriteRecord(record ref Record) Result<(), Error> {
+	w.check()?
+	from := 0
+	for i, end := range record.ends {
+		if i > 0 {
+			w.buffer.Push(w.separator)
+		}
+
+		writeField(mut w.buffer, record.text[from:*end], ref w.stops)
+		from = *end
+	}
+
+	if len(record.ends) == 1 && record.ends[0] == 0 {
+		w.buffer.Push(quote)
+		w.buffer.Push(quote)
+	}
+
+	return w.endRecord()
+}
+
+// WriteAll writes every record and flushes.
+func (w mut Writer<W>) WriteAll(records ref [][]string) Result<(), Error> {
+	for _, record := range records {
+		w.Write(record)?
+	}
+
+	return w.Flush()
+}
+
+// Encode writes value, a struct, as a record, its fields in the order
+// they are declared, but those csv.Skip leaves out; the first call
+// writes the header first, the fields' names or the names csv.Name
+// gives them. A field is written as Decode reads it: a string as it
+// is, a bool and a number as strconv writes them, an option's value or
+// nothing for None, and a type that implements Marshaler as it writes
+// itself. A value it refuses leaves nothing of its record in the
+// buffer, and the header with it when it came first.
+//
+//	w.Encode(ref City{Name: "Lagos", Population: 15388000})?
+func (w mut Writer<W>) Encode<T>(value ref T) Result<(), Error> {
+	return match T {
+		struct => {
+			w.check()?
+			mark := len(w.buffer)
+			headed := w.headed
+			if !w.headed {
+				w.headed = true
+				first := true
+				for f := range fields(T) {
+					if attr(f, Skip).IsNone() {
+						if !first {
+							w.buffer.Push(w.separator)
+						}
+
+						first = false
+						writeField(mut w.buffer, columnName(attr(f, Name), f.name).Bytes(), ref w.stops)
+					}
+				}
+
+				w.lineEnd()
+			}
+
+			fieldsAt := len(w.buffer)
+			written := 0
+			for f := range fields(T) {
+				if attr(f, Skip).IsNone() {
+					if written > 0 {
+						w.buffer.Push(w.separator)
+					}
+
+					written += 1
+					match encodeField(mut w.buffer, mut w.scratch, ref w.stops, ref value.[f]) {
+						Ok(_) => {},
+						Err(detail) => {
+							w.buffer.Truncate(mark)
+							w.headed = headed
+							return Err(Error{Kind: Value, Record: 0, StartLine: 0, Line: 0, Column: 0, Field: columnName(attr(f, Name), f.name), Cause: None, detail: detail})
+						},
+					}
+				}
+			}
+
+			if written == 1 && len(w.buffer) == fieldsAt {
+				w.buffer.Push(quote)
+				w.buffer.Push(quote)
+			}
+
+			w.endRecord()
+		},
+		_ => refuse("csv.Encode writes a struct as a record"),
+	}
+}
+
+// Flush writes what the buffer holds to the writer under it, or returns
+// its failure, the bytes the writer took before it failed gone from the
+// buffer, so that a Flush tried again writes the rest.
+func (w mut Writer<W>) Flush() Result<(), Error> {
+	if len(w.buffer) == 0 {
+		return Ok(())
+	}
+
+	match w.output.Write(ref w.buffer) {
+		Ok(_) => w.buffer.Clear(),
+		Err(e) => {
+			taken := min(max(e.Written(), 0), len(w.buffer))
+			w.buffer.CopyWithin(taken, len(w.buffer))
+			w.buffer.Truncate(len(w.buffer) - taken)
+			return Err(Error{Kind: Output, Record: 0, StartLine: 0, Line: 0, Column: 0, Field: "", Cause: Some(e), detail: ""})
+		},
+	}
+
+	return Ok(())
+}
+
+// check refuses a Comma that cannot be one, on every write until it is
+// right, takes it, and makes the table of the bytes that make a field
+// need quotes.
+func (w mut Writer<W>) check() Result<(), Error> {
+	if w.checked {
+		return Ok(())
+	}
+
+	if !validDelimiter(w.Comma) {
+		return Err(Error{Kind: InvalidDelimiter, Record: 0, StartLine: 0, Line: 0, Column: 0, Field: "", Cause: None, detail: ""})
+	}
+
+	w.separator = w.Comma
+	w.stops = stopTable(w.separator)
+	w.checked = true
+	return Ok(())
+}
+
+// endRecord ends a record with its line break, and writes the buffer
+// out once it holds flushAt bytes.
+func (w mut Writer<W>) endRecord() Result<(), Error> {
+	w.lineEnd()
+	if len(w.buffer) >= flushAt {
+		return w.Flush()
+	}
+
+	return Ok(())
+}
+
+// lineEnd writes the line break a record ends with.
+func (w mut Writer<W>) lineEnd() {
+	if w.UseCRLF {
+		w.buffer.Push(carriageReturn)
+	}
+
+	w.buffer.Push(newline)
+}
+
+// NewWriter returns a Writer to w, which it holds a mut borrow of, its
+// options at their defaults: Comma ',', records ended with \n.
+func NewWriter<W: io.Writer>(w mut W) Writer<W> {
+	return Writer<W>{
+		Comma: defaultComma,
+		UseCRLF: false,
+		output: w,
+		buffer: make([]byte, 0, bufferSize),
+		scratch: []byte{},
+		separator: defaultComma,
+		stops: [256]bool{},
+		checked: false,
+		headed: false,
+	}
+}
+
+// writeField writes field into buffer, between quotes with each quote
+// doubled when it needs them, as it is otherwise.
+func writeField(buffer mut []byte, field ref []byte, stops ref [256]bool) {
+	if !needsQuotes(field, stops) {
+		buffer.Extend(field)
+		return
+	}
+
+	buffer.Push(quote)
+	rest := field
+	for {
+		match rest.Index(ref quote) {
+			Some(at) => {
+				buffer.Extend(rest[:at+1])
+				buffer.Push(quote)
+				rest = rest[at+1:]
+			},
+			None => {
+				buffer.Extend(rest)
+				buffer.Push(quote)
+				return
+			},
+		}
+	}
+}
+
+// needsQuotes reports whether field must be written between quotes: it
+// holds a byte the stops table marks, the separator, a quote or a line
+// break; it starts with a space; or it is \. alone. An empty field is
+// written empty.
+func needsQuotes(field ref []byte, stops ref [256]bool) bool {
+	if len(field) == 0 {
+		return false
+	}
+
+	if field.Text() == endOfData {
+		return true
+	}
+
+	for _, b := range field {
+		if stops[*b] {
+			return true
+		}
+	}
+
+	first, _ := utf8.DecodeRune(field)
+	return unicode.IsSpace(first)
+}

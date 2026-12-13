@@ -1,0 +1,209 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"io"
+	"strconv"
+	"testing"
+
+	"x/csv"
+)
+
+// records is how many records the text holds; header names its eight
+// columns.
+const records = 10_000
+const header = "id,name,email,city,amount,active,note,created\n"
+
+// A reader of bytes a benchmark keeps, lent, so that no run copies them.
+struct lent impl io.Reader {
+	data ref []byte
+	at   int
+}
+
+func (l mut lent) Read(buf mut []byte) Result<int, io.Error> {
+	n := buf.Copy(l.data[l.at:])
+	l.at += n
+	return Ok(n)
+}
+
+// A reader of bytes a benchmark keeps that gives chunk bytes a call at
+// most, as a socket does.
+struct trickled impl io.Reader {
+	data  ref []byte
+	at    int
+	chunk int
+}
+
+func (t mut trickled) Read(buf mut []byte) Result<int, io.Error> {
+	window := mut buf[:min(len(buf), t.chunk)]
+	n := window.Copy(t.data[t.at:])
+	t.at += n
+	return Ok(n)
+}
+
+// A row of the table.
+struct Person {
+	ID      int    @csv.Name("id")
+	Name    string @csv.Name("name")
+	Email   string @csv.Name("email")
+	City    string @csv.Name("city")
+	Amount  f64    @csv.Name("amount")
+	Active  bool   @csv.Name("active")
+	Note    string @csv.Name("note")
+	Created string @csv.Name("created")
+}
+
+// city returns the city of record i, one in four quoted for its comma.
+func city(i int) string {
+	return match i % 4 {
+		0 => "\"London, UK\"",
+		1 => "Lagos",
+		2 => "Paris",
+		_ => "Tokyo",
+	}
+}
+
+// text returns the table the rows read: a header and records of eight
+// fields, a quoted one with a separator in one of four, and one with a
+// doubled quote in one of five, as csv/bench/go writes it.
+func text() []byte {
+	out := []byte(header)
+	for i := 0; i < records; i++ {
+		_ = strconv.AppendInt(mut out, i, 10)
+		out.Extend(",Name ".Bytes())
+		_ = strconv.AppendInt(mut out, i, 10)
+		out.Extend(",user".Bytes())
+		_ = strconv.AppendInt(mut out, i, 10)
+		out.Extend("@example.com,".Bytes())
+		out.Extend(city(i).Bytes())
+		out.Push(',')
+		_ = strconv.AppendInt(mut out, i*7%10000, 10)
+		out.Extend(".25,".Bytes())
+		out.Extend(match i % 2 { 0 => "true,", _ => "false," }.Bytes())
+		out.Extend(match i % 5 { 0 => "\"said \"\"hi\"\"\",", _ => "plain note," }.Bytes())
+		out.Extend("2026-12-13\n".Bytes())
+	}
+
+	return out
+}
+
+// people returns the records as values, the ones Encode writes.
+func people() []Person {
+	all := []Person{}
+	for i := 0; i < records; i++ {
+		all.Push(Person{
+			ID: i, Name: "Name " + strconv.Itoa(i), Email: "user" + strconv.Itoa(i) + "@example.com",
+			City: match i % 4 { 0 => "London, UK".Clone(), 1 => "Lagos".Clone(), 2 => "Paris".Clone(), _ => "Tokyo".Clone() },
+			Amount: f64(i*7%10000) + 0.25, Active: i%2 == 0,
+			Note: match i % 5 { 0 => "said \"hi\"".Clone(), _ => "plain note".Clone() },
+			Created: "2026-12-13".Clone(),
+		})
+	}
+
+	return all
+}
+
+func BenchmarkSize() {
+	data := text()
+	print("bytes ", len(data), "\n")
+	for testing.Loop() {
+	}
+}
+
+// BenchmarkRead reads every record lent, as a program walking a file
+// does, and reads one field of each.
+func BenchmarkRead() {
+	data := text()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := lent{data: ref data, at: 0}
+		r := csv.NewReader(mut source)
+		total := 0
+		for {
+			record := r.Read() ?? break ?? break
+			total += len(record.Field(1) ?? "")
+		}
+
+		_ = total
+	}
+}
+
+// BenchmarkReadSmallReads reads every record lent from an input that
+// gives 1,500 bytes a read, as a socket does.
+func BenchmarkReadSmallReads() {
+	data := text()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := trickled{data: ref data, at: 0, chunk: 1500}
+		r := csv.NewReader(mut source)
+		total := 0
+		for {
+			record := r.Read() ?? break ?? break
+			total += len(record.Field(1) ?? "")
+		}
+
+		_ = total
+	}
+}
+
+// BenchmarkReadAll reads every record as strings the program owns.
+func BenchmarkReadAll() {
+	data := text()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := lent{data: ref data, at: 0}
+		r := csv.NewReader(mut source)
+		_ = r.ReadAll()
+	}
+}
+
+// BenchmarkDecode reads every record into a struct.
+func BenchmarkDecode() {
+	data := text()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := lent{data: ref data, at: 0}
+		r := csv.NewReader(mut source)
+		for {
+			person := r.Decode<Person>() ?? break ?? break
+			_ = person
+		}
+	}
+}
+
+// BenchmarkWrite writes every record from strings.
+func BenchmarkWrite() {
+	rows := [][]string{}
+	for _, p := range ref people() {
+		rows.Push([]string{strconv.Itoa(p.ID), p.Name.Clone(), p.Email.Clone(), p.City.Clone(), strconv.FormatFloat(p.Amount, -1), strconv.FormatBool(p.Active), p.Note.Clone(), p.Created.Clone()})
+	}
+
+	testing.ReportAllocs()
+	for testing.Loop() {
+		var sink io.Discard
+		w := csv.NewWriter(mut sink)
+		for _, row := range ref rows {
+			_ = w.Write(row)
+		}
+
+		_ = w.Flush()
+	}
+}
+
+// BenchmarkEncode writes every record from a struct.
+func BenchmarkEncode() {
+	all := people()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		var sink io.Discard
+		w := csv.NewWriter(mut sink)
+		for _, p := range ref all {
+			_ = w.Encode(p)
+		}
+
+		_ = w.Flush()
+	}
+}

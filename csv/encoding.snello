@@ -1,0 +1,218 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"math"
+	"strconv"
+)
+
+// decimal is the base numbers are written and read in.
+const decimal = 10
+
+// shortest asks strconv for the shortest text that reads back as the
+// same float.
+const shortest = -1
+
+// Name is the column a field is written and read under, in place of the
+// name it is declared with: City string @csv.Name("city").
+type Name string impl FieldAttribute
+
+// Skip leaves a field out: it is never written, and read, it takes its
+// default, None for an option, or "" for a string; a skipped field of
+// another type declares a default.
+struct Skip impl FieldAttribute {}
+
+// Marshaler is a type that writes its own text into a field, which is
+// quoted as any field is when it must be.
+trait Marshaler { func (v ref Self) MarshalCSV() Result<string, Error> }
+
+// Unmarshaler is a type that reads its own value from a field's text,
+// as it stands in the file once unquoted.
+trait Unmarshaler { func UnmarshalCSV(text ref string) Result<Self, Error> }
+
+// columnName returns the column a field is under: the name csv.Name
+// gives it, or the one it is declared with.
+func columnName(name Name?, declared string) string {
+	return match name {
+		Some(given) => string(given),
+		None => declared,
+	}
+}
+
+// findColumn returns the index of the column named name in header, or
+// -1.
+func findColumn(header ref Record, name ref string) int {
+	for i := 0; i < header.Len(); i++ {
+		if header.Field(i) == Some(name) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// countColumns returns how many columns of header are named name.
+func countColumns(header ref Record, name ref string) int {
+	count := 0
+	for i := 0; i < header.Len(); i++ {
+		if header.Field(i) == Some(name) {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// nextColumn returns the column the next field reads, from the table a
+// header made, and moves cursor on to the field after it; -1, no
+// column, past the table, as for a struct the header was not read for.
+func nextColumn(columns ref []int, cursor mut int) int {
+	at := *cursor
+	*cursor += 1
+	if at >= len(columns) {
+		return -1
+	}
+
+	return columns[at]
+}
+
+// decodeField returns the value of a field of type V from its column of
+// record, or, for a column the header did not name, its default or the
+// value absentValue gives; or what is wrong with the text.
+func decodeField<V>(record ref Record, column int, fallback V?) Result<V, string> {
+	if column < 0 {
+		return match fallback {
+			Some(v) => Ok(v),
+			None => match absentValue<V>() {
+				Some(v) => Ok(v),
+				None => Err("no column to read"),
+			},
+		}
+	}
+
+	text := record.Field(column) ?? return Err("missing from the record")
+	return parseValue<V>(text)
+}
+
+// absentValue returns the value a field of type V takes when no column
+// gives it one: None for an option, "" for a string; None for any other
+// type, which has no such value.
+func absentValue<V>() V? {
+	return match V {
+		E? => Some(None),
+		string => Some(""),
+		_ => None,
+	}
+}
+
+// parseValue reads a value of type V from a field's text, or says what
+// is wrong with it.
+func parseValue<V>(text ref string) Result<V, string> {
+	return match V {
+		Unmarshaler => match V.UnmarshalCSV(text) {
+			Ok(v) => Ok(v),
+			Err(e) => Err(e.detail),
+		},
+		string => Ok(text.Clone()),
+		bool => match strconv.ParseBool(text) {
+			Ok(b) => Ok(b),
+			Err(e) => Err(e.Error()),
+		},
+		i8 => Ok(i8(parseInt(text, int(math.MinInt8), int(math.MaxInt8))?)),
+		i16 => Ok(i16(parseInt(text, int(math.MinInt16), int(math.MaxInt16))?)),
+		i32 => Ok(i32(parseInt(text, int(math.MinInt32), int(math.MaxInt32))?)),
+		i64 | int => Ok(V(parseInt(text, math.MinInt, math.MaxInt)?)),
+		u8 => Ok(u8(parseUint(text, uint(math.MaxUint8))?)),
+		u16 => Ok(u16(parseUint(text, uint(math.MaxUint16))?)),
+		u32 => Ok(u32(parseUint(text, uint(math.MaxUint32))?)),
+		u64 | uint => Ok(V(parseUint(text, math.MaxUint)?)),
+		f32 => match strconv.ParseFloat32(text) {
+			Ok(f) => Ok(f),
+			Err(e) => Err(e.Error()),
+		},
+		f64 => match strconv.ParseFloat(text) {
+			Ok(f) => Ok(f),
+			Err(e) => Err(e.Error()),
+		},
+		E? => match len(text) {
+			0 => Ok(None),
+			_ => Ok(Some(parseValue<E>(text)?)),
+		},
+		_ => refuse("csv reads a field into a string, a bool, a number, an option of one, or a type that implements csv.Unmarshaler"),
+	}
+}
+
+// parseInt reads a decimal integer from text, between least and most.
+func parseInt(text ref string, least int, most int) Result<int, string> {
+	n := match strconv.ParseInt(text, decimal) {
+		Ok(n) => n,
+		Err(e) => return Err(e.Error()),
+	}
+
+	if n < least || n > most {
+		return Err("value " + text + " out of range")
+	}
+
+	return Ok(n)
+}
+
+// parseUint reads a decimal unsigned integer from text, up to most.
+func parseUint(text ref string, most uint) Result<uint, string> {
+	n := match strconv.ParseUint(text, decimal) {
+		Ok(n) => n,
+		Err(e) => return Err(e.Error()),
+	}
+
+	if n > most {
+		return Err("value " + text + " out of range")
+	}
+
+	return Ok(n)
+}
+
+// encodeField writes the field value of type V into buffer, its text made
+// in scratch when strconv writes it, or says why it cannot be written.
+func encodeField<V>(buffer mut []byte, scratch mut []byte, stops ref [256]bool, value ref V) Result<(), string> {
+	match V {
+		Marshaler => match value.MarshalCSV() {
+			Ok(text) => writeField(buffer, text.Bytes(), stops),
+			Err(e) => return Err(e.detail),
+		},
+		string => writeField(buffer, value.Bytes(), stops),
+		bool => {
+			scratch.Clear()
+			strconv.AppendBool(scratch, *value)
+			writeField(buffer, scratch, stops)
+		},
+		i8 | i16 | i32 | i64 | int => {
+			scratch.Clear()
+			_ = strconv.AppendInt(scratch, int(*value), decimal)
+			writeField(buffer, scratch, stops)
+		},
+		u8 | u16 | u32 | u64 | uint => {
+			scratch.Clear()
+			_ = strconv.AppendUint(scratch, uint(*value), decimal)
+			writeField(buffer, scratch, stops)
+		},
+		f32 => {
+			scratch.Clear()
+			strconv.AppendFloat32(scratch, *value, shortest)
+			writeField(buffer, scratch, stops)
+		},
+		f64 => {
+			scratch.Clear()
+			strconv.AppendFloat(scratch, *value, shortest)
+			writeField(buffer, scratch, stops)
+		},
+		E? => match value {
+			Some(inner) => return encodeField<E>(buffer, scratch, stops, inner),
+			None => {},
+		},
+		_ => refuse("csv writes a field from a string, a bool, a number, an option of one, or a type that implements csv.Marshaler"),
+	}
+
+	return Ok(())
+}
