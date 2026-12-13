@@ -17,7 +17,7 @@ The maintainers decide what is released and when. **Nothing is released by a pus
 | `CHANGELOG.md`, `changelogs/` | the index of every release, newest first, and one file per release in the Keep a Changelog form, which is the release's notes |
 | `prepare.sh` | `make release-prepare VERSION=X.Y.Z`: writes the release's changelog into `changelogs/X.Y.Z.md` through `changelog.sh`, and its line into the index |
 | `changelog.sh` | writes a release's changelog from the Conventional Commits since the last release, each under the library it changed |
-| `verify.sh` | the proof a release is usable: the grep of `regexp/examples/grep`, in a module of its own, requires `x` at the version, is built and run, and prints what the system's `grep` prints; it gives the line `snello.lock` records |
+| `verify.sh` | the proof a release is usable: the grep of `regexp/examples/grep`, in a module of its own, requires `x` at the version, is built and run, and prints what the system's `grep` prints; the module cache's copy of the release holds `snello.mod`, `LICENSE` and the packages' Snello files and nothing else; and every program of `_examples` is built and run against the release and prints its `expected.txt`; it gives the line `snello.lock` records |
 | `notes.sh` | writes the release's notes: its changelog, how to require it, and its lock line |
 | `dry-run.sh` | `make release-dry-run`: what the workflow does on a tag, on the tree as it stands, publishing nothing |
 | `.github/workflows/release.yml` | on a tag, checks and publishes the release; started by hand, a dry run |

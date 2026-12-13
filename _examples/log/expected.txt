@@ -1,0 +1,4 @@
+{"level":"info","addr":"127.0.0.1:8080","message":"listening"}
+{"level":"debug","request":"r1","method":"GET","path":"/items/7","message":"routed"}
+{"level":"info","request":"r1","method":"GET","status":200,"bytes":512,"message":"served"}
+{"level":"warn","request":"r1","method":"GET","db":{"host":"h1","port":5432},"message":"slow query"}

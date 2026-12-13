@@ -1,0 +1,420 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command measure is the HTTP harness: x/http, fasthttp and net/http
+// each serve GET /hello, which answers "hello", and POST /echo, which
+// reads a body of 1 KiB whole and sends it back, and wrk loads each over
+// kept-alive connections. The rounds are interleaved, each starting at
+// another server, so that a change of the machine's state falls on
+// every server alike; a table for each request gives the median of the
+// rounds: requests per second, latency at the 50th and 99th
+// percentiles, and the server's peak resident memory. Run it in
+// http/bench/snello:
+//
+//	snello run ./measure
+//	snello run ./measure --rounds 5 --seconds 10 --snello main=/path/to/snello
+//
+// --snello LABEL=PATH adds an x/http server built by another compiler,
+// to compare two versions of Snello; the first is the one SNELLO names,
+// snello by default; go, wrk, curl and ps are found on PATH.
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"time"
+)
+
+// The counts of connections each request is measured at.
+const connectionCounts = 3
+
+// The first port a server listens on; each run takes the next.
+const firstPort = 18100
+
+// The seconds of load before a run's, which warm the server, and the
+// wait for a server to listen.
+const warmUp = "2s"
+const settle = 500 * time.Millisecond
+
+// How often the server's memory is read while wrk loads it.
+const sampleEvery = 100 * time.Millisecond
+
+// The most threads wrk loads a server with.
+const mostThreads = 4
+
+// The script wrk sends the POST with, and the body it sends, sixteen
+// characters 64 times, as post.lua writes it.
+const postScript = "../post.lua"
+const postPiece = "0123456789abcdef"
+const postPieces = 64
+
+// The defaults of the rounds and of each run's seconds.
+const defaultRounds = 3
+const defaultSeconds = 5
+
+// A server is a label and the program that serves.
+struct server {
+	label string
+	path  string
+}
+
+// A workload is a request measured: its name, the path wrk is pointed
+// at, and the script that makes it, none for a GET.
+struct workload {
+	name   string
+	path   string
+	script string?
+}
+
+// A run is what wrk measured of a server under one load, and its peak
+// memory in KB.
+struct run impl Copy, Clone {
+	rate   f64
+	middle f64
+	tail   f64
+	memory int
+	failed bool
+}
+
+// A compiler builds x/http's server: its label in the tables, empty for
+// the first, and its path.
+struct compiler {
+	label string
+	path  string
+}
+
+// The settings of a measurement, read from the arguments.
+struct settings {
+	rounds    int
+	seconds   int
+	compilers []compiler
+}
+
+func main() {
+	given := match arguments() {
+		Some(read) => read,
+		None => {
+			fmt.Println("usage: snello run ./measure [--rounds N] [--seconds N] [--snello LABEL=PATH]...")
+			os.Exit(2)
+			return
+		},
+	}
+
+	directory := match os.MkdirTemp("", "httpbench") {
+		Ok(made) => made,
+		Err(_) => {
+			fmt.Println("measure: no directory for the servers")
+			os.Exit(1)
+			return
+		},
+	}
+
+	status := measure(ref given, ref directory)
+	os.RemoveAll(ref directory).Ok()
+	os.Exit(status)
+}
+
+// measure builds the servers into directory, checks their answers and
+// loads each; it returns the status to exit with.
+func measure(given ref settings, directory ref string) int {
+	servers := match build(given, directory) {
+		Some(built) => built,
+		None => {
+			fmt.Println("measure: a server does not build")
+			return 1
+		},
+	}
+
+	if !check(ref servers) {
+		return 1
+	}
+
+	workloads := []workload{
+		workload{name: "GET /hello", path: "/hello", script: None},
+		workload{name: "POST /echo, 1 KiB", path: "/echo", script: Some(postScript)},
+	}
+
+	connections := []int{1, 64, 256}
+	results := []run{}
+	port := firstPort
+	for round := 0; round < given.rounds; round++ {
+		for w := 0; w < len(workloads); w++ {
+			for c := 0; c < connectionCounts; c++ {
+				for step := 0; step < len(servers); step++ {
+					s := (step + round) % len(servers)
+					result := load(ref servers[s], ref workloads[w], connections[c], port, given.seconds)
+					port += 1
+					fmt.Println("round", round, workloads[w].name, servers[s].label, connections[c], "connections:", if result.failed { "failed" } else { strconv.Itoa(int(result.rate)) + " requests a second" })
+					results.Push(result)
+				}
+			}
+		}
+	}
+
+	for w := 0; w < len(workloads); w++ {
+		table(ref workloads[w], ref servers, ref connections, ref results, given.rounds, w, len(workloads))
+	}
+
+	return 0
+}
+
+// arguments reads the settings from the command line, None for one it
+// does not know.
+func arguments() settings? {
+	given := settings{rounds: defaultRounds, seconds: defaultSeconds, compilers: []compiler{}}
+	given.compilers.Push(compiler{label: "", path: os.LookupEnv("SNELLO") ?? "snello"})
+	at := 1
+	for at < len(os.Args) {
+		if at+1 >= len(os.Args) {
+			return None
+		}
+
+		name := ref os.Args[at]
+		value := ref os.Args[at+1]
+		match {
+			*name == "--rounds" => given.rounds = strconv.Atoi(value).Ok()?,
+			*name == "--seconds" => given.seconds = strconv.Atoi(value).Ok()?,
+			*name == "--snello" => {
+				equals := value.Index("=")?
+				label := value[:equals].Clone()
+				for _, each := range ref given.compilers {
+					if each.label == label {
+						return None // two builds of one label would write one file
+					}
+				}
+
+				given.compilers.Push(compiler{label: label, path: value[equals+1:].Clone()})
+			},
+			_ => return None,
+		}
+
+		at += 2
+	}
+
+	return Some(given)
+}
+
+// build builds every server into directory, None when one does not.
+func build(given ref settings, directory ref string) ([]server)? {
+	servers := []server{}
+	for _, each := range ref given.compilers {
+		output := directory + "/x-http-" + each.label
+		command := exec.Command(each.path.Clone(), "build", "-o", output.Clone(), "./main")
+		command.Stdout = exec.Null
+		if !(command.Run().Ok()?).Success() {
+			return None
+		}
+
+		servers.Push(server{label: if each.label.Len() > 0 { "x/http " + each.label } else { "x/http" }, path: output})
+	}
+
+	for _, name := range []string{"fasthttp", "nethttp"} {
+		output := directory + "/" + name
+		command := exec.Command("go", "build", "-o", output.Clone(), "./"+name)
+		command.Dir = "../go"
+		if !(command.Run().Ok()?).Success() {
+			return None
+		}
+
+		servers.Push(server{label: name.Clone(), path: output})
+	}
+
+	return Some(servers)
+}
+
+// check reports whether every server answers what is measured: hello to
+// the GET, and to the POST the body it was sent; it says which does not.
+func check(servers ref []server) bool {
+	body := ""
+	for i := 0; i < postPieces; i++ {
+		body = body + postPiece
+	}
+
+	for index, each := range servers {
+		port := firstPort - 1 - index
+		child := start(ref each.path, port) ?? return false
+		address := "http://127.0.0.1:" + strconv.Itoa(port)
+		hello := printed(exec.Command("curl", "-s", address+"/hello"))
+		echoed := printed(exec.Command("curl", "-s", "--data-binary", body.Clone(), "-H", "Content-Type: text/plain", address+"/echo"))
+		child.Kill().Ok()
+		child.Wait().Ok()
+		if hello != "hello" || echoed != body {
+			fmt.Println("measure:", each.label, "does not answer what is measured")
+			return false
+		}
+	}
+
+	return true
+}
+
+// start starts the server at path on port and waits for it to listen.
+func start(path ref string, port int) exec.Child? {
+	command := exec.Command(path.Clone(), strconv.Itoa(port))
+	command.Stdout = exec.Null
+	command.Stderr = exec.Null
+	child := command.Start().Ok()?
+	time.Sleep(settle)
+	return Some(child)
+}
+
+// printed returns what command printed, empty when it could not run.
+func printed(command exec.Cmd) string {
+	return match command.Output() {
+		Ok(output) => string(output.Stdout),
+		Err(_) => "",
+	}
+}
+
+// load starts the server on port, loads it with wrk with the workload's
+// request for seconds after a warm-up, and returns what wrk measured and
+// the server's peak memory, read in a task of its own meanwhile.
+func load(each ref server, work ref workload, connections int, port int, seconds int) run {
+	failed := run{rate: 0.0, middle: 0.0, tail: 0.0, memory: 0, failed: true}
+	child := start(ref each.path, port) ?? return failed
+	threads := strconv.Itoa(min(mostThreads, connections))
+	address := "http://127.0.0.1:" + strconv.Itoa(port) + work.path
+	warm := wrk(threads.Clone(), connections, work, warmUp.Clone(), address.Clone(), false)
+	warm.Stdout = exec.Null
+	warm.Run().Ok()
+
+	stop := make(chan bool, 1)
+	peak := make(chan int, 1)
+	spawn sample(child.Pid(), stop.Clone(), peak.Clone())
+	out := printed(wrk(threads, connections, work, strconv.Itoa(seconds)+"s", address, true))
+	stop <- true
+	memory := <-peak ?? 0
+	child.Kill().Ok()
+	child.Wait().Ok()
+
+	rate := field(ref out, "Requests/sec:") ?? return failed
+	middle := percentile(ref out, "50%") ?? return failed
+	tail := percentile(ref out, "99%") ?? return failed
+	return run{rate: rate, middle: middle, tail: tail, memory: memory, failed: false}
+}
+
+// wrk returns the command that loads address with threads and
+// connections for duration, with the workload's script and, when asked,
+// the latency distribution.
+func wrk(threads string, connections int, work ref workload, duration string, address string, latency bool) exec.Cmd {
+	arguments := []string{"-t" + threads, "-c" + strconv.Itoa(connections), "-d" + duration}
+	if path := ref work.script {
+		arguments.Push("-s")
+		arguments.Push(path.Clone())
+	}
+
+	if latency {
+		arguments.Push("--latency")
+	}
+
+	arguments.Push(address)
+	command := exec.Command("wrk")
+	command.Args = arguments
+	return command
+}
+
+// sample reads the resident memory of the process pid every sampleEvery
+// until stop has a value, and sends the peak, in KB, on peak.
+func sample(pid int, stop <-chan bool, peak chan<- int) {
+	most := 0
+	for {
+		output := printed(exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid)))
+		most = max(most, strconv.Atoi(output.TrimSpace()).UnwrapOr(0))
+		select {
+		case <-stop:
+			peak <- most
+			return
+		case <-time.After(sampleEvery):
+		}
+	}
+}
+
+// field returns the number after name on its line of out.
+func field(out ref string, name ref string) f64? {
+	for _, line := range out.Lines() {
+		trimmed := line.TrimSpace()
+		if trimmed.HasPrefix(name) {
+			return strconv.ParseFloat(trimmed.TrimPrefix(name).TrimSpace()).Ok()
+		}
+	}
+
+	return None
+}
+
+// percentile returns, in milliseconds, the latency of wrk's distribution
+// line for share, "50%" or "99%": a line that starts with it, never a
+// share in its threads' table.
+func percentile(out ref string, share ref string) f64? {
+	for _, line := range out.Lines() {
+		parts := line.Fields()
+		if len(parts) == 2 && *parts[0] == *share {
+			return milliseconds(parts[1])
+		}
+	}
+
+	return None
+}
+
+// milliseconds returns a latency as wrk prints it, 812.00us, 1.20ms,
+// 2.01s or 1.05m, in milliseconds.
+func milliseconds(text ref string) f64? {
+	units := []string{"us", "ms", "s", "m"}
+	scales := []f64{0.001, 1.0, 1000.0, 60000.0}
+	for i, unit := range ref units {
+		if text.HasSuffix(unit) {
+			number := strconv.ParseFloat(text.TrimSuffix(unit)).Ok()?
+			return Some(number * scales[i])
+		}
+	}
+
+	return None
+}
+
+// table prints the medians of a workload's runs, a row per server and
+// count of connections, and how many of the runs failed.
+func table(work ref workload, servers ref []server, connections ref []int, results ref []run, rounds int, w int, workloads int) {
+	fmt.Println()
+	fmt.Println(work.name)
+	fmt.Println()
+	fmt.Println("| server | connections | requests/s | p50 | p99 | peak memory | failed runs |")
+	fmt.Println("|---|---|---|---|---|---|---|")
+	perRound := len(servers) * connectionCounts * workloads
+	for c := 0; c < connectionCounts; c++ {
+		for s := 0; s < len(servers); s++ {
+			rates := []f64{}
+			middles := []f64{}
+			tails := []f64{}
+			memories := []f64{}
+			failed := 0
+			for round := 0; round < rounds; round++ {
+				step := (s - round%len(servers) + len(servers)) % len(servers)
+				at := round*perRound + w*connectionCounts*len(servers) + c*len(servers) + step
+				result := results[at]
+				if result.failed {
+					failed += 1
+					continue
+				}
+
+				rates.Push(result.rate)
+				middles.Push(result.middle)
+				tails.Push(result.tail)
+				memories.Push(f64(result.memory) / 1024.0)
+			}
+
+			if len(rates) == 0 {
+				fmt.Println("|", servers[s].label, "|", connections[c], "| - | - | - | - |", failed, "|")
+				continue
+			}
+
+			fmt.Printf("| %s | %d | %.0f | %.3f ms | %.3f ms | %.1f MB | %d |\n", servers[s].label, connections[c], median(mut rates), median(mut middles), median(mut tails), median(mut memories), failed)
+		}
+	}
+}
+
+// median returns the middle of values, sorted in place.
+func median(values mut []f64) f64 {
+	values.Sort()
+	return values[len(values)/2]
+}

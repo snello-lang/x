@@ -1,0 +1,161 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command capture writes the multipart forms the mime packages are
+// tested on: one curl -F posts, caught by a listener on localhost, its
+// body and its boundary saved; and one in the form a browser writes by
+// the HTML Standard's multipart/form-data encoding, its boundary
+// WebKitFormBoundary, a " in a file name written %22, and its file's type
+// its own. curl picks its boundary at random, so curl.form changes with
+// each run and the tests read it by its boundary. Run it in
+// mime/testdata with curl on the path:
+//
+//	snello run ./capture
+package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+)
+
+// The file the forms carry, its last line one a careless reader could
+// take for a boundary.
+const notes = "line one\r\nline two, with é\r\n--not a boundary\r\n"
+
+// The browser's form: its boundary, its fields, and its file's name, a
+// quote in it written %22.
+const browserBoundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
+const browserName = "Ada Lovelace"
+const browserBio = "Wrote the first program.\r\nFor the Analytical Engine."
+const avatarName = "ada %22the%22 first.png"
+
+// The head of a PNG file, which the browser's form's image starts with,
+// followed by every byte value four times.
+const pngSignature = "\x89PNG\r\n\x1a\n"
+const pngRepeats = 4
+
+// The end of a message's head and of a line, and the field names it
+// reads.
+const headEnd = "\r\n\r\n"
+const lineEnd = "\r\n"
+const lengthField = "Content-Length: "
+const typeField = "Content-Type: "
+const boundaryParameter = "boundary="
+
+// The answer the listener gives curl once it has the body.
+const answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+// A caught request: its Content-Type and its body.
+struct caught {
+	contentType string
+	body        []byte
+}
+
+func main() {
+	if run().IsNone() {
+		fmt.Println("capture: a step failed; run it in mime/testdata with curl on the path")
+		os.Exit(1)
+	}
+}
+
+// run writes the files; None when a step fails.
+func run() ()? {
+	os.WriteFile("notes.txt", notes.Bytes(), 0o644).Ok()?
+	listener := net.Listen("127.0.0.1", 0).Ok()?
+	port := listener.Port()
+	result := make(chan caught?, 1)
+	spawn catch(listener, result.Clone())
+	post := exec.Command("curl", "-s", "-o", "/dev/null", "-F", "title=Notes of the day", "-F", "tags=one", "-F", "tags=two", "-F", "upload=@notes.txt", "-F", "empty=", "http://127.0.0.1:"+strconv.Itoa(port)+"/")
+	if !(post.Run().Ok()?).Success() {
+		return None
+	}
+
+	received := <-result ?? return None
+	request := received?
+	at := request.contentType.Index(boundaryParameter)?
+	boundary := request.contentType[at+boundaryParameter.Len():].Clone()
+	os.WriteFile("curl.form", ref request.body, 0o644).Ok()?
+	os.WriteFile("curl.boundary", boundary.Bytes(), 0o644).Ok()?
+
+	png := []byte(pngSignature)
+	for round := 0; round < pngRepeats; round++ {
+		for value := 0; value < 256; value++ {
+			png.Push(byte(value))
+		}
+	}
+
+	delimiter := "--" + browserBoundary + lineEnd
+	form := []byte{}
+	form.Extend(delimiter.Bytes())
+	form.Extend("Content-Disposition: form-data; name=\"name\"\r\n\r\n".Bytes())
+	form.Extend(browserName.Bytes())
+	form.Extend(lineEnd.Bytes())
+	form.Extend(delimiter.Bytes())
+	form.Extend(("Content-Disposition: form-data; name=\"avatar\"; filename=\"" + avatarName + "\"\r\n").Bytes())
+	form.Extend("Content-Type: image/png\r\n\r\n".Bytes())
+	form.Extend(ref png)
+	form.Extend(lineEnd.Bytes())
+	form.Extend(delimiter.Bytes())
+	form.Extend("Content-Disposition: form-data; name=\"bio\"\r\n\r\n".Bytes())
+	form.Extend(browserBio.Bytes())
+	form.Extend(("\r\n--" + browserBoundary + "--\r\n").Bytes())
+	os.WriteFile("browser.form", ref form, 0o644).Ok()?
+	os.WriteFile("browser.boundary", browserBoundary.Bytes(), 0o644).Ok()?
+	os.WriteFile("avatar.png", ref png, 0o644).Ok()?
+	fmt.Println("captured curl's form, boundary", boundary, "and wrote the browser's")
+	return Some(())
+}
+
+// catch accepts one connection on listener, reads a request's head and
+// as much body as its Content-Length says, answers 200, and sends its
+// Content-Type and body on result, None when the request cannot be read.
+func catch(listener net.Listener, result chan<- caught?) {
+	owned := listener
+	result <- read(mut owned)
+}
+
+// read is catch's reading, None when the request cannot be read.
+func read(listener mut net.Listener) caught? {
+	connection := listener.Accept().Ok()?
+	data := []byte{}
+	buffer := make([]byte, 65536)
+	for data.Find(headEnd.Bytes()).IsNone() {
+		count := connection.Read(mut buffer).Ok()?
+		if count == 0 {
+			return None
+		}
+
+		data.Extend(buffer[:count])
+	}
+
+	end := data.Find(headEnd.Bytes())?
+	head := string(data[:end].Clone())
+	body := data[end+headEnd.Len():].Clone()
+	length := 0
+	contentType := ""
+	for _, line := range head.Split(lineEnd) {
+		if line.HasPrefix(lengthField) {
+			length = strconv.Atoi(line.TrimPrefix(lengthField)).Ok()?
+		}
+
+		if line.HasPrefix(typeField) {
+			contentType = line.TrimPrefix(typeField).Clone()
+		}
+	}
+
+	for len(body) < length {
+		count := connection.Read(mut buffer).Ok()?
+		if count == 0 {
+			return None
+		}
+
+		body.Extend(buffer[:count])
+	}
+
+	connection.WriteString(answer).Ok()?
+	return Some(caught{contentType: contentType, body: body})
+}

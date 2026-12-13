@@ -1,0 +1,91 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command generate writes table.snello from public_suffix_list.dat,
+// publicsuffix.org's list, pinned beside the package with its licence
+// notice at its head: the list's rules, its ICANN and private sections
+// both, as one text the package reads once, and the list's version in
+// the table's notice. Run it in http/cookiejar/:
+//
+//	snello run ./generate
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+// What it reads and what it writes, from http/cookiejar/.
+const sourceFile = "public_suffix_list.dat"
+const targetFile = "table.snello"
+
+// The comment that names the list's version, and what starts a comment.
+const versionPrefix = "// VERSION: "
+const commentPrefix = "//"
+
+// The table's text around the version and the rules.
+const beforeVersion = "// Code written by generate from public_suffix_list.dat; do not edit.\n//\n// The rules are publicsuffix.org's Public Suffix List, version "
+const beforeRules = ",\n// subject to the terms of the Mozilla Public License, v. 2.0, which is at\n// https://mozilla.org/MPL/2.0/; this file is a form of that list and is\n// under that licence too.\n\npackage cookiejar\n\n// The rules of the public suffix list, one a line.\nconst listText = \""
+const afterRules = "\"\n"
+
+func main() {
+	text := match os.ReadFile(sourceFile) {
+		Ok(bytes) => string(bytes),
+		Err(_) => {
+			fmt.Println("generate: cannot read", sourceFile)
+			os.Exit(1)
+			return
+		},
+	}
+
+	version := ""
+	rules := []byte{}
+	count := 0
+	for _, line := range text.Lines() {
+		trimmed := line.TrimSpace()
+		if trimmed.HasPrefix(versionPrefix) {
+			version = trimmed.TrimPrefix(versionPrefix).TrimSpace().Clone()
+		}
+
+		if trimmed.Len() == 0 || trimmed.HasPrefix(commentPrefix) {
+			continue
+		}
+
+		if count > 0 {
+			rules.Extend("\\n".Bytes())
+		}
+
+		appendEscaped(mut rules, trimmed.Fields()[0])
+		count += 1
+	}
+
+	if version.Len() == 0 {
+		fmt.Println("generate:", sourceFile, "names no VERSION")
+		os.Exit(1)
+	}
+
+	output := []byte(beforeVersion)
+	output.Extend(version.Bytes())
+	output.Extend(beforeRules.Bytes())
+	output.Extend(ref rules)
+	output.Extend(afterRules.Bytes())
+	if os.WriteFile(targetFile, ref output, 0o644).IsErr() {
+		fmt.Println("generate: cannot write", targetFile)
+		os.Exit(1)
+	}
+
+	fmt.Println(count, "rules written to", targetFile)
+}
+
+// appendEscaped writes rule as it goes inside a string literal: \ and "
+// escaped, every other character as it is.
+func appendEscaped(output mut []byte, rule ref string) {
+	for _, b := range rule.Bytes() {
+		if b == '\\' || b == '"' {
+			output.Push('\\')
+		}
+
+		output.Push(b)
+	}
+}

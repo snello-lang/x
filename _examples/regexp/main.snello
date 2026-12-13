@@ -1,0 +1,43 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command regexp finds the dates in a text by named groups, rewrites
+// them, and checks addresses against a pattern.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"x/regexp"
+)
+
+// The text the dates are found in.
+const notes = "Planned on 2026-11-30, reviewed on 2026-12-02, released on 2026-12-24."
+
+func main() {
+	if run().IsNone() {
+		fmt.Println("a step failed")
+		os.Exit(1)
+	}
+}
+
+// run finds, rewrites and checks; None when a pattern is refused.
+func run() ()? {
+	dates := regexp.New(`(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})`).Ok()?
+	for _, found := range dates.CapturesAll(notes) {
+		year := found.Named("year")?
+		day := found.Named("day")?
+		fmt.Println("year", notes[year.Start:year.End], "day", notes[day.Start:day.End])
+	}
+
+	fmt.Println(dates.Replace(notes, "$day/$month/$year"))
+
+	address := regexp.New(`^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$`).Ok()?
+	for _, candidate := range []string{"ada@example.com", "not an address", "grace@navy.mil"} {
+		fmt.Println(candidate, if address.Match(candidate) { "is an address" } else { "is not" })
+	}
+
+	return Some(())
+}

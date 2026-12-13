@@ -6,6 +6,15 @@
 # streams and files Python's zlib and gzip write of them, which the
 # readers must read. Run from this directory with a Python whose zlib is
 # zlib's own: python3 generate.py.
+#
+# It is Python and not Snello, as x's programs are otherwise, because
+# the streams must come from a DEFLATE other than x's own, or the tests
+# would hold x/compress to itself: zlib, the reference, which Python
+# reaches through its zlib module with all of zlib's options, raw
+# streams, levels 0 to 9, the fixed and Huffman-only strategies and a
+# preset dictionary. A Snello program reaches zlib only through C,
+# which x's packages take no part of, and the gzip and pigz commands
+# offer levels and gzip's framing alone.
 
 import random
 import zlib

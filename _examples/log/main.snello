@@ -1,0 +1,51 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command log writes structured lines as JSON, with a logger that
+// carries a request's fields, through a writer of its own that takes the
+// time out of each line, which x/regexp finds, so that what it prints is
+// the same every run.
+package main
+
+import (
+	"io"
+	"os"
+
+	"x/log"
+	"x/regexp"
+)
+
+// The field each line's time is in.
+const timeField = `"time":"[^"]*",`
+
+// A timeless writer writes each line to standard output without its
+// time.
+struct timeless impl io.Writer {
+	time regexp.Regexp
+}
+
+// Write writes line without its time.
+func (t mut timeless) Write(line ref []byte) Result<int, io.Error> {
+	stdout := os.Stdout()
+	stdout.Write(ref t.time.ReplaceLiteralBytes(line, "".Bytes()))?
+	return Ok(len(line))
+}
+
+func main() {
+	time := match regexp.New(timeField) {
+		Ok(compiled) => compiled,
+		Err(_) => {
+			os.Exit(1)
+			return
+		},
+	}
+
+	logger := log.NewJSON(timeless{time: time}).Level(log.DebugLevel)
+	logger.Info().Str("addr", "127.0.0.1:8080").Msg("listening")
+	request := logger.With().Str("request", "r1").Str("method", "GET").Logger()
+	request.Debug().Str("path", "/items/7").Msg("routed")
+	request.Info().Int("status", 200).Int("bytes", 512).Msg("served")
+	request.Warn().Group("db").Str("host", "h1").Int("port", 5432).Msg("slow query")
+	logger.Level(log.WarnLevel).Info().Msg("dropped below the level")
+}

@@ -1,0 +1,72 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command compress writes a log's lines through gzip and zlib into
+// memory, reads them back, and prints how much each saved.
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"x/compress/gzip"
+	"x/compress/zlib"
+)
+
+// A line of a log, which repeats as a log's lines do.
+const line = "2026-12-13T10:00:00Z level=info msg=served method=GET path=/items status=200\n"
+
+func main() {
+	if run().IsNone() {
+		fmt.Println("a step failed")
+		os.Exit(1)
+	}
+}
+
+// run compresses the log both ways and reads each back; None when a
+// step fails.
+func run() ()? {
+	text := strings.Repeat(line, 200)?
+	gzipped := gzipOf(ref text)?
+	zlibbed := zlibOf(ref text)?
+	fmt.Println("text", text.Len(), "bytes, gzip", len(gzipped), "bytes, zlib", len(zlibbed), "bytes")
+
+	source := bytes.NewBuffer(gzipped)
+	reader := gzip.NewReader(mut source).Ok()?
+	back := io.ReadAll(mut reader).Ok()?
+	fmt.Println(if string(back) == text { "gzip read back: the same" } else { "gzip read back: changed" })
+
+	zlibSource := bytes.NewBuffer(zlibbed)
+	zlibReader := zlib.NewReader(mut zlibSource).Ok()?
+	zlibBack := io.ReadAll(mut zlibReader).Ok()?
+	fmt.Println(if string(zlibBack) == text { "zlib read back: the same" } else { "zlib read back: changed" })
+	return Some(())
+}
+
+// gzipOf returns text compressed as a gzip file.
+func gzipOf(text ref string) ([]byte)? {
+	output := bytes.NewBuffer([]byte{})
+	{
+		writer := gzip.NewWriter(mut output).Ok()?
+		writer.Write(text.Bytes()).Ok()?
+		writer.Close().Ok()?
+	}
+
+	return Some(output.Bytes().Clone())
+}
+
+// zlibOf returns text compressed as a zlib stream.
+func zlibOf(text ref string) ([]byte)? {
+	output := bytes.NewBuffer([]byte{})
+	{
+		writer := zlib.NewWriter(mut output).Ok()?
+		writer.Write(text.Bytes()).Ok()?
+		writer.Close().Ok()?
+	}
+
+	return Some(output.Bytes().Clone())
+}

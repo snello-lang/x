@@ -1,0 +1,3 @@
+text 15400 bytes, gzip 232 bytes, zlib 220 bytes
+gzip read back: the same
+zlib read back: the same

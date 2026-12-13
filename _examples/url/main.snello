@@ -1,0 +1,41 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command url reads a URL into its parts, resolves links against it as
+// a browser resolves those of a page, and builds a query string.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"x/url"
+)
+
+// The page the links are on.
+const page = "https://ada@example.com:8443/docs/guide/intro.html?lang=en#start"
+
+func main() {
+	base := match url.Parse(page) {
+		Ok(parsed) => parsed,
+		Err(refused) => {
+			fmt.Println(refused.Error())
+			os.Exit(1)
+			return
+		},
+	}
+
+	fmt.Println("scheme", base.Scheme(), "host", base.Hostname(), "port", base.Port(), "path", base.Path())
+	fmt.Println("lang", base.Query().Get("lang") ?? "none", "fragment", base.Fragment())
+	links := []string{"setup.html", "../api/", "/search?q=a+b", "//cdn.example.com/app.js", "#top"}
+	for _, link := range ref links {
+		reference := url.Parse(link) ?? continue
+		fmt.Println(link, "->", base.ResolveReference(ref reference).String())
+	}
+
+	query := url.NewValues()
+	query.Add("q", "café & crème")
+	query.Add("page", "2")
+	fmt.Println(query.Encode())
+}

@@ -1,0 +1,5 @@
+200 hello, ada
+201 application/json
+created lamp 3
+404 Not Found no item 9
+session s42
