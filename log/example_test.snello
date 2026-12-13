@@ -1,0 +1,50 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"os"
+	"time"
+)
+
+// A server logs that it started, in the text form, to standard error.
+func Example() {
+	logger := NewText(os.Stderr())
+	logger.Info().Str("dir", "public").Int("port", 8080).Msg("listening")
+	// time=2026-12-12T15:04:05.123Z level=INFO dir=public port=8080 msg=listening
+}
+
+// The JSON form, one object a line, from DebugLevel up.
+func ExampleNewJSON() {
+	logger := NewJSON(os.Stdout()).Level(DebugLevel)
+	logger.Debug().Int("entries", 42).Dur("took", 3*time.Millisecond).Msg("cache loaded")
+	// {"level":"debug","time":"2026-12-12T15:04:05.123Z","entries":42,"took":3000000,"message":"cache loaded"}
+}
+
+// A logger for one request carries the request's fields on every line.
+func ExampleLogger_With() {
+	logger := NewText(os.Stderr())
+	requestLog := logger.With().Str("request", "r1").Str("method", "GET").Logger()
+	requestLog.Info().Int("status", 200).Msg("served")
+	// time=2026-12-12T15:04:05.123Z level=INFO request=r1 method=GET status=200 msg=served
+}
+
+// A group gathers the fields after it under one name.
+func ExampleEvent_Group() {
+	logger := NewJSON(os.Stdout())
+	logger.Info().Str("user", "ada").Group("db").Str("host", "h1").Int("port", 5432).Msg("connected")
+	// {"level":"info","time":"2026-12-12T15:04:05.123Z","user":"ada","db":{"host":"h1","port":5432},"message":"connected"}
+}
+
+// An error is logged by its message; on a line below the level its
+// message is never made.
+func ExampleEvent_Err() {
+	logger := NewText(os.Stderr())
+	match os.ReadToString("settings.toml") {
+		Ok(text) => logger.Info().Int("bytes", len(text)).Msg("settings read"),
+		Err(e) => logger.Error().Err(ref e).Str("file", "settings.toml").Msg("settings not read"),
+	}
+	// time=2026-12-12T15:04:05.123Z level=ERROR error="…" file=settings.toml msg="settings not read"
+}

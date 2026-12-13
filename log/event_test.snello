@@ -1,0 +1,146 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"encoding/json"
+	"expect"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// A fieldCase is a line add adds fields to, and the fields each form writes
+// for it, after the header and before the message.
+struct fieldCase {
+	name string
+	add  func(e mut Event)
+	text string
+	json string
+}
+
+// A counted is an error whose Error counts its calls.
+struct counted impl Error {
+	calls sync.Arc<sync.Counter>
+}
+
+func (c ref counted) Error() string {
+	c.calls.Get().Add(1)
+	return "counted"
+}
+
+// A named is a value of the program's own whose String gives its name.
+struct named impl fmt.Stringer {
+	name string
+}
+
+func (n ref named) String() string {
+	return n.name.Clone()
+}
+
+// A failure is an error with a message.
+struct failure impl Error {
+	message string
+}
+
+func (f ref failure) Error() string {
+	return f.message.Clone()
+}
+
+// Every field method writes its field in each form, as the design's
+// table says.
+func TestFields() {
+	at := time.Unix(1765551845, 123456789)
+	cases := []fieldCase{
+		fieldCase{name: "Str", add: func(e mut Event) { _ = e.Str("dir", "public") }, text: " dir=public", json: ",\"dir\":\"public\""},
+		fieldCase{name: "Str quoted", add: func(e mut Event) { _ = e.Str("q", "a b") }, text: " q=\"a b\"", json: ",\"q\":\"a b\""},
+		fieldCase{name: "Str empty", add: func(e mut Event) { _ = e.Str("q", "") }, text: " q=\"\"", json: ",\"q\":\"\""},
+		fieldCase{name: "Strs", add: func(e mut Event) { _ = e.Strs("tags", ref []string{"a", "b"}) }, text: " tags=\"[a b]\"", json: ",\"tags\":[\"a\",\"b\"]"},
+		fieldCase{name: "Bytes", add: func(e mut Event) { _ = e.Bytes("raw", ref []byte("ok")) }, text: " raw=ok", json: ",\"raw\":\"ok\""},
+		fieldCase{name: "Int", add: func(e mut Event) { _ = e.Int("port", -8080) }, text: " port=-8080", json: ",\"port\":-8080"},
+		fieldCase{name: "Ints", add: func(e mut Event) { _ = e.Ints("ids", ref []int{1, 2}) }, text: " ids=\"[1 2]\"", json: ",\"ids\":[1,2]"},
+		fieldCase{name: "Uint", add: func(e mut Event) { _ = e.Uint("n", 7) }, text: " n=7", json: ",\"n\":7"},
+		fieldCase{name: "Float64", add: func(e mut Event) { _ = e.Float64("ratio", 0.5) }, text: " ratio=0.5", json: ",\"ratio\":0.5"},
+		fieldCase{name: "Float64 NaN", add: func(e mut Event) { _ = e.Float64("x", 0.0/zero()) }, text: " x=NaN", json: ",\"x\":\"NaN\""},
+		fieldCase{name: "Float64 infinity", add: func(e mut Event) { _ = e.Float64("x", -1.0/zero()) }, text: " x=-Inf", json: ",\"x\":\"-Inf\""},
+		fieldCase{name: "Bool", add: func(e mut Event) { _ = e.Bool("ok", true) }, text: " ok=true", json: ",\"ok\":true"},
+		fieldCase{name: "Dur", add: func(e mut Event) { _ = e.Dur("took", 1500*time.Millisecond) }, text: " took=1.5s", json: ",\"took\":1500000000"},
+		fieldCase{name: "Time", add: func(e mut Event) { _ = e.Time("at", at) }, text: " at=2025-12-12T15:04:05.123Z", json: ",\"at\":\"2025-12-12T15:04:05.123Z\""},
+		fieldCase{name: "Err", add: func(e mut Event) { _ = e.Err(ref failure{message: "no such file"}) }, text: " error=\"no such file\"", json: ",\"error\":\"no such file\""},
+		fieldCase{name: "AnErr", add: func(e mut Event) { _ = e.AnErr("cause", ref failure{message: "gone"}) }, text: " cause=gone", json: ",\"cause\":\"gone\""},
+		fieldCase{name: "Stringer", add: func(e mut Event) { _ = e.Stringer("user", ref named{name: "ada"}) }, text: " user=ada", json: ",\"user\":\"ada\""},
+		fieldCase{name: "Group", add: func(e mut Event) { _ = e.Group("db").Str("host", "h").Int("port", 5) }, text: " db.host=h db.port=5", json: ",\"db\":{\"host\":\"h\",\"port\":5}"},
+		fieldCase{name: "Group nested", add: func(e mut Event) { _ = e.Int("a", 1).Group("g").Group("h").Int("b", 2) }, text: " a=1 g.h.b=2", json: ",\"a\":1,\"g\":{\"h\":{\"b\":2}}"},
+		fieldCase{name: "Group empty", add: func(e mut Event) { _ = e.Int("a", 1).Group("g") }, text: " a=1", json: ",\"a\":1"},
+		fieldCase{name: "Group first", add: func(e mut Event) { _ = e.Group("g").Int("b", 2).Int("c", 3) }, text: " g.b=2 g.c=3", json: ",\"g\":{\"b\":2,\"c\":3}"},
+	}
+
+	for _, c := range ref cases {
+		text := newCaptured()
+		textLine := NewText(text.Clone()).Info()
+		(c.add)(mut textLine)
+		textLine.Msg("m")
+		expect.Equal(ref text.text(), ref ("time=TIME level=INFO" + c.text + " msg=m\n"))
+
+		out := newCaptured()
+		jsonLine := NewJSON(out.Clone()).Info()
+		(c.add)(mut jsonLine)
+		jsonLine.Msg("m")
+		expect.Equal(ref out.text(), ref ("{\"level\":\"info\",\"time\":\"TIME\"" + c.json + ",\"message\":\"m\"}\n"))
+	}
+}
+
+// Every JSON line reads back as JSON.
+func TestJSONReadsBack() {
+	out := newCaptured()
+	logger := NewJSON(out.Clone())
+	logger.Info().Str("quote", "a \"b\"\n\tc\x01").Group("g").Strs("s", ref []string{"x"}).Float64("f", 1e21).Msg("m \u2028")
+	line := out.text()
+	_ = expect.IsOk(json.Unmarshal<json.Value>(ref line))
+}
+
+// Msgf formats its message, Send writes none, and an event that is off
+// writes nothing.
+func TestMessages() {
+	out := newCaptured()
+	logger := NewText(out.Clone())
+	logger.Info().Msgf("%d entries in %s", 3, "cache")
+	logger.Info().Int("n", 1).Send()
+	logger.Debug().Msgf("%d hidden", 1)
+	expect.Equal(ref out.text(), ref "time=TIME level=INFO msg=\"3 entries in cache\"\ntime=TIME level=INFO n=1\n")
+}
+
+// A line below the level formats nothing: an error's Error is never
+// called for it, and is called once for a line that is written.
+func TestNothingBelowTheLevel() {
+	calls := sync.NewArc(sync.NewCounter(0))
+	problem := counted{calls: calls.Clone()}
+	out := newCaptured()
+	logger := NewText(out.Clone())
+	expect.False(logger.Debug().Enabled())
+	logger.Debug().Err(ref problem).AnErr("cause", ref problem).Stringer("v", ref named{name: "n"}).Msg("hidden")
+	expect.Equal(ref calls.Get().Load(), ref 0)
+	expect.Equal(ref out.text(), ref "")
+	logger.Error().Err(ref problem).Msg("shown")
+	expect.Equal(ref calls.Get().Load(), ref 1)
+}
+
+// An event writes its line once: a second Msg, a Send, and a field
+// added after the line is written do nothing.
+func TestUsedUp() {
+	out := newCaptured()
+	event := NewJSON(out.Clone()).Info()
+	event.Int("n", 1).Msg("first")
+	expect.False(event.Enabled())
+	event.Int("late", 2).Msg("second")
+	event.Send()
+	expect.Equal(ref out.text(), ref "{\"level\":\"info\",\"time\":\"TIME\",\"n\":1,\"message\":\"first\"}\n")
+}
+
+// zero returns 0.0 where the compiler cannot fold it, for the NaN and
+// the infinities a division makes.
+func zero() f64 {
+	return 0.0
+}

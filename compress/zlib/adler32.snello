@@ -1,0 +1,37 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package zlib
+
+// Adler-32, RFC 1950 section 8.2: two sums of the bytes, modulo 65521,
+// the largest prime below 2^16; the sums are taken modulo once every
+// 5,552 bytes, the most that cannot overflow 32 bits, as zlib's adler32
+// does.
+const adlerModulus u32 = 65521
+const adlerBlock = 5552
+const adlerStart u32 = 1
+
+// updateAdler returns the Adler-32 sum after data, from sum.
+func updateAdler(sum u32, data ref []byte) u32 {
+	low := sum & 0xffff
+	high := sum >> 16
+	at := 0
+	for at < len(data) {
+		end := at + adlerBlock
+		if end > len(data) {
+			end = len(data)
+		}
+
+		for _, b := range data[at:end] {
+			low += u32(*b)
+			high += low
+		}
+
+		low %= adlerModulus
+		high %= adlerModulus
+		at = end
+	}
+
+	return high<<16 | low
+}

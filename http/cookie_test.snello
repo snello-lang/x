@@ -1,0 +1,87 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"time"
+)
+
+// A cookie writes its attributes in RFC 6265's form; a value with a
+// space is quoted, bytes not allowed in it dropped; a name that is no
+// token writes nothing.
+func TestCookieString() {
+	cookie := Cookie{
+		Name: "id",
+		Value: "a b;\"c",
+		Path: "/x",
+		Domain: ".example.com",
+		Expires: Some(time.Unix(784111777, 0)),
+		MaxAge: 60,
+		Secure: true,
+		HttpOnly: true,
+		SameSite: SameSiteLaxMode,
+	}
+
+	expect.Equal(ref cookie.String(), ref "id=\"a bc\"; Path=/x; Domain=example.com; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=60; HttpOnly; Secure; SameSite=Lax")
+	deleted := Cookie{Name: "id", Value: "", Expires: None, MaxAge: -1}
+	expect.Equal(ref deleted.String(), ref "id=; Max-Age=0")
+	bad := Cookie{Name: "a b", Value: "v", Expires: None}
+	expect.Equal(ref bad.String(), ref "")
+}
+
+// A Set-Cookie line is read by RFC 6265 section 5.2: attributes by any
+// case, unknown ones skipped, a Max-Age of zero or less deleting, a Path
+// not starting with / none.
+func TestParseSetCookie() {
+	cookie := ParseSetCookie(" sid = \"xyz\" ; path=/a; DOMAIN=.Example.COM; max-age=0; secure; HttpOnly; SameSite=strict; Foo=bar").Expect("a cookie")
+	expect.Equal(ref cookie.Name, ref "sid")
+	expect.Equal(ref cookie.Value, ref "xyz")
+	expect.Equal(ref cookie.Path, ref "/a")
+	expect.Equal(ref cookie.Domain, ref "example.com")
+	expect.Equal(cookie.MaxAge, -1)
+	expect.True(cookie.Secure && cookie.HttpOnly)
+	expect.True(cookie.SameSite == SameSiteStrictMode)
+
+	relative := ParseSetCookie("a=1; Path=x").Expect("a cookie")
+	expect.Equal(ref relative.Path, ref "")
+	expect.True(ParseSetCookie("novalue").IsNone())
+	expect.True(ParseSetCookie("=v").IsNone())
+}
+
+// A cookie's date is read by section 5.1.1's algorithm, in its forms
+// browsers meet, and refused out of range.
+func TestParseCookieDate() {
+	want := time.Unix(784111777, 0)
+	for _, text := range []string{"Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "6 nov 1994 8:49:37"} {
+		expect.Equal(ref parseCookieDate(text.Bytes()), ref Some(want))
+	}
+
+	expect.Equal(parseCookieDate("Thu, 01 Jan 2037 00:00:00 GMT".Bytes()).Expect("a date").Year(), 2037)
+	expect.Equal(parseCookieDate("01-Jan-69 00:00:00".Bytes()).Expect("a date").Year(), 2069)
+	expect.True(parseCookieDate("31 Feb 2020 00:00:00".Bytes()).IsNone())
+	expect.True(parseCookieDate("01 Jan 1600 00:00:00".Bytes()).IsNone())
+	expect.True(parseCookieDate("no date".Bytes()).IsNone())
+}
+
+// A Cookie field's pairs are read by name, the first of a name winning.
+func TestRequestCookies() {
+	exchange := NewMemoryExchange("GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1; b=\"2\"\r\nCookie: a=3\r\n\r\n".Bytes()).Expect("an exchange")
+	exchange.Serve(ref Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		reply := []byte{}
+		reply.Extend((request.Cookie("a") ?? "none").Bytes())
+		reply.Extend((request.Cookie("b") ?? "none").Bytes())
+		reply.Extend((request.Cookie("c") ?? "none").Bytes())
+		reply.Push(byte('0' + len(request.Cookies())))
+		return Ok(respond.With(StatusOK).Cookie(ref Cookie{
+			Name: "seen",
+			Value: "yes",
+			Expires: None,
+		}).Bytes(ref reply))
+	}))
+
+	expect.Equal(ref exchange.Body().Text(), ref "12none3")
+	expect.Equal(ref exchange.Header().Get("set-cookie"), ref Some("seen=yes"))
+}

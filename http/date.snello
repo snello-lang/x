@@ -1,0 +1,255 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "time"
+
+// TimeFormat is the layout of RFC 9110's IMF-fixdate, the form a date is
+// sent in, for time's Format and Parse: Sun, 06 Nov 1994 08:49:37 GMT.
+const TimeFormat = "%a, %d %b %Y %H:%M:%S GMT"
+
+// The days and months as dates name them, three letters each, and the
+// days' full names, which the obsolete RFC 850 form writes.
+const dayNames = "SunMonTueWedThuFriSat"
+const monthNames = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+// The lengths of the three forms of a date: IMF-fixdate, asctime's, and
+// the shortest of RFC 850's, a Friday's.
+const fixdateLength = 29
+const asctimeLength = 24
+const rfc850Shortest = 30
+
+// The days from 0000-03-01 to 1970-01-01, and in 400 years of the
+// Gregorian calendar, which the conversion between days and dates counts
+// with, as Howard Hinnant's days_from_civil and civil_from_days do.
+const daysToUnixEpoch i64 = 719468
+const daysPerEra i64 = 146097
+
+// How far ahead of now a two-digit year of RFC 850's form may fall
+// before RFC 9110 section 5.6.7 reads it as a century earlier.
+const yearsAheadAllowed = 50
+
+// ParseTime reads a date in any of the three forms RFC 9110 section 5.6.7
+// asks a recipient to accept: IMF-fixdate, Sun, 06 Nov 1994 08:49:37 GMT;
+// RFC 850's, Sunday, 06-Nov-94 08:49:37 GMT; and asctime's, Sun Nov  6
+// 08:49:37 1994. A date that is none of them, or no real date, is None.
+func ParseTime(text ref string) time.Time? {
+	text_ := text.Bytes()
+	return match {
+		len(text_) == fixdateLength && text_[3] == ',' => parseFixdate(text_),
+		len(text_) == asctimeLength && text_[3] == ' ' => parseAsctime(text_),
+		len(text_) >= rfc850Shortest => parseRFC850(text_),
+		_ => None,
+	}
+}
+
+// AppendTime writes moment, in UTC, as IMF-fixdate to output. A moment
+// outside the years 0 to 9999, which the form's four digits cannot
+// write, is written as the nearest one inside them.
+func AppendTime(output mut []byte, moment time.Time) {
+	appendDate(output, moment.Unix())
+}
+
+// appendDate writes the moment seconds after 1970 began, UTC, as
+// IMF-fixdate to out: civil_from_days turns the days into a date, with
+// no table and no division by a variable.
+func appendDate(output mut []byte, seconds i64) {
+	clamped := min(max(seconds, daysFromCivil(0, 1, 1)*86400), daysFromCivil(9999, 12, 31)*86400+86399)
+	days := floorDivide(clamped, 86400)
+	secondOfDay := int(clamped - days*86400)
+	weekday := int((days%7 + 11) % 7) // 1970-01-01 was a Thursday, day 4
+	year, month, day := civilFromDays(days)
+
+	output.Extend(dayNames.Bytes()[weekday*3 : weekday*3+3])
+	output.Extend(", ".Bytes())
+	appendTwoDigits(output, day)
+	output.Push(' ')
+	output.Extend(monthNames.Bytes()[(month-1)*3 : month*3])
+	output.Push(' ')
+	appendFourDigits(output, year)
+	output.Push(' ')
+	appendTwoDigits(output, secondOfDay/3600)
+	output.Push(':')
+	appendTwoDigits(output, secondOfDay/60%60)
+	output.Push(':')
+	appendTwoDigits(output, secondOfDay%60)
+	output.Extend(" GMT".Bytes())
+}
+
+// civilFromDays returns the year, month and day of the date days after
+// 1970-01-01.
+func civilFromDays(days i64) (int, int, int) {
+	shiftedDays := days + daysToUnixEpoch
+	era := floorDivide(shiftedDays, daysPerEra)
+	dayOfEra := shiftedDays - era*daysPerEra
+	yearOfEra := (dayOfEra - dayOfEra/1460 + dayOfEra/36524 - dayOfEra/146096) / 365
+	dayOfYear := dayOfEra - (365*yearOfEra + yearOfEra/4 - yearOfEra/100)
+	shifted := (5*dayOfYear + 2) / 153 // the month, counted from March
+	day := int(dayOfYear - (153*shifted+2)/5 + 1)
+	month := int(if shifted < 10 { shifted + 3 } else { shifted - 9 })
+	year := int(yearOfEra + era*400)
+	return (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+// daysFromCivil returns the days from 1970-01-01 to a date.
+func daysFromCivil(year int, month int, day int) i64 {
+	marchYear := i64(if month <= 2 { year - 1 } else { year })
+	era := floorDivide(marchYear, 400)
+	yearOfEra := marchYear - era*400
+	shifted := i64(if month > 2 { month - 3 } else { month + 9 })
+	dayOfYear := (153*shifted+2)/5 + i64(day) - 1
+	dayOfEra := yearOfEra*365 + yearOfEra/4 - yearOfEra/100 + dayOfYear
+	return era*daysPerEra + dayOfEra - daysToUnixEpoch
+}
+
+// parseFixdate reads Sun, 06 Nov 1994 08:49:37 GMT.
+func parseFixdate(text ref []byte) time.Time? {
+	dayIndex(text[0:3])?
+	if text[4] != ' ' || text[7] != ' ' || text[11] != ' ' || text[16] != ' ' || text[25:29].Text() != " GMT" {
+		return None
+	}
+
+	day := digits(text[5:7])?
+	month := monthIndex(text[8:11])? + 1
+	year := digits(text[12:16])?
+	return moment(year, month, day, text[17:25])
+}
+
+// parseAsctime reads Sun Nov  6 08:49:37 1994, the day padded with a
+// space.
+func parseAsctime(text ref []byte) time.Time? {
+	dayIndex(text[0:3])?
+	if text[7] != ' ' || text[10] != ' ' || text[19] != ' ' {
+		return None
+	}
+
+	month := monthIndex(text[4:7])? + 1
+	day := if text[8] == ' ' { digits(text[9:10])? } else { digits(text[8:10])? }
+	year := digits(text[20:24])?
+	return moment(year, month, day, text[11:19])
+}
+
+// parseRFC850 reads Sunday, 06-Nov-94 08:49:37 GMT, its two-digit year
+// read as the one nearest now that is not more than 50 years ahead.
+func parseRFC850(text ref []byte) time.Time? {
+	comma := text.Index(',')?
+	weekday := dayIndex(text[0:3])?
+	if text[0:comma].Text() != *fullDayName(weekday) {
+		return None
+	}
+
+	rest := text[comma+1:]
+	if len(rest) != 23 || rest[0] != ' ' || rest[3] != '-' || rest[7] != '-' || rest[10] != ' ' || rest[19:23].Text() != " GMT" {
+		return None
+	}
+
+	day := digits(rest[1:3])?
+	month := monthIndex(rest[4:7])? + 1
+	shortYear := digits(rest[8:10])?
+	thisYear := time.Now().Year()
+	year := thisYear - thisYear%100 + shortYear
+	if year > thisYear+yearsAheadAllowed {
+		year -= 100
+	}
+
+	return moment(year, month, day, rest[11:19])
+}
+
+// moment returns the time of a date and a clock, 08:49:37, or None when
+// either is no real one.
+func moment(year int, month int, day int, clock ref []byte) time.Time? {
+	if clock[2] != ':' || clock[5] != ':' {
+		return None
+	}
+
+	hour := digits(clock[0:2])?
+	minute := digits(clock[3:5])?
+	second := digits(clock[6:8])?
+	if day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 60 {
+		return None
+	}
+
+	seconds := daysFromCivil(year, month, day)*86400 + i64(hour*3600+minute*60+min(second, 59))
+	return Some(time.Unix(seconds, 0))
+}
+
+// daysInMonth returns the days of a month of a year.
+func daysInMonth(year int, month int) int {
+	return match month {
+		2 => if year%4 == 0 && (year%100 != 0 || year%400 == 0) { 29 } else { 28 },
+		4 | 6 | 9 | 11 => 30,
+		_ => 31,
+	}
+}
+
+// dayIndex returns which day of the week a three-letter name is, Sun
+// being 0.
+func dayIndex(name ref []byte) int? {
+	return nameIndex(dayNames.Bytes(), name)
+}
+
+// monthIndex returns which month a three-letter name is, Jan being 0.
+func monthIndex(name ref []byte) int? {
+	return nameIndex(monthNames.Bytes(), name)
+}
+
+// nameIndex returns where a three-letter name is among names, counted in
+// names.
+func nameIndex(names ref []byte, name ref []byte) int? {
+	for i := 0; i+3 <= len(names); i += 3 {
+		if names[i : i+3].Equal(name) {
+			return Some(i / 3)
+		}
+	}
+
+	return None
+}
+
+// fullDayName returns the full name of a day of the week, Sun being 0.
+func fullDayName(day int) ref string {
+	return match day {
+		0 => "Sunday",
+		1 => "Monday",
+		2 => "Tuesday",
+		3 => "Wednesday",
+		4 => "Thursday",
+		5 => "Friday",
+		_ => "Saturday",
+	}
+}
+
+// digits returns the number s writes in decimal digits, or None when a
+// byte of it is no digit.
+func digits(text ref []byte) int? {
+	value := 0
+	for _, character := range text {
+		if character < '0' || character > '9' {
+			return None
+		}
+
+		value = value*10 + int(character-'0')
+	}
+
+	return Some(value)
+}
+
+// appendTwoDigits writes n, 0 to 99, in two digits.
+func appendTwoDigits(output mut []byte, value int) {
+	output.Push(byte('0' + value/10))
+	output.Push(byte('0' + value%10))
+}
+
+// appendFourDigits writes n, 0 to 9999, in four digits.
+func appendFourDigits(output mut []byte, value int) {
+	appendTwoDigits(output, value/100)
+	appendTwoDigits(output, value%100)
+}
+
+// floorDivide returns dividend divided by divisor, which is above zero,
+// rounded down.
+func floorDivide(dividend i64, divisor i64) i64 {
+	quotient := dividend / divisor
+	return if dividend%divisor < 0 { quotient - 1 } else { quotient }
+}

@@ -1,0 +1,77 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+// The severities OpenTelemetry's log data model gives each level: the
+// first number of each of its ranges, DEBUG, INFO, WARN and ERROR.
+const debugSeverity = 5
+const infoSeverity = 9
+const warnSeverity = 13
+const errorSeverity = 17
+
+// A Level is how much a line matters: DebugLevel for what only a
+// developer reads, InfoLevel for what the program did, WarnLevel for
+// what may need a look, ErrorLevel for what failed. A logger writes the
+// lines at its level and above. Each name ends in Level, which leaves
+// the names Debug, Info, Warn and Error to the functions that start a
+// line at each.
+enum Level impl Copy, Eq {
+	DebugLevel
+	InfoLevel
+	WarnLevel
+	ErrorLevel
+}
+
+// Severity returns the number OpenTelemetry's log data model gives the
+// level, 5 for DebugLevel, 9 for InfoLevel, 13 for WarnLevel and 17 for
+// ErrorLevel, so that a line keeps its level in the tools that read the
+// model.
+func (l Level) Severity() int {
+	return match l {
+		DebugLevel => debugSeverity,
+		InfoLevel => infoSeverity,
+		WarnLevel => warnSeverity,
+		ErrorLevel => errorSeverity,
+	}
+}
+
+// String returns the level's name as the text form writes it: DEBUG,
+// INFO, WARN or ERROR.
+func (l Level) String() string {
+	return match l {
+		DebugLevel => "DEBUG",
+		InfoLevel => "INFO",
+		WarnLevel => "WARN",
+		ErrorLevel => "ERROR",
+	}
+}
+
+// AtLeast reports whether l is as severe as level or more:
+// ErrorLevel.AtLeast(WarnLevel) is true, DebugLevel.AtLeast(InfoLevel)
+// false.
+func (l Level) AtLeast(level Level) bool {
+	return l.Severity() >= level.Severity()
+}
+
+// textName returns the level as the text form writes it, lent.
+func (l Level) textName() ref string {
+	return match l {
+		DebugLevel => "DEBUG",
+		InfoLevel => "INFO",
+		WarnLevel => "WARN",
+		ErrorLevel => "ERROR",
+	}
+}
+
+// jsonName returns the level as the JSON form writes it: debug, info,
+// warn or error.
+func (l Level) jsonName() ref string {
+	return match l {
+		DebugLevel => "debug",
+		InfoLevel => "info",
+		WarnLevel => "warn",
+		ErrorLevel => "error",
+	}
+}

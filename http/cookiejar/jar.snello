@@ -1,0 +1,312 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package cookiejar keeps a client's cookies as RFC 6265 section 5.3's
+// storage model keeps them, by domain and path, and gives each request
+// the ones it is to carry, section 5.4. A Jar is an x/http CookieJar:
+//
+//	jar := cookiejar.New(cookiejar.PublicSuffixes())
+//	client := http.NewClientWithJar(http.ClientSettings{}, jar)
+//
+// A cookie a response sets for a public suffix, a domain under which
+// unrelated parties register names, com or co.uk, is refused, so that no
+// site sets one for every other; the suffixes come from the
+// PublicSuffixList the jar is made with, publicsuffix.org's list
+// PublicSuffixes gives or a program's own.
+package cookiejar
+
+import (
+	"net"
+	"sync"
+	"time"
+
+	"http"
+	"url"
+)
+
+// The scheme whose requests carry a Secure cookie, which a client of
+// http:// alone never sends and never keeps, as RFC 6265bis section 5.6
+// refuses one an insecure origin sets.
+const secureScheme = "https"
+
+// The most a cookie lives, as RFC 6265bis section 5.6 caps an expiry,
+// 400 days in seconds, and the most cookies the jar keeps for a domain
+// and in all, RFC 6265 section 6.1's least a user agent keeps: past
+// them the oldest goes.
+const mostLifetime = 34560000
+const mostPerDomain = 50
+const mostCookies = 3000
+
+// A PublicSuffixList says which domains are public suffixes: the
+// longest suffix of domain, lower-cased ASCII, that the list names.
+trait PublicSuffixList: Send {
+	func (l ref Self) PublicSuffix(domain ref string) string
+}
+
+// A Jar keeps cookies by domain and path, in memory, shared by every
+// clone of the client it serves, under a lock.
+struct Jar impl http.CookieJar {
+	suffixes sync.Arc<PublicSuffixList>
+	entries  sync.Arc<sync.Mutex<[]entry>>
+}
+
+// SetCookies keeps the cookies a response to target set, by section 5.3:
+// a cookie its domain does not cover, set for a public suffix, or Secure
+// from a request that was not, is refused; one that expired removes the
+// one it names.
+func (j ref Jar) SetCookies(target ref url.URL, cookies ref []http.Cookie) {
+	host := canonicalHost(target.Hostname()) ?? return
+	secure := *target.Scheme() == secureScheme
+	now := time.Now()
+	guard := j.entries.Get().Lock()
+	entries := guard.Get()
+	for _, cookie := range cookies {
+		kept := j.newEntry(cookie, ref host, target.Path(), secure, now) ?? continue
+		expired := kept.expired(now)
+		var existing int? = None
+		for i := 0; i < len(entries); i++ {
+			if entries[i].sameCookie(ref kept) {
+				existing = Some(i)
+				break
+			}
+		}
+
+		match existing {
+			Some(index) => {
+				if expired {
+					entries.Remove(index)
+				} else {
+					created := entries[index].created
+					entries[index] = kept
+					entries[index].created = created
+				}
+			},
+			None => {
+				if !expired {
+					makeRoom(entries, ref kept.domain, now)
+					entries.Push(kept)
+				}
+			},
+		}
+	}
+}
+
+// Cookies returns the cookies a request to target carries, section 5.4:
+// those whose domain and path match it and that have not expired, Secure
+// ones only over https, the longer paths first, then the older.
+func (j ref Jar) Cookies(target ref url.URL) []http.Cookie {
+	host := canonicalHost(target.Hostname()) ?? return []http.Cookie{}
+	secure := *target.Scheme() == secureScheme
+	path := if target.Path().Len() == 0 { "/" } else { target.Path().Clone() }
+	now := time.Now()
+	guard := j.entries.Get().Lock()
+	entries := guard.Get()
+	chosen := []int{}
+	kept := 0
+	for i := 0; i < len(entries); i++ {
+		if entries[i].expired(now) {
+			continue
+		}
+
+		entries.Swap(kept, i)
+		entry := ref entries[kept]
+		kept += 1
+		if entry.secure && !secure {
+			continue
+		}
+
+		domainMatches := if entry.hostOnly { host == entry.domain } else { domainMatch(ref host, ref entry.domain) }
+		if domainMatches && pathMatch(ref path, ref entry.path) {
+			chosen.Push(kept - 1)
+		}
+	}
+
+	entries.Truncate(kept)
+	chosen.SortBy(func(a ref int, b ref int) bool {
+		first := ref entries[*a]
+		second := ref entries[*b]
+		return match {
+			first.path.Len() != second.path.Len() => first.path.Len() > second.path.Len(),
+			_ => first.created.Before(second.created),
+		}
+	})
+
+	cookies := []http.Cookie{}
+	for _, index := range ref chosen {
+		cookies.Push(http.Cookie{Name: entries[*index].name.Clone(), Value: entries[*index].value.Clone(), Expires: None})
+	}
+
+	return cookies
+}
+
+// newEntry returns the entry of cookie, set by a response to host at
+// path, or None when section 5.3 refuses it.
+func (j ref Jar) newEntry(cookie ref http.Cookie, host ref string, path ref string, secure bool, now time.Time) entry? {
+	if cookie.Secure && !secure {
+		return None
+	}
+
+	domain := host.Clone()
+	hostOnly := true
+	if cookie.Domain.Len() > 0 {
+		wanted := canonicalHost(ref cookie.Domain)?
+		if isAddress(host) {
+			if wanted != *host {
+				return None
+			}
+		} else if j.suffixes.Get().PublicSuffix(ref wanted) == wanted {
+			if wanted != *host {
+				return None // a public suffix: a cookie for every site under it
+			}
+		} else {
+			if !domainMatch(host, ref wanted) {
+				return None
+			}
+
+			domain = wanted
+			hostOnly = false
+		}
+	}
+
+	latest := now.Add(time.Duration(mostLifetime) * time.Second)
+	var expires time.Time? = None
+	if cookie.MaxAge != 0 {
+		seconds := min(cookie.MaxAge, mostLifetime)
+		expires = Some(now.Add(time.Duration(seconds) * time.Second))
+	} else if moment := cookie.Expires {
+		expires = Some(if moment.After(latest) { latest } else { moment })
+	}
+
+	return Some(entry{
+		name: cookie.Name.Clone(),
+		value: cookie.Value.Clone(),
+		domain: domain,
+		path: if cookie.Path.Len() > 0 { cookie.Path.Clone() } else { defaultPath(path) },
+		secure: cookie.Secure,
+		hostOnly: hostOnly,
+		expires: expires,
+		created: now,
+	})
+}
+
+// An entry is a cookie as the jar keeps it, section 5.3: its name, value,
+// domain and path, whether only its host gets it, and when it expires,
+// none for a cookie of the session.
+struct entry {
+	name     string
+	value    string
+	domain   string
+	path     string
+	secure   bool
+	hostOnly bool
+	expires  time.Time?
+	created  time.Time
+}
+
+// sameCookie reports whether e and other are the same cookie, by name,
+// domain and path, so that one replaces the other.
+func (e ref entry) sameCookie(other ref entry) bool {
+	return e.name == other.name && e.domain == other.domain && e.path == other.path
+}
+
+// expired reports whether the entry has expired at now.
+func (e ref entry) expired(now time.Time) bool {
+	return match ref e.expires {
+		Some(moment) => !moment.After(now),
+		None => false,
+	}
+}
+
+// New returns a jar that refuses cookies for the public suffixes of
+// suffixes.
+func New(suffixes PublicSuffixList) Jar {
+	return Jar{suffixes: sync.NewArc(suffixes), entries: sync.NewArc(sync.NewMutex([]entry{}))}
+}
+
+// makeRoom removes the cookies expired at now, and then, as section 5.3
+// orders it, the oldest cookie of domain when the domain has as many as
+// the jar keeps for one, and the oldest of all when the jar is full.
+func makeRoom(entries mut []entry, domain ref string, now time.Time) {
+	kept := 0
+	for i := 0; i < len(entries); i++ {
+		if !entries[i].expired(now) {
+			entries.Swap(kept, i)
+			kept += 1
+		}
+	}
+
+	entries.Truncate(kept)
+	var oldestOfDomain int? = None
+	var oldest int? = None
+	count := 0
+	for i := 0; i < len(entries); i++ {
+		if entries[i].domain == *domain {
+			count += 1
+			if oldestOfDomain.IsNone() || entries[i].created.Before(entries[oldestOfDomain ?? 0].created) {
+				oldestOfDomain = Some(i)
+			}
+		}
+
+		if oldest.IsNone() || entries[i].created.Before(entries[oldest ?? 0].created) {
+			oldest = Some(i)
+		}
+	}
+
+	if count >= mostPerDomain {
+		entries.Remove(oldestOfDomain ?? 0)
+	} else if len(entries) >= mostCookies {
+		entries.Remove(oldest ?? 0)
+	}
+}
+
+// canonicalHost returns host lower-cased in ASCII, its labels encoded by
+// Punycode, without a trailing dot, or None for a host that cannot be.
+func canonicalHost(host ref string) string? {
+	trimmed := host.TrimSuffix(".")
+	if trimmed.Len() == 0 {
+		return None
+	}
+
+	return toASCII(ref trimmed.TrimPrefix(".").Clone())
+}
+
+// domainMatch reports whether host domain-matches domain, section 5.1.3:
+// it is domain, or a name under it, and no IP address.
+func domainMatch(host ref string, domain ref string) bool {
+	if *host == *domain {
+		return true
+	}
+
+	return host.HasSuffix(ref ("." + domain)) && !isAddress(host)
+}
+
+// pathMatch reports whether a request's path matches a cookie's,
+// section 5.1.4: the same, or under it at a slash.
+func pathMatch(path ref string, cookiePath ref string) bool {
+	if *path == *cookiePath {
+		return true
+	}
+
+	if !path.HasPrefix(cookiePath) {
+		return false
+	}
+
+	return cookiePath.HasSuffix("/") || path.Bytes()[cookiePath.Len()] == '/'
+}
+
+// defaultPath returns the path a cookie set with none gets, section
+// 5.1.4: the request's path up to its last slash, or /.
+func defaultPath(path ref string) string {
+	if path.Len() == 0 || !path.HasPrefix("/") {
+		return "/"
+	}
+
+	last := path.LastIndex("/") ?? return "/"
+	return if last == 0 { "/" } else { path[:last].Clone() }
+}
+
+// isAddress reports whether host is an IP address.
+func isAddress(host ref string) bool {
+	return net.ParseAddr(host.TrimPrefix("[").TrimSuffix("]")).IsOk()
+}

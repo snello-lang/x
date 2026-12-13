@@ -1,0 +1,607 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The body the large write sends in one call: more than the socket's
+// buffers hold, so that the write waits on the client's reading.
+const largeBodySize = 8 << 20
+
+// A handler of the tests: it answers with the request's method and path.
+struct echoPath impl Handler {}
+
+func (e ref echoPath) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	body := respond.With(StatusOK).Stream()
+	body.WriteString(request.Method()).Ok()
+	body.WriteString(" ").Ok()
+	body.WriteString(request.Path()).Ok()
+	return Ok(body.End())
+}
+
+// A request is answered with its length and its body in one response.
+func TestServesARequest() {
+	server, port := startServer(echoPath{}, Settings{})
+	reply := exchange(port, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref reply, "HTTP/1.1 200 OK\r\nDate: ")
+	expect.Contains(ref reply, "\r\nContent-Length: 10\r\nConnection: close\r\n\r\nGET /hello")
+	server.Close()
+}
+
+// A handler of the tests that answers with the request's body, read
+// whole, and its length.
+struct echoBody impl Handler {}
+
+func (e ref echoBody) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	body := request.Bytes()?
+	reply := []byte("got ")
+	reply.Extend(ref body)
+	return Ok(respond.With(StatusOK).Bytes(ref reply))
+}
+
+// A handler of the tests that writes a body of the size its path names,
+// in pieces of 1,000 bytes, so that it outgrows the buffer.
+struct bigBody impl Handler {}
+
+func (b ref bigBody) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	size := strconv.Atoi(request.Path()[1:]).UnwrapOr(0)
+	piece := make([]byte, 1000)
+	for i := 0; i < len(piece); i++ {
+		piece[i] = byte('a' + i%26)
+	}
+
+	body := respond.With(StatusOK).Stream()
+	written := 0
+	for written < size {
+		count := min(1000, size-written)
+		body.Write(piece[:count]).Ok()
+		written += count
+	}
+
+	return Ok(body.End())
+}
+
+// Two requests on one connection, sent one after the other, are both
+// answered, and the connection stays open between them.
+func TestKeepAlive() {
+	server, port := startServer(echoPath{}, Settings{})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("GET /one HTTP/1.1\r\nHost: a\r\n\r\n").Expect("sent")
+	first := readFor(mut connection, 300*time.Millisecond)
+	expect.HasSuffix(ref first, "\r\n\r\nGET /one")
+	connection.WriteString("GET /two HTTP/1.1\r\nHost: a\r\n\r\n").Expect("sent")
+	second := readFor(mut connection, 300*time.Millisecond)
+	expect.HasSuffix(ref second, "\r\n\r\nGET /two")
+	server.Close()
+}
+
+// Requests sent together are answered in order, in one write.
+func TestPipelining() {
+	server, port := startServer(echoPath{}, Settings{})
+	reply := exchange(port, "GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\nPOST /3 HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\nxy")
+	first := reply.Index("GET /1").Expect("the first")
+	second := reply.Index("GET /2").Expect("the second")
+	third := reply.Index("POST /3").Expect("the third")
+	expect.True(first < second && second < third)
+	server.Close()
+}
+
+// A body of a length and a chunked one, with an extension and a trailer,
+// are read whole; bodies split across reads too.
+func TestRequestBodies() {
+	server, port := startServer(echoBody{}, Settings{})
+	sized := exchange(port, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+	expect.HasSuffix(ref sized, "got hello")
+	chunked := exchange(port, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;name=v\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: x\r\n\r\n")
+	expect.HasSuffix(ref chunked, "got hello world")
+
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab").Expect("sent")
+	time.Sleep(50 * time.Millisecond)
+	connection.WriteString("c\r\n").Expect("sent")
+	time.Sleep(50 * time.Millisecond)
+	connection.WriteString("0\r\n\r\nGET /after HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").Expect("sent")
+	split := readFor(mut connection, 500*time.Millisecond)
+	expect.Contains(ref split, "got abc")
+	expect.HasSuffix(ref split, "Connection: close\r\n\r\ngot ")
+	server.Close()
+}
+
+// A body that outgrows the buffer is sent chunked to HTTP/1.1 and ended
+// by the close for HTTP/1.0; a small one gets a length, and HTTP/1.0 keeps
+// its connection only when it asks.
+func TestResponseFraming() {
+	server, port := startServer(bigBody{}, Settings{})
+	chunked := exchange(port, "GET /10000 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.Contains(ref chunked, "Transfer-Encoding: chunked\r\n")
+	expect.HasSuffix(ref chunked, "\r\n0\r\n\r\n")
+	expect.Equal(len(dechunk(ref chunked)), 10000)
+
+	old := exchange(port, "GET /10000 HTTP/1.0\r\n\r\n")
+	expect.False(old.Contains("Transfer-Encoding"))
+	expect.False(old.Contains("keep-alive"))
+	expect.Equal(len(old)-old.Index("\r\n\r\n").Expect("a head")-4, 10000)
+
+	small := exchange(port, "GET /12 HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+	expect.Contains(ref small, "Content-Length: 12\r\nConnection: keep-alive\r\n")
+	server.Close()
+}
+
+// A request that expects 100 Continue gets it before its body is read.
+func TestExpectContinue() {
+	server, port := startServer(echoBody{}, Settings{})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").Expect("sent")
+	interim := readFor(mut connection, 300*time.Millisecond)
+	expect.Equal(ref interim, "HTTP/1.1 100 Continue\r\n\r\n")
+	connection.WriteString("data").Expect("sent")
+	final := readFor(mut connection, 300*time.Millisecond)
+	expect.HasPrefix(ref final, "HTTP/1.1 200 OK")
+	expect.HasSuffix(ref final, "got data")
+	server.Close()
+}
+
+// Every limit answers with its status: a declared body too large 413, a
+// chunked one too large fails to read, a head too large 431, a request
+// line too long 414.
+func TestLimits() {
+	server, port := startServer(echoBody{}, Settings{MaxHeaderBytes: 1024, MaxBodyBytes: 10})
+	declared := exchange(port, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\nhello world")
+	expect.HasPrefix(ref declared, "HTTP/1.1 413 Content Too Large")
+	chunked := exchange(port, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n")
+	expect.HasPrefix(ref chunked, "HTTP/1.1 413 Content Too Large")
+	expect.Contains(ref chunked, "Content-Type: application/problem+json\r\n")
+	expect.Contains(ref chunked, "\"status\":413")
+	long := "GET /" + strings.Repeat("a", 2000).Expect("a run") + " HTTP/1.1\r\nHost: a\r\n\r\n"
+	expect.HasPrefix(ref exchange(port, ref long), "HTTP/1.1 414 URI Too Long")
+	fields := "GET / HTTP/1.1\r\nHost: a\r\nX: " + strings.Repeat("b", 2000).Expect("a run") + "\r\n\r\n"
+	expect.HasPrefix(ref exchange(port, ref fields), "HTTP/1.1 431 Request Header Fields Too Large")
+	malformed := exchange(port, "GET / HTTP/1.1\r\nHost : a\r\n\r\n")
+	expect.HasPrefix(ref malformed, "HTTP/1.1 400 Bad Request")
+	expect.Contains(ref malformed, "Connection: close\r\n")
+	server.Close()
+}
+
+// A connection idle past its timeout is closed; a head that stops coming
+// is answered 408; a body that stops coming fails to read.
+func TestTimeouts() {
+	server, port := startServer(echoBody{}, Settings{IdleTimeout: 100 * time.Millisecond, ReadHeaderTimeout: 100 * time.Millisecond, ReadTimeout: 100 * time.Millisecond})
+	idle := net.Dial("127.0.0.1", port).Expect("a connection")
+	started := time.Now()
+	expect.Equal(ref readFor(mut idle, 2*time.Second), "")
+	expect.True(time.Since(started) < time.Second)
+
+	partial := net.Dial("127.0.0.1", port).Expect("a connection")
+	partial.WriteString("GET / HTTP/1.1\r\nHost").Expect("sent")
+	expect.HasPrefix(ref readFor(mut partial, 2*time.Second), "HTTP/1.1 408 Request Timeout")
+
+	body := net.Dial("127.0.0.1", port).Expect("a connection")
+	body.WriteString("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc").Expect("sent")
+	expect.HasPrefix(ref readFor(mut body, 2*time.Second), "HTTP/1.1 408 Request Timeout")
+	server.Close()
+}
+
+// A handler of the tests that answers after a fifth of a second.
+struct slow impl Handler {}
+
+func (s ref slow) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	time.Sleep(200 * time.Millisecond)
+	return Ok(respond.With(StatusOK).Text("done"))
+}
+
+// A shutdown under load lets the requests under way finish, each
+// answered and its connection closed after it, closes the connections
+// that wait for a request at once, and refuses new ones.
+func TestShutdownUnderLoad() {
+	server, port := startServer(slow{}, Settings{})
+	idle := net.Dial("127.0.0.1", port).Expect("a connection")
+	answers := make(chan string, 8)
+	for i := 0; i < 8; i++ {
+		spawn func(sent chan<- string) {
+			sent <- exchange(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		}(answers.Clone())
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	started := time.Now()
+	expect.True(server.Shutdown(5 * time.Second))
+	expect.True(time.Since(started) < 2*time.Second)
+	for i := 0; i < 8; i++ {
+		answer := <-answers ?? ""
+		if !answer.HasSuffix("Connection: close\r\n\r\ndone") {
+			expect.Failf("answer %q", answer)
+		}
+	}
+
+	expect.Equal(ref readFor(mut idle, time.Second), "")
+	expect.True(net.Dial("127.0.0.1", port).IsErr())
+}
+
+// A shutdown whose deadline passes cancels what is left, and says so.
+func TestShutdownDeadline() {
+	server, port := startServer(slow{}, Settings{})
+	spawn func() { exchange(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n") }()
+	time.Sleep(50 * time.Millisecond)
+	expect.False(server.Shutdown(10 * time.Millisecond))
+}
+
+// startServer serves handler on a loopback port in a task of its own and
+// returns the server and the port.
+func startServer<H: Handler>(handler H, settings Settings) (Server<H>, int) {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	server := NewServer("127.0.0.1", port, handler, settings)
+	spawn serveFor(server.Clone(), listener)
+	return (server, port)
+}
+
+// serveFor serves on l until the server ends.
+func serveFor<H: Handler>(server Server<H>, listener net.Listener) {
+	server.Serve(listener).Expect("served")
+}
+
+// exchange sends request to the server at port and returns all it
+// answers until it closes the connection, or two seconds pass.
+func exchange(port int, request ref string) string {
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString(request).Expect("the request sent")
+	connection.SetReadDeadline(time.Now().Add(2 * time.Second)).Expect("a deadline")
+	reply := []byte{}
+	buffer := make([]byte, 4096)
+	for {
+		match connection.Read(mut buffer) {
+			Ok(0) => break,
+			Ok(count) => reply.Extend(buffer[:count]),
+			Err(_) => break,
+		}
+	}
+
+	return string(reply)
+}
+
+// readFor returns what the connection sends until it closes or d passes
+// with nothing more.
+func readFor(connection mut net.Conn, wait time.Duration) string {
+	reply := []byte{}
+	buffer := make([]byte, 4096)
+	for {
+		connection.SetReadDeadline(time.Now().Add(wait)).Expect("a deadline")
+		match connection.Read(mut buffer) {
+			Ok(0) => break,
+			Ok(count) => reply.Extend(buffer[:count]),
+			Err(_) => break,
+		}
+	}
+
+	return string(reply)
+}
+
+// dechunk returns the body of a chunked response.
+func dechunk(reply ref string) []byte {
+	text := reply.Bytes()
+	at := reply.Index("\r\n\r\n").Expect("a head") + 4
+	body := []byte{}
+	for {
+		lineEnd := text[at:].Find("\r\n".Bytes()).Expect("a size line") + at
+		size := parseChunkSize(text[at:lineEnd]).Expect("a size")
+		if size == 0 {
+			return body
+		}
+
+		body.Extend(text[lineEnd+2 : lineEnd+2+int(size)])
+		at = lineEnd + 2 + int(size) + 2
+	}
+}
+
+// A handler of the tests for the findings of a review: each path answers
+// another way.
+struct findings impl Handler {}
+
+func (f ref findings) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	path := request.Path()
+	if *path == "/flush" {
+		body := respond.With(StatusOK).Stream()
+		body.WriteString("event").Ok()
+		body.Flush().Ok()
+		return Ok(body.End())
+	}
+
+	if *path == "/flush204" {
+		body := respond.With(StatusNoContent).Stream()
+		body.Flush().Ok()
+		return Ok(body.End())
+	}
+
+	if *path == "/short" {
+		return Ok(respond.With(StatusOK).Length(10).Empty())
+	}
+
+	if *path == "/large" {
+		return Ok(respond.With(StatusOK).Text(strings.Repeat("x", 5000).Expect("a run")))
+	}
+
+	if *path == "/framing" {
+		return Ok(respond.With(StatusOK).Header("Transfer-Encoding", "chunked").Header("Content-Length", "99").Text("ok"))
+	}
+
+	if *path == "/inform" || *path == "/inform-fail" {
+		hints := NewHeader()
+		hints.Add("Link", "</a.css>; rel=preload")
+		informed := respond
+		informed.Inform(StatusEarlyHints, ref hints)
+		if *path == "/inform-fail" {
+			return Err(Conflict("after hints"))
+		}
+
+		return Ok(informed.With(StatusOK).Text("final"))
+	}
+
+	if *path == "/unread" {
+		return Ok(respond.With(StatusOK).Text("ignored the body"))
+	}
+
+	return Ok(respond.With(StatusOK).Text(path))
+}
+
+// A response held while a request is partly read is sent before the
+// server waits for the rest, so that the client that waits for it gets
+// it, and the held output cannot grow.
+func TestPipelinedPartialRequest() {
+	server, port := startServer(findings{}, Settings{})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET /second HTTP/1.1\r\nHo").Expect("sent")
+	first := readFor(mut connection, 300*time.Millisecond)
+	expect.HasSuffix(ref first, "/first")
+	connection.WriteString("st: a\r\nConnection: close\r\n\r\n").Expect("sent")
+	expect.HasSuffix(ref readFor(mut connection, 300*time.Millisecond), "/second")
+	server.Close()
+}
+
+// Empty lines before a chunked request, and a request after a chunked
+// body that outgrows the read buffer, are served, not a fault.
+func TestChunkedThenMore() {
+	server, port := startServer(echoBody{}, Settings{MaxHeaderBytes: 1024})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("\r\nPOST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n").Expect("sent")
+	time.Sleep(50 * time.Millisecond)
+	long := "GET /after HTTP/1.1\r\nHost: a\r\nX: " + strings.Repeat("y", 900).Expect("a run") + "\r\nConnection: close\r\n\r\n"
+	connection.WriteString("5\r\nhello\r\n0\r\n\r\n" + long).Expect("sent")
+	reply := readFor(mut connection, 500*time.Millisecond)
+	expect.Contains(ref reply, "got hello")
+	expect.HasSuffix(ref reply, "got ")
+	server.Close()
+}
+
+// A HEAD request and a 204 whose stream was flushed carry no body, not
+// even the last chunk, so the next response on the connection is read
+// as one.
+func TestBodilessFlushed() {
+	server, port := startServer(findings{}, Settings{})
+	reply := exchange(port, "HEAD /flush HTTP/1.1\r\nHost: a\r\n\r\nGET /flush204 HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.False(reply.Contains("0\r\n\r\n"))
+	expect.False(reply.Contains("event"))
+	expect.Contains(ref reply, "\r\n\r\nHTTP/1.1 204 No Content\r\n")
+	expect.HasSuffix(ref reply, "\r\n\r\n/next")
+	server.Close()
+}
+
+// A target with a backslash is refused, so that no redirect built from
+// its path can point to another host.
+func TestNoRedirectToAnotherHost() {
+	server, port := startServer(routes(), Settings{})
+	for _, target := range []string{"/./\\evil.com", "/a/../\\evil.com", "/\\evil.com"} {
+		reply := exchange(port, "GET "+target+" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+		if !reply.HasPrefix("HTTP/1.1 400 Bad Request") {
+			expect.Failf("%s: %q", target, reply)
+		}
+	}
+
+	server.Close()
+}
+
+// The head's timeout runs from its first byte, apart from the idle one.
+func TestHeaderTimeoutApartFromIdle() {
+	server, port := startServer(findings{}, Settings{IdleTimeout: 5 * time.Second, ReadHeaderTimeout: 200 * time.Millisecond})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("GET / HTTP/1.1\r\n").Expect("sent")
+	started := time.Now()
+	reply := readFor(mut connection, 3*time.Second)
+	expect.HasPrefix(ref reply, "HTTP/1.1 408 Request Timeout")
+	expect.True(time.Since(started) < 2*time.Second)
+	server.Close()
+}
+
+// A declared length not met closes the connection after the response;
+// a whole body has its length, however large; framing fields a handler
+// sets are the server's, sent once.
+func TestDeclaredLengths() {
+	server, port := startServer(findings{}, Settings{})
+	short := exchange(port, "GET /short HTTP/1.1\r\nHost: a\r\n\r\nGET /never HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect.Contains(ref short, "Content-Length: 10\r\nConnection: close\r\n")
+	expect.False(short.Contains("/never"))
+
+	large := exchange(port, "GET /large HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.Contains(ref large, "Content-Length: 5000\r\n")
+	expect.False(large.Contains("chunked"))
+
+	framing := exchange(port, "GET /framing HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.Contains(ref framing, "Content-Length: 2\r\n")
+	expect.False(framing.Contains("Transfer-Encoding"))
+	expect.False(framing.Contains("99"))
+	server.Close()
+}
+
+// No informational response goes to HTTP/1.0; a problem after one is
+// still answered as the final response.
+func TestInformational() {
+	server, port := startServer(findings{}, Settings{})
+	old := exchange(port, "GET /inform HTTP/1.0\r\n\r\n")
+	expect.HasPrefix(ref old, "HTTP/1.1 200 OK")
+	failed := exchange(port, "GET /inform-fail HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref failed, "HTTP/1.1 103 Early Hints\r\n")
+	expect.Contains(ref failed, "\r\n\r\nHTTP/1.1 409 Conflict\r\n")
+	server.Close()
+}
+
+// A body the handler left unread is drained, and the connection carries
+// the next request; an HTTP/1.0 request that expects 100 Continue gets
+// none.
+func TestUnreadBodyAndOldExpect() {
+	server, port := startServer(findings{}, Settings{})
+	reply := exchange(port, "POST /unread HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.HasSuffix(ref reply, "/next")
+	old := exchange(port, "POST /unread HTTP/1.0\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nab")
+	expect.False(old.Contains("100 Continue"))
+	server.Close()
+}
+
+// A connection's entry leaves the server's state when the connection
+// ends, however soon after its accept.
+func TestRegistryEmpties() {
+	server, port := startServer(findings{}, Settings{})
+	for i := 0; i < 200; i++ {
+		net.Dial("127.0.0.1", port).Expect("a connection")
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	expect.Equal(len(server.shared.Get().Lock().Get().connections), 0)
+	server.Close()
+}
+
+// A refusal of a body too large is read by a client still sending it.
+func TestRefusalLingers() {
+	server, port := startServer(echoBody{}, Settings{MaxBodyBytes: 10})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n").Expect("sent")
+	connection.Write(ref make([]byte, 200000)).Ok()
+	expect.HasPrefix(ref readFor(mut connection, time.Second), "HTTP/1.1 413 Content Too Large")
+	server.Close()
+}
+
+// A server serves once, and refuses settings it cannot serve with.
+func TestServeRefusals() {
+	server, port := startServer(findings{}, Settings{})
+	for !server.shared.Get().Lock().Get().served {
+		time.Sleep(time.Millisecond)
+	}
+
+	second := net.Listen("127.0.0.1", 0).Expect("a listener")
+	expect.True(server.Serve(second).IsErr())
+	server.Close()
+
+	tiny := NewServer("127.0.0.1", 0, findings{}, Settings{MaxHeaderBytes: 0})
+	expect.True(tiny.Serve(net.Listen("127.0.0.1", 0).Expect("a listener")).IsErr())
+	expect.True(port > 0)
+}
+
+// A body that keeps coming, each piece within the read timeout, is read
+// however long it takes in all: the timeout bounds each read, not the
+// body.
+func TestSteadyUploadSurvives() {
+	server, port := startServer(echoBody{}, Settings{ReadTimeout: 100 * time.Millisecond})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\n").Expect("sent")
+	for _, piece := range []string{"a", "b", "c", "d", "e"} {
+		time.Sleep(60 * time.Millisecond)
+		connection.WriteString(ref piece).Expect("sent")
+	}
+
+	expect.HasSuffix(ref readFor(mut connection, 2*time.Second), "got abcde")
+	server.Close()
+}
+
+// A compressed response keeps its connection for the next request, even
+// one whose body gzip made longer than the bytes the handler wrote.
+func TestCompressedKeepsConnection() {
+	server, port := startServer(Compressed(bodies{}), Settings{})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\nGET /random HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\nGET /small HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").Expect("sent")
+	reply := readFor(mut connection, 2*time.Second)
+	expect.Equal(len(reply.Split("HTTP/1.1 200 OK")), 4)
+	expect.HasSuffix(ref reply, "tiny")
+	server.Close()
+}
+
+// A handler of the tests that declares a length and writes less.
+struct shortBody impl Handler {}
+
+func (s ref shortBody) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	body := respond.With(StatusOK).Length(10).Stream()
+	body.WriteString("abcde").Ok()
+	return Ok(body.End())
+}
+
+// A body shorter than the length its response declared leaves the client
+// unable to find the next response, so the connection closes after it
+// and the next request is not answered on it.
+func TestShortBodyCloses() {
+	server, port := startServer(shortBody{}, Settings{})
+	started := time.Now()
+	reply := exchange(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect.True(time.Since(started) < time.Second) // closed by the server, not ended by the wait
+	expect.Equal(len(reply.Split("HTTP/1.1 200 OK")), 2)
+	expect.Contains(ref reply, "Content-Length: 10\r\n")
+	server.Close()
+}
+
+// A handler of the tests that sends a large body in one call.
+struct largeBody impl Handler {}
+
+func (l ref largeBody) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	return Ok(respond.With(StatusOK).Bytes(ref make([]byte, largeBodySize)))
+}
+
+// A body sent in one call to a client that keeps reading it, if more
+// slowly than the write timeout allows the whole, is written to its end:
+// the timeout bounds each slice of the write.
+func TestLargeWriteToSteadyReader() {
+	server, port := startServer(largeBody{}, Settings{WriteTimeout: 200 * time.Millisecond})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	connection.WriteString("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").Expect("sent")
+	buffer := make([]byte, 262144)
+	total := 0
+	for {
+		time.Sleep(20 * time.Millisecond)
+		connection.SetReadDeadline(time.Now().Add(2 * time.Second)).Expect("a deadline")
+		match connection.Read(mut buffer) {
+			Ok(0) => break,
+			Ok(count) => total += count,
+			Err(_) => break,
+		}
+	}
+
+	expect.True(total > largeBodySize)
+	server.Close()
+}
+
+// A connection that served request after request is still closed once
+// it idles: its deadline, left standing while requests came, ends the
+// wait no later than the idle timeout after the last one, and no earlier
+// than three quarters of it.
+func TestIdleAfterBusy() {
+	server, port := startServer(echoPath{}, Settings{IdleTimeout: 400 * time.Millisecond})
+	connection := net.Dial("127.0.0.1", port).Expect("a connection")
+	buffer := make([]byte, 4096)
+	for i := 0; i < 20; i++ {
+		connection.WriteString("GET / HTTP/1.1\r\nHost: a\r\n\r\n").Expect("sent")
+		connection.SetReadDeadline(time.Now().Add(2 * time.Second)).Expect("a deadline")
+		expect.True(connection.Read(mut buffer).UnwrapOr(0) > 0)
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	last := time.Now()
+	connection.SetReadDeadline(time.Now().Add(2 * time.Second)).Expect("a deadline")
+	expect.Equal(ref connection.Read(mut buffer).UnwrapOr(-1), ref 0)
+	idled := time.Since(last)
+	expect.True(idled >= 250*time.Millisecond) // three quarters of the timeout, less the pause before the last request
+	expect.True(idled < 600*time.Millisecond)
+	server.Close()
+}

@@ -1,0 +1,283 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"encoding/json"
+	"io"
+	"net"
+	"sync"
+
+	"compress/gzip"
+	"url"
+)
+
+// The most bytes of a body that is no problem's ErrorForStatus keeps as
+// the detail, and the most of an error's body it reads at all.
+const problemDetailLimit = 512
+const errorBodyLimit = 65536
+
+// A Response is a server's answer to a client's request: its status, its
+// fields and its body, which is read as it comes, decoded from its
+// framing and, when the client asked for gzip itself, from gzip. Text,
+// Bytes and JSON read the body whole; Body reads it in pieces. It owns
+// its connection, which nothing has to close: a response read to its
+// end gives the connection back to the client's pool as it is dropped,
+// and one dropped before its end closes it.
+//
+//	items := http.Get("http://api.test/items").Send()?.ErrorForStatus()?.JSON<[]Item>()?
+struct Response impl Drop {
+	status   int
+	minor    int
+	header   Header
+	raw      rawBody
+	decoded  bool                    // the client asked for gzip, and the body is gzip, which Body decodes
+	reusable bool                    // the connection may carry another request after the body
+	target   url.URL                 // the URL the response answers, after any redirect
+	limit    i64                     // the most bytes Bytes, Text and JSON read; zero or less is no limit
+	pool     sync.Arc<clientShared>?
+	key      string                  // the pool's key of the connection
+}
+
+// StatusCode returns the response's status, 200.
+func (r ref Response) StatusCode() int {
+	return r.status
+}
+
+// Status returns the response's status and its reason, "200 OK".
+func (r ref Response) Status() string {
+	output := []byte{}
+	appendDecimal(mut output, i64(r.status))
+	output.Push(' ')
+	output.Extend(StatusText(r.status).Bytes())
+	return string(output)
+}
+
+// Proto returns the response's protocol, HTTP/1.1 or HTTP/1.0.
+func (r ref Response) Proto() ref string {
+	return if r.minor == 0 { http10 } else { http11 }
+}
+
+// Header lends the response's fields. A body the client decoded from
+// gzip has no Content-Encoding and no Content-Length.
+func (r ref Response) Header() ref Header {
+	return ref r.header
+}
+
+// URL lends the URL the response answers, after any redirect.
+func (r ref Response) URL() ref url.URL {
+	return ref r.target
+}
+
+// ContentLength returns the body's length, or None when the response
+// declares none, or the client decodes it.
+func (r ref Response) ContentLength() i64? {
+	if r.decoded {
+		return None
+	}
+
+	return match r.raw.state.kind {
+		noBody => Some(0),
+		lengthBody => Some(r.raw.state.declared),
+		_ => None,
+	}
+}
+
+// Cookies returns the cookies the response sets, from its Set-Cookie
+// fields, read by RFC 6265 section 5.2.
+func (r ref Response) Cookies() []Cookie {
+	cookies := []Cookie{}
+	for _, value := range r.header.Values(setCookieField) {
+		if cookie := ParseSetCookie(value) {
+			cookies.Push(cookie)
+		}
+	}
+
+	return cookies
+}
+
+// Body lends the reader of the body, decoded, which reads the connection
+// as the caller reads it. A gzip body whose header is malformed is a 502
+// problem.
+func (keep r mut Response) Body() Result<ResponseBody, Problem> {
+	if r.decoded {
+		reader := gzip.NewReader(mut r.raw).MapErr(problemOfTransport)?
+		return Ok(ResponseBody{plain: None, gzipped: Some(reader)})
+	}
+
+	return Ok(ResponseBody{plain: Some(mut r.raw), gzipped: None})
+}
+
+// Bytes reads the whole body, decoded, up to the client's MaxBodyBytes,
+// and returns it; a body that cannot be read is a problem, 502 or 504,
+// and one past the limit 502, the server having sent more than the
+// client takes.
+func (r Response) Bytes() Result<[]byte, Problem> {
+	limit := r.limit
+	owned := r
+	body := owned.Body()?
+	return readAtMost(mut body, limit)
+}
+
+// Text reads the whole body as text.
+func (r Response) Text() Result<string, Problem> {
+	return Ok(string(r.Bytes()?))
+}
+
+// JSON reads the whole body as JSON, a value of T; a body that is no
+// such value is a 502 problem, the server having answered what the
+// client cannot use.
+func (r Response) JSON<T>() Result<T, Problem> {
+	text := r.Text()?
+	return json.Unmarshal<T>(ref text).MapErr(func(cause json.Error) Problem { return ProblemOf(StatusBadGateway, ref ("the body is no JSON of the type asked for: " + cause.Error())) })
+}
+
+// ErrorForStatus returns the response when its status is 2xx, and the
+// problem it answers with otherwise: the server's own, read from an
+// application/problem+json body as RFC 9457 writes it, or one of its
+// status, its body's first bytes the detail. A Snello server's problem
+// so reaches the client as it was, and a handler's ? passes it on.
+func (r Response) ErrorForStatus() Result<Response, Problem> {
+	if r.status >= 200 && r.status < 300 {
+		return Ok(r)
+	}
+
+	status := r.status
+	isProblem := match r.header.Get(contentTypeField) {
+		Some(value) => equalFold(trimSpace(value.Bytes()[0:value.Bytes().Index(';') ?? value.Len()]), problemType.Bytes()),
+		None => false,
+	}
+
+	owned := r
+	text := match owned.Body() {
+		Ok(body) => {
+			reader := body
+			string(readPrefix(mut reader, errorBodyLimit))
+		},
+		Err(_) => "",
+	}
+
+	if isProblem {
+		if problem := problemFromJSON(ref text, status) {
+			return Err(problem)
+		}
+	}
+
+	detail := if text.Len() > problemDetailLimit { text[:problemDetailLimit].Clone() } else { text }
+	return Err(ProblemOf(status, ref detail.TrimSpace()))
+}
+
+// Drop gives the connection back to the pool when the body was read to
+// its end and the connection may carry another request, and closes it
+// otherwise.
+func (r mut Response) Drop() {
+	connection := take(mut r.raw.connection) ?? return
+	pool := ref r.pool ?? return
+	pool.Get().release(ref r.key, connection, r.reusable && r.raw.ended())
+}
+
+// discard reads and drops the body, up to most bytes, so that the
+// connection can carry the next request, as a redirect's is.
+func (r mut Response) discard(most i64) {
+	buffer := make([]byte, 4096)
+	var read i64 = 0
+	for read < most && !r.raw.ended() {
+		match r.raw.Read(mut buffer) {
+			Ok(0) => return,
+			Ok(count) => read += i64(count),
+			Err(_) => return,
+		}
+	}
+}
+
+// A ResponseBody is the reader of a response's body, decoded.
+struct ResponseBody impl io.Reader {
+	plain   mut rawBody?
+	gzipped gzip.Reader<rawBody>?
+}
+
+// Read reads the body's next bytes into buffer, and returns how many, 0
+// at its end. It is io.Reader's method.
+func (b mut ResponseBody) Read(buffer mut []byte) Result<int, io.Error> {
+	if raw := mut b.plain {
+		return raw.Read(buffer)
+	}
+
+	if reader := mut b.gzipped {
+		return reader.Read(buffer)
+	}
+
+	return Ok(0)
+}
+
+// A rawBody is a response's body as the connection carries it: what was
+// read past its head, then the connection, decoded from its framing.
+struct rawBody impl io.Reader {
+	connection net.Conn?
+	buffered   []byte
+	spare      []byte
+	state      framingState
+}
+
+// Read reads the body's next bytes into buffer, decoded from its
+// framing. It is io.Reader's method.
+func (b mut rawBody) Read(buffer mut []byte) Result<int, io.Error> {
+	connection := mut b.connection ?? return Ok(0)
+	if len(b.spare) == 0 && b.state.kind == chunkedBody {
+		b.spare = make([]byte, chunkLineLimit)
+	}
+
+	state := replace(mut b.state, newFramingState(noBody, 0, 0))
+	body := Body{source: fromConnection(connection), buffered: ref b.buffered, spare: mut b.spare, state: state, timeout: 0} // the client's deadline bounds the whole request
+	result := body.Read(buffer)
+	b.state = body.state
+	return result
+}
+
+// ended reports whether the body was read to its end.
+func (b ref rawBody) ended() bool {
+	return match b.state.kind {
+		noBody => true,
+		lengthBody => b.state.remaining == 0,
+		chunkedBody => b.state.phase == done,
+		closeBody => b.state.closed,
+	}
+}
+
+// readAtMost reads body to its end, or fails past limit bytes, zero or
+// less being no limit.
+func readAtMost(body mut ResponseBody, limit i64) Result<[]byte, Problem> {
+	output := []byte{}
+	buffer := make([]byte, 16384)
+	for {
+		count := body.Read(mut buffer).MapErr(problemOfTransport)?
+		if count == 0 {
+			return Ok(output)
+		}
+
+		if limit > 0 && i64(len(output)+count) > limit {
+			return Err(ProblemOf(StatusBadGateway, "the response's body is larger than the client takes"))
+		}
+
+		output.Extend(buffer[:count])
+	}
+}
+
+// readPrefix reads body up to limit bytes and keeps what it read, for a
+// body whose first bytes are what is wanted, an error's.
+func readPrefix(body mut ResponseBody, limit int) []byte {
+	output := []byte{}
+	buffer := make([]byte, 16384)
+	for len(output) < limit {
+		count := body.Read(mut buffer[:min(len(buffer), limit-len(output))]).UnwrapOr(0)
+		if count == 0 {
+			return output
+		}
+
+		output.Extend(buffer[:count])
+	}
+
+	return output
+}

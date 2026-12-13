@@ -1,0 +1,59 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"expect"
+	"time"
+)
+
+// A context's fields come first on every line of its logger, in each
+// form, after the context of the logger it was made from.
+func TestContext() {
+	text := newCaptured()
+	base := NewText(text.Clone()).With().Str("app", "x").Logger()
+	request := base.With().Str("request", "r1").Int("try", 2).Logger()
+	request.Info().Int("status", 200).Msg("served")
+	base.Info().Msg("idle")
+	expect.Equal(ref text.text(), ref "time=TIME level=INFO app=x request=r1 try=2 status=200 msg=served\ntime=TIME level=INFO app=x msg=idle\n")
+
+	json := newCaptured()
+	NewJSON(json.Clone()).With().Str("app", "x").Logger().Info().Int("status", 200).Msg("served")
+	expect.Equal(ref json.text(), ref "{\"level\":\"info\",\"time\":\"TIME\",\"app\":\"x\",\"status\":200,\"message\":\"served\"}\n")
+}
+
+// A group a context opens holds the context's fields after it and
+// every line's, in each form; the message stays the line's own.
+func TestContextGroup() {
+	text := newCaptured()
+	NewText(text.Clone()).With().Group("req").Str("id", "r1").Logger().Info().Int("status", 200).Msg("served")
+	expect.Equal(ref text.text(), ref "time=TIME level=INFO req.id=r1 req.status=200 msg=served\n")
+
+	json := newCaptured()
+	NewJSON(json.Clone()).With().Group("req").Str("id", "r1").Logger().Info().Int("status", 200).Msg("served")
+	expect.Equal(ref json.text(), ref "{\"level\":\"info\",\"time\":\"TIME\",\"req\":{\"id\":\"r1\",\"status\":200},\"message\":\"served\"}\n")
+
+	empty := newCaptured()
+	NewJSON(empty.Clone()).With().Group("req").Logger().Info().Int("status", 200).Msg("served")
+	expect.Equal(ref empty.text(), ref "{\"level\":\"info\",\"time\":\"TIME\",\"req\":{\"status\":200},\"message\":\"served\"}\n")
+}
+
+// Every field method of a context writes its field as an event's does.
+func TestContextFields() {
+	out := newCaptured()
+	at := time.Unix(1765551845, 123456789)
+	logger := NewText(out.Clone()).With().Strs("s", ref []string{"a"}).Bytes("b", ref []byte("y")).Ints("i", ref []int{1}).Uint("u", 3).Float64("f", 0.25).Bool("ok", false).Dur("d", time.Second).Time("t", at).Err(ref failure{message: "e"}).AnErr("c", ref failure{message: "f"}).Stringer("n", ref named{name: "v"}).Logger()
+	logger.Info().Send()
+	expect.Equal(ref out.text(), ref "time=TIME level=INFO s=[a] b=y i=[1] u=3 f=0.25 ok=false d=1s t=2025-12-12T15:04:05.123Z error=e c=f n=v\n")
+}
+
+// A context keeps its logger's level.
+func TestContextLevel() {
+	out := newCaptured()
+	logger := NewText(out.Clone()).Level(ErrorLevel).With().Str("a", "b").Logger()
+	logger.Warn().Msg("dropped")
+	expect.False(logger.Enabled(WarnLevel))
+	expect.Equal(ref out.text(), ref "")
+}

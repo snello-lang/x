@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cookiejar
+
+import "expect"
+
+// The rules of the tests, in the list's form: plain, wildcard, exception,
+// nested, and one not ASCII.
+const testRules = "// comment\ncom\nuk\nco.uk\n*.ck\n!www.ck\n\nkyoto.jp\n*.kobe.jp\n!city.kobe.jp\n公司.cn\n"
+
+// Each kind of rule decides as the list's algorithm says.
+func TestPublicSuffix() {
+	rules := parseRules(testRules)
+	cases := [][2]string{
+		{"example.com", "com"},
+		{"a.b.example.com", "com"},
+		{"example.co.uk", "co.uk"},
+		{"co.uk", "co.uk"},
+		{"example.uk", "uk"},
+		{"a.b.ck", "b.ck"},
+		{"www.ck", "ck"},
+		{"a.www.ck", "ck"},
+		{"a.city.kobe.jp", "kobe.jp"},
+		{"a.other.kobe.jp", "other.kobe.jp"},
+		{"example.kyoto.jp", "kyoto.jp"},
+		{"example.unlisted", "unlisted"},
+		{"shop.xn--55qx5d.cn", "xn--55qx5d.cn"},
+	}
+
+	for _, example := range ref cases {
+		got := rules.PublicSuffix(ref example[0])
+		if got != example[1] {
+			expect.Failf("%s: got %s, want %s", example[0], got, example[1])
+		}
+	}
+}
+
+// The pinned list decides as publicsuffix.org's does: an ICANN suffix, a
+// wildcard and its exception, and a suffix of the private section, under
+// which unrelated sites take names too.
+func TestPinnedList() {
+	list := PublicSuffixes()
+	cases := [][2]string{
+		{"www.example.com", "com"},
+		{"www.example.co.uk", "co.uk"},
+		{"b.c.kobe.jp", "c.kobe.jp"},
+		{"www.city.kobe.jp", "kobe.jp"},
+		{"a.b.ck", "b.ck"},
+		{"www.ck", "ck"},
+		{"someone.github.io", "github.io"},
+		{"example.unlisted", "unlisted"},
+	}
+
+	for _, example := range ref cases {
+		got := list.PublicSuffix(ref example[0])
+		if got != example[1] {
+			expect.Failf("%s: got %s, want %s", example[0], got, example[1])
+		}
+	}
+}

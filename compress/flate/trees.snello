@@ -1,0 +1,1144 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+// The codes of a block, as zlib's trees.c names their counts: the
+// literal bytes, the literal and length codes with the end of a block,
+// the length codes, the distance codes and the codes of the code lengths,
+// and a tree's nodes at most, leaves and inner nodes in a heap.
+const literalBytes = 256
+const literalLengthCodes = 286
+const lengthCodeCount = 29
+const distanceCodeCount = 30
+const bitLengthCodeCount = 19
+const heapSize = 2*literalLengthCodes + 1
+const maxBitLengthBits = 7
+const fixedLiteralCount = 288
+
+// The code lengths' repeat codes: the length before, three to six times,
+// and zeros, three to ten times and eleven to 138.
+const repeatLength = 16
+const repeatZeros = 17
+const repeatZerosLong = 18
+
+// The shortest match.
+const minMatch = 3
+
+// The extra bits of each code length's code.
+var bitLengthExtraBits = [19]u8{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7}
+
+// The length code, 0 to 28, of each match length less three, and the
+// distance code of each distance less one: of the distance itself below
+// 256, and of the distance divided by 128 from 256 on. The length 258
+// has the code 28, with no extra bits, rather than 27 with 31 of them.
+var matchLengthCodes = [256]u8{
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+	12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+	16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17,
+	18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19,
+	20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+	21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+	22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22,
+	23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+	24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+	25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+	26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+	26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+	27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+	27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28,
+}
+
+var distanceCodes = [512]u8{
+	0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+	8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+	10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+	11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+	12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+	12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+	13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+	13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
+	14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+	14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+	14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+	14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14,
+	15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+	15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+	15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+	15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+	0, 0, 16, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21,
+	22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23,
+	24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+	25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+	26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+	26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+	27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+	27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+	28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+	28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+	28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+	28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+	29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+	29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+	29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+	29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29,
+}
+
+// The first match length less three and the first distance less one of
+// each code, the bases the extra bits are added to; the length 258 has
+// the code 28 with no extra bits, its base 255.
+var matchLengthBases = [29]u16{0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 255}
+var distanceCodeBases = [30]u16{0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576}
+
+// The fixed codes of RFC 1951 section 3.2.6, written reversed, as they go
+// out lowest bit first: the literal and length code's, of 8, 9, 7 and 8
+// bits, and the distance code's, of 5.
+var fixedLiteralCodes = [288]u16{
+	12, 140, 76, 204, 44, 172, 108, 236, 28, 156, 92, 220, 60, 188, 124, 252,
+	2, 130, 66, 194, 34, 162, 98, 226, 18, 146, 82, 210, 50, 178, 114, 242,
+	10, 138, 74, 202, 42, 170, 106, 234, 26, 154, 90, 218, 58, 186, 122, 250,
+	6, 134, 70, 198, 38, 166, 102, 230, 22, 150, 86, 214, 54, 182, 118, 246,
+	14, 142, 78, 206, 46, 174, 110, 238, 30, 158, 94, 222, 62, 190, 126, 254,
+	1, 129, 65, 193, 33, 161, 97, 225, 17, 145, 81, 209, 49, 177, 113, 241,
+	9, 137, 73, 201, 41, 169, 105, 233, 25, 153, 89, 217, 57, 185, 121, 249,
+	5, 133, 69, 197, 37, 165, 101, 229, 21, 149, 85, 213, 53, 181, 117, 245,
+	13, 141, 77, 205, 45, 173, 109, 237, 29, 157, 93, 221, 61, 189, 125, 253,
+	19, 275, 147, 403, 83, 339, 211, 467, 51, 307, 179, 435, 115, 371, 243, 499,
+	11, 267, 139, 395, 75, 331, 203, 459, 43, 299, 171, 427, 107, 363, 235, 491,
+	27, 283, 155, 411, 91, 347, 219, 475, 59, 315, 187, 443, 123, 379, 251, 507,
+	7, 263, 135, 391, 71, 327, 199, 455, 39, 295, 167, 423, 103, 359, 231, 487,
+	23, 279, 151, 407, 87, 343, 215, 471, 55, 311, 183, 439, 119, 375, 247, 503,
+	15, 271, 143, 399, 79, 335, 207, 463, 47, 303, 175, 431, 111, 367, 239, 495,
+	31, 287, 159, 415, 95, 351, 223, 479, 63, 319, 191, 447, 127, 383, 255, 511,
+	0, 64, 32, 96, 16, 80, 48, 112, 8, 72, 40, 104, 24, 88, 56, 120,
+	4, 68, 36, 100, 20, 84, 52, 116, 3, 131, 67, 195, 35, 163, 99, 227,
+}
+
+var fixedDistanceCodes = [30]u16{0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23}
+
+// A block's literals and matches, as libdeflate holds them: the literals
+// in order in one buffer, at most 65,536, and each match, at most 16,384,
+// as two words, the run of literals before it, and its length less three
+// shifted 16 bits up with its distance. A run of literals is one copy and
+// a count of each.
+const blockLiterals = 65536
+const blockMatches = 16384
+
+// The literals and matches a block holds past full: the lazy matcher codes
+// a few in a step before it sees the block is full.
+const blockSlack = 8
+
+// A block's frequencies are 16-bit words, and its literal tree's add up to
+// its literals and matches and one more, the end of the block: the block
+// ends before they reach 65,536, with room for the slack.
+const maxBlockSymbols = 65535 - 1 - 2*blockSlack
+
+// A block's literals are counted when it is written, into four
+// histograms of 256 counts interleaved, a literal in four in each, so that
+// a run of one byte does not wait on one count, as zstd counts them; they
+// lie in the matches' allocation, after the matches.
+const histogramAt = 2 * (blockMatches + blockSlack)
+const histogramSize = 4 * literalBytes
+
+// The symbols of the literal and length code and of the distance code, a
+// block's packed codes, each its code with its length 16 bits up.
+const packedCodes = literalLengthCodes + distanceCodeCount
+
+// The most bytes a stored block holds.
+const maxStoredLength = 65535
+
+// The output a coder holds room for before it grows, a block of 65,536
+// literals of eight or nine bits with its codes, and the room it keeps
+// past what it writes, for a word of bits written whole; a block's room
+// is its bytes and blockOutputSlack more, for the bits held.
+const pendingSize = 73728
+const pendingSlack = 8
+const blockOutputSlack = 64
+
+// Where each tree's nodes lie in a coder's words, four runs of them a
+// tree, then the depths and the heap of the tree being built, and the
+// count of codes of each length.
+const literalNodes = heapSize
+const distanceNodes = 2*distanceCodeCount + 1
+const bitLengthNodes = 2*bitLengthCodeCount + 1
+const literalTreeAt = 0
+const distanceTreeAt = literalTreeAt + 4*literalNodes
+const bitLengthTreeAt = distanceTreeAt + 4*distanceNodes
+const depthAt = bitLengthTreeAt + 4*bitLengthNodes
+const heapAt = depthAt + heapSize
+const lengthCountAt = heapAt + heapSize
+const coderWords = lengthCountAt + maxCodeLength + 1
+
+// The length zlib gives the node past a tree's last code while it scans
+// the tree's lengths, which no length equals.
+const lengthGuard = 0xffff
+
+// The first heap entry, the node of least frequency.
+const smallest = 1
+
+// The three codes a block builds.
+enum treeKind impl Copy, Clone, Eq {
+	literalTree   // the literals, the end of the block and the lengths
+	distanceTree  // the distances
+	bitLengthTree // the code lengths of the other two
+}
+
+// A tree is where a code's nodes lie in a writer's words: each node's
+// frequency, its code, its length and its parent, for its leaves, the
+// code's symbols, and the inner nodes a Huffman tree adds.
+struct tree impl Copy, Clone {
+	kind      treeKind
+	frequency int
+	code      int
+	length    int
+	parent    int
+	elements  int
+	maxLength int
+}
+
+// A blockCoder holds a block's symbols and writes the block, as zlib's
+// trees.c does: it builds the block's Huffman codes, picks the smallest of
+// a stored block, the fixed codes and its own, and writes its bits.
+struct blockCoder {
+	literals      []byte // the block's literals, in order
+	literalCount  int
+	matches       []u32  // each match: the literals before it, then its length less three and its distance
+	matchCount    int
+	run           int    // the literals since the last match
+	words         []u16  // the trees, the depths, the heap and the counts of lengths
+	pending       []byte // output written and not yet taken, its first pendingLength bytes
+	pendingLength int
+	bits          u64    // bits written and not yet whole bytes, the first lowest
+	bitCount      int
+	optimalLength int    // the block's bits with its own codes
+	fixedLength   int    // the block's bits with the fixed codes
+	heapLength    int
+	heapMax       int
+	literalMax    int    // the largest literal or length symbol the block uses
+	distanceMax   int    // the largest distance symbol it uses
+}
+
+// startBlock empties the block: no symbol, every frequency zero but the
+// end of the block's, which every block codes once.
+func (c mut blockCoder) startBlock() {
+	for n := 0; n < literalLengthCodes; n++ {
+		c.words[literalTreeAt+n] = 0
+	}
+
+	for n := 0; n < distanceCodeCount; n++ {
+		c.words[distanceTreeAt+n] = 0
+	}
+
+	for n := 0; n < bitLengthCodeCount; n++ {
+		c.words[bitLengthTreeAt+n] = 0
+	}
+
+	c.words[literalTreeAt+endOfBlock] = 1
+	c.optimalLength = 0
+	c.fixedLength = 0
+	c.literalCount = 0
+	c.matchCount = 0
+	c.run = 0
+}
+
+// tallyLiteral adds a literal to the block; literals are counted when
+// the block is written.
+func (c mut blockCoder) tallyLiteral(literal byte) {
+	c.literals[c.literalCount] = literal
+	c.literalCount += 1
+	c.run += 1
+}
+
+// tallyLiterals adds the bytes of data to the block as literals, in one
+// copy, and returns how many it took: as many as the block has room for.
+func (c mut blockCoder) tallyLiterals(data ref []byte) int {
+	room := blockLiterals
+	if room > maxBlockSymbols-c.matchCount {
+		room = maxBlockSymbols - c.matchCount
+	}
+
+	if room <= c.literalCount {
+		return 0
+	}
+
+	count := (mut c.literals[c.literalCount:room]).Copy(data)
+	c.literalCount += count
+	c.run += count
+	return count
+}
+
+// tallyMatch adds a match to the block, its distance and its length less
+// three, after the run of literals before it.
+func (c mut blockCoder) tallyMatch(distance int, lengthLessMin int) {
+	c.matches[2*c.matchCount] = u32(c.run)
+	c.matches[2*c.matchCount+1] = u32(lengthLessMin)<<16 | u32(distance)
+	c.matchCount += 1
+	c.run = 0
+	c.words[literalTreeAt+int(matchLengthCodes[lengthLessMin])+literalBytes+1] += 1
+	c.words[distanceTreeAt+distanceCodeOf(distance-1)] += 1
+}
+
+// countLiterals counts the block's literals into the histograms, and
+// returns how many there are.
+func (c mut blockCoder) countLiterals() int {
+	literalsLength := len(c.literals)
+	matchesLength := len(c.matches)
+	countLiterals(c.literals[0:literalsLength], c.literalCount, mut c.matches[0:matchesLength])
+	return c.literalCount
+}
+
+// literalFrequency returns how many of the block's literals are the byte
+// literal, once countLiterals counted them.
+func (c ref blockCoder) literalFrequency(literal int) int {
+	at := histogramAt + literal
+	return int(c.matches[at] + c.matches[at+literalBytes] + c.matches[at+2*literalBytes] + c.matches[at+3*literalBytes])
+}
+
+// isFull reports whether the block holds as many literals or matches as
+// it may.
+func (c ref blockCoder) isFull() bool {
+	return c.literalCount >= blockLiterals || c.matchCount >= blockMatches || c.literalCount+c.matchCount >= maxBlockSymbols
+}
+
+// hasSymbols reports whether the block holds a literal or a match.
+func (c ref blockCoder) hasSymbols() bool {
+	return c.literalCount != 0 || c.matchCount != 0
+}
+
+// flushBlock writes the block as zlib's _tr_flush_block does: its codes
+// built, then written stored, when stored holds its bytes and that is no
+// larger, with the fixed codes when they are no larger than its own, or
+// with its own; level zero writes it stored, and every other level,
+// HuffmanOnly among them, builds its codes. last marks the stream's last
+// block, which ends on a byte.
+func (c mut blockCoder) flushBlock(stored (ref []byte)?, storedLength int, last bool, level int) {
+	var optimalBytes = storedLength + 5
+	var fixedBytes = optimalBytes
+	var dynamicBytes = optimalBytes
+	maxBitLengthIndex := 0
+
+	if level != NoCompression {
+		c.countLiterals()
+		for literal := 0; literal < literalBytes; literal++ {
+			c.words[literalTreeAt+literal] = u16(c.literalFrequency(literal))
+		}
+
+		c.literalMax = c.buildTree(treeOf(literalTree))
+		c.distanceMax = c.buildTree(treeOf(distanceTree))
+		maxBitLengthIndex = c.buildBitLengthTree()
+		optimalBytes = (c.optimalLength + 3 + 7) >> 3
+		dynamicBytes = optimalBytes
+		fixedBytes = (c.fixedLength + 3 + 7) >> 3
+		if fixedBytes <= optimalBytes {
+			optimalBytes = fixedBytes
+		}
+	}
+
+	lastBit := match last {
+		true => 1,
+		false => 0,
+	}
+
+	blockType := match {
+		stored.IsSome() && storedLength+4 <= optimalBytes => storedBlock,
+		fixedBytes == optimalBytes => fixedBlock,
+		_ => dynamicBlock,
+	}
+
+	// The block's bytes are known from its codes, so the output is made
+	// room for exactly, with a few more for the bits held and a word
+	// written whole; a stored block makes its own room.
+	c.reserve(match {
+		blockType == fixedBlock => fixedBytes + blockOutputSlack,
+		blockType == dynamicBlock => dynamicBytes + blockOutputSlack,
+		_ => blockOutputSlack,
+	})
+
+	match {
+		blockType == storedBlock => {
+			if data := stored {
+				c.storedBlock(data, last)
+			}
+		},
+		blockType == fixedBlock => {
+			c.sendBits(fixedBlock<<1+lastBit, 3)
+			c.compressBlock(true)
+		},
+		_ => {
+			c.sendBits(dynamicBlock<<1+lastBit, 3)
+			c.sendAllTrees(c.literalMax+1, c.distanceMax+1, maxBitLengthIndex+1)
+			c.compressBlock(false)
+		},
+	}
+
+	c.startBlock()
+	if last {
+		c.alignToByte()
+	}
+}
+
+// storedBlock writes data as stored blocks of at most 65,535 bytes, the
+// last of them the stream's last when last says so: each its header, then
+// the output aligned to a byte, its length and the length's complement,
+// and its bytes.
+func (c mut blockCoder) storedBlock(data ref []byte, last bool) {
+	at := 0
+	for {
+		length := len(data) - at
+		if length > maxStoredLength {
+			length = maxStoredLength
+		}
+
+		final := last && at+length == len(data)
+		lastBit := match final {
+			true => 1,
+			false => 0,
+		}
+
+		c.sendBits(storedBlock<<1+lastBit, 3)
+		c.alignToByte()
+		c.reserve(length + 4)
+		complement := length ^ 0xffff
+		header := mut c.pending[c.pendingLength : c.pendingLength+4]
+		header[0] = u8(length & 0xff)
+		header[1] = u8(length >> 8)
+		header[2] = u8(complement & 0xff)
+		header[3] = u8(complement >> 8)
+		c.pendingLength += 4
+		c.pendingLength += (mut c.pending[c.pendingLength:]).Copy(data[at : at+length])
+		at += length
+		if at == len(data) {
+			break
+		}
+	}
+}
+
+// buildTree builds the Huffman code of a tree from its frequencies, as
+// zlib's build_tree does, and returns its largest symbol of a frequency:
+// the leaves in a heap, at least two of them, the two least frequent
+// joined under a new node until one is left, then the lengths limited to
+// the tree's longest and the codes given in order of length.
+func (c mut blockCoder) buildTree(layout tree) int {
+	c.heapLength = 0
+	c.heapMax = heapSize
+	maxCode := -1
+	for n := 0; n < layout.elements; n++ {
+		if c.words[layout.frequency+n] != 0 {
+			c.heapLength += 1
+			c.words[heapAt+c.heapLength] = u16(n)
+			maxCode = n
+			c.words[depthAt+n] = 0
+		} else {
+			c.words[layout.length+n] = 0
+		}
+	}
+
+	for c.heapLength < 2 {
+		node := 0
+		if maxCode < 2 {
+			maxCode += 1
+			node = maxCode
+		}
+
+		c.heapLength += 1
+		c.words[heapAt+c.heapLength] = u16(node)
+		c.words[layout.frequency+node] = 1
+		c.words[depthAt+node] = 0
+		c.optimalLength -= 1
+		if layout.kind != bitLengthTree {
+			c.fixedLength -= fixedLength(layout.kind, node)
+		}
+	}
+
+	for n := c.heapLength / 2; n >= 1; n-- {
+		c.siftDown(layout, n)
+	}
+
+	node := layout.elements
+	for {
+		least := c.removeSmallest(layout)
+		next := int(c.words[heapAt+smallest])
+		c.heapMax -= 1
+		c.words[heapAt+c.heapMax] = u16(least)
+		c.heapMax -= 1
+		c.words[heapAt+c.heapMax] = u16(next)
+		c.words[layout.frequency+node] = c.words[layout.frequency+least] + c.words[layout.frequency+next]
+		depth := c.words[depthAt+least]
+		if c.words[depthAt+next] > depth {
+			depth = c.words[depthAt+next]
+		}
+
+		c.words[depthAt+node] = depth + 1
+		c.words[layout.parent+least] = u16(node)
+		c.words[layout.parent+next] = u16(node)
+		c.words[heapAt+smallest] = u16(node)
+		node += 1
+		c.siftDown(layout, smallest)
+		if c.heapLength < 2 {
+			break
+		}
+	}
+
+	c.heapMax -= 1
+	c.words[heapAt+c.heapMax] = c.words[heapAt+smallest]
+	c.giveLengths(layout, maxCode)
+	c.giveCodes(layout, maxCode)
+	return maxCode
+}
+
+// removeSmallest removes the heap's node of least frequency and returns
+// it.
+func (c mut blockCoder) removeSmallest(layout tree) int {
+	top := int(c.words[heapAt+smallest])
+	c.words[heapAt+smallest] = c.words[heapAt+c.heapLength]
+	c.heapLength -= 1
+	c.siftDown(layout, smallest)
+	return top
+}
+
+// siftDown moves the heap's node at k down to its place, its children no
+// smaller than it, a tie of frequency broken by depth.
+func (c mut blockCoder) siftDown(layout tree, from int) {
+	at := from
+	node := int(c.words[heapAt+at])
+	child := at << 1
+	for child <= c.heapLength {
+		if child < c.heapLength && c.smaller(layout, int(c.words[heapAt+child+1]), int(c.words[heapAt+child])) {
+			child += 1
+		}
+
+		if c.smaller(layout, node, int(c.words[heapAt+child])) {
+			break
+		}
+
+		c.words[heapAt+at] = c.words[heapAt+child]
+		at = child
+		child <<= 1
+	}
+
+	c.words[heapAt+at] = u16(node)
+}
+
+// smaller reports whether node n comes before node m in the heap: of
+// less frequency, or as frequent and no deeper.
+func (c ref blockCoder) smaller(layout tree, node int, other int) bool {
+	nodeFrequency := c.words[layout.frequency+node]
+	otherFrequency := c.words[layout.frequency+other]
+	return nodeFrequency < otherFrequency || nodeFrequency == otherFrequency && c.words[depthAt+node] <= c.words[depthAt+other]
+}
+
+// giveLengths gives each node of the built tree its length, one more than
+// its parent's, and adds the block's bits with this code and the fixed
+// one; a code longer than the tree allows is cut, as zlib's gen_bitlen
+// cuts it, the overflowing leaves moved up beside a shorter one, then the
+// lengths given again to the leaves in order of frequency.
+func (c mut blockCoder) giveLengths(layout tree, maxCode int) {
+	for bits := 0; bits <= maxCodeLength; bits++ {
+		c.words[lengthCountAt+bits] = 0
+	}
+
+	c.words[layout.length+int(c.words[heapAt+c.heapMax])] = 0
+	overflow := 0
+	h := c.heapMax + 1
+	for ; h < heapSize; h++ {
+		n := int(c.words[heapAt+h])
+		bits := int(c.words[layout.length+int(c.words[layout.parent+n])]) + 1
+		if bits > layout.maxLength {
+			bits = layout.maxLength
+			overflow += 1
+		}
+
+		c.words[layout.length+n] = u16(bits)
+		if n > maxCode {
+			continue
+		}
+
+		c.words[lengthCountAt+bits] += 1
+		extra := extraBits(layout.kind, n)
+		frequency := int(c.words[layout.frequency+n])
+		c.optimalLength += frequency * (bits + extra)
+		if layout.kind != bitLengthTree {
+			c.fixedLength += frequency * (fixedLength(layout.kind, n) + extra)
+		}
+	}
+
+	if overflow == 0 {
+		return
+	}
+
+	for overflow > 0 {
+		bits := layout.maxLength - 1
+		for c.words[lengthCountAt+bits] == 0 {
+			bits -= 1
+		}
+
+		c.words[lengthCountAt+bits] -= 1
+		c.words[lengthCountAt+bits+1] += 2
+		c.words[lengthCountAt+layout.maxLength] -= 1
+		overflow -= 2
+	}
+
+	for bits := layout.maxLength; bits != 0; bits-- {
+		n := int(c.words[lengthCountAt+bits])
+		for n != 0 {
+			h -= 1
+			m := int(c.words[heapAt+h])
+			if m > maxCode {
+				continue
+			}
+
+			if int(c.words[layout.length+m]) != bits {
+				c.optimalLength += (bits - int(c.words[layout.length+m])) * int(c.words[layout.frequency+m])
+				c.words[layout.length+m] = u16(bits)
+			}
+
+			n -= 1
+		}
+	}
+}
+
+// giveCodes gives each symbol of a length its code, the canonical one of
+// RFC 1951 section 3.2.2, written reversed.
+func (c mut blockCoder) giveCodes(layout tree, maxCode int) {
+	var nextCode [16]int
+	code := 0
+	for bits := 1; bits <= maxCodeLength; bits++ {
+		code = (code + int(c.words[lengthCountAt+bits-1])) << 1
+		nextCode[bits] = code
+	}
+
+	for n := 0; n <= maxCode; n++ {
+		length := int(c.words[layout.length+n])
+		if length == 0 {
+			continue
+		}
+
+		c.words[layout.code+n] = u16(reverseBits(nextCode[length], length))
+		nextCode[length] += 1
+	}
+}
+
+// buildBitLengthTree counts the code lengths of the literal and distance
+// trees as their run-length coding writes them, builds the code of those
+// lengths, and returns the index in the order the lengths are sent of the
+// last one of a code; at least four are sent.
+func (c mut blockCoder) buildBitLengthTree() int {
+	c.scanTree(treeOf(literalTree), c.literalMax)
+	c.scanTree(treeOf(distanceTree), c.distanceMax)
+	c.buildTree(treeOf(bitLengthTree))
+	index := bitLengthCodeCount - 1
+	for index >= 3 {
+		if c.words[bitLengthTreeAt+2*bitLengthNodes+int(lengthCodeOrder[index])] != 0 {
+			break
+		}
+
+		index -= 1
+	}
+
+	c.optimalLength += 3*(index+1) + 5 + 5 + 4
+	return index
+}
+
+// scanTree counts, in the code of the code lengths, the lengths of a
+// tree's symbols as sendTree writes them: a run of one length as the
+// length and repeats of it, a run of zeros as repeats of zero.
+func (c mut blockCoder) scanTree(layout tree, maxCode int) {
+	previous := -1
+	next := int(c.words[layout.length])
+	count := 0
+	maxCount := 7
+	minCount := 4
+	if next == 0 {
+		maxCount = 138
+		minCount = 3
+	}
+
+	for n := 0; n <= maxCode; n++ {
+		current := next
+		next = c.nextLength(layout, n, maxCode)
+		count += 1
+		if count < maxCount && current == next {
+			continue
+		}
+
+		match {
+			count < minCount => c.words[bitLengthTreeAt+current] += u16(count),
+			current != 0 => {
+				if current != previous {
+					c.words[bitLengthTreeAt+current] += 1
+				}
+
+				c.words[bitLengthTreeAt+repeatLength] += 1
+			},
+			count <= 10 => c.words[bitLengthTreeAt+repeatZeros] += 1,
+			_ => c.words[bitLengthTreeAt+repeatZerosLong] += 1,
+		}
+
+		count = 0
+		previous = current
+		maxCount, minCount = runLimits(current, next)
+	}
+}
+
+// sendTree writes the lengths of a tree's symbols in the code of the code
+// lengths, run-length coded as scanTree counted them.
+func (c mut blockCoder) sendTree(layout tree, maxCode int) {
+	lengths := treeOf(bitLengthTree)
+	previous := -1
+	next := int(c.words[layout.length])
+	count := 0
+	maxCount := 7
+	minCount := 4
+	if next == 0 {
+		maxCount = 138
+		minCount = 3
+	}
+
+	for n := 0; n <= maxCode; n++ {
+		current := next
+		next = c.nextLength(layout, n, maxCode)
+		count += 1
+		if count < maxCount && current == next {
+			continue
+		}
+
+		match {
+			count < minCount => {
+				for count != 0 {
+					c.sendCode(lengths, current)
+					count -= 1
+				}
+			},
+			current != 0 => {
+				if current != previous {
+					c.sendCode(lengths, current)
+					count -= 1
+				}
+
+				c.sendCode(lengths, repeatLength)
+				c.sendBits(count-3, 2)
+			},
+			count <= 10 => {
+				c.sendCode(lengths, repeatZeros)
+				c.sendBits(count-3, 3)
+			},
+			_ => {
+				c.sendCode(lengths, repeatZerosLong)
+				c.sendBits(count-11, 7)
+			},
+		}
+
+		count = 0
+		previous = current
+		maxCount, minCount = runLimits(current, next)
+	}
+}
+
+// nextLength returns the length of the symbol after n, or, past the last
+// code, a length no symbol has, which ends a run.
+func (c ref blockCoder) nextLength(layout tree, n int, maxCode int) int {
+	if n+1 > maxCode {
+		return lengthGuard
+	}
+
+	return int(c.words[layout.length+n+1])
+}
+
+// sendAllTrees writes a dynamic block's codes: the counts of its literal
+// and length codes, of its distance codes and of the code lengths' codes
+// it sends, those code lengths' lengths in their order, then the lengths
+// of the other two codes.
+func (c mut blockCoder) sendAllTrees(literalCount int, distanceCount int, bitLengthCount int) {
+	c.sendBits(literalCount-257, 5)
+	c.sendBits(distanceCount-1, 5)
+	c.sendBits(bitLengthCount-4, 4)
+	for rank := 0; rank < bitLengthCount; rank++ {
+		c.sendBits(int(c.words[bitLengthTreeAt+2*bitLengthNodes+int(lengthCodeOrder[rank])]), 3)
+	}
+
+	c.sendTree(treeOf(literalTree), literalCount-1)
+	c.sendTree(treeOf(distanceTree), distanceCount-1)
+}
+
+// compressBlock writes the block's symbols with the fixed codes or with
+// its own, then the end of the block: the fixed codes copied in place of
+// its own first, then every symbol coded in one loop over the bits and the
+// output held in locals, whole bytes written a word at a time.
+func (c mut blockCoder) compressBlock(fixed bool) {
+	if fixed {
+		c.useFixedCodes()
+	}
+
+	if c.bitCount >= 32 {
+		c.flushBits()
+	}
+
+	var packed [packedCodes]u32
+	literals := treeOf(literalTree)
+	for symbol := 0; symbol < literalLengthCodes; symbol++ {
+		packed[symbol] = u32(c.words[literals.code+symbol]) | u32(c.words[literals.length+symbol])<<16
+	}
+
+	distances := treeOf(distanceTree)
+	for symbol := 0; symbol < distanceCodeCount; symbol++ {
+		packed[literalLengthCodes+symbol] = u32(c.words[distances.code+symbol]) | u32(c.words[distances.length+symbol])<<16
+	}
+
+	// Views, held in registers: a store to the output does not make the
+	// loop reload them.
+	literalsLength := len(c.literals)
+	matchesLength := len(c.matches)
+	pendingLength := len(c.pending)
+	c.pendingLength, c.bits, c.bitCount = encodeSymbols(c.literals[0:literalsLength], c.literalCount, c.matches[0:matchesLength], c.matchCount, packed[:], mut c.pending[0:pendingLength], c.pendingLength, c.bits, c.bitCount)
+	c.sendCode(treeOf(literalTree), endOfBlock)
+}
+
+// useFixedCodes puts the fixed codes in the literal and distance trees'
+// codes and lengths.
+func (c mut blockCoder) useFixedCodes() {
+	literals := treeOf(literalTree)
+	for symbol := 0; symbol < fixedLiteralCount; symbol++ {
+		c.words[literals.code+symbol] = fixedLiteralCodes[symbol]
+		c.words[literals.length+symbol] = u16(fixedLiteralLength(symbol))
+	}
+
+	distances := treeOf(distanceTree)
+	for symbol := 0; symbol < distanceCodeCount; symbol++ {
+		c.words[distances.code+symbol] = fixedDistanceCodes[symbol]
+		c.words[distances.length+symbol] = 5
+	}
+}
+
+// sendCode writes a symbol's code in the tree's own code.
+func (c mut blockCoder) sendCode(layout tree, symbol int) {
+	c.sendBits(int(c.words[layout.code+symbol]), int(c.words[layout.length+symbol]))
+}
+
+// sendBits writes the length lowest bits of value, at most 16, lowest
+// first; once 48 bits are held, their whole bytes go to the output as one
+// word, as libdeflate writes them.
+func (c mut blockCoder) sendBits(value int, length int) {
+	c.bits |= u64(value) << u64(c.bitCount)
+	c.bitCount += length
+	if c.bitCount >= 48 {
+		c.flushBits()
+	}
+}
+
+// flushBits moves the whole bytes of the bits held to the output, the word
+// written at once into the room the output keeps.
+func (c mut blockCoder) flushBits() {
+	storeWord(mut c.pending, c.pendingLength, c.bits)
+	whole := c.bitCount >> 3
+	c.pendingLength += whole
+	c.bits >>= u64(whole * 8)
+	c.bitCount -= whole * 8
+}
+
+// alignToByte moves the bits written to the output, the last byte padded
+// with zeros.
+func (c mut blockCoder) alignToByte() {
+	c.reserve(0)
+	c.flushBits()
+	if c.bitCount > 0 {
+		c.pending[c.pendingLength] = u8(c.bits & 0xff)
+		c.pendingLength += 1
+	}
+
+	c.bits = 0
+	c.bitCount = 0
+}
+
+// reserve makes room in the output for count bytes more and a word of
+// bits, growing it to twice what it needs when it has too little.
+func (c mut blockCoder) reserve(count int) {
+	need := c.pendingLength + count + pendingSlack
+	if need <= len(c.pending) {
+		return
+	}
+
+	grown := make([]byte, 2*need)
+	grown.Copy(c.pending[:c.pendingLength])
+	c.pending = grown
+}
+
+// takePending lends the output written, for its writer to take.
+func (c ref blockCoder) takePending() ref []byte {
+	return c.pending[:c.pendingLength]
+}
+
+// clearPending empties the output once its writer took it.
+func (c mut blockCoder) clearPending() {
+	c.pendingLength = 0
+}
+
+// fixedLiteralLength returns the length of a literal or length symbol's
+// fixed code.
+func fixedLiteralLength(symbol int) int {
+	return match {
+		symbol < 144 => 8,
+		symbol < 256 => 9,
+		symbol < 280 => 7,
+		_ => 8,
+	}
+}
+
+// extraBits returns the extra bits that follow the code of a tree's
+// symbol.
+func extraBits(kind treeKind, symbol int) int {
+	return match kind {
+		literalTree => match {
+			symbol > literalBytes => int(lengthExtraBits[symbol-literalBytes-1]),
+			_ => 0,
+		},
+		distanceTree => int(distanceExtraBits[symbol]),
+		bitLengthTree => int(bitLengthExtraBits[symbol]),
+	}
+}
+
+// fixedLength returns the length of a symbol's fixed code, for a tree that
+// has one: the literal and the distance trees.
+func fixedLength(kind treeKind, symbol int) int {
+	return match kind {
+		literalTree => fixedLiteralLength(symbol),
+		distanceTree => 5,
+		bitLengthTree => 0,
+	}
+}
+
+// distanceCodeOf returns the code of a distance less one.
+func distanceCodeOf(distance int) int {
+	return match {
+		distance < 256 => int(distanceCodes[distance]),
+		_ => int(distanceCodes[256+(distance>>7)]),
+	}
+}
+
+// reverseBits returns the length lowest bits of code in reverse order.
+func reverseBits(code int, length int) int {
+	reversed := 0
+	value := code
+	for i := 0; i < length; i++ {
+		reversed = reversed<<1 | value&1
+		value >>= 1
+	}
+
+	return reversed
+}
+
+// idleBlockCoder returns a coder with no buffer, which a Writer holds
+// until its first call that codes replaces it with newBlockCoder's.
+func idleBlockCoder() blockCoder {
+	return blockCoder{
+		literals: []byte{},
+		literalCount: 0,
+		matches: []u32{},
+		matchCount: 0,
+		run: 0,
+		words: []u16{},
+		pending: []byte{},
+		pendingLength: 0,
+		bits: 0,
+		bitCount: 0,
+		optimalLength: 0,
+		fixedLength: 0,
+		heapLength: 0,
+		heapMax: 0,
+		literalMax: 0,
+		distanceMax: 0,
+	}
+}
+
+// newBlockCoder returns a coder with no symbol, in three allocations.
+func newBlockCoder() blockCoder {
+	coder := blockCoder{
+		literals: make([]byte, blockLiterals+blockSlack),
+		literalCount: 0,
+		matches: make([]u32, histogramAt+histogramSize),
+		matchCount: 0,
+		run: 0,
+		words: make([]u16, coderWords),
+		pending: make([]byte, pendingSize),
+		pendingLength: 0,
+		bits: 0,
+		bitCount: 0,
+		optimalLength: 0,
+		fixedLength: 0,
+		heapLength: 0,
+		heapMax: 0,
+		literalMax: 0,
+		distanceMax: 0,
+	}
+
+	coder.startBlock()
+	return coder
+}
+
+// treeOf returns where a tree's nodes lie in a coder's words, and its
+// symbols and longest code.
+func treeOf(kind treeKind) tree {
+	return match kind {
+		literalTree => tree{
+			kind: kind,
+			frequency: literalTreeAt,
+			code: literalTreeAt + literalNodes,
+			length: literalTreeAt + 2*literalNodes,
+			parent: literalTreeAt + 3*literalNodes,
+			elements: literalLengthCodes,
+			maxLength: maxCodeLength,
+		},
+		distanceTree => tree{
+			kind: kind,
+			frequency: distanceTreeAt,
+			code: distanceTreeAt + distanceNodes,
+			length: distanceTreeAt + 2*distanceNodes,
+			parent: distanceTreeAt + 3*distanceNodes,
+			elements: distanceCodeCount,
+			maxLength: maxCodeLength,
+		},
+		bitLengthTree => tree{
+			kind: kind,
+			frequency: bitLengthTreeAt,
+			code: bitLengthTreeAt + bitLengthNodes,
+			length: bitLengthTreeAt + 2*bitLengthNodes,
+			parent: bitLengthTreeAt + 3*bitLengthNodes,
+			elements: bitLengthCodeCount,
+			maxLength: maxBitLengthBits,
+		},
+	}
+}
+
+// runLimits returns the longest run of a length that one repeat writes and
+// the shortest worth a repeat, after a run of current followed by next.
+func runLimits(current int, next int) (int, int) {
+	return match {
+		next == 0 => (138, 3),
+		current == next => (6, 3),
+		_ => (7, 4),
+	}
+}
+
+// encodeSymbols writes a block's literals and matches, each match after
+// the run of literals before it and the literals after the last at the
+// end, in the packed codes, each a symbol's code with its length 16 bits
+// up, into out from at, after the bits held, and returns where the output
+// ends and the bits and their count still held. At most 31 bits are held
+// between symbols, so that two literals of 15 bits, or a match's 48 bits,
+// fit a word before whole bytes are written.
+func encodeSymbols(literals ref []byte, literalCount int, matches ref []u32, matchCount int, packed ref []u32, out mut []byte, at int, held u64, heldCount int) (int, u64, int) {
+	position := at
+	value := held
+	bitCount := heldCount
+	next := 0
+	for m := 0; m <= matchCount; m++ {
+		runEnd := literalCount
+		if m < matchCount {
+			runEnd = next + int(matches[2*m])
+		}
+
+		for next+1 < runEnd {
+			first := packed[int(literals[next])]
+			second := packed[int(literals[next+1])]
+			value |= u64(first&0xffff) << u64(bitCount)
+			bitCount += int(first >> 16)
+			value |= u64(second&0xffff) << u64(bitCount)
+			bitCount += int(second >> 16)
+			next += 2
+			if bitCount >= 32 {
+				storeWord(mut out, position, value)
+				whole := bitCount >> 3
+				position += whole
+				value >>= u64(whole * 8)
+				bitCount -= whole * 8
+			}
+		}
+
+		if next < runEnd {
+			only := packed[int(literals[next])]
+			value |= u64(only&0xffff) << u64(bitCount)
+			bitCount += int(only >> 16)
+			next += 1
+			if bitCount >= 32 {
+				storeWord(mut out, position, value)
+				whole := bitCount >> 3
+				position += whole
+				value >>= u64(whole * 8)
+				bitCount -= whole * 8
+			}
+		}
+
+		if m == matchCount {
+			break
+		}
+
+		word := matches[2*m+1]
+		lengthLessMin := int(word >> 16)
+		distance := int(word&0xffff) - 1
+		code := int(matchLengthCodes[lengthLessMin])
+		lengthCode := packed[code+literalBytes+1]
+		value |= u64(lengthCode&0xffff) << u64(bitCount)
+		bitCount += int(lengthCode >> 16)
+		value |= u64(lengthLessMin-int(matchLengthBases[code])) << u64(bitCount)
+		bitCount += int(lengthExtraBits[code])
+		if bitCount >= 32 {
+			storeWord(mut out, position, value)
+			whole := bitCount >> 3
+			position += whole
+			value >>= u64(whole * 8)
+			bitCount -= whole * 8
+		}
+
+		code = distanceCodeOf(distance)
+		distanceCode := packed[literalLengthCodes+code]
+		value |= u64(distanceCode&0xffff) << u64(bitCount)
+		bitCount += int(distanceCode >> 16)
+		value |= u64(distance-int(distanceCodeBases[code])) << u64(bitCount)
+		bitCount += int(distanceExtraBits[code])
+		if bitCount >= 32 {
+			storeWord(mut out, position, value)
+			whole := bitCount >> 3
+			position += whole
+			value >>= u64(whole * 8)
+			bitCount -= whole * 8
+		}
+	}
+
+	return (position, value, bitCount)
+}
+
+// storeWord writes the eight bytes of value into out at at, the lowest
+// first.
+func storeWord(out mut []byte, at int, value u64) {
+	word := mut out[at : at+8]
+	word[0] = u8(value & 0xff)
+	word[1] = u8((value >> 8) & 0xff)
+	word[2] = u8((value >> 16) & 0xff)
+	word[3] = u8((value >> 24) & 0xff)
+	word[4] = u8((value >> 32) & 0xff)
+	word[5] = u8((value >> 40) & 0xff)
+	word[6] = u8((value >> 48) & 0xff)
+	word[7] = u8((value >> 56) & 0xff)
+}
+
+// countLiterals counts the first count literals into the four histograms
+// at histogramAt in counts, a literal in four in each.
+func countLiterals(literals ref []byte, count int, counts mut []u32) {
+	for i := histogramAt; i < histogramAt+histogramSize; i++ {
+		counts[i] = 0
+	}
+
+	i := 0
+	for ; i+4 <= count; i += 4 {
+		counts[histogramAt+int(literals[i])] += 1
+		counts[histogramAt+literalBytes+int(literals[i+1])] += 1
+		counts[histogramAt+2*literalBytes+int(literals[i+2])] += 1
+		counts[histogramAt+3*literalBytes+int(literals[i+3])] += 1
+	}
+
+	for ; i < count; i++ {
+		counts[histogramAt+int(literals[i])] += 1
+	}
+}

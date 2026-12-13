@@ -1,0 +1,45 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"io"
+	"sync"
+
+	"log"
+)
+
+// A writer of the tests that keeps what it is given, shared by its
+// clones, for a test to read back.
+struct captured impl io.Writer, Clone {
+	bytes sync.Arc<sync.Mutex<[]byte>>
+}
+
+func (c mut captured) Write(buffer ref []byte) Result<int, io.Error> {
+	guard := c.bytes.Get().Lock()
+	guard.Get().Extend(buffer)
+	return Ok(len(buffer))
+}
+
+func (c ref captured) Clone() captured {
+	return captured{bytes: c.bytes.Clone()}
+}
+
+// A line is logged for each request, a handler's problem with its status.
+func TestLogged() {
+	output := captured{bytes: sync.NewArc(sync.NewMutex([]byte{}))}
+	handler := Logged(routes(), log.NewText(output.Clone()))
+	for _, request := range []string{"GET /items/7?x=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /missing HTTP/1.1\r\nHost: a\r\n\r\n"} {
+		exchange := NewMemoryExchange(request.Bytes()).Expect("an exchange")
+		exchange.Serve(ref handler)
+	}
+
+	guard := output.bytes.Get().Lock()
+	text := guard.Get().Text()
+	expect.Contains(text, "method=GET target=\"/items/7?x=1\" status=200 bytes=9 ")
+	expect.Contains(text, "target=/missing status=404 bytes=0 ")
+	expect.Contains(text, "remote=192.0.2.1:1234 msg=request\n")
+}

@@ -1,0 +1,22 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import "expect"
+
+// Each level has OpenTelemetry's severity, its text and its JSON name,
+// and the levels are ordered by severity.
+func TestLevel() {
+	expect.Equal(ref DebugLevel.Severity(), ref 5)
+	expect.Equal(ref InfoLevel.Severity(), ref 9)
+	expect.Equal(ref WarnLevel.Severity(), ref 13)
+	expect.Equal(ref ErrorLevel.Severity(), ref 17)
+	expect.Equal(ref DebugLevel.String(), ref "DEBUG")
+	expect.Equal(ref ErrorLevel.String(), ref "ERROR")
+	expect.Equal(ref WarnLevel.jsonName(), ref "warn")
+	expect.True(ErrorLevel.AtLeast(WarnLevel))
+	expect.True(InfoLevel.AtLeast(InfoLevel))
+	expect.False(DebugLevel.AtLeast(InfoLevel))
+}

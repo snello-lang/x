@@ -1,0 +1,23 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cookiejar
+
+import "expect"
+
+// Host names encode as IDNA writes them, each label that is not ASCII
+// by Punycode after xn--, the rest lower-cased.
+func TestPunycode() {
+	cases := [][2]string{
+		{"bücher.example", "xn--bcher-kva.example"},
+		{"münchen.de", "xn--mnchen-3ya.de"},
+		{"例え.テスト", "xn--r8jz45g.xn--zckzah"},
+		{"Example.COM", "example.com"},
+		{"ü", "xn--tda"},
+	}
+
+	for _, example := range ref cases {
+		expect.Equal(ref toASCII(ref example[0]).Expect("an encoding"), ref example[1])
+	}
+}

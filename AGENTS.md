@@ -10,7 +10,7 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 2. [Chapter 27 of the book](https://github.com/snello-lang/snello/blob/main/_docs/book/27-writing-snello.md): how Snello code is written.
 3. [CONTRIBUTING.md](CONTRIBUTING.md): what a library of `x` must be.
 4. The package's `docs/design.md`: its design, which the code follows.
-5. The issue of the task, in Snello's repository, labeled `x`.
+5. The issue of the task, in this repository; a gap a library meets in the core is an issue in Snello's repository.
 
 ## How work is done here
 
@@ -28,6 +28,9 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 make test     # snello test over every package with tests
 make check    # snello check over every package, and snello fmt -l
 make fmt      # snello fmt over every Snello file
+make bench    # every package's benchmark rows in Snello and in Go, COUNT runs each; BENCHED picks packages
+make bench-http                      # x/http, fasthttp and net/http under wrk
+make bench-silesia SILESIA=DIRECTORY # x/compress and Go on the Silesia corpus, a download
 make release-prepare VERSION=X.Y.Z   # a release's changelog, for its pull request
 make release-dry-run                 # what the release workflow does on a tag, publishing nothing
 ```
@@ -37,8 +40,14 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | Path | Contents |
 |---|---|
 | `snello.mod` | The module's file: its name, `x`, and the version of Snello it is written for |
+| `compress/` | DEFLATE, gzip and zlib, `flate/`, `gzip/` and `zlib/`: `docs/design.md` their design, `README.md` their use and measurements, `testdata/` the inputs and the streams Python's zlib and gzip wrote of them, with the script that writes them, `bench/` Snello's rows and their Go twins, and `bench/silesia` the harness of the Silesia corpus in both |
+| `http/` | HTTP/1.1, the server and the client, `httptest/` and `cookiejar/`: `docs/design.md` their design, `README.md` their use and measurements, `testdata/public` the files the file server's tests serve, `bench/` the same server in `x/http`, fasthttp and net/http with the harness that loads each with wrk; `cookiejar/generate.py` writes `table.snello` from `public_suffix_list.dat`, publicsuffix.org's list, pinned; to update it, replace the file and run the script |
+| `log/` | Structured logging, text and JSON lines: `docs/design.md` its design, `README.md` its use and measurements, `bench/` Snello's rows and their Go twins, zerolog's and `slog`'s |
+| `mime/` | Media types, types by extension, `multipart/` and `quotedprintable/`: `docs/design.md` their design, `README.md` their use and measurements, `testdata/` forms curl and a browser send, with the script that writes them, `bench/` Snello's rows and their Go twins |
 | `regexp/` | Regular expressions in linear time: `docs/design.md` its design, `README.md` its use and measurements, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
+| `url/` | URLs as RFC 3986 defines them, and query strings: `docs/design.md` its design, `README.md` its use and measurements, `bench/` Snello's rows and their Go twins |
 | `Makefile` | The commands above, over every package |
-| `images/` | Snello's logo, light and dark, which the README shows |
-| `release/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `release/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
-| `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names and runs `make check` and `make test`; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |
+| `.gitattributes` | LF line endings everywhere, the bytes of `mime/testdata` kept as they are, GitHub's highlighting of Snello, and `export-ignore` on all a program fetching `x` does not need, which its release leaves out: every package's `bench/`, `docs/` and `examples/`, the `generate.py` scripts, the public suffix list, and the repository's own files; a release holds `snello.mod`, the Snello files, the tests' `testdata`, the licences and the READMEs |
+| `_assets/` | Snello's logo, light and dark, which the README shows |
+| `_release/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `_release/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
+| `.github/workflows/` | `test.yml` builds Snello from the main branch of its repository, until Snello 0.1.0 is released, and runs `make check` and `make test`; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |

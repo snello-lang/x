@@ -1,0 +1,31 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"time"
+)
+
+// A deadline stands while it is no later than the one wanted and short
+// of it by less than a quarter of the timeout and than the slack; any
+// other is set again, and a timeout of none clears one that is set.
+func TestDueDeadline() {
+	now := time.Now()
+	minute := time.Minute
+	none := time.Time{}
+	expect.Equal(ref dueDeadline(none, minute, now), ref Some(now.Add(minute)))                                 // none set
+	expect.True(dueDeadline(now.Add(minute), minute, now).IsNone())                                             // the one wanted
+	expect.True(dueDeadline(now.Add(minute-200*time.Millisecond), minute, now).IsNone())                        // within the slack
+	expect.Equal(ref dueDeadline(now.Add(minute-400*time.Millisecond), minute, now), ref Some(now.Add(minute))) // past the slack
+	expect.Equal(ref dueDeadline(now.Add(2*minute), minute, now), ref Some(now.Add(minute)))                    // later than wanted: never left
+
+	short := 100 * time.Millisecond
+	expect.True(dueDeadline(now.Add(80*time.Millisecond), short, now).IsNone())                       // within a quarter
+	expect.Equal(ref dueDeadline(now.Add(70*time.Millisecond), short, now), ref Some(now.Add(short))) // past a quarter, under the slack
+
+	expect.True(dueDeadline(none, 0, now).IsNone())
+	expect.Equal(ref dueDeadline(now.Add(minute), 0, now), ref Some(none))
+}

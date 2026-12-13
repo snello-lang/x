@@ -1,0 +1,24 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// A request served in memory gives its handler the request it was read
+// from and keeps the response's status, fields and body, not framed.
+func TestMemoryExchange() {
+	exchange := NewMemoryExchange("POST /items/7?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc".Bytes()).Expect("an exchange")
+	exchange.Serve(ref routes())
+	expect.Equal(exchange.Status(), StatusOK)
+	expect.Equal(ref exchange.Body().Text(), ref "post id=7")
+	expect.True(exchange.Header().Get("content-length").IsNone())
+}
+
+// A request the server would refuse is refused with its status.
+func TestMemoryExchangeRefused() {
+	expect.Equal(ref NewMemoryExchange("GET / HTTP/1.1\r\n\r\n".Bytes()).Err(), ref Some(StatusBadRequest))
+	expect.Equal(ref NewMemoryExchange("GET / HTTP/2.0\r\nHost: a\r\n\r\n".Bytes()).Err(), ref Some(StatusHTTPVersionNotSupported))
+	expect.Equal(ref NewMemoryExchange("GET / HTTP/1.1\r\nHost: a\r\n".Bytes()).Err(), ref Some(StatusBadRequest))
+}

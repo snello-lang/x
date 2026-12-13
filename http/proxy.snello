@@ -1,0 +1,201 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"net"
+	"os"
+	"strconv"
+
+	"url"
+)
+
+// The variables of the environment a proxy is read from, in the order
+// they are tried, and the one a CGI program's environment sets from its
+// request, under which HTTP_PROXY may come from a request's Proxy field
+// and is not trusted.
+const proxyVariable = "HTTP_PROXY"
+const proxyVariableLower = "http_proxy"
+const noProxyVariable = "NO_PROXY"
+const noProxyVariableLower = "no_proxy"
+const cgiVariable = "REQUEST_METHOD"
+
+// The host that is this machine by name, never proxied.
+const localhostName = "localhost"
+
+// A proxyConfig is where a client sends its http:// requests: through a
+// proxy, unless the host is one NO_PROXY names.
+struct proxyConfig {
+	proxy     url.URL?
+	bypassAll bool
+	bypass    []bypassEntry
+}
+
+// proxyFor returns the proxy a request to host, at port, goes through,
+// or None when it goes straight there: loopback never goes through one.
+func (p ref proxyConfig) proxyFor(host ref string, port ref string) ref url.URL? {
+	proxy := ref p.proxy ?? return None
+	if p.bypassAll || isLoopbackHost(host) {
+		return None
+	}
+
+	lowered := host.ToLower()
+	for _, entry := range ref p.bypass {
+		if entry.matches(ref lowered, port) {
+			return None
+		}
+	}
+
+	return Some(proxy)
+}
+
+// A bypassEntry is an element of NO_PROXY: a host name, matching it and
+// every name under it; an IP address; or a prefix of addresses,
+// 10.0.0.0/8; with a port, or any.
+struct bypassEntry {
+	host   string
+	port   string
+	prefix addressPrefix?
+}
+
+// matches reports whether the entry names host, lowered, at port.
+func (e ref bypassEntry) matches(host ref string, port ref string) bool {
+	if e.port.Len() > 0 && e.port != *port {
+		return false
+	}
+
+	if prefix := ref e.prefix {
+		address := net.ParseAddr(host).Ok() ?? return false
+		return inPrefix(ref address, ref prefix.address, prefix.bits)
+	}
+
+	return *host == e.host || host.HasSuffix("."+e.host)
+}
+
+// An addressPrefix is the first bits of an address, 10.0.0.0/8.
+struct addressPrefix impl Copy {
+	address net.Addr
+	bits    int
+}
+
+// proxyFromEnvironment reads the proxy of http:// requests from
+// HTTP_PROXY, or http_proxy, and the hosts that go around it from
+// NO_PROXY, or no_proxy. A program run as a CGI script, with
+// REQUEST_METHOD set, reads no HTTP_PROXY, which a request can set
+// there; it reads http_proxy only where the names of the environment
+// have case, since elsewhere the one is the other.
+func proxyFromEnvironment() proxyConfig {
+	cgi := os.LookupEnv(cgiVariable).IsSome()
+	var value string? = None
+	if !cgi {
+		value = os.LookupEnv(proxyVariable).OrElse(func() string? { return os.LookupEnv(proxyVariableLower) })
+	} else if namesHaveCase {
+		value = os.LookupEnv(proxyVariableLower) // a request's Proxy field becomes HTTP_PROXY, never http_proxy, where names have case
+	}
+
+	bypass := os.LookupEnv(noProxyVariable).OrElse(func() string? { return os.LookupEnv(noProxyVariableLower) }) ?? ""
+	return parseProxyConfig(ref (value ?? ""), ref bypass)
+}
+
+// parseProxyConfig reads a proxy's address, a URL or host:port, and a
+// NO_PROXY list; an empty or unreadable proxy is none.
+func parseProxyConfig(proxy ref string, noProxy ref string) proxyConfig {
+	var parsed url.URL? = None
+	if proxy.Len() > 0 {
+		text := if proxy.Contains("://") { proxy.Clone() } else { "http://" + proxy }
+		parsed = url.Parse(ref text).Ok()
+	}
+
+	config := proxyConfig{proxy: parsed, bypassAll: false, bypass: []bypassEntry{}}
+	for _, element := range noProxy.Split(",") {
+		entry := element.TrimSpace().ToLower()
+		if entry.Len() == 0 {
+			continue
+		}
+
+		if entry == "*" {
+			config.bypassAll = true
+			continue
+		}
+
+		config.bypass.Push(parseBypass(ref entry))
+	}
+
+	return config
+}
+
+// parseBypass reads an element of NO_PROXY: a host, an address or a
+// prefix, with an optional port, a leading dot ignored.
+func parseBypass(entry ref string) bypassEntry {
+	text := entry.TrimPrefix(".")
+	if slash := text.Index("/") {
+		address := text[:slash]
+		bits := strconv.Atoi(ref text[slash+1:]).Ok()
+		if parsed := net.ParseAddr(ref address).Ok() {
+			if count := bits {
+				return bypassEntry{host: "", port: "", prefix: Some(addressPrefix{address: parsed, bits: count})}
+			}
+		}
+	}
+
+	host := text.Clone()
+	port := ""
+	if text.HasPrefix("[") {
+		bracketHost, bracketPort := splitBracketedPort(ref text)
+		host = bracketHost
+		port = bracketPort
+	} else if colon := text.LastIndex(":") {
+		if text.Index(":") == Some(colon) {
+			host = text[:colon].Clone()
+			port = text[colon+1:].Clone()
+		}
+	}
+
+	return bypassEntry{host: host.TrimPrefix("[").TrimSuffix("]").Clone(), port: port, prefix: None}
+}
+
+// splitBracketedPort splits [::1]:8080 into its address and port; text
+// with no closing bracket is all address.
+func splitBracketedPort(text ref string) (string, string) {
+	closing := text.Index("]") ?? return (text[1:].Clone(), "")
+	rest := text[closing+1:]
+	port := if rest.HasPrefix(":") { rest[1:].Clone() } else { "" }
+	return (text[1:closing].Clone(), port)
+}
+
+// inPrefix reports whether address is among the first bits of prefix,
+// both of one family.
+func inPrefix(address ref net.Addr, prefix ref net.Addr, bits int) bool {
+	if address.Is4() != prefix.Is4() {
+		return false
+	}
+
+	whole := address.As16()
+	start := prefix.As16()
+	offset := if address.Is4() { 96 } else { 0 }
+	limit := offset + bits
+	for bit := offset; bit < limit && bit < 128; bit++ {
+		mask := byte(0x80) >> u8(bit%8)
+		if whole[bit/8]&mask != start[bit/8]&mask {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isLoopbackHost reports whether host is this machine: localhost, a name
+// under it, or a loopback address.
+func isLoopbackHost(host ref string) bool {
+	lowered := host.ToLower()
+	if lowered == localhostName || lowered.HasSuffix("."+localhostName) {
+		return true
+	}
+
+	return match net.ParseAddr(host).Ok() {
+		Some(address) => address.IsLoopback(),
+		None => false,
+	}
+}

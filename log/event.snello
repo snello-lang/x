@@ -1,0 +1,288 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"fmt"
+	"sync"
+	"time"
+)
+
+// The key Err writes an error under.
+const errorKey = "error"
+
+// An Event is one line being built. [Logger.Info] and the other levels'
+// methods start one; each field method formats its field into the line
+// at once and returns the event, so that the next method is chained on;
+// [Event.Msg], [Event.Msgf] or [Event.Send] writes the line and ends
+// the chain. An event dropped before one of them writes nothing.
+//
+//	logger.Info().Str("dir", dir).Int("port", 8080).Msg("listening")
+//
+// An event whose level its logger does not write is off: it does
+// nothing, formats nothing and calls nothing on the values it is given.
+// An event keeps nothing it is given past the call that gives it, so a
+// value logged may be changed or dropped as soon as its method returns.
+struct Event {
+	out    sync.Arc<sync.Mutex<sink>>? // the writer, for an event that is on
+	fields fields
+}
+
+// Enabled reports whether the event will be written: false when the
+// logger does not write the event's level. A program asks it to skip work
+// that only a written line needs.
+//
+//	event := logger.Debug()
+//	if event.Enabled() {
+//		event.Int("entries", cache.Count()).Msg("cache")
+//	}
+func (e ref Event) Enabled() bool {
+	return e.out.IsSome()
+}
+
+// Str adds a field whose value is a string.
+//
+//	logger.Info().Str("dir", "public").Str("note", "two words").Send()
+//	// text: … dir=public note="two words"
+//	// JSON: …,"dir":"public","note":"two words"}
+func (keep e mut Event) Str(key ref string, value ref string) mut Event {
+	if e.out.IsSome() {
+		e.fields.str(key, value)
+	}
+
+	return e
+}
+
+// Strs adds a field whose value is a list of strings: in the text form
+// the strings between brackets, separated by spaces, the whole quoted when
+// it holds a space; in the JSON form an array of strings.
+//
+//	logger.Info().Strs("tags", ref []string{"a", "b"}).Send()
+//	// text: … tags="[a b]"
+//	// JSON: …,"tags":["a","b"]}
+func (keep e mut Event) Strs(key ref string, values ref []string) mut Event {
+	if e.out.IsSome() {
+		e.fields.strs(key, values)
+	}
+
+	return e
+}
+
+// Bytes adds a field whose value is bytes, written as Str writes a
+// string: a byte that is not UTF-8 makes the text form quote the value and
+// is written \ufffd in the JSON form.
+//
+//	logger.Info().Bytes("body", ref []byte("ok")).Send()
+//	// text: … body=ok
+//	// JSON: …,"body":"ok"}
+func (keep e mut Event) Bytes(key ref string, value ref []byte) mut Event {
+	if e.out.IsSome() {
+		e.fields.str(key, value.Text())
+	}
+
+	return e
+}
+
+// Int adds a field whose value is an integer.
+//
+//	logger.Info().Int("port", 8080).Send()
+//	// text: … port=8080
+//	// JSON: …,"port":8080}
+func (keep e mut Event) Int(key ref string, value int) mut Event {
+	if e.out.IsSome() {
+		e.fields.integer(key, value)
+	}
+
+	return e
+}
+
+// Ints adds a field whose value is a list of integers.
+//
+//	logger.Info().Ints("ids", ref []int{1, 2}).Send()
+//	// text: … ids="[1 2]"
+//	// JSON: …,"ids":[1,2]}
+func (keep e mut Event) Ints(key ref string, values ref []int) mut Event {
+	if e.out.IsSome() {
+		e.fields.integers(key, values)
+	}
+
+	return e
+}
+
+// Uint adds a field whose value is an unsigned integer.
+//
+//	logger.Info().Uint("size", 4096).Send()
+//	// text: … size=4096
+//	// JSON: …,"size":4096}
+func (keep e mut Event) Uint(key ref string, value uint) mut Event {
+	if e.out.IsSome() {
+		e.fields.unsigned(key, value)
+	}
+
+	return e
+}
+
+// Float64 adds a field whose value is a float, in the shortest text that
+// reads back as the same float. A value that is not a number or is
+// infinite is written NaN, +Inf or -Inf, as a string in the JSON form,
+// which has no number for it.
+//
+//	logger.Info().Float64("ratio", 0.5).Send()
+//	// text: … ratio=0.5
+//	// JSON: …,"ratio":0.5}
+func (keep e mut Event) Float64(key ref string, value f64) mut Event {
+	if e.out.IsSome() {
+		e.fields.float(key, value)
+	}
+
+	return e
+}
+
+// Bool adds a field whose value is true or false.
+//
+//	logger.Info().Bool("cached", true).Send()
+//	// text: … cached=true
+//	// JSON: …,"cached":true}
+func (keep e mut Event) Bool(key ref string, value bool) mut Event {
+	if e.out.IsSome() {
+		e.fields.boolean(key, value)
+	}
+
+	return e
+}
+
+// Dur adds a field whose value is a duration: as time.Duration's String
+// writes it in the text form, and as a number of nanoseconds in the JSON
+// form.
+//
+//	logger.Info().Dur("took", 1500 * time.Millisecond).Send()
+//	// text: … took=1.5s
+//	// JSON: …,"took":1500000000}
+func (keep e mut Event) Dur(key ref string, value time.Duration) mut Event {
+	if e.out.IsSome() {
+		e.fields.duration(key, value)
+	}
+
+	return e
+}
+
+// Time adds a field whose value is a time, in UTC to the millisecond, as
+// a string in the JSON form.
+//
+//	logger.Info().Time("at", deadline).Send()
+//	// text: … at=2026-12-12T15:04:05.123Z
+//	// JSON: …,"at":"2026-12-12T15:04:05.123Z"}
+func (keep e mut Event) Time(key ref string, value time.Time) mut Event {
+	if e.out.IsSome() {
+		e.fields.instant(key, value)
+	}
+
+	return e
+}
+
+// Err adds the message of err under the key error. err.Error() is called
+// only when the event is on, so a line below the level never makes the
+// message.
+//
+//	logger.Error().Err(ref e).Msg("read failed")
+//	// text: … error="no such file" msg="read failed"
+//	// JSON: …,"error":"no such file","message":"read failed"}
+func (keep e mut Event) Err<E: Error>(err ref E) mut Event {
+	if e.out.IsSome() {
+		e.fields.str(errorKey, ref err.Error())
+	}
+
+	return e
+}
+
+// AnErr adds the message of err under key, for a line that carries more
+// than one error. err.Error() is called only when the event is on.
+//
+//	logger.Warn().AnErr("cause", ref e).Msg("retrying")
+//	// text: … cause=timeout msg=retrying
+func (keep e mut Event) AnErr<E: Error>(key ref string, err ref E) mut Event {
+	if e.out.IsSome() {
+		e.fields.str(key, ref err.Error())
+	}
+
+	return e
+}
+
+// Stringer adds a field whose value is value.String(), written as Str
+// writes a string. String is called only when the event is on.
+//
+//	logger.Info().Stringer("user", ref user).Send()
+//	// text: … user=ada
+func (keep e mut Event) Stringer<T: fmt.Stringer>(key ref string, value ref T) mut Event {
+	if e.out.IsSome() {
+		e.fields.str(key, ref value.String())
+	}
+
+	return e
+}
+
+// Group opens a group named name: every field added after it, to the end
+// of the line, belongs to it. In the text form each such key is written
+// with the group's name and a dot before it; in the JSON form the fields
+// are members of an object of their own, written only when a field is
+// added to it. Groups nest, and the message is the line's own, never a
+// group's.
+//
+//	logger.Info().Group("db").Str("host", "h1").Int("port", 5432).Msg("connected")
+//	// text: … db.host=h1 db.port=5432 msg=connected
+//	// JSON: …,"db":{"host":"h1","port":5432},"message":"connected"}
+func (keep e mut Event) Group(name ref string) mut Event {
+	if e.out.IsSome() {
+		e.fields.group(name)
+	}
+
+	return e
+}
+
+// Msg writes the line, with message last. Nothing is written for an
+// event that is off. The event is used up: a line is written once.
+//
+//	logger.Info().Int("port", 8080).Msg("listening")
+//	// time=2026-12-12T15:04:05.123Z level=INFO port=8080 msg=listening
+func (e mut Event) Msg(message ref string) {
+	if e.out.IsSome() {
+		e.write(Some(message))
+	}
+}
+
+// Msgf writes the line with its message formatted as fmt.Printf formats
+// one; the format and its arguments are checked when the program is
+// compiled. The message is formatted only when the event is on.
+//
+//	logger.Debug().Msgf("cache holds %d entries", n)
+//	// time=… level=DEBUG msg="cache holds 42 entries"
+func (e mut Event) Msgf(a fmt.Args) {
+	if e.out.IsSome() {
+		text := textBuffer{bytes: []byte{}}
+		fmt.Fprintf(mut text, a)
+		e.write(Some(text.bytes.Text()))
+	}
+}
+
+// Send writes the line with no message, for a line whose fields say all.
+//
+//	logger.Info().Int("status", 200).Dur("took", took).Send()
+//	// time=… level=INFO status=200 took=12ms
+func (e mut Event) Send() {
+	if e.out.IsSome() {
+		e.write(None)
+	}
+}
+
+// write finishes the line and gives it to the logger's writer, once:
+// the event gives up its handle to the writer, so that it is off from
+// then on, and a second Msg, Msgf or Send, or a field added after,
+// does nothing.
+func (e mut Event) write(message ref string?) {
+	if out := take(mut e.out) {
+		e.fields.finish(message)
+		writeLine(ref out, ref e.fields.line)
+	}
+}

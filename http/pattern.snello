@@ -1,0 +1,269 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+// The operator of an expression that matches the rest of a path:
+// reserved expansion, RFC 6570 section 3.2.3, which keeps slashes.
+const reservedOperator byte = '+'
+
+// The text of a segment that is a path's trailing slash: a template's
+// path that ends in one, or a request's.
+const slashSegment = "/"
+
+// How two routes' sets of requests relate: the same, one holding the
+// other, overlapping with neither holding the other, or apart.
+enum relationship impl Copy, Clone, Eq {
+	equivalent
+	moreGeneral
+	moreSpecific
+	overlaps
+	disjoint
+}
+
+// A RouteError is a route the router refused: a template it cannot read,
+// or one that conflicts with a route it holds.
+struct RouteError impl Error {
+	template string
+	reason   string
+}
+
+// Error returns the route and the reason it was refused.
+func (e ref RouteError) Error() string {
+	return "route \"" + e.template + "\": " + e.reason
+}
+
+// A pattern is a route read: its method, empty for any, and its path's
+// segments.
+struct pattern impl Clone {
+	text     string
+	method   string
+	segments []segment
+}
+
+// lastIsRest reports whether the pattern's last segment matches the rest
+// of a path.
+func (p ref pattern) lastIsRest() bool {
+	return len(p.segments) > 0 && p.segments[len(p.segments)-1].kind == restSegment
+}
+
+// compare returns how p's requests relate to q's, by method and by path.
+func (p ref pattern) compare(other ref pattern) relationship {
+	methods := compareMethods(ref p.method, ref other.method)
+	if methods == disjoint {
+		return disjoint
+	}
+
+	return combine(methods, p.comparePaths(other))
+}
+
+// conflicts reports whether p and q match a request in common with
+// neither more specific: the same route, or two that overlap.
+func (p ref pattern) conflicts(other ref pattern) bool {
+	relation := p.compare(other)
+	return relation == equivalent || relation == overlaps
+}
+
+// comparePaths compares p's paths with q's, segment by segment: a
+// pattern with no rest at its end matches paths of its own number of
+// segments only.
+func (p ref pattern) comparePaths(other ref pattern) relationship {
+	if len(p.segments) != len(other.segments) && !p.lastIsRest() && !other.lastIsRest() {
+		return disjoint
+	}
+
+	relation := equivalent
+	count := min(len(p.segments), len(other.segments))
+	for i := 0; i < count; i++ {
+		relation = combine(relation, compareSegments(ref p.segments[i], ref other.segments[i]))
+		if relation == disjoint {
+			return disjoint
+		}
+	}
+
+	return match {
+		len(p.segments) == len(other.segments) => relation,
+		len(p.segments) < len(other.segments) && p.lastIsRest() => combine(relation, moreGeneral),
+		len(other.segments) < len(p.segments) && other.lastIsRest() => combine(relation, moreSpecific),
+		_ => disjoint,
+	}
+}
+
+// The kinds of a route's segment: a literal, an expression of one
+// segment, and one of the rest of the path.
+enum segmentKind impl Copy, Clone, Eq {
+	literalSegment
+	wildSegment
+	restSegment
+}
+
+// A segment is a segment of a route's path: a literal's text, decoded,
+// or an expression's name.
+struct segment impl Clone {
+	kind segmentKind
+	text string
+}
+
+// parseTemplate reads a route: its method, empty for any, and its path,
+// an RFC 6570 URI template in the subset whose matching is unambiguous,
+// since section 1.4 says templates in general are not. Each expression
+// is a whole segment: {name} matches one segment, and {+name}, last,
+// the rest of the path, slashes included, as reserved expansion writes
+// it. Everything else is literal, its percent-encoding decoded, so a
+// path that ends in a slash is that path alone.
+func parseTemplate(method ref string, text ref string) Result<pattern, RouteError> {
+	if method.Len() > 0 && !isToken(method.Bytes()) {
+		return Err(routeError(text, "the method is no token"))
+	}
+
+	path := text.Bytes()
+	if len(path) == 0 || path[0] != '/' {
+		return Err(routeError(text, "the template does not start with /"))
+	}
+
+	segments := []segment{}
+	names := []string{}
+	at := 1
+	for at <= len(path) {
+		if at == len(path) {
+			segments.Push(segment{kind: literalSegment, text: slashSegment}) // a trailing slash, a segment of its own
+			break
+		}
+
+		end := match path[at:].Index('/') {
+			Some(offset) => at + offset,
+			None => len(path),
+		}
+
+		piece := path[at:end]
+		last := end == len(path)
+		if len(piece) == 0 {
+			return Err(routeError(text, "it has an empty segment"))
+		}
+
+		if piece[0] == '{' {
+			if piece[len(piece)-1] != '}' {
+				return Err(routeError(text, "an expression is not a whole segment"))
+			}
+
+			name := piece[1 : len(piece)-1]
+			kind := wildSegment
+			if len(name) > 0 && name[0] == reservedOperator {
+				if !last {
+					return Err(routeError(text, "a {+name} expression is not at its end"))
+				}
+
+				name = name[1:]
+				kind = restSegment
+			}
+
+			if !isVariableName(name) {
+				return Err(routeError(text, "an expression's name is no variable name, or uses an operator a route does not match"))
+			}
+
+			for _, seen := range ref names {
+				if seen.Bytes().Equal(name) {
+					return Err(routeError(text, "two expressions are named "+string(name)))
+				}
+			}
+
+			names.Push(string(name))
+			segments.Push(segment{kind: kind, text: string(name)})
+		} else {
+			if piece.Index('{').IsSome() || piece.Index('}').IsSome() {
+				return Err(routeError(text, "an expression is not a whole segment"))
+			}
+
+			decoded := []byte{}
+			if !decodePath(piece, mut decoded) {
+				return Err(routeError(text, "a segment's percent-encoding is malformed"))
+			}
+
+			if decoded.Index('/').IsSome() || decoded.Text() == "." || decoded.Text() == ".." {
+				return Err(routeError(text, "a segment is ., .. or holds an encoded slash, which no path matches"))
+			}
+
+			segments.Push(segment{kind: literalSegment, text: string(decoded)})
+		}
+
+		if last {
+			break
+		}
+
+		at = end + 1
+	}
+
+	return Ok(pattern{text: text.Clone(), method: method.Clone(), segments: segments})
+}
+
+// compareMethods relates two methods' requests: the same method is
+// equivalent; none matches every method; GET matches HEAD too.
+func compareMethods(first ref string, second ref string) relationship {
+	return match {
+		*first == *second => equivalent,
+		first.Len() == 0 => moreGeneral,
+		second.Len() == 0 => moreSpecific,
+		*first == MethodGet && *second == MethodHead => moreGeneral,
+		*first == MethodHead && *second == MethodGet => moreSpecific,
+		_ => disjoint,
+	}
+}
+
+// compareSegments relates two segments' matches: a rest matches every
+// segment, a wildcard every one but a trailing slash, a literal itself.
+func compareSegments(first ref segment, second ref segment) relationship {
+	return match {
+		first.kind == restSegment && second.kind == restSegment => equivalent,
+		first.kind == restSegment => moreGeneral,
+		second.kind == restSegment => moreSpecific,
+		first.kind == wildSegment && second.kind == wildSegment => equivalent,
+		first.kind == wildSegment => if second.text == slashSegment { disjoint } else { moreGeneral },
+		second.kind == wildSegment => if first.text == slashSegment { disjoint } else { moreSpecific },
+		first.text == second.text => equivalent,
+		_ => disjoint,
+	}
+}
+
+// combine relates two patterns from how they relate in two respects:
+// equivalent in one leaves the other; more general in one and more
+// specific in the other overlaps; disjoint in either is disjoint.
+func combine(first relationship, second relationship) relationship {
+	return match first {
+		equivalent => second,
+		disjoint => disjoint,
+		overlaps => if second == disjoint { disjoint } else { overlaps },
+		moreGeneral => match second {
+			equivalent => moreGeneral,
+			moreSpecific => overlaps,
+			_ => second,
+		},
+		moreSpecific => match second {
+			equivalent => moreSpecific,
+			moreGeneral => overlaps,
+			_ => second,
+		},
+	}
+}
+
+// isVariableName reports whether name is an RFC 6570 variable name:
+// letters, digits and underscores, with single dots between them.
+func isVariableName(name ref []byte) bool {
+	if len(name) == 0 || name[0] == '.' || name[len(name)-1] == '.' {
+		return false
+	}
+
+	for i, character := range name {
+		dot := character == '.' && name[i-1] != '.'
+		if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || isDigit(character) || character == '_' || dot) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// routeError returns the error of a route refused for reason.
+func routeError(text ref string, reason string) RouteError {
+	return RouteError{template: text.Clone(), reason: reason}
+}

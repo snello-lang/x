@@ -1,0 +1,506 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"strconv"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// The nanoseconds of a millisecond, the digits of a time's year, month,
+// day, hour, minute and second, and of its milliseconds.
+const nanosPerMillisecond = 1000000
+const yearDigits = 4
+const clockDigits = 2
+const millisecondDigits = 3
+
+// The bytes below which a byte is a control character, and from which
+// a byte is part of a character of more than one byte.
+const firstPrintable byte = 0x20
+const firstMultibyte byte = 0x80
+
+// The keys the JSON form writes a line's level, time and message under,
+// and the text form's.
+const jsonLevelKey = "level"
+const jsonTimeKey = "time"
+const jsonMessageKey = "message"
+const textLevelKey = "level"
+const textTimeKey = "time"
+const textMessageKey = "msg"
+
+// The bytes a line's buffer is made with room for, past the context's
+// fields, so that a line of a few fields is written with no growth.
+const lineRoom = 256
+
+// The hexadecimal digits a JSON escape writes.
+const hexDigits = "0123456789abcdef"
+
+// A form is how a line is written: the text form, key=value pairs, or
+// the JSON form, one object a line.
+enum form impl Copy, Eq {
+	textForm
+	jsonForm
+}
+
+// A fields is a line being built in one form: its bytes, and the groups
+// open in it. In the text form a group is the path its fields' keys are
+// written under, "db." for a group db; in the JSON form a group is an
+// object, written open when its first field comes, so that a group with
+// no field writes nothing, and closed when the line ends.
+struct fields impl Clone {
+	form    form
+	line    []byte
+	path    []byte   // the text form's open groups, each name followed by a dot
+	pending []string // the JSON form's groups opened with no field in them yet
+	open    int      // the JSON form's groups written open
+	first   bool     // the JSON form's innermost open object has no field yet
+}
+
+func (f ref fields) Clone() fields {
+	return fields{
+		form: f.form,
+		line: f.line.Clone(),
+		path: f.path.Clone(),
+		pending: f.pending.Clone(),
+		open: f.open,
+		first: f.first,
+	}
+}
+
+// emptyFields returns a line of the form form with nothing in it.
+func emptyFields(form form) fields {
+	return fields{form: form, line: []byte{}, path: []byte{}, pending: []string{}, open: 0, first: false}
+}
+
+// startLine returns the fields of a new line from a context's prefix:
+// room for the line, the prefix's groups, and the prefix's fields after
+// the header, written at level and now.
+func startLine(prefix ref fields, level Level, now time.Time) fields {
+	line := fields{
+		form: prefix.form,
+		line: make([]byte, 0, len(prefix.line)+lineRoom),
+		path: copied(ref prefix.path),
+		pending: copiedNames(ref prefix.pending),
+		open: prefix.open,
+		first: prefix.first,
+	}
+
+	line.header(level, now)
+	line.line.Extend(ref prefix.line)
+	return line
+}
+
+// header starts a line at level, made at now: the text form's
+// time=… level=…, or the JSON form's {"level":…,"time":….
+func (f mut fields) header(level Level, now time.Time) {
+	match f.form {
+		textForm => {
+			f.line.Extend(textTimeKey.Bytes())
+			f.line.Push('=')
+			appendTime(mut f.line, now)
+			f.line.Push(' ')
+			f.line.Extend(textLevelKey.Bytes())
+			f.line.Push('=')
+			f.line.Extend(level.textName().Bytes())
+		},
+		jsonForm => {
+			f.line.Extend("{\"".Bytes())
+			f.line.Extend(jsonLevelKey.Bytes())
+			f.line.Extend("\":\"".Bytes())
+			f.line.Extend(level.jsonName().Bytes())
+			f.line.Extend("\",\"".Bytes())
+			f.line.Extend(jsonTimeKey.Bytes())
+			f.line.Extend("\":\"".Bytes())
+			appendTime(mut f.line, now)
+			f.line.Push('"')
+		},
+	}
+}
+
+// finish ends the line with its message, if it has one, and a newline:
+// in the JSON form after closing every group, so that the message is
+// the line's own and not a group's.
+func (f mut fields) finish(message ref string?) {
+	match f.form {
+		textForm => {
+			if text := message {
+				f.line.Push(' ')
+				f.line.Extend(textMessageKey.Bytes())
+				f.line.Push('=')
+				appendTextValue(mut f.line, text)
+			}
+		},
+		jsonForm => {
+			for i := 0; i < f.open; i++ {
+				f.line.Push('}')
+			}
+
+			if text := message {
+				f.line.Extend(",\"".Bytes())
+				f.line.Extend(jsonMessageKey.Bytes())
+				f.line.Extend("\":".Bytes())
+				appendJSONString(mut f.line, text)
+			}
+
+			f.line.Push('}')
+		},
+	}
+
+	f.line.Push('\n')
+}
+
+// group opens a group named name, which every field after it belongs
+// to until the line ends.
+func (f mut fields) group(name ref string) {
+	match f.form {
+		textForm => {
+			f.path.Extend(name.Bytes())
+			f.path.Push('.')
+		},
+		jsonForm => f.pending.Push(name.Clone()),
+	}
+}
+
+// key writes a field's key and what goes between it and its value: in
+// the text form a space before it and its groups' path, quoted with it
+// when either needs it, and = after it; in the JSON form the groups
+// opened with no field yet, a comma unless the field is the first of
+// its object, the key as a JSON string and a colon.
+func (f mut fields) key(k ref string) {
+	match f.form {
+		textForm => {
+			f.line.Push(' ')
+			match {
+				len(f.path) == 0 => appendTextValue(mut f.line, k),
+				needsTextQuote(f.path.Text()) || needsTextQuote(k) => {
+					whole := f.path.Clone()
+					whole.Extend(k.Bytes())
+					strconv.AppendQuote(mut f.line, whole.Text())
+				},
+				_ => {
+					f.line.Extend(ref f.path)
+					f.line.Extend(k.Bytes())
+				},
+			}
+
+			f.line.Push('=')
+		},
+		jsonForm => {
+			f.openPending()
+			f.comma()
+			appendJSONString(mut f.line, k)
+			f.line.Push(':')
+		},
+	}
+}
+
+// openPending writes open the JSON form's groups that have no field yet,
+// since a field is coming into the innermost of them.
+func (f mut fields) openPending() {
+	names := take(mut f.pending)
+	for _, name := range ref names {
+		f.comma()
+		appendJSONString(mut f.line, name)
+		f.line.Extend(":{".Bytes())
+		f.first = true
+		f.open += 1
+	}
+}
+
+// comma writes the comma before a JSON member, unless it is the first
+// of its object.
+func (f mut fields) comma() {
+	match {
+		f.first => f.first = false,
+		_ => f.line.Push(','),
+	}
+}
+
+// str writes a field whose value is a string.
+func (f mut fields) str(k ref string, s ref string) {
+	f.key(k)
+	match f.form {
+		textForm => appendTextValue(mut f.line, s),
+		jsonForm => appendJSONString(mut f.line, s),
+	}
+}
+
+// strs writes a field whose value is a list of strings: in the text
+// form as [a b], quoted when it must be, in the JSON form as an array.
+func (f mut fields) strs(k ref string, list ref []string) {
+	f.key(k)
+	match f.form {
+		textForm => {
+			text := []byte{'['}
+			for i, s := range list {
+				if i > 0 {
+					text.Push(' ')
+				}
+
+				text.Extend(s.Bytes())
+			}
+
+			text.Push(']')
+			appendTextValue(mut f.line, text.Text())
+		},
+		jsonForm => {
+			f.line.Push('[')
+			for i, s := range list {
+				if i > 0 {
+					f.line.Push(',')
+				}
+
+				appendJSONString(mut f.line, s)
+			}
+
+			f.line.Push(']')
+		},
+	}
+}
+
+// integer writes a field whose value is an integer, bare in both forms.
+func (f mut fields) integer(k ref string, n int) {
+	f.key(k)
+	_ = strconv.AppendInt(mut f.line, n, 10)
+}
+
+// integers writes a field whose value is a list of integers: [1 2] in
+// the text form, quoted, and [1,2] in the JSON form.
+func (f mut fields) integers(k ref string, list ref []int) {
+	f.key(k)
+	var separator byte = ' '
+	if f.form == jsonForm {
+		separator = ','
+	}
+
+	text := []byte{'['}
+	for i, n := range list {
+		if i > 0 {
+			text.Push(separator)
+		}
+
+		_ = strconv.AppendInt(mut text, *n, 10)
+	}
+
+	text.Push(']')
+	match f.form {
+		textForm => appendTextValue(mut f.line, text.Text()),
+		jsonForm => f.line.Extend(ref text),
+	}
+}
+
+// unsigned writes a field whose value is an unsigned integer.
+func (f mut fields) unsigned(k ref string, n uint) {
+	f.key(k)
+	_ = strconv.AppendUint(mut f.line, n, 10)
+}
+
+// float writes a field whose value is a float, in the shortest text
+// that reads back as it; NaN and the infinities, which JSON has no
+// number for, as the strings "NaN", "+Inf" and "-Inf" there.
+func (f mut fields) float(k ref string, x f64) {
+	f.key(k)
+	special := match {
+		x != x => "NaN",
+		x > 0 && x*2 == x => "+Inf",
+		x < 0 && x*2 == x => "-Inf",
+		_ => "",
+	}
+
+	match {
+		len(special) == 0 => strconv.AppendFloat(mut f.line, x, -1),
+		f.form == textForm => f.line.Extend(special.Bytes()),
+		_ => appendJSONString(mut f.line, special),
+	}
+}
+
+// boolean writes a field whose value is true or false.
+func (f mut fields) boolean(k ref string, b bool) {
+	f.key(k)
+	strconv.AppendBool(mut f.line, b)
+}
+
+// duration writes a field whose value is a duration: 1.5s in the text
+// form, its nanoseconds in the JSON form.
+func (f mut fields) duration(k ref string, d time.Duration) {
+	f.key(k)
+	match f.form {
+		textForm => appendTextValue(mut f.line, ref d.String()),
+		jsonForm => _ = strconv.AppendInt(mut f.line, int(d.Nanoseconds()), 10),
+	}
+}
+
+// instant writes a field whose value is a time, in RFC 3339 in UTC with
+// milliseconds, a JSON string in the JSON form.
+func (f mut fields) instant(k ref string, t time.Time) {
+	f.key(k)
+	match f.form {
+		textForm => appendTime(mut f.line, t),
+		jsonForm => {
+			f.line.Push('"')
+			appendTime(mut f.line, t)
+			f.line.Push('"')
+		},
+	}
+}
+
+// copied returns a copy of b, made only when b holds something.
+func copied(b ref []byte) []byte {
+	if len(b) == 0 {
+		return []byte{}
+	}
+
+	return b.Clone()
+}
+
+// copiedNames returns a copy of names, made only when it holds some.
+func copiedNames(names ref []string) []string {
+	if len(names) == 0 {
+		return []string{}
+	}
+
+	return names.Clone()
+}
+
+// appendTime writes t in RFC 3339 in UTC with milliseconds,
+// 2026-12-12T15:04:05.123Z; a year past
+// four digits is written whole.
+func appendTime(b mut []byte, t time.Time) {
+	appendPadded(mut b, t.Year(), yearDigits)
+	b.Push('-')
+	appendPadded(mut b, t.Month().Number(), clockDigits)
+	b.Push('-')
+	appendPadded(mut b, t.Day(), clockDigits)
+	b.Push('T')
+	appendPadded(mut b, t.Hour(), clockDigits)
+	b.Push(':')
+	appendPadded(mut b, t.Minute(), clockDigits)
+	b.Push(':')
+	appendPadded(mut b, t.Second(), clockDigits)
+	b.Push('.')
+	appendPadded(mut b, t.Nanosecond()/nanosPerMillisecond, millisecondDigits)
+	b.Push('Z')
+}
+
+// appendPadded writes n with zeros before it to at least width digits; a
+// negative n is written whole, its sign first.
+func appendPadded(b mut []byte, n int, width int) {
+	if n < 0 {
+		_ = strconv.AppendInt(mut b, n, 10)
+		return
+	}
+
+	limit := 1
+	for i := 1; i < width; i++ {
+		limit *= 10
+		if n < limit {
+			b.Push('0')
+		}
+	}
+
+	_ = strconv.AppendInt(mut b, n, 10)
+}
+
+// appendTextValue writes s as the text form writes a key or a value:
+// bare, or quoted as strconv.Quote quotes when needsTextQuote says so.
+func appendTextValue(b mut []byte, s ref string) {
+	match {
+		needsTextQuote(s) => strconv.AppendQuote(mut b, s),
+		_ => b.Extend(s.Bytes()),
+	}
+}
+
+// needsTextQuote reports whether the text form quotes s: when it is
+// empty, or holds a space, an =, a quote, a
+// control character, a byte that is not UTF-8, or a character that is
+// white space or does not print.
+func needsTextQuote(s ref string) bool {
+	if len(s) == 0 {
+		return true
+	}
+
+	bytes := s.Bytes()
+	for i := 0; i < len(bytes); {
+		c := bytes[i]
+		if c < firstMultibyte {
+			if c < firstPrintable || c == ' ' || c == '=' || c == '"' {
+				return true
+			}
+
+			i += 1
+			continue
+		}
+
+		r, size := utf8.DecodeRune(ref bytes[i:])
+		if r == utf8.RuneError && size == 1 || unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			return true
+		}
+
+		i += size
+	}
+
+	return false
+}
+
+// appendJSONString writes s as a JSON string, escaped as RFC 8259 says:
+// a quote and a backslash escaped, a control character as \n, \r, \t or
+// \u00XX, a byte that is not UTF-8 as �, and U+2028 and U+2029,
+// which JavaScript reads as line ends, escaped, so that a line can be
+// pasted into a script.
+func appendJSONString(b mut []byte, s ref string) {
+	b.Push('"')
+	bytes := s.Bytes()
+	start := 0
+	for i := 0; i < len(bytes); {
+		c := bytes[i]
+		if c < firstMultibyte {
+			if c >= firstPrintable && c != '"' && c != '\\' {
+				i += 1
+				continue
+			}
+
+			b.Extend(ref bytes[start:i])
+			match c {
+				'"' => b.Extend("\\\"".Bytes()),
+				'\\' => b.Extend("\\\\".Bytes()),
+				'\n' => b.Extend("\\n".Bytes()),
+				'\r' => b.Extend("\\r".Bytes()),
+				'\t' => b.Extend("\\t".Bytes()),
+				_ => {
+					b.Extend("\\u00".Bytes())
+					b.Push(hexDigits[int(c>>4)])
+					b.Push(hexDigits[int(c&0xf)])
+				},
+			}
+
+			i += 1
+			start = i
+			continue
+		}
+
+		r, size := utf8.DecodeRune(ref bytes[i:])
+		match {
+			r == utf8.RuneError && size == 1 => {
+				b.Extend(ref bytes[start:i])
+				b.Extend("\\ufffd".Bytes())
+				start = i + size
+			},
+			r == '\u2028' || r == '\u2029' => {
+				b.Extend(ref bytes[start:i])
+				b.Extend("\\u202".Bytes())
+				b.Push(hexDigits[int(r&0xf)])
+				start = i + size
+			},
+			_ => {},
+		}
+
+		i += size
+	}
+
+	b.Extend(ref bytes[start:])
+	b.Push('"')
+}

@@ -1,0 +1,213 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package multipart
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"os"
+	"slices"
+)
+
+// The directory of the forms clients wrote.
+const testdata = "../testdata/"
+
+// A browser's form reads part by part: each part's name, file name and
+// type, and its body, a file's bytes and a field's text with its line
+// breaks.
+func TestBrowserParts() {
+	source := bytes.NewBuffer(readFile(testdata + "browser.form"))
+	boundary := readFile(testdata + "browser.boundary")
+	r := NewReader(mut source, boundary.Text())
+	expect.True(r.NextPart().Expect("the first part"))
+	expect.Equal(ref r.FormName(), ref Some("name"))
+	expect.True(r.FileName().IsNone())
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "Ada Lovelace")
+	expect.True(r.NextPart().Expect("the second part"))
+	expect.Equal(ref r.FileName(), ref Some("ada %22the%22 first.png"))
+	expect.Equal(ref r.Header().Get("content-type"), ref Some("image/png"))
+	expect.True(slices.Equal(ref io.ReadAll(mut r).Expect("its body"), ref readFile(testdata+"avatar.png")))
+	expect.True(r.NextPart().Expect("the third part"))
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "Wrote the first program.\r\nFor the Analytical Engine.")
+	expect.False(r.NextPart().Expect("the end"))
+	expect.False(r.NextPart().Expect("still the end"))
+}
+
+// Parts read a byte at a time, and skipped unread, give what they give
+// read whole.
+func TestByteAtATime() {
+	source := oneByteReader{data: readFile(testdata + "browser.form"), at: 0}
+	boundary := readFile(testdata + "browser.boundary")
+	r := NewReader(mut source, boundary.Text())
+	expect.True(r.NextPart().Expect("the first part"))
+	expect.True(r.NextPart().Expect("the second part, the first skipped"))
+	one := []byte{0}
+	got := []byte{}
+	for r.Read(mut one).Expect("a byte") == 1 {
+		got.Push(one[0])
+	}
+
+	expect.True(slices.Equal(ref got, ref readFile(testdata+"avatar.png")))
+	expect.True(r.NextPart().Expect("the third part"))
+	expect.False(r.NextPart().Expect("the end"))
+}
+
+// A body's text that only looks like a boundary is the body's: a line of
+// --, and the boundary followed by more of a longer one.
+func TestLookalikeBoundaries() {
+	body := "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n--not a boundary\r\n--bb\r\n--b-\r\nend\r\n--b--\r\n"
+	source := bytes.NewBuffer([]byte(body))
+	r := NewReader(mut source, "b")
+	expect.True(r.NextPart().Expect("the part"))
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "--not a boundary\r\n--bb\r\n--b-\r\nend")
+	expect.False(r.NextPart().Expect("the end"))
+}
+
+// A body with LF line breaks alone, a preamble and an epilogue, and a
+// folded header reads as one with CR LF.
+func TestLooseBodies() {
+	body := "preamble line\n--b\nContent-Disposition: form-data;\n name=\"x\"\nX-Note: a\n\nhello\n--b\nContent-Disposition: form-data; name=\"y\"\n\nworld\n--b--\nepilogue"
+	source := bytes.NewBuffer([]byte(body))
+	r := NewReader(mut source, "b")
+	expect.True(r.NextPart().Expect("the first part"))
+	expect.Equal(ref r.FormName(), ref Some("x"))
+	expect.Equal(ref r.Header().Get("x-note"), ref Some("a"))
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "hello")
+	expect.True(r.NextPart().Expect("the second part"))
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "world")
+	expect.False(r.NextPart().Expect("the end"))
+}
+
+// A body that ends before its last boundary, at any byte, is refused.
+func TestCutShort() {
+	body := readFile(testdata + "browser.form")
+	boundary := readFile(testdata + "browser.boundary")
+	for length := 0; length < len(body)-2; length += 7 {
+		source := bytes.NewBuffer(body[:length].Clone())
+		r := NewReader(mut source, boundary.Text())
+		failed := false
+		for {
+			match r.NextPart() {
+				Ok(found) => {
+					if !found {
+						break
+					}
+
+					if io.ReadAll(mut r).IsErr() {
+						failed = true
+						break
+					}
+				},
+				Err(_) => {
+					failed = true
+					break
+				},
+			}
+		}
+
+		expect.True(failed)
+	}
+}
+
+// A part's header past 64 KiB is refused.
+func TestHeaderTooLarge() {
+	body := []byte("--b\r\n")
+	for i := 0; i < 2000; i++ {
+		body.Extend(ref []byte("X-Filler: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n"))
+	}
+
+	body.Extend(ref []byte("\r\nbody\r\n--b--\r\n"))
+	source := bytes.NewBuffer(body)
+	r := NewReader(mut source, "b")
+	expect.True(r.NextPart().IsErr())
+}
+
+// A header's names are canonical, found by any case, each with its
+// values in order.
+func TestHeader() {
+	header := NewHeader()
+	header.Add("content-type", "text/plain")
+	header.Add("X-CUSTOM-name", "one")
+	header.Add("x-custom-name", "two")
+	expect.Equal(ref header.Get("CONTENT-TYPE"), ref Some("text/plain"))
+	expect.Equal(ref header.Fields()[0].Name, ref "Content-Type")
+	expect.Equal(ref header.Fields()[1].Name, ref "X-Custom-Name")
+	expect.Equal(ref len(header.Values("x-custom-name")), ref 2)
+	header.Set("x-custom-name", "three")
+	expect.Equal(ref header.Get("X-Custom-Name"), ref Some("three"))
+	header.Del("content-type")
+	expect.True(header.Get("content-type").IsNone())
+	expect.Equal(ref header.Len(), ref 1)
+}
+
+// A oneByteReader gives its data a byte a Read.
+struct oneByteReader impl io.Reader {
+	data []byte
+	at   int
+}
+
+func (r mut oneByteReader) Read(p mut []byte) Result<int, io.Error> {
+	if r.at == len(r.data) || len(p) == 0 {
+		return Ok(0)
+	}
+
+	p[0] = r.data[r.at]
+	r.at += 1
+	return Ok(1)
+}
+
+// readFile returns the bytes of a file of the test data.
+func readFile(path ref string) []byte {
+	return os.ReadFile(path).Expect("a file of the test data")
+}
+
+// A header line longer than the buffer is read, up to the 64 KiB a part's
+// headers may take, and a long preamble line is passed over.
+func TestLongLines() {
+	body := []byte("a preamble line ")
+	for i := 0; i < 600; i++ {
+		body.Extend(ref []byte("longer and "))
+	}
+
+	body.Extend(ref []byte("\r\n--b\r\nContent-Disposition: form-data; name=\"x\"\r\nX-Long: "))
+	for i := 0; i < 500; i++ {
+		body.Extend(ref []byte("abcdefghij"))
+	}
+
+	body.Extend(ref []byte("\r\n\r\nhello\r\n--b--\r\n"))
+	source := bytes.NewBuffer(body)
+	r := NewReader(mut source, "b")
+	expect.True(r.NextPart().Expect("the part"))
+	expect.Equal(ref len(*r.Header().Get("X-Long").Expect("the long header")), ref 5000)
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "hello")
+	expect.False(r.NextPart().Expect("the end"))
+}
+
+// A body cut inside a boundary line is cut short; an LF body with no part
+// but its last boundary has none.
+func TestBoundaryLines() {
+	source := bytes.NewBuffer([]byte("--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nhello\r\n--b"))
+	r := NewReader(mut source, "b")
+	expect.True(r.NextPart().Expect("the part"))
+	expect.Equal(ref io.ReadAll(mut r).Expect("its body").Text(), ref "hello")
+	expect.Equal(ref r.NextPart().Err().Expect("cut short").Kind(), ref io.UnexpectedEOF)
+	empty := bytes.NewBuffer([]byte("--b--\n"))
+	none := NewReader(mut empty, "b")
+	expect.False(none.NextPart().Expect("no part"))
+}
+
+// A file name that is a path's . or .., or ends in /, is none.
+func TestFileNameNone() {
+	for _, sent := range []string{"..", ".", "dir/", "a/.."} {
+		body := []byte("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"")
+		body.Extend(sent.Bytes())
+		body.Extend(ref []byte("\"\r\n\r\nx\r\n--b--\r\n"))
+		source := bytes.NewBuffer(body)
+		r := NewReader(mut source, "b")
+		expect.True(r.NextPart().Expect("the part"))
+		expect.True(r.FileName().IsNone())
+	}
+}

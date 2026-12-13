@@ -1,0 +1,422 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"strconv"
+	"time"
+)
+
+// The field a response sets a cookie with.
+const setCookieField = "Set-Cookie"
+
+// The attributes of a Set-Cookie line, RFC 6265 section 4.1.1, and the
+// SameSite attribute browsers read.
+const expiresAttribute = "Expires"
+const maxAgeAttribute = "Max-Age"
+const domainAttribute = "Domain"
+const pathAttribute = "Path"
+const secureAttribute = "Secure"
+const httpOnlyAttribute = "HttpOnly"
+const sameSiteAttribute = "SameSite"
+
+// The bytes that end a token of a cookie's date, RFC 6265 section 5.1.1.
+const dateDelimiters = "\t !\"#$%&'()*+,-./;<=>?@[\\]^_`{|}~"
+
+// The year a cookie's date's two-digit year is read from, section 5.1.1:
+// 70 to 99 are 1970 to 1999, 0 to 69 are 2000 to 2069.
+const twoDigitYearPivot = 70
+
+// SameSite says whether a browser sends a cookie with a request another
+// site starts: Lax, with a top-level navigation; Strict, never; None,
+// always, which browsers allow only for a Secure cookie. The default
+// mode writes no attribute, leaving the browser's choice.
+type SameSite int
+
+const SameSiteDefaultMode SameSite = 0
+const SameSiteLaxMode SameSite = 1
+const SameSiteStrictMode SameSite = 2
+const SameSiteNoneMode SameSite = 3
+
+// A Cookie is a cookie as a response sets it, RFC 6265 section 4.1: its
+// name and value and its attributes. Expires is a moment or none, MaxAge
+// a number of seconds, zero writing none and below zero asking the
+// browser to delete the cookie at once.
+//
+//	respond.With(http.StatusOK).Cookie(ref http.Cookie{Name: "session", Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode}).Empty()
+struct Cookie {
+	Name     string
+	Value    string
+	Path     string     = ""
+	Domain   string     = ""
+	Expires  time.Time?
+	MaxAge   int        = 0
+	Secure   bool       = false
+	HttpOnly bool       = false
+	SameSite SameSite   = SameSiteDefaultMode
+}
+
+// String writes the cookie as a Set-Cookie line, its value with the bytes
+// RFC 6265 section 4.1.1 does not allow in it dropped, and quoted when it
+// holds a space or a comma; an empty text for a cookie whose name is no
+// token.
+func (c ref Cookie) String() string {
+	if !isToken(c.Name.Bytes()) {
+		return ""
+	}
+
+	output := []byte{}
+	output.Extend(c.Name.Bytes())
+	output.Push('=')
+	appendCookieValue(mut output, c.Value.Bytes())
+	if c.Path.Len() > 0 {
+		output.Extend("; Path=".Bytes())
+		for _, character := range c.Path.Bytes() {
+			if character >= ' ' && character != ';' && character != 0x7F {
+				output.Push(character)
+			}
+		}
+	}
+
+	domain := c.Domain.Bytes()
+	if len(domain) > 0 && domain[0] == '.' {
+		domain = domain[1:]
+	}
+
+	if len(domain) > 0 && isHost(domain) {
+		output.Extend("; Domain=".Bytes())
+		output.Extend(domain)
+	}
+
+	if expires := c.Expires {
+		output.Extend("; Expires=".Bytes())
+		AppendTime(mut output, expires)
+	}
+
+	if c.MaxAge > 0 {
+		output.Extend("; Max-Age=".Bytes())
+		output.Extend(strconv.Itoa(c.MaxAge).Bytes())
+	} else if c.MaxAge < 0 {
+		output.Extend("; Max-Age=0".Bytes())
+	}
+
+	if c.HttpOnly {
+		output.Extend("; HttpOnly".Bytes())
+	}
+
+	if c.Secure {
+		output.Extend("; Secure".Bytes())
+	}
+
+	match {
+		c.SameSite == SameSiteLaxMode => output.Extend("; SameSite=Lax".Bytes()),
+		c.SameSite == SameSiteStrictMode => output.Extend("; SameSite=Strict".Bytes()),
+		c.SameSite == SameSiteNoneMode => output.Extend("; SameSite=None".Bytes()),
+		_ => {},
+	}
+
+	return string(output)
+}
+
+// ParseSetCookie reads a Set-Cookie line by RFC 6265 section 5.2's
+// algorithm, the one browsers follow: a name and a value up to the first
+// semicolon, then attributes, each known one read and the rest skipped.
+// A line with no = in its first part, or an empty name, sets no cookie.
+// A Path that does not start with / is none, for the jar to put its
+// default in its place.
+func ParseSetCookie(line ref string) Cookie? {
+	text := line.Bytes()
+	first := text.Index(';') ?? len(text)
+	pair := text[:first]
+	equals := pair.Index('=')?
+	name := trimSpace(pair[:equals])
+	if len(name) == 0 {
+		return None
+	}
+
+	cookie := Cookie{
+		Name: string(name),
+		Value: string(unquote(trimSpace(pair[equals+1:]))),
+		Expires: None,
+	}
+
+	at := first
+	for at < len(text) {
+		start := at + 1
+		end := match text[start:].Index(';') {
+			Some(offset) => start + offset,
+			None => len(text),
+		}
+
+		attribute := text[start:end]
+		at = end
+		split := attribute.Index('=') ?? len(attribute)
+		key := trimSpace(attribute[:split])
+		value := if split < len(attribute) { trimSpace(attribute[split+1:]) } else { attribute[split:] }
+		readAttribute(mut cookie, key, value)
+	}
+
+	return Some(cookie)
+}
+
+// readAttribute sets the attribute key of cookie to value, as section
+// 5.2 reads each, or skips it.
+func readAttribute(cookie mut Cookie, key ref []byte, value ref []byte) {
+	match {
+		equalFold(key, expiresAttribute.Bytes()) => {
+			if moment := parseCookieDate(value) {
+				cookie.Expires = Some(moment)
+			}
+		},
+		equalFold(key, maxAgeAttribute.Bytes()) => {
+			if seconds := parseMaxAge(value) {
+				cookie.MaxAge = if seconds <= 0 { -1 } else { seconds }
+			}
+		},
+		equalFold(key, domainAttribute.Bytes()) => {
+			domain := if len(value) > 0 && value[0] == '.' { value[1:] } else { value }
+			if len(domain) > 0 {
+				cookie.Domain = string(domain).ToLower()
+			}
+		},
+		equalFold(key, pathAttribute.Bytes()) => {
+			if len(value) > 0 && value[0] == '/' {
+				cookie.Path = string(value)
+			}
+		},
+		equalFold(key, secureAttribute.Bytes()) => cookie.Secure = true,
+		equalFold(key, httpOnlyAttribute.Bytes()) => cookie.HttpOnly = true,
+		equalFold(key, sameSiteAttribute.Bytes()) => {
+			cookie.SameSite = match {
+				equalFold(value, "lax".Bytes()) => SameSiteLaxMode,
+				equalFold(value, "strict".Bytes()) => SameSiteStrictMode,
+				equalFold(value, "none".Bytes()) => SameSiteNoneMode,
+				_ => SameSiteDefaultMode,
+			}
+		},
+		_ => {},
+	}
+}
+
+// parseMaxAge reads a Max-Age, section 5.2.2: digits, perhaps after a
+// minus sign.
+func parseMaxAge(value ref []byte) int? {
+	if len(value) == 0 {
+		return None
+	}
+
+	negative := value[0] == '-'
+	digitsText := if negative { value[1:] } else { value }
+	if len(digitsText) == 0 || len(digitsText) > 18 {
+		return None
+	}
+
+	seconds := digits(digitsText)?
+	return Some(if negative { -seconds } else { seconds })
+}
+
+// parseCookieDate reads a cookie's date by section 5.1.1's algorithm:
+// the text is cut into tokens at its delimiters, and the first token
+// that is a time, a day of the month, a month and a year, in turn, gives
+// each; a date missing one, or out of range, is none.
+func parseCookieDate(text ref []byte) time.Time? {
+	hour, minute, second := (-1, -1, -1)
+	day := -1
+	month := -1
+	year := -1
+	at := 0
+	for at < len(text) {
+		for at < len(text) && isDateDelimiter(text[at]) {
+			at += 1
+		}
+
+		start := at
+		for at < len(text) && !isDateDelimiter(text[at]) {
+			at += 1
+		}
+
+		token := text[start:at]
+		if len(token) == 0 {
+			continue
+		}
+
+		if hour < 0 {
+			if clock := parseCookieTime(token) {
+				hour, minute, second = clock
+				continue
+			}
+		}
+
+		if day < 0 {
+			if number := leadingDigits(token, 1, 2) {
+				day = number
+				continue
+			}
+		}
+
+		if month < 0 && len(token) >= 3 {
+			if index := monthIndexFold(token[0:3]) {
+				month = index + 1
+				continue
+			}
+		}
+
+		if year < 0 {
+			if number := leadingDigits(token, 2, 4) {
+				year = number
+				continue
+			}
+		}
+	}
+
+	if year >= 0 && year < twoDigitYearPivot {
+		year += 2000
+	} else if year >= twoDigitYearPivot && year <= 99 {
+		year += 1900
+	}
+
+	if hour < 0 || day < 1 || month < 1 || year < 1601 || hour > 23 || minute > 59 || second > 59 || day > daysInMonth(year, month) {
+		return None
+	}
+
+	return Some(time.Unix(daysFromCivil(year, month, day)*86400+i64(hour*3600+minute*60+second), 0))
+}
+
+// parseCookieTime reads a time of a cookie's date, h:m:s, each one or
+// two digits, perhaps followed by other bytes.
+func parseCookieTime(token ref []byte) (int, int, int)? {
+	first := token.Index(':')?
+	rest := token[first+1:]
+	second := rest.Index(':')?
+	hour := digitsOfLength(token[:first], 1, 2)?
+	minute := digitsOfLength(rest[:second], 1, 2)?
+	seconds := leadingDigits(rest[second+1:], 1, 2)?
+	return Some((hour, minute, seconds))
+}
+
+// leadingDigits returns the number the token starts with, of from least
+// to most digits, which may be followed by bytes that are no digit.
+func leadingDigits(token ref []byte, least int, most int) int? {
+	digitCount := 0
+	for digitCount < len(token) && isDigit(token[digitCount]) {
+		digitCount += 1
+	}
+
+	if digitCount < least || digitCount > most {
+		return None
+	}
+
+	return digits(token[:digitCount])
+}
+
+// digitsOfLength returns the number text is, of from least to most
+// digits and nothing else.
+func digitsOfLength(text ref []byte, least int, most int) int? {
+	if len(text) < least || len(text) > most {
+		return None
+	}
+
+	return digits(text)
+}
+
+// monthIndexFold returns which month a three-letter name is, compared
+// without case, Jan being 0.
+func monthIndexFold(name ref []byte) int? {
+	names := monthNames.Bytes()
+	for i := 0; i+3 <= len(names); i += 3 {
+		if equalFold(names[i:i+3], name) {
+			return Some(i / 3)
+		}
+	}
+
+	return None
+}
+
+// isDateDelimiter reports whether c ends a token of a cookie's date.
+func isDateDelimiter(character byte) bool {
+	return dateDelimiters.Bytes().Index(character).IsSome()
+}
+
+// appendCookieValue writes a cookie's value: the bytes RFC 6265 section
+// 4.1.1 allows, a value with a space or a comma, which browsers accept,
+// in quotes.
+func appendCookieValue(output mut []byte, value ref []byte) {
+	quoted := false
+	for _, character := range value {
+		if character == ' ' || character == ',' {
+			quoted = true
+		}
+	}
+
+	if quoted {
+		output.Push('"')
+	}
+
+	for _, character := range value {
+		if isCookieByte(character) || character == ' ' || character == ',' {
+			output.Push(character)
+		}
+	}
+
+	if quoted {
+		output.Push('"')
+	}
+}
+
+// isCookieByte reports whether b is a cookie-octet: printable ASCII but a
+// space, a quote, a comma, a semicolon and a backslash.
+func isCookieByte(character byte) bool {
+	return character > ' ' && character < 0x7F && character != '"' && character != ',' && character != ';' && character != '\\'
+}
+
+// unquote returns value without the quotes around it, if it has both.
+func unquote(value ref []byte) ref []byte {
+	return if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' { value[1 : len(value)-1] } else { value }
+}
+
+// cookieIn returns the value of the cookie name in a Cookie field's
+// value, name=value pairs separated by semicolons, or None.
+func cookieIn(keep value ref string, name ref string) ref string? {
+	text := value.Bytes()
+	start := 0
+	for start < len(text) {
+		end := match text[start:].Index(';') {
+			Some(offset) => start + offset,
+			None => len(text),
+		}
+
+		pair := trimSpace(text[start:end])
+		if equals := pair.Index('=') {
+			if pair[:equals].Text() == *name {
+				return Some(unquote(pair[equals+1:]).Text())
+			}
+		}
+
+		start = end + 1
+	}
+
+	return None
+}
+
+// appendCookies adds every cookie of a Cookie field's value to cookies.
+func appendCookies(cookies mut []Field, keep value ref string) {
+	text := value.Bytes()
+	start := 0
+	for start < len(text) {
+		end := match text[start:].Index(';') {
+			Some(offset) => start + offset,
+			None => len(text),
+		}
+
+		pair := trimSpace(text[start:end])
+		if equals := pair.Index('=') {
+			if equals > 0 {
+				cookies.Push(Field{Name: pair[:equals].Text(), Value: unquote(pair[equals+1:]).Text()})
+			}
+		}
+
+		start = end + 1
+	}
+}

@@ -1,0 +1,74 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The Silesia harness: each file of the corpus compressed at each level,
+// read back and compared, and the median of the runs of each level
+// printed, its size and its speed both ways. The arguments are the
+// corpus's directory, its files separated by commas, the levels
+// separated by commas, and the runs:
+//
+//	snello run ./main /path/to/silesia dickens,mozilla 1,6,9 3
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+	"time"
+
+	"x/compress/flate"
+)
+
+func main() {
+	directory := os.Args[1].Clone()
+	names := os.Args[2].Split(",")
+	levels := os.Args[3].Split(",")
+	runs := strconv.Atoi(ref os.Args[4]).Expect("runs")
+	files := [][]byte{}
+	total := 0
+	for _, name := range ref names {
+		data := os.ReadFile(directory + "/" + *name).Expect("a file")
+		total += len(data)
+		files.Push(data)
+	}
+
+	for _, levelText := range ref levels {
+		level := strconv.Atoi(levelText).Expect("a level")
+		compressTimes := []i64{}
+		decompressTimes := []i64{}
+		size := 0
+		for run := 0; run < runs; run++ {
+			size = 0
+			var took i64 = 0
+			var back i64 = 0
+			for _, data := range ref files {
+				out := bytes.NewBuffer(make([]byte, 0, len(data)))
+				began := time.Now()
+				z := flate.NewWriter(mut out, level).Expect("a writer")
+				z.Write(data).Expect("written")
+				z.Close().Expect("closed")
+				took += time.Since(began).Microseconds()
+				size += out.Len()
+				began = time.Now()
+				source := bytes.NewBuffer(out.Bytes().Clone())
+				r := flate.NewReader(mut source)
+				got := io.ReadAll(mut r).Expect("read back")
+				back += time.Since(began).Microseconds()
+				if !slices.Equal(ref got, data) {
+					fmt.Println("MISMATCH at level", level)
+				}
+			}
+
+			compressTimes.Push(took)
+			decompressTimes.Push(back)
+		}
+
+		compressTimes.Sort()
+		decompressTimes.Sort()
+		fmt.Println("snello level", level, ":", total, "->", size, "bytes,", i64(total)/compressTimes[runs/2], "MB/s compress,", i64(total)/decompressTimes[runs/2], "MB/s decompress")
+	}
+}

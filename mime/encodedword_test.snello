@@ -1,0 +1,90 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mime
+
+import (
+	"expect"
+	"strings"
+)
+
+// Encoded words decode as RFC 2047 sections 4 and 5 say.
+func TestDecode() {
+	decoder := WordDecoder{}
+	expect.Equal(ref decoder.Decode("=?UTF-8?Q?=C2=A1Hola,_se=C3=B1or!?=").Expect("a word"), ref "\u00a1Hola, se\u00f1or!")
+	expect.Equal(ref decoder.Decode("=?UTF-8?Q?Fran=C3=A7ois-J=C3=A9r=C3=B4me?=").Expect("a word"), ref "Fran\u00e7ois-J\u00e9r\u00f4me")
+	expect.Equal(ref decoder.Decode("=?UTF-8?q?ascii?=").Expect("a word"), ref "ascii")
+	expect.Equal(ref decoder.Decode("=?utf-8?B?QW5kcsOp?=").Expect("a word"), ref "Andr\u00e9")
+	expect.Equal(ref decoder.Decode("=?ISO-8859-1?Q?Rapha=EBl_Dupont?=").Expect("a word"), ref "Rapha\u00ebl Dupont")
+	expect.Equal(ref decoder.Decode("=?us-ascii?q?a=FFb?=").Expect("a word"), ref "a\ufffdb")
+	expect.Equal(ref decoder.Decode("=?utf-8?b?IkFudG9uaW8gSm9zw6kiIDxqb3NlQGV4YW1wbGUub3JnPg==?=").Expect("a word"), ref "\"Antonio Jos\u00e9\" <jose@example.org>")
+	expect.Equal(ref decoder.Decode("=?UTF-8?Q??=").Expect("an empty word"), ref "")
+	expect.Equal(ref decoder.Decode("=?UTF-8?A?Test?=").Err().Expect("refused").Kind, ref InvalidWord)
+	expect.Equal(ref decoder.Decode("=?UTF-8?Q?A=B?=").Err().Expect("refused").Kind, ref InvalidWord)
+	expect.Equal(ref decoder.Decode("=????=").Err().Expect("refused").Kind, ref InvalidWord)
+	expect.Equal(ref decoder.Decode("=?koi8-r?Q?a?=").Err().Expect("refused").Kind, ref UnknownCharset)
+}
+
+// A header's words decode, the text between them kept and white space
+// alone between two dropped, as RFC 2047 section 8's examples say.
+func TestDecodeHeader() {
+	decoder := WordDecoder{}
+	expect.Equal(ref decoder.DecodeHeader("Hello =?UTF-8?Q?=C2=A1Hola,_se=C3=B1or!?=").Expect("a header"), ref "Hello \u00a1Hola, se\u00f1or!")
+	expect.Equal(ref decoder.DecodeHeader("=?UTF-8?Q?Hello?= =?UTF-8?Q?World?=").Expect("a header"), ref "HelloWorld")
+	expect.Equal(ref decoder.DecodeHeader("=?UTF-8?Q?Hello?=\r\n =?UTF-8?Q?World?=").Expect("a header"), ref "HelloWorld")
+	expect.Equal(ref decoder.DecodeHeader("=?UTF-8?Q?Hello?= foo =?UTF-8?Q?World?=").Expect("a header"), ref "Hello foo World")
+	expect.Equal(ref decoder.DecodeHeader("=?ISO-8859-1?Q?Andr=E9?= Pirard <PIRARD@vm1.ulg.ac.be>").Expect("a header"), ref "Andr\u00e9 Pirard <PIRARD@vm1.ulg.ac.be>")
+	expect.Equal(ref decoder.DecodeHeader("=?UTF-8?Q?A=B?=").Expect("a header"), ref "=?UTF-8?Q?A=B?=")
+	expect.Equal(ref decoder.DecodeHeader("(=?ISO-8859-1?Q?a?=)").Expect("a header"), ref "(a)")
+	expect.Equal(ref decoder.DecodeHeader("(=?ISO-8859-1?Q?a?= b)").Expect("a header"), ref "(a b)")
+	expect.Equal(ref decoder.DecodeHeader("(=?ISO-8859-1?Q?a?= =?ISO-8859-1?Q?b?=)").Expect("a header"), ref "(ab)")
+	expect.Equal(ref decoder.DecodeHeader("(=?ISO-8859-1?Q?a?=  =?ISO-8859-1?Q?b?=)").Expect("a header"), ref "(ab)")
+	expect.Equal(ref decoder.DecodeHeader("(=?ISO-8859-1?Q?a_b?=)").Expect("a header"), ref "(a b)")
+	expect.Equal(ref decoder.DecodeHeader("no words").Expect("a header"), ref "no words")
+	expect.Equal(ref decoder.DecodeHeader("Re: =?koi8-r?q?=F0=D2=C9?= hello").Expect("a header"), ref "Re: =?koi8-r?q?=F0=D2=C9?= hello")
+	expect.Equal(ref decoder.DecodeHeader("=?US-ASCII*EN?Q?Keith_Moore?=").Expect("a header"), ref "Keith Moore")
+	expect.Equal(ref decoder.Decode("=?US-ASCII*EN?Q?Keith_Moore?=").Expect("a word"), ref "Keith Moore")
+}
+
+// Words are written as RFC 2047 section 4 says, a text that needs no
+// encoding as it is.
+func TestEncode() {
+	expect.Equal(ref QEncoding.Encode("utf-8", "Fran\u00e7ois-J\u00e9r\u00f4me"), ref "=?utf-8?q?Fran=C3=A7ois-J=C3=A9r=C3=B4me?=")
+	expect.Equal(ref BEncoding.Encode("utf-8", "Caf\u00e9"), ref "=?utf-8?b?Q2Fmw6k=?=")
+	expect.Equal(ref QEncoding.Encode("ISO-8859-1", "Caf\xe9"), ref "=?ISO-8859-1?q?Caf=E9?=")
+	expect.Equal(ref QEncoding.Encode("utf-8", ""), ref "")
+	expect.Equal(ref QEncoding.Encode("utf-8", "123 456"), ref "123 456")
+	expect.Equal(ref QEncoding.Encode("utf-8", "\t !\"#$%&'()*+,-./ :;<>[]\\^`{|}~"), ref "\t !\"#$%&'()*+,-./ :;<>[]\\^`{|}~")
+}
+
+// A long text is split into words of at most 75 characters, none
+// splitting a character, which decode back to the text.
+func TestEncodeLong() {
+	decoder := WordDecoder{}
+	for _, piece := range []string{"\u00e9", "a\u20ac", "ab ", "\U0001f600"} {
+		text := strings.Repeat(ref piece, 40).Expect("a text")
+		for _, encoder := range []WordEncoder{BEncoding, QEncoding} {
+			encoded := encoder.Encode("utf-8", ref text)
+			for _, word := range encoded.Split(" ") {
+				expect.True(len(*word) <= 75)
+			}
+
+			expect.Equal(ref decoder.DecodeHeader(ref encoded).Expect("the words"), ref text)
+		}
+	}
+}
+
+// In a charset other than UTF-8, every byte a character, a long text is
+// split into words of at most 75 characters too.
+func TestEncodeLongLatin1() {
+	text := strings.Repeat("\xe9", 80).Expect("a text")
+	for _, encoder := range []WordEncoder{BEncoding, QEncoding} {
+		encoded := encoder.Encode("iso-8859-1", ref text)
+		for _, word := range encoded.Split(" ") {
+			expect.True(len(*word) <= 75)
+		}
+
+		expect.Equal(ref WordDecoder{}.DecodeHeader(ref encoded).Expect("the words"), ref strings.Repeat("\u00e9", 80).Expect("a text"))
+	}
+}

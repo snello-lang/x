@@ -1,0 +1,927 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package mime reads and writes media types, RFC 6838 and RFC 2045, with
+// their parameters, the values RFC 2231 encodes decoded; gives the type
+// of a file by its extension; and decodes and encodes the encoded words of
+// RFC 2047 in a header.
+//
+//	t := mime.ParseMediaType("text/html; charset=UTF-8")?
+//	t.Type()           // "text/html"
+//	t.Param("charset") // Some("UTF-8")
+//
+//	mime.TypeByExtension(".css") // Some("text/css; charset=utf-8")
+//
+// Package x/mime/multipart reads and writes multipart bodies and forms,
+// and x/mime/quotedprintable the quoted-printable encoding.
+//
+// # Errors
+//
+// Nothing panics. A media type that is not one is an [Error], whose
+// [Kind] says what was wrong.
+package mime
+
+import "strconv"
+
+// The operation an Error names.
+const prefix = "mime: "
+
+// The characters RFC 2045 section 5.1 calls tspecials, which a token
+// cannot hold.
+const specials = "()<>@,;:\\\"/[]?="
+
+// The upper-case hexadecimal digits RFC 2231 writes a byte in.
+const upperHex = "0123456789ABCDEF"
+
+// The charsets a value or a word is decoded from: UTF-8, US-ASCII and
+// ISO-8859-1, which every byte of is a character.
+const utf8Charset = "utf-8"
+const asciiCharset = "us-ascii"
+const latin1Charset = "iso-8859-1"
+
+// A MediaType is a media type or a Content-Disposition, read by
+// ParseMediaType: its type, lower-cased, and its parameters, their names
+// lower-cased and their values decoded, held in one buffer of text with a
+// list of where each parameter is in it.
+//
+//	t := mime.ParseMediaType("form-data; name=\"file\"; filename=\"a.txt\"")?
+//	t.Type()            // "form-data"
+//	t.Param("filename") // Some("a.txt")
+struct MediaType impl Clone {
+	text   string
+	kind   span
+	params []param
+}
+
+// Type returns the type and subtype, lower-cased, "text/html", or the
+// disposition, "form-data".
+func (t ref MediaType) Type() ref string {
+	return t.at(t.kind)
+}
+
+// Param returns the value of the parameter name, compared without case,
+// or None when the type has none.
+func (t ref MediaType) Param(name ref string) ref string? {
+	for _, p := range ref t.params {
+		if equalFold(t.at(p.name), name) {
+			return Some(t.at(p.value))
+		}
+	}
+
+	return None
+}
+
+// Params returns every parameter, in the order they came, each name
+// lower-cased.
+func (t ref MediaType) Params() []Param {
+	out := make([]Param, 0, len(t.params))
+	for _, p := range ref t.params {
+		out.Push(Param{Name: t.at(p.name), Value: t.at(p.value)})
+	}
+
+	return out
+}
+
+// at lends the text at s.
+func (t ref MediaType) at(s span) ref string {
+	return t.text.Bytes()[s.from:s.to].Text()
+}
+
+// A Param is a parameter of a media type, its name and its value, lent:
+// MediaType.Params gives them, and FormatMediaType writes them.
+struct Param {
+	Name  ref string
+	Value ref string
+}
+
+// A span is a part of a media type's text, by the offsets of its first
+// byte and of the byte after its last.
+struct span impl Copy, Clone, Eq {
+	from int
+	to   int
+}
+
+// A param is where a parameter's name and value are in the text.
+struct param impl Copy, Clone, Eq {
+	name  span
+	value span
+}
+
+// A raw is a parameter as it was written, before RFC 2231's pieces are
+// joined: its name, which keeps its stars, and its value, a quoted string
+// unquoted; where its base name ends, before a *; its piece's number, -1
+// for none; whether its value is encoded, its name ending in *; whether
+// it is a duplicate or a name RFC 2231 does not read, passed over; and
+// the group of RFC 2231 pieces it is in.
+struct raw impl Copy, Clone {
+	name    span
+	value   span
+	base    int
+	piece   int
+	encoded bool
+	starred bool
+	skip    bool
+	group   int
+}
+
+// The charsets a value is decoded from, and any other.
+enum charsetKind impl Copy, Eq {
+	utf8Kind
+	asciiKind
+	latin1Kind
+	unknownKind
+}
+
+// A joined is a parameter's value RFC 2231 encodes, joined from its pieces
+// and decoded: its base name, its value, whether it decoded, and whether
+// it is written to the parameters yet.
+struct joined impl Copy, Clone {
+	name    span
+	value   span
+	valid   bool
+	emitted bool
+}
+
+// An Error is a media type that is not one: what was wrong.
+struct Error impl Error {
+	Kind Kind
+}
+
+// Error returns the message of the error, mime: and what was wrong.
+func (e ref Error) Error() string {
+	reason := match e.Kind {
+		NoMediaType => "no media type",
+		ExpectedSlash => "expected slash after first token",
+		ExpectedSubtype => "expected token after slash",
+		UnexpectedContent => "unexpected content after media subtype",
+		InvalidParameter => "invalid media parameter",
+		DuplicateParameter => "duplicate parameter name",
+		InvalidWord => "invalid RFC 2047 encoded-word",
+		UnknownCharset => "unhandled charset",
+		InvalidExtension => "extension does not begin with a dot",
+	}
+
+	return prefix + reason
+}
+
+// A Kind says what was wrong with a media type, a word or an extension.
+enum Kind impl Copy, Eq {
+	// NoMediaType is a type with no token.
+	NoMediaType
+	// ExpectedSlash is a type whose first token is not followed by /.
+	ExpectedSlash
+	// ExpectedSubtype is a type with no token after its /.
+	ExpectedSubtype
+	// UnexpectedContent is a type with more after its subtype.
+	UnexpectedContent
+	// InvalidParameter is a parameter with no name, no = or no value.
+	InvalidParameter
+	// DuplicateParameter is a parameter given twice with two values.
+	DuplicateParameter
+	// InvalidWord is an encoded word that is not one.
+	InvalidWord
+	// UnknownCharset is an encoded word in a charset other than UTF-8,
+	// US-ASCII and ISO-8859-1.
+	UnknownCharset
+	// InvalidExtension is an extension with no dot first.
+	InvalidExtension
+}
+
+// ParseMediaType reads a media type or a Content-Disposition: the type
+// before the first ;, lower-cased, a token
+// or two around a /, then parameters, each a name, lower-cased, = and a
+// token or a quoted string. A parameter given twice with two values is
+// refused, one given twice with one value kept once, and a trailing ; is
+// no error. RFC 2231's values are joined and decoded: title*=utf-8''%E2%82%AC
+// and title*0, title*1 and so on, a value in a charset other than UTF-8,
+// US-ASCII and ISO-8859-1 left out. It makes three allocations for plain
+// parameters, its text and two lists, and one or two more for RFC 2231's
+// pieces; the work grows with the parameters, never with their square.
+func ParseMediaType(s ref string) Result<MediaType, Error> {
+	bytes := s.Bytes()
+	baseEnd := s.IndexByte(';') ?? len(bytes)
+	base := bytes[:baseEnd].Text().TrimSpace()
+	checkMediaType(base)?
+	text := make([]byte, 0, len(bytes)+8)
+	for _, c := range base.Bytes() {
+		text.Push(lower(*c))
+	}
+
+	kind := span{0, len(text)}
+	raws := make([]raw, 0, countByte(s, ';'))
+	rest := bytes[baseEnd:].Text()
+	for {
+		rest = trimSpaceLeft(rest)
+		if len(rest) == 0 {
+			break
+		}
+
+		match consumeParam(mut text, rest) {
+			Some(found) => {
+				name, value, after := found
+				raws.Push(classify(ref text, name, value))
+				rest = after
+			},
+			None => {
+				if *rest.TrimSpace() == ";" {
+					break
+				}
+
+				return Err(Error{Kind: InvalidParameter})
+			},
+		}
+	}
+
+	markDuplicates(ref text, mut raws)?
+	groups := joinGroups(mut text, mut raws)
+	var params = []param{}
+	if len(raws) > 0 {
+		params = make([]param, 0, len(raws))
+	}
+
+	for i := 0; i < len(raws); i++ {
+		if raws[i].skip {
+			continue
+		}
+
+		if !raws[i].starred {
+			match findGroup(ref text, ref groups, span{raws[i].name.from, raws[i].base}) {
+				Some(g) => emitGroup(mut params, mut groups, g),
+				None => params.Push(param{name: raws[i].name, value: raws[i].value}),
+			}
+
+			continue
+		}
+
+		emitGroup(mut params, mut groups, raws[i].group)
+	}
+
+	return Ok(MediaType{text: string(text), kind: kind, params: params})
+}
+
+// FormatMediaType writes a media type with its parameters: the type
+// lower-cased, then each parameter, sorted by its name lower-cased, its
+// value a token as it is, or quoted, or, when it is not ASCII, written by
+// RFC 2231 in UTF-8; None for a type or a name that is no token, a name
+// holding *, which RFC 2231 keeps for its encoding, or a name given twice
+// in any case, since ParseMediaType would read each differently.
+//
+//	mime.FormatMediaType("text/html", ref []mime.Param{mime.Param{Name: "charset", Value: "utf-8"}})
+//	// Some("text/html; charset=utf-8")
+func FormatMediaType(mediaType ref string, params ref []Param) string? {
+	out := []byte{}
+	match mediaType.SplitOnce("/") {
+		Some(parts) => {
+			major, minor := parts
+			if !isToken(major) || !isToken(minor) {
+				return None
+			}
+
+			appendLower(mut out, major)
+			out.Push('/')
+			appendLower(mut out, minor)
+		},
+		None => {
+			if !isToken(mediaType) {
+				return None
+			}
+
+			appendLower(mut out, mediaType)
+		},
+	}
+
+	order := make([]int, len(params))
+	for i := 0; i < len(order); i++ {
+		order[i] = i
+	}
+
+	lowered := make([]string, len(params))
+	for i := 0; i < len(params); i++ {
+		name := []byte{}
+		appendLower(mut name, params[i].Name)
+		lowered[i] = string(name)
+	}
+
+	order.SortBy(func(a ref int, b ref int) bool { return lowered[*a] < lowered[*b] })
+	for k := 1; k < len(order); k++ {
+		if lowered[order[k-1]] == lowered[order[k]] {
+			return None
+		}
+	}
+
+	for _, index := range ref order {
+		p := ref params[*index]
+		if !isToken(p.Name) || p.Name.IndexByte('*').IsSome() {
+			return None
+		}
+
+		out.Push(';')
+		out.Push(' ')
+		appendLower(mut out, p.Name)
+		if needsEncoding(p.Value) {
+			out.Extend("*=utf-8''".Bytes())
+			for _, c := range p.Value.Bytes() {
+				if *c <= ' ' || *c >= 0x7f || *c == '*' || *c == '\'' || *c == '%' || isSpecial(*c) {
+					out.Push('%')
+					out.Push(upperHex[int(*c>>4)])
+					out.Push(upperHex[int(*c&0xf)])
+				} else {
+					out.Push(*c)
+				}
+			}
+
+			continue
+		}
+
+		out.Push('=')
+		if isToken(p.Value) {
+			out.Extend(p.Value.Bytes())
+			continue
+		}
+
+		out.Push('"')
+		for _, c := range p.Value.Bytes() {
+			if *c == '"' || *c == '\\' {
+				out.Push('\\')
+			}
+
+			out.Push(*c)
+		}
+
+		out.Push('"')
+	}
+
+	return Some(string(out))
+}
+
+// checkMediaType checks a type: a token, or a token, a / and a token,
+// with nothing after.
+func checkMediaType(s ref string) Result<(), Error> {
+	first, rest := consumeToken(s)
+	if len(first) == 0 {
+		return Err(Error{Kind: NoMediaType})
+	}
+
+	if len(rest) == 0 {
+		return Ok(())
+	}
+
+	if !rest.HasPrefix("/") {
+		return Err(Error{Kind: ExpectedSlash})
+	}
+
+	second, after := consumeToken(rest.Bytes()[1:].Text())
+	if len(second) == 0 {
+		return Err(Error{Kind: ExpectedSubtype})
+	}
+
+	if len(after) != 0 {
+		return Err(Error{Kind: UnexpectedContent})
+	}
+
+	return Ok(())
+}
+
+// consumeParam reads a parameter at the start of s: ;, a name, =, a
+// value, spaces between them,
+// the name lower-cased and the value unquoted written after text; it
+// returns where they went and the rest of s, or None for no parameter.
+func consumeParam(text mut []byte, keep s ref string) (span, span, ref string)? {
+	rest := trimSpaceLeft(s)
+	if !rest.HasPrefix(";") {
+		return None
+	}
+
+	rest = trimSpaceLeft(rest.Bytes()[1:].Text())
+	name, afterName := consumeToken(rest)
+	if len(name) == 0 {
+		return None
+	}
+
+	rest = trimSpaceLeft(afterName)
+	if !rest.HasPrefix("=") {
+		return None
+	}
+
+	rest = trimSpaceLeft(rest.Bytes()[1:].Text())
+	from := len(text)
+	for _, c := range name.Bytes() {
+		text.Push(lower(*c))
+	}
+
+	nameAt := span{from, len(text)}
+	valueFrom := len(text)
+	match consumeValue(text, rest) {
+		Some(after) => {
+			if len(text) == valueFrom && len(after) == len(rest) {
+				text.Truncate(from)
+				return None
+			}
+
+			return Some((nameAt, span{valueFrom, len(text)}, after))
+		},
+		None => {
+			text.Truncate(from)
+			return None
+		},
+	}
+}
+
+// consumeValue writes the value at the start of s after text, a token or
+// a quoted string unquoted, and returns the rest of s, or None for a
+// quoted string with no end or a line break in it. A backslash before a
+// tspecial escapes it; one before any other character is a backslash, as
+// a browser sending a Windows path writes it.
+func consumeValue(text mut []byte, keep s ref string) ref string? {
+	bytes := s.Bytes()
+	if len(bytes) == 0 || bytes[0] != '"' {
+		token, rest := consumeToken(s)
+		text.Extend(token.Bytes())
+		return Some(rest)
+	}
+
+	for i := 1; i < len(bytes); i++ {
+		c := bytes[i]
+		match {
+			c == '"' => return Some(bytes[i+1:].Text()),
+			c == '\\' && i+1 < len(bytes) && isSpecial(bytes[i+1]) => {
+				text.Push(bytes[i+1])
+				i += 1
+			},
+			c == '\r' || c == '\n' => return None,
+			_ => text.Push(c),
+		}
+	}
+
+	return None
+}
+
+// consumeToken splits s at the end of its leading token.
+func consumeToken(s ref string) (ref string, ref string) {
+	bytes := s.Bytes()
+	end := 0
+	for end < len(bytes) && isTokenByte(bytes[end]) {
+		end += 1
+	}
+
+	return (bytes[:end].Text(), bytes[end:].Text())
+}
+
+// classify reads a parameter's name, RFC 2231 section 3 and 4: name
+// alone, plain; name*, encoded whole; name*N, the piece N; name*N*, the
+// piece N encoded. A name with any other star is no name RFC 2231 reads,
+// passed over.
+func classify(text ref []byte, name span, value span) raw {
+	entry := raw{name: name, value: value, base: name.to, piece: -1, encoded: false, starred: false, skip: false, group: -1}
+	star := bytesAt(text, name).IndexByte('*') ?? return entry
+	entry.base = name.from + star
+	entry.starred = true
+	suffix := text[entry.base+1 : name.to]
+	if len(suffix) == 0 {
+		entry.encoded = true
+		return entry
+	}
+
+	digits := len(suffix)
+	if suffix[digits-1] == '*' {
+		entry.encoded = true
+		digits -= 1
+	}
+
+	if digits == 0 || digits > 1 && suffix[0] == '0' {
+		entry.skip = true
+		return entry
+	}
+
+	number := 0
+	for i := 0; i < digits; i++ {
+		c := suffix[i]
+		if c < '0' || c > '9' || number > 100000 {
+			entry.skip = true
+			return entry
+		}
+
+		number = number*10 + int(c-'0')
+	}
+
+	entry.piece = number
+	return entry
+}
+
+// markDuplicates finds parameters of the same name, sorted by name so
+// that it takes one pass: given twice with two values, they are refused;
+// with one value, the later is passed over.
+func markDuplicates(text ref []byte, raws mut []raw) Result<(), Error> {
+	if len(raws) < 2 {
+		return Ok(())
+	}
+
+	order := make([]int, len(raws))
+	for i := 0; i < len(order); i++ {
+		order[i] = i
+	}
+
+	order.SortBy(func(a ref int, b ref int) bool { return *bytesAt(text, raws[*a].name) < *bytesAt(text, raws[*b].name) })
+	for k := 1; k < len(order); k++ {
+		earlier := raws[order[k-1]]
+		later := raws[order[k]]
+		if bytesAt(text, earlier.name) != bytesAt(text, later.name) {
+			continue
+		}
+
+		if bytesAt(text, earlier.value) != bytesAt(text, later.value) {
+			return Err(Error{Kind: DuplicateParameter})
+		}
+
+		raws[order[k]].skip = true
+	}
+
+	return Ok(())
+}
+
+// joinGroups joins each base name's RFC 2231 pieces after text, sorted by
+// base name and number so that it takes one pass: name* alone wins, or
+// name*0, name*1 and on, up to the first missing, each encoded piece
+// percent-decoded, the bytes of all of them then decoded from the charset
+// piece 0 names, to UTF-8. It returns the joined values, sorted by base
+// name, and gives each piece its group; one starred parameter alone, the
+// common case, takes no sort.
+func joinGroups(text mut []byte, raws mut []raw) []joined {
+	count := 0
+	only := 0
+	for i := 0; i < len(raws); i++ {
+		if raws[i].starred && !raws[i].skip {
+			count += 1
+			only = i
+		}
+	}
+
+	if count == 0 {
+		return []joined{}
+	}
+
+	groups := make([]joined, 0, count)
+	if count == 1 {
+		raws[only].group = 0
+		groups.Push(joinGroup(mut text, ref raws, ref []int{only}, 0, 1))
+		return groups
+	}
+
+	starred := make([]int, 0, count)
+	for i := 0; i < len(raws); i++ {
+		if raws[i].starred && !raws[i].skip {
+			starred.Push(i)
+		}
+	}
+
+	starred.SortBy(func(a ref int, b ref int) bool {
+		left := baseText(text, raws[*a])
+		right := baseText(text, raws[*b])
+		return *left < *right || *left == *right && raws[*a].piece < raws[*b].piece
+	})
+
+	for k := 0; k < len(starred); {
+		first := raws[starred[k]]
+		end := k
+		for end < len(starred) && *baseText(text, raws[starred[end]]) == *baseText(text, first) {
+			raws[starred[end]].group = len(groups)
+			end += 1
+		}
+
+		groups.Push(joinGroup(mut text, ref raws, ref starred, k, end))
+		k = end
+	}
+
+	return groups
+}
+
+// joinGroup joins one base name's starred parameters, starred[from:to],
+// sorted by number, after text: name* alone, or the pieces.
+func joinGroup(text mut []byte, raws ref []raw, starred ref []int, from int, to int) joined {
+	first := raws[starred[from]]
+	start := len(text)
+	valid := match first.piece < 0 {
+		true => decodeEncoded(mut text, first.value),
+		false => joinPieces(mut text, raws, starred, from, to),
+	}
+
+	if !valid {
+		text.Truncate(start)
+	}
+
+	return joined{name: span{first.name.from, first.base}, value: span{start, len(text)}, valid: valid, emitted: false}
+}
+
+// joinPieces joins the pieces at starred[from:to], sorted by number, after
+// text: from piece 0 to the first missing, each encoded one
+// percent-decoded, then the whole decoded from piece 0's charset, or as it
+// is when piece 0 is not encoded; it reports whether there was a piece 0
+// and its charset is one known. The pieces are read where they are in the
+// text, by their offsets, with no copy.
+func joinPieces(text mut []byte, raws ref []raw, starred ref []int, from int, to int) bool {
+	start := len(text)
+	expected := 0
+	charset := asciiKind
+	for k := from; k < to; k++ {
+		piece := raws[starred[k]]
+		if piece.piece != expected {
+			break
+		}
+
+		encoded := piece.value.from
+		if piece.encoded && expected == 0 {
+			match encodedParts(ref text, piece.value) {
+				Some(parts) => {
+					found, at := parts
+					charset = found
+					encoded = at
+				},
+				None => return false,
+			}
+		}
+
+		if piece.encoded {
+			if !appendPercentDecodedAt(mut text, encoded, piece.value.to) {
+				return false
+			}
+		} else {
+			appendWithin(mut text, span{encoded, piece.value.to})
+		}
+
+		expected += 1
+	}
+
+	return expected > 0 && convertInPlace(mut text, start, charset)
+}
+
+// decodeEncoded writes a value RFC 2231 encodes whole,
+// charset'language'encoded, after text, decoded to UTF-8, and reports
+// whether it was one in a charset known.
+func decodeEncoded(text mut []byte, value span) bool {
+	match encodedParts(ref text, value) {
+		Some(parts) => {
+			found, at := parts
+			start := len(text)
+			return appendPercentDecodedAt(mut text, at, value.to) && convertInPlace(mut text, start, found)
+		},
+		None => return false,
+	}
+}
+
+// encodedParts reads an RFC 2231 value's charset'language' prefix in the
+// text at value: the charset's kind, and where the encoded text starts;
+// None when the value has no two quotes.
+func encodedParts(text ref []byte, value span) (charsetKind, int)? {
+	whole := bytesAt(text, value)
+	first := whole.IndexByte('\'')?
+	second := whole.Bytes()[first+1:].Text().IndexByte('\'')?
+	charset := whole.Bytes()[:first].Text()
+	return Some((kindOf(charset), value.from+first+1+second+1))
+}
+
+// kindOf returns a charset's kind: a charset left blank, which RFC 2231
+// allows, is US-ASCII.
+func kindOf(charset ref string) charsetKind {
+	return match {
+		equalFold(charset, utf8Charset) => utf8Kind,
+		len(charset) == 0 || equalFold(charset, asciiCharset) => asciiKind,
+		equalFold(charset, latin1Charset) => latin1Kind,
+		_ => unknownKind,
+	}
+}
+
+// convertInPlace rewrites the bytes of text from from, in a charset of
+// kind, as UTF-8: UTF-8 as they are, US-ASCII with a byte past ASCII
+// U+FFFD, ISO-8859-1 each byte its character; for any other charset it
+// reports false.
+func convertInPlace(text mut []byte, from int, kind charsetKind) bool {
+	match kind {
+		utf8Kind => {},
+		asciiKind => asciiToUTF8(mut text, from),
+		latin1Kind => latin1ToUTF8(mut text, from),
+		unknownKind => return false,
+	}
+
+	return true
+}
+
+// appendPercentDecodedAt writes the text from from to to after text, each
+// %XX decoded, read by its offsets, and reports whether every % was one.
+func appendPercentDecodedAt(text mut []byte, from int, to int) bool {
+	for i := from; i < to; i++ {
+		c := text[i]
+		if c != '%' {
+			text.Push(c)
+			continue
+		}
+
+		if i+2 >= to || hexValue(text[i+1]) < 0 || hexValue(text[i+2]) < 0 {
+			return false
+		}
+
+		decoded := u8(hexValue(text[i+1])*16 + hexValue(text[i+2]))
+		text.Push(decoded)
+		i += 2
+	}
+
+	return true
+}
+
+// appendWithin writes the text at value after text.
+func appendWithin(text mut []byte, value span) {
+	for i := value.from; i < value.to; i++ {
+		c := text[i]
+		text.Push(c)
+	}
+}
+
+// findGroup returns the joined value of a base name, when its pieces
+// decoded, by a binary search of the groups, sorted by base name.
+func findGroup(text ref []byte, groups ref []joined, name span) int? {
+	wanted := bytesAt(text, name)
+	low := 0
+	high := len(groups)
+	for low < high {
+		middle := (low + high) / 2
+		found := bytesAt(text, groups[middle].name)
+		match {
+			*found == *wanted => {
+				if groups[middle].valid {
+					return Some(middle)
+				}
+
+				return None
+			},
+			*found < *wanted => low = middle + 1,
+			_ => high = middle,
+		}
+	}
+
+	return None
+}
+
+// emitGroup writes a joined value to the parameters once, at the first of
+// its pieces or of a plain parameter of its name, which it replaces, as
+// RFC 6266 section 4.3 says.
+func emitGroup(params mut []param, groups mut []joined, g int) {
+	if g < 0 || !groups[g].valid || groups[g].emitted {
+		return
+	}
+
+	groups[g].emitted = true
+	params.Push(param{name: groups[g].name, value: groups[g].value})
+}
+
+// baseText lends a parameter's base name, before its star.
+func baseText(text ref []byte, entry raw) ref string {
+	return text[entry.name.from:entry.base].Text()
+}
+
+// asciiToUTF8 rewrites the bytes of text from from, US-ASCII, as UTF-8: a
+// byte past ASCII, which US-ASCII has no character for, U+FFFD.
+func asciiToUTF8(text mut []byte, from int) {
+	wide := 0
+	for i := from; i < len(text); i++ {
+		if text[i] >= 0x80 {
+			wide += 1
+		}
+	}
+
+	if wide == 0 {
+		return
+	}
+
+	ascii := text[from:].Clone()
+	text.Truncate(from)
+	for _, c := range ref ascii {
+		if *c < 0x80 {
+			text.Push(*c)
+		} else {
+			text.Extend(replacementCharacter.Bytes())
+		}
+	}
+}
+
+// latin1ToUTF8 rewrites the bytes of text from from, ISO-8859-1, as UTF-8.
+func latin1ToUTF8(text mut []byte, from int) {
+	wide := 0
+	for i := from; i < len(text); i++ {
+		if text[i] >= 0x80 {
+			wide += 1
+		}
+	}
+
+	if wide == 0 {
+		return
+	}
+
+	latin := text[from:].Clone()
+	text.Truncate(from)
+	for _, c := range ref latin {
+		if *c < 0x80 {
+			text.Push(*c)
+		} else {
+			text.Push(0xc0 | *c>>6)
+			text.Push(0x80 | *c&0x3f)
+		}
+	}
+}
+
+// needsEncoding reports whether a value holds a byte RFC 2231 encodes: a
+// control but tab, or one past ~.
+func needsEncoding(s ref string) bool {
+	for _, c := range s.Bytes() {
+		if (*c < ' ' || *c > '~') && *c != '\t' {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isToken reports whether s is a token: one or more of its characters.
+func isToken(s ref string) bool {
+	if len(s) == 0 {
+		return false
+	}
+
+	for _, c := range s.Bytes() {
+		if !isTokenByte(*c) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isTokenByte reports whether a token holds c: an ASCII character past the
+// space that is no tspecial.
+func isTokenByte(c byte) bool {
+	return c > ' ' && c < 0x7f && !isSpecial(c)
+}
+
+// isSpecial reports whether c is a tspecial.
+func isSpecial(c byte) bool {
+	return specials.IndexByte(c).IsSome()
+}
+
+// trimSpaceLeft returns s without its leading spaces and tabs.
+func trimSpaceLeft(s ref string) ref string {
+	bytes := s.Bytes()
+	i := 0
+	for i < len(bytes) && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') {
+		i += 1
+	}
+
+	return bytes[i:].Text()
+}
+
+// equalFold reports whether a and b are equal with ASCII letters compared
+// without case.
+func equalFold(a ref string, b ref string) bool {
+	left := a.Bytes()
+	right := b.Bytes()
+	if len(left) != len(right) {
+		return false
+	}
+
+	for i := 0; i < len(left); i++ {
+		if lower(left[i]) != lower(right[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// appendLower writes s after out, its ASCII letters lower-cased.
+func appendLower(out mut []byte, s ref string) {
+	for _, c := range s.Bytes() {
+		out.Push(lower(*c))
+	}
+}
+
+// lower returns the ASCII letter c in lower case, and c otherwise.
+func lower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+
+	return c
+}
+
+// hexValue returns the value of the hexadecimal digit c, or -1.
+func hexValue(c byte) int {
+	return match {
+		c >= '0' && c <= '9' => int(c - '0'),
+		c >= 'a' && c <= 'f' => int(c-'a') + 10,
+		c >= 'A' && c <= 'F' => int(c-'A') + 10,
+		_ => -1,
+	}
+}
+
+// bytesAt lends the text at s.
+func bytesAt(text ref []byte, s span) ref string {
+	return text[s.from:s.to].Text()
+}

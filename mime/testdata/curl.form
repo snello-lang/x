@@ -1,0 +1,25 @@
+--------------------------batw2FvMCRkej9i3vWwRdK
+Content-Disposition: form-data; name="title"
+
+Notes of the day
+--------------------------batw2FvMCRkej9i3vWwRdK
+Content-Disposition: form-data; name="tags"
+
+one
+--------------------------batw2FvMCRkej9i3vWwRdK
+Content-Disposition: form-data; name="tags"
+
+two
+--------------------------batw2FvMCRkej9i3vWwRdK
+Content-Disposition: form-data; name="upload"; filename="notes.txt"
+Content-Type: text/plain
+
+line one
+line two, with é
+--not a boundary
+
+--------------------------batw2FvMCRkej9i3vWwRdK
+Content-Disposition: form-data; name="empty"
+
+
+--------------------------batw2FvMCRkej9i3vWwRdK--

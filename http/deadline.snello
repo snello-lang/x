@@ -1,0 +1,37 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "time"
+
+// The most a socket's deadline may fall short of the one wanted and be
+// left as it is, when a quarter of the timeout is more.
+const deadlineSlack = 300 * time.Millisecond
+
+// dueDeadline returns the deadline to set on a socket whose wait may
+// last timeout from now, or None when armed, the deadline it has, stands:
+// one no later than the deadline wanted and short of it by less than a
+// quarter of the timeout, and than deadlineSlack. A connection that
+// serves request after request so sets a deadline a few times a second
+// at most, where setting one for each read and write arms a timer for
+// each; and a wait ends no later than its timeout, and no earlier than
+// the timeout less that slack. A timeout of zero is none, which clears a
+// deadline the socket has. The zero time is no deadline.
+func dueDeadline(armed time.Time, timeout time.Duration, now time.Time) time.Time? {
+	if timeout <= 0 {
+		if armed.IsZero() {
+			return None
+		}
+
+		return Some(time.Time{})
+	}
+
+	wanted := now.Add(timeout)
+	if !armed.IsZero() && !armed.After(wanted) && wanted.Sub(armed) < min(timeout/4, deadlineSlack) {
+		return None
+	}
+
+	return Some(wanted)
+}

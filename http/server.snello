@@ -1,0 +1,738 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"io"
+	"net"
+	"sync"
+	"task"
+	"time"
+
+	"compress/gzip"
+)
+
+// The bytes a connection's read buffer starts with, enough for most
+// requests' heads, and the output buffer a response is sent from.
+const readBufferSize = 4096
+const writeBufferSize = 4096
+
+// The most bytes of a body the server reads and drops after a handler
+// that left it unread, so that the connection can carry the next
+// request; a longer body closes the connection.
+const drainLimit i64 = 262144
+
+// How long a connection refused with a body unread goes on reading and
+// dropping it after the refusal, and how many bytes it reads: a socket
+// closed with unread bytes resets the connection, RFC 9112 section 9.6,
+// and the client may lose the refusal before reading it.
+const lingerTime = 5 * time.Second
+
+// How long the accept loop waits after an accept fails, doubling from
+// the first wait to the last, so that a failure that lasts, a process
+// out of descriptors, does not spin.
+const acceptWaitFirst = 5 * time.Millisecond
+const acceptWaitMost = time.Second
+
+// The states of a connection's wait for a request: serving one; waiting
+// for the next, when a shutdown may close it; and claimed by a shutdown,
+// after which it serves nothing more.
+const connectionBusy = 0
+const connectionIdle = 1
+const connectionClaimed = 2
+
+// The least a head may be given: a request line and a Host field.
+const leastHeaderBytes = 64
+
+// What an answer the server writes itself says: the 100 Continue a
+// request that expects it is sent, and the fields of a refusal.
+const continueLine = "HTTP/1.1 100 Continue\r\n\r\n"
+const refusalFields = "Content-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+
+// Settings are a server's limits and timeouts, each with a default, so a
+// literal writes only what differs: http.Settings{IdleTimeout: 5 *
+// time.Second}. A timeout of zero is none. A timeout bounds the wait
+// since the last byte came or went: the wait ends no later than the
+// timeout, and no earlier than it less a quarter of itself, 300 ms at
+// most, since a deadline the socket already has is left as it is while
+// it is that near the one wanted, and a busy connection so arms no timer
+// for a request.
+//
+//   - ReadHeaderTimeout bounds the reading of a request's head, from its
+//     first byte;
+//   - ReadTimeout the reading of its body;
+//   - WriteTimeout the writing of its response;
+//   - IdleTimeout the wait for the next request on a kept connection;
+//   - MaxHeaderBytes the head, at least 64, a request line past it
+//     answered 414 and a head 431;
+//   - MaxBodyBytes the body, a declared one past it answered 413 and a
+//     chunked one failing to read past it; a handler sets its own.
+struct Settings impl Clone {
+	ReadHeaderTimeout time.Duration = 60 * time.Second
+	ReadTimeout       time.Duration = 60 * time.Second
+	WriteTimeout      time.Duration = 60 * time.Second
+	IdleTimeout       time.Duration = 75 * time.Second
+	MaxHeaderBytes    int           = 16384
+	MaxBodyBytes      i64           = 4194304
+}
+
+// A Server serves a Handler's requests on a host and a port. It is a
+// handle: a clone is the same server, so one task serves while another
+// shuts it down. A server serves one listener, once.
+//
+//	server := http.NewServer("127.0.0.1", 8080, router, http.Settings{})
+//	spawn func(s http.Server<http.Router>) { s.ListenAndServe() }(server.Clone())
+//	server.Shutdown(10 * time.Second)
+struct Server<H: Handler> impl Clone {
+	host     string
+	port     int
+	handler  sync.Arc<H>
+	settings sync.Arc<Settings>
+	shared   sync.Arc<sync.Mutex<serverState>>
+	draining sync.Arc<sync.Atomic<bool>>
+}
+
+// ListenAndServe listens on host at port and serves handler's requests
+// until the server ends; it fails when it cannot listen, when its
+// settings are invalid, or when it served already.
+func (s ref Server<H>) ListenAndServe() Result<(), io.Error> {
+	s.checkSettings()?
+	listener := net.Listen(ref s.host, s.port)?
+	return s.Serve(listener)
+}
+
+// Serve serves handler's requests on listener, which it takes, until the
+// server is shut down or closed, and returns once every connection has
+// ended; it fails when its settings are invalid or it served already.
+func (s ref Server<H>) Serve(listener net.Listener) Result<(), io.Error> {
+	s.checkSettings()?
+	port := listener.Port()
+	accepted := make(chan net.Conn)
+	ended := make(chan ())
+	{
+		guard := s.shared.Get().Lock()
+		state := guard.Get()
+		if state.served {
+			return Err(io.NewError("serve", "", "the server served already", io.Other))
+		}
+
+		acceptors := task.NewGroup()
+		acceptors.Add(spawn acceptLoop(listener, accepted.Clone()))
+		if state.closed {
+			acceptors.Cancel()
+		}
+
+		state.acceptors = Some(acceptors)
+		state.port = port
+		state.served = true
+		state.ended = Some(ended.Clone())
+	}
+
+	var waiter <-chan () = ended.Clone()
+	s.acceptAll(accepted, ended)
+	<-waiter
+
+	guard := s.shared.Get().Lock()
+	state := guard.Get()
+	state.acceptors = None
+	state.ended = None
+	return Ok(())
+}
+
+// Shutdown stops accepting, closes the connections waiting for a
+// request, lets the requests under way finish, each connection closing
+// after its response, and returns once every connection has ended; what
+// is left after grace is cancelled, and Shutdown reports false.
+func (s ref Server<H>) Shutdown(grace time.Duration) bool {
+	s.draining.Get().Store(true)
+	receiver := s.stopIdle() ?? return true
+	if task.Within(grace, func() { <-receiver }).IsSome() {
+		return true
+	}
+
+	s.Close()
+	return false
+}
+
+// Close stops the server at once: it stops accepting, and every
+// connection's work is cancelled, its request cut short.
+func (s ref Server<H>) Close() {
+	s.draining.Get().Store(true)
+	guard := s.shared.Get().Lock()
+	state := guard.Get()
+	state.closed = true
+	if acceptors := ref state.acceptors {
+		acceptors.Cancel()
+	}
+
+	for _, entry := range ref state.connections {
+		entry.group.Cancel()
+	}
+}
+
+// Port returns the port the server listens on, the one the system chose
+// for port 0, or zero before it listens.
+func (s ref Server<H>) Port() int {
+	return s.shared.Get().Lock().Get().port
+}
+
+// Clone returns a handle on the same server.
+func (s ref Server<H>) Clone() Server<H> {
+	return Server<H>{
+		host: s.host.Clone(),
+		port: s.port,
+		handler: s.handler.Clone(),
+		settings: s.settings.Clone(),
+		shared: s.shared.Clone(),
+		draining: s.draining.Clone(),
+	}
+}
+
+// checkSettings refuses settings no server can serve with.
+func (s ref Server<H>) checkSettings() Result<(), io.Error> {
+	if s.settings.Get().MaxHeaderBytes < leastHeaderBytes {
+		return Err(io.NewError("serve", "", "MaxHeaderBytes is below 64", io.Other))
+	}
+
+	return Ok(())
+}
+
+// acceptAll starts a task for each connection the accept loop sends, in
+// a group of its own, which the state keeps, until the loop ends; each
+// task holds a sender of ended, which ends when the last of them does.
+// The entry is kept before the task starts, so that a task that ends at
+// once finds it to take out.
+func (s ref Server<H>) acceptAll(accepted chan net.Conn, ended chan ()) {
+	var incoming <-chan net.Conn = accepted
+	var sender chan<- () = ended
+	id := 0
+	for {
+		socket := <-incoming ?? break
+		id += 1
+		idle := sync.NewArc(sync.NewAtomic(connectionBusy))
+		guard := s.shared.Get().Lock()
+		group := task.NewGroup()
+		group.Add(spawn serveConn<H>(socket, s.handler.Clone(), s.settings.Clone(), s.draining.Clone(), idle.Clone(), sender.Clone(), s.shared.Clone(), id))
+		guard.Get().connections.Push(connectionEntry{id: id, group: group, idle: idle})
+	}
+}
+
+// stopIdle stops accepting and cancels the connections waiting for a
+// request, each claimed first, so that one whose request has just come
+// serves it instead; it returns a receiver of the channel that ends with
+// the last connection, or None when the server is not serving.
+func (s ref Server<H>) stopIdle() (<-chan ())? {
+	guard := s.shared.Get().Lock()
+	state := guard.Get()
+	state.closed = true
+	if acceptors := ref state.acceptors {
+		acceptors.Cancel()
+	}
+
+	for _, entry := range ref state.connections {
+		if entry.idle.Get().CompareAndSwap(connectionIdle, connectionClaimed) {
+			entry.group.Cancel()
+		}
+	}
+
+	return match ref state.ended {
+		Some(ended) => Some(ended.Clone()),
+		None => None,
+	}
+}
+
+// A serverState is what a server's handles share: the group the accept
+// loop is in, the connections with their groups, the channel that ends
+// when the last of them ends, and whether the server served and was
+// closed.
+struct serverState {
+	port        int
+	acceptors   task.Group?
+	connections []connectionEntry
+	ended       (<-chan ())?
+	served      bool
+	closed      bool
+}
+
+// A connectionEntry is a connection's group, which Shutdown cancels while
+// the connection waits for a request, and the state of that wait.
+struct connectionEntry {
+	id    int
+	group task.Group
+	idle  sync.Arc<sync.Atomic<int>>
+}
+
+// A connectionBuffers is what a connection's task keeps from one request
+// to the next: its buffers, reused, so that a request in the steady state
+// allocates nothing.
+struct connectionBuffers {
+	input         Header          // the read buffer, as the text of the request's fields
+	filled        int             // the bytes read into it
+	start         int             // where the next request starts in it
+	scanned       int             // how far the search for the head's end has gone
+	output        []byte
+	scratch       []byte
+	spare         []byte
+	discard       []byte
+	path          []byte
+	remote        string          // the client's address
+	params        pathParams
+	response      Header
+	record        outcome         // what the handler's response did
+	compressed    compressionSink // what a response's compressor writes
+	readDeadline  time.Time       // the read deadline the socket has, the zero time for none
+	writeDeadline time.Time       // and its write deadline
+	date          []byte          // the Date line of dateSecond
+	dateSecond    i64
+}
+
+// compact moves the next request, from start to filled, to the front of
+// the read buffer.
+func (connection mut connectionBuffers) compact() {
+	if connection.start == 0 {
+		return
+	}
+
+	length := connection.filled - connection.start
+	connection.input.text.CopyWithin(connection.start, connection.filled)
+	connection.filled = length
+	connection.scanned = max(0, connection.scanned-connection.start)
+	connection.start = 0
+}
+
+// makeRoom compacts the read buffer and, when it is full, grows it, up to
+// most bytes, for the rest of a head.
+func (connection mut connectionBuffers) makeRoom(most int) {
+	connection.compact()
+	if connection.filled == len(connection.input.text) {
+		connection.reserve(min(2*len(connection.input.text), max(most, connection.filled+1)))
+	}
+}
+
+// reserve grows the read buffer to hold at least size bytes.
+func (connection mut connectionBuffers) reserve(size int) {
+	for len(connection.input.text) < size {
+		connection.input.text.Push(0)
+	}
+}
+
+// updateDate rewrites the Date line when the second has changed.
+func (connection mut connectionBuffers) updateDate(second i64) {
+	if second == connection.dateSecond {
+		return
+	}
+
+	connection.dateSecond = second
+	connection.date.Clear()
+	connection.date.Extend("Date: ".Bytes())
+	appendDate(mut connection.date, second)
+	connection.date.Extend(lineEnd.Bytes())
+}
+
+// flush sends the responses written and not yet sent, and reports
+// whether the write succeeded.
+func (connection mut connectionBuffers) flush(writer mut net.ConnWriter, timeout time.Duration) bool {
+	if len(connection.output) == 0 {
+		return true
+	}
+
+	sent := armedWrite(writer, mut connection.writeDeadline, ref connection.output, timeout).IsOk()
+	connection.output.Clear()
+	return sent
+}
+
+// ListenAndServe serves handler's requests on host at port with the
+// default settings until the server ends; it fails when it cannot
+// listen.
+func ListenAndServe<H: Handler>(host ref string, port int, handler H) Result<(), io.Error> {
+	return NewServer(host, port, handler, Settings{}).ListenAndServe()
+}
+
+// NewServer returns a server of handler's requests on host at port, with
+// settings, which ListenAndServe starts.
+func NewServer<H: Handler>(host ref string, port int, handler H, settings Settings) Server<H> {
+	state := serverState{
+		port: port,
+		acceptors: None,
+		connections: []connectionEntry{},
+		ended: None,
+		served: false,
+		closed: false,
+	}
+
+	return Server<H>{
+		host: host.Clone(),
+		port: port,
+		handler: sync.NewArc(handler),
+		settings: sync.NewArc(settings),
+		shared: sync.NewArc(sync.NewMutex(state)),
+		draining: sync.NewArc(sync.NewAtomic(false)),
+	}
+}
+
+// acceptLoop accepts connections until its group is cancelled and sends
+// each to the serving task, which starts its task outside the loop's
+// group, so that a shutdown that ends the loop leaves the connections
+// running; it waits after an accept that fails, longer each time it
+// fails again.
+func acceptLoop(listener net.Listener, accepted chan<- net.Conn) {
+	wait := 0 * time.Millisecond
+	for {
+		match listener.Accept() {
+			Ok(socket) => {
+				wait = 0
+				accepted <- socket
+			},
+			Err(cause) => {
+				if cause.Kind() == io.Cancelled || task.Cancelled() {
+					return
+				}
+
+				wait = if wait == 0 { acceptWaitFirst } else { min(2*wait, acceptWaitMost) }
+				time.Sleep(wait)
+			},
+		}
+	}
+}
+
+// serveConn serves a connection's requests until it ends, then takes its
+// entry out of the server's state.
+func serveConn<H: Handler>(socket net.Conn, handler sync.Arc<H>, settings sync.Arc<Settings>, draining sync.Arc<sync.Atomic<bool>>, idle sync.Arc<sync.Atomic<int>>, ended chan<- (), shared sync.Arc<sync.Mutex<serverState>>, id int) {
+	reader, writer := socket.Split()
+	connection := newConnection(settings.Get(), reader.RemoteAddr())
+	serveRequests(handler.Get(), settings.Get(), draining.Get(), idle.Get(), mut reader, mut writer, mut connection)
+
+	guard := shared.Get().Lock()
+	state := guard.Get()
+	for i := 0; i < len(state.connections); i++ {
+		if state.connections[i].id == id {
+			last := len(state.connections) - 1
+			state.connections.Swap(i, last)
+			state.connections.Truncate(last)
+			break
+		}
+	}
+}
+
+// serveRequests reads and answers the connection's requests, in order,
+// until the client closes it, a request asks for its close, a read or a
+// write fails, or the server drains. Responses are held while a whole
+// request is already read, and sent before the connection waits to read
+// more, so that pipelined requests cost one write and a client waiting
+// for an answer gets it.
+func serveRequests<H: Handler>(handler ref H, settings ref Settings, draining ref sync.Atomic<bool>, idle ref sync.Atomic<int>, reader mut net.ConnReader, writer mut net.ConnWriter, connection mut connectionBuffers) {
+	line := emptyLine()
+	for {
+		if connection.start == connection.filled {
+			connection.start = 0
+			connection.filled = 0
+			connection.scanned = 0
+		}
+
+		match readHead(settings, draining, idle, reader, writer, connection, mut line) {
+			Some(status) => {
+				if status > 0 {
+					writeRefusal(writer, connection, status, settings.WriteTimeout)
+				}
+
+				connection.flush(writer, settings.WriteTimeout)
+				return
+			},
+			None => {},
+		}
+
+		now := time.Now()
+		connection.updateDate(now.Unix())
+		reusable := serveOne(handler, settings, draining, reader, writer, connection, ref line, now)
+		if !reusable || draining.Load() {
+			connection.flush(writer, settings.WriteTimeout)
+			return
+		}
+	}
+}
+
+// readHead reads until the connection's buffer holds a whole head, then
+// parses it: None when it did, else the status to refuse it with, or
+// zero when the connection ended, timed out, failed or was claimed by a
+// shutdown first. Before it waits for more, it sends what is held, and
+// marks the connection idle while no byte of the next request is read.
+// The idle timeout bounds the wait for a request's first byte, the head's
+// timeout the wait for the rest from there.
+func readHead(settings ref Settings, draining ref sync.Atomic<bool>, idle ref sync.Atomic<int>, reader mut net.ConnReader, writer mut net.ConnWriter, connection mut connectionBuffers, line mut requestLine) int? {
+	var deadlineFor int = -1 // the start of the head the deadline set is for, or -1 before one
+	for {
+		connection.start = skipEmptyLines(connection.input.text[0:connection.filled], connection.start)
+		if end := findHeadEnd(connection.input.text[0:connection.filled], connection.start, connection.scanned) {
+			return match parseHead(mut connection.input.text, connection.start, end, mut connection.input.fields, line) {
+				complete => None,
+				incomplete => Some(StatusBadRequest),
+				refused(status) => Some(status),
+			}
+		}
+
+		connection.scanned = max(connection.start, connection.filled-3)
+		if connection.filled-connection.start >= settings.MaxHeaderBytes {
+			lineEnd := connection.input.text[connection.start:connection.filled].Index('\n')
+			return Some(if lineEnd.IsNone() { StatusRequestURITooLong } else { StatusRequestHeaderFieldsTooLarge })
+		}
+
+		if !connection.flush(writer, settings.WriteTimeout) {
+			return Some(0)
+		}
+
+		connection.makeRoom(settings.MaxHeaderBytes)
+		waiting := connection.filled == connection.start
+		if waiting {
+			idle.Store(connectionIdle)
+			if draining.Load() {
+				return Some(0)
+			}
+		}
+
+		marker := if waiting { -2 } else { 0 }
+		if deadlineFor != marker {
+			timeout := if waiting { settings.IdleTimeout } else { settings.ReadHeaderTimeout }
+			if due := dueDeadline(connection.readDeadline, timeout, time.Now()) {
+				reader.SetReadDeadline(due).Ok()
+				connection.readDeadline = due
+			}
+
+			deadlineFor = marker
+		}
+
+		count := match reader.Read(mut connection.input.text[connection.filled:]) {
+			Ok(count) => count,
+			Err(cause) => return Some(if cause.Kind() == io.TimedOut && !waiting { StatusRequestTimeout } else { 0 }),
+		}
+
+		if count == 0 {
+			return Some(0)
+		}
+
+		if waiting && !idle.CompareAndSwap(connectionIdle, connectionBusy) {
+			return Some(0) // a shutdown claimed the connection while it waited
+		}
+
+		connection.filled += count
+	}
+}
+
+// serveOne answers the request whose head was parsed: the checks the
+// server makes itself, then the handler, then what the handler left of
+// the body. It reports whether the connection may carry another request.
+func serveOne<H: Handler>(handler ref H, settings ref Settings, draining ref sync.Atomic<bool>, reader mut net.ConnReader, writer mut net.ConnWriter, connection mut connectionBuffers, line ref requestLine, now time.Time) bool {
+	if line.kind == lengthBody && settings.MaxBodyBytes > 0 && line.length > settings.MaxBodyBytes {
+		writeRefusal(writer, connection, StatusRequestEntityTooLarge, settings.WriteTimeout)
+		linger(reader, writer, connection)
+		return false
+	}
+
+	if !decodePath(connection.input.text[line.path.from:line.path.to], mut connection.path) {
+		writeRefusal(writer, connection, StatusBadRequest, settings.WriteTimeout)
+		return false
+	}
+
+	if line.expects && line.kind != noBody {
+		connection.output.Extend(continueLine.Bytes())
+		if !connection.flush(writer, settings.WriteTimeout) {
+			return false
+		}
+	}
+
+	connection.response.Clear()
+	connection.params.clear()
+	if len(connection.spare) == 0 && line.kind == chunkedBody {
+		connection.spare = make([]byte, chunkLineLimit)
+	}
+
+	isHead := connection.input.text[line.method.from:line.method.to].Text() == MethodHead
+	connection.record = noOutcome()
+	reusable := true
+	consumed := 0
+	spareFrom := 0
+	spareTo := 0
+	pending := len(connection.output)
+	connection.compressed.bytes.Clear()
+	{
+		var compressor gzip.Writer<compressionSink>? = None
+		if acceptsGzip(ref connection.input) { // a writer allocates nothing until written, which only a Compressed layer lets it be
+			compressor = gzip.NewWriterLevel(mut connection.compressed, compressionLevel).Ok()
+		}
+
+		body := Body{
+			source: fromSocket(reader, mut connection.readDeadline),
+			buffered: connection.input.text[line.end:connection.filled],
+			spare: mut connection.spare,
+			state: newFramingState(line.kind, line.length, settings.MaxBodyBytes),
+			timeout: settings.ReadTimeout,
+		}
+
+		request := Request{
+			head: ref connection.input,
+			line: *line,
+			path: mut connection.path,
+			params: mut connection.params,
+			body: body,
+			remote: ref connection.remote,
+			form: None,
+			files: None,
+		}
+
+		state := response{
+			header: mut connection.response,
+			output: mut connection.output,
+			scratch: mut connection.scratch,
+			sink: toSocket(writer, mut connection.writeDeadline),
+			record: mut connection.record,
+			date: ref connection.date,
+			requestHead: ref connection.input,
+			status: 0,
+			start: pending,
+			bodyStart: pending,
+			chunkStart: pending,
+			mode: undecided,
+			declared: unreadLength,
+			written: 0,
+			isHead: isHead,
+			minor: line.minor,
+			closing: !line.keepAlive,
+			draining: Some(draining),
+			bufferSize: writeBufferSize,
+			writeTimeout: settings.WriteTimeout,
+			compressor: match mut compressor {
+				Some(writer) => Some(writer),
+				None => None,
+			},
+			compressing: false,
+			compressible: false,
+			failure: None,
+		}
+
+		match handler.Serve(mut request, Responder{state: state}) {
+			Ok(_) => reusable = connection.record.ended && connection.record.reusable,
+			Err(cause) => {
+				if connection.record.sent {
+					reusable = false
+				} else {
+					connection.output.Truncate(pending)
+					connection.response.Clear()
+					failed := response{
+						header: mut connection.response,
+						output: mut connection.output,
+						scratch: mut connection.scratch,
+						sink: toSocket(writer, mut connection.writeDeadline),
+						record: mut connection.record,
+						date: ref connection.date,
+						requestHead: ref connection.input,
+						status: 0,
+						start: pending,
+						bodyStart: pending,
+						chunkStart: pending,
+						mode: undecided,
+						declared: unreadLength,
+						written: 0,
+						isHead: isHead,
+						minor: line.minor,
+						closing: !line.keepAlive,
+						draining: Some(draining),
+						bufferSize: writeBufferSize,
+						writeTimeout: settings.WriteTimeout,
+						compressor: None,
+						compressing: false,
+						compressible: false,
+						failure: None,
+					}
+
+					Responder{state: failed}.Problem(ref cause)
+					reusable = connection.record.reusable
+				}
+			},
+		}
+
+		if !request.body.Ended() {
+			reusable = reusable && request.body.drain(mut connection.discard, drainLimit)
+		}
+
+		consumed = line.end + request.body.state.used
+		spareFrom = request.body.state.spareFrom
+		spareTo = request.body.state.spareTo
+	}
+
+	// What follows the request moves to the front of the buffer: the
+	// bytes after its body, then those its chunked body's reader read
+	// past its end, the buffer grown to hold them.
+	connection.start = consumed
+	connection.compact()
+	connection.scanned = 0
+	if spareTo > spareFrom {
+		connection.reserve(connection.filled + spareTo - spareFrom)
+		(mut connection.input.text[connection.filled:]).Copy(connection.spare[spareFrom:spareTo])
+		connection.filled += spareTo - spareFrom
+	}
+
+	return reusable
+}
+
+// newConnection returns a connection's buffers, the read buffer at its
+// first size.
+func newConnection(settings ref Settings, remote ref string) connectionBuffers {
+	return connectionBuffers{
+		input: Header{
+			text: make([]byte, min(readBufferSize, settings.MaxHeaderBytes)),
+			fields: []field{},
+		},
+		filled: 0,
+		start: 0,
+		scanned: 0,
+		output: []byte{},
+		scratch: []byte{},
+		spare: []byte{},
+		discard: make([]byte, readBufferSize),
+		path: []byte{},
+		remote: remote.Clone(),
+		params: newPathParams(),
+		response: NewHeader(),
+		record: noOutcome(),
+		compressed: compressionSink{bytes: []byte{}},
+		readDeadline: time.Time{},
+		writeDeadline: time.Time{},
+		date: []byte{},
+		dateSecond: -1,
+	}
+}
+
+// writeRefusal answers a request the server refuses with status, as
+// plain text, and the connection's close.
+func writeRefusal(writer mut net.ConnWriter, connection mut connectionBuffers, status int, timeout time.Duration) {
+	reason := StatusText(status)
+	connection.updateDate(time.Now().Unix())
+	connection.output.Extend(http11.Bytes())
+	connection.output.Push(' ')
+	appendStatus(mut connection.output, status)
+	connection.output.Extend(connection.date)
+	connection.output.Extend(refusalFields.Bytes())
+	appendDecimal(mut connection.output, i64(reason.Len()))
+	connection.output.Extend(lineEnd.Bytes())
+	connection.output.Extend(lineEnd.Bytes())
+	connection.output.Extend(reason.Bytes())
+	connection.flush(writer, timeout)
+}
+
+// linger ends the connection's writes and reads what the client goes on
+// sending, a body the refusal left unread, for a while, and drops it, so
+// that the close does not reset the connection before the client read
+// the refusal.
+func linger(reader mut net.ConnReader, writer mut net.ConnWriter, connection mut connectionBuffers) {
+	writer.CloseWrite().Ok()
+	reader.SetReadDeadline(time.Now().Add(lingerTime)).Ok()
+	var read i64 = 0
+	for read < drainLimit {
+		match reader.Read(mut connection.discard) {
+			Ok(0) => return,
+			Ok(count) => read += i64(count),
+			Err(_) => return,
+		}
+	}
+}

@@ -1,0 +1,174 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// A handler of the tests that answers with its name and the parameters
+// it was given.
+struct named impl Handler {
+	name string
+}
+
+func (n ref named) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	body := respond.With(StatusOK).Stream()
+	body.WriteString(ref n.name).Ok()
+	for _, key := range []string{"id", "rest"} {
+		if value := request.Param(ref key) {
+			body.WriteString(" ").Ok()
+			body.WriteString(ref key).Ok()
+			body.WriteString("=").Ok()
+			body.WriteString(value).Ok()
+		}
+	}
+
+	return Ok(body.End())
+}
+
+// routes returns a router of the tests' routes.
+func routes() Router {
+	router := NewRouter()
+	router.Get("/items/{id}", named{name: "item"}).Expect("a route")
+	router.Post("/items/{id}", named{name: "post"}).Expect("a route")
+	router.Get("/items/new", named{name: "new"}).Expect("a route")
+	router.Get("/static/{+rest}", named{name: "static"}).Expect("a route")
+	router.Any("/docs/", named{name: "docs"}).Expect("a route")
+	router.Get("/", named{name: "home"}).Expect("a route")
+	router.Route("PURGE", "/cache", named{name: "purge"}).Expect("a route")
+	router.Get("/f", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(StatusOK).Text("function")) })).Expect("a route")
+	router.Get("/missing", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Err(NotFound("no such thing")) })).Expect("a route")
+	return router
+}
+
+// The most specific route wins: a literal over an expression, GET serves
+// HEAD; expressions' values are decoded; a method of the program's own
+// routes too.
+func TestRouting() {
+	server, port := startServer(routes(), Settings{})
+	cases := [][3]string{
+		{"GET", "/items/7", "item id=7"},
+		{"POST", "/items/7", "post id=7"},
+		{"GET", "/items/new", "new"},
+		{"GET", "/items/a%2Fb", "item id=a/b"},
+		{"GET", "/static/css/site.css", "static rest=css/site.css"},
+		{"GET", "/static/", "static rest="},
+		{"DELETE", "/docs/", "docs"},
+		{"GET", "/", "home"},
+		{"PURGE", "/cache", "purge"},
+		{"GET", "/f", "function"},
+	}
+
+	for _, example := range ref cases {
+		reply := exchange(port, example[0]+" "+example[1]+" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+		if !reply.HasSuffix("\r\n\r\n" + example[2]) {
+			expect.Failf("%s %s: %q", example[0], example[1], reply)
+		}
+	}
+
+	head := exchange(port, "HEAD /items/7 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref head, "HTTP/1.1 200 OK")
+	expect.Contains(ref head, "Content-Length: 9\r\n")
+	expect.HasSuffix(ref head, "\r\n\r\n")
+	server.Close()
+}
+
+// A path under another method is a 405 failure with Allow; a path not
+// clean, and one whose form with a trailing slash has a route, are
+// redirected, the query kept; nothing else is a 404 failure, as JSON or,
+// to a client that takes no JSON, as text; a handler's failure is
+// answered the same way.
+func TestRoutingAnswers() {
+	server, port := startServer(routes(), Settings{})
+	refused := exchange(port, "DELETE /items/7 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref refused, "HTTP/1.1 405 Method Not Allowed")
+	expect.Contains(ref refused, "Allow: GET, HEAD, POST\r\n")
+	expect.Contains(ref refused, "Content-Type: application/problem+json\r\n")
+
+	unclean := exchange(port, "GET /items/../items/./7?q=1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref unclean, "HTTP/1.1 301 Moved Permanently")
+	expect.Contains(ref unclean, "Location: /items/7?q=1\r\n")
+
+	directory := exchange(port, "GET /docs?x=2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref directory, "HTTP/1.1 301 Moved Permanently")
+	expect.Contains(ref directory, "Location: /docs/?x=2\r\n")
+
+	missing := exchange(port, "GET /nothing HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref missing, "HTTP/1.1 404 Not Found")
+	expect.HasSuffix(ref missing, "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404}\n")
+
+	asText := exchange(port, "GET /missing HTTP/1.1\r\nHost: a\r\nAccept: text/html\r\nConnection: close\r\n\r\n")
+	expect.HasPrefix(ref asText, "HTTP/1.1 404 Not Found")
+	expect.Contains(ref asText, "Content-Type: text/plain; charset=utf-8\r\n")
+	expect.HasSuffix(ref asText, "404 Not Found: no such thing\n")
+	server.Close()
+}
+
+// A route that conflicts with one the router holds is refused, naming
+// both; one it cannot read is refused.
+func TestRouteRefusesConflicts() {
+	router := routes()
+	refused := router.Get("/items/{other}", named{name: "x"}).Err().Expect("a conflict")
+	expect.Contains(ref refused.Error(), "conflicts with GET /items/{id}")
+	expect.True(router.Any("/items/new", named{name: "x"}).IsErr())
+	expect.True(router.Get("/items/{id}/{id}", named{name: "x"}).IsErr())
+	expect.True(router.Any("/a/{x}/b", named{name: "x"}).IsOk())
+	expect.True(router.Any("/a/{y}/{z}", named{name: "x"}).IsOk())
+	expect.True(router.Any("/a/c/{z}", named{name: "x"}).IsErr())
+	expect.True(router.Any("/x/../y", named{name: "x"}).IsErr())
+	expect.True(router.Any("/x/a%2Fb", named{name: "x"}).IsErr())
+}
+
+// cleanPath takes out empty, . and .. segments and keeps a trailing
+// slash.
+func TestCleanPath() {
+	cases := [][2]string{
+		{"/a/../b", "/b"},
+		{"/a/./b/", "/a/b/"},
+		{"//a//b", "/a/b"},
+		{"/..", "/"},
+		{"/a/b/..", "/a/"},
+		{"/a/.", "/a/"},
+	}
+
+	for _, example := range ref cases {
+		expect.Equal(ref cleanPath(example[0].Bytes()).Text(), ref example[1])
+	}
+
+	expect.True(isClean("/a/b/".Bytes()))
+	expect.False(isClean("/a//b".Bytes()))
+}
+
+// StripPrefix serves its handler the path after the prefix, matched at
+// a segment's boundary, and refuses a path that holds a dot segment once
+// decoded; the router finds dot segments written %2E too; a redirect
+// behind StripPrefix keeps the prefix.
+func TestStripPrefix() {
+	inner := NewRouter()
+	inner.Get("/docs/", named{name: "docs"}).Expect("a route")
+	router := NewRouter()
+	router.Get("/api/{+rest}", StripPrefix("/api", echoPath{})).Expect("a route")
+	router.Get("/site/{+rest}", StripPrefix("/site", inner)).Expect("a route")
+	server, port := startServer(router, Settings{})
+	answer := func(target ref string) string { return exchange(port, "GET "+target+" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") }
+	expect.HasSuffix(ref answer("/api/v1/x"), "GET /v1/x")
+	expect.HasPrefix(ref answer("/api/..%2F..%2Fetc%2Fpasswd"), "HTTP/1.1 400 Bad Request")
+	expect.HasPrefix(ref answer("/api/%2e%2e/%2e%2e/etc/passwd"), "HTTP/1.1 301 Moved Permanently")
+	expect.Contains(ref answer("/site/docs"), "Location: /site/docs/\r\n")
+	server.Close()
+
+	stripped := StripPrefix("/static", echoPath{})
+	for _, target := range []string{"/staticfoo", "/static/../../etc/passwd"} {
+		exchange := NewMemoryExchange(("GET " + target + " HTTP/1.1\r\nHost: a\r\n\r\n").Bytes()).Expect("an exchange")
+		exchange.Serve(ref stripped)
+		expect.True(exchange.Status() == StatusNotFound || exchange.Status() == StatusBadRequest)
+	}
+}
+
+// OPTIONS * is answered by the router itself.
+func TestOptionsAsterisk() {
+	exchange := NewMemoryExchange("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n".Bytes()).Expect("an exchange")
+	exchange.Serve(ref routes())
+	expect.Equal(exchange.Status(), StatusOK)
+}

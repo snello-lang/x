@@ -1,0 +1,193 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "compress/gzip"
+
+// The address a request served in memory says its client has.
+const memoryRemote = "192.0.2.1:1234"
+
+// The most bytes a response served in memory holds before it is written
+// out, which in memory is never.
+const memoryBufferSize = 1 << 62
+
+// A MemoryExchange is a request and its response held in memory, for a
+// handler run with no connection: a request read from its bytes, as a
+// client sends it, its body framed by its length or chunked, and the
+// handler's response kept as its status, its fields and its body, not
+// framed. httptest is built on it.
+//
+//	e := http.NewMemoryExchange("GET /items/7 HTTP/1.1\r\nHost: a\r\n\r\n".Bytes())?
+//	e.Serve(ref mux)
+//	e.Status() // 200
+struct MemoryExchange {
+	input      Header
+	line       requestLine
+	path       []byte
+	params     pathParams
+	spare      []byte
+	response   Header
+	output     []byte
+	scratch    []byte
+	record     outcome
+	compressed compressionSink
+	date       []byte
+	remote     string
+	status     int
+}
+
+// Serve runs handler on the request and keeps its response.
+func (e mut MemoryExchange) Serve<H: Handler>(handler ref H) {
+	e.response.Clear()
+	e.output.Clear()
+	e.params.clear()
+	if !decodePath(e.input.text[e.line.path.from:e.line.path.to], mut e.path) {
+		e.status = StatusBadRequest
+		return
+	}
+
+	isHead := e.input.text[e.line.method.from:e.line.method.to].Text() == MethodHead
+	e.record = noOutcome()
+	body := Body{
+		source: fromMemory,
+		buffered: e.input.text[e.line.end:],
+		spare: mut e.spare,
+		state: newFramingState(e.line.kind, e.line.length, 0),
+		timeout: 0,
+	}
+
+	request := Request{
+		head: ref e.input,
+		line: e.line,
+		path: mut e.path,
+		params: mut e.params,
+		body: body,
+		remote: ref e.remote,
+		form: None,
+		files: None,
+	}
+
+	e.compressed.bytes.Clear()
+	var compressor gzip.Writer<compressionSink>? = None
+	if acceptsGzip(ref e.input) {
+		compressor = gzip.NewWriterLevel(mut e.compressed, compressionLevel).Ok()
+	}
+
+	state := response{
+		header: mut e.response,
+		output: mut e.output,
+		scratch: mut e.scratch,
+		sink: toMemory,
+		record: mut e.record,
+		date: ref e.date,
+		requestHead: ref e.input,
+		status: 0,
+		start: 0,
+		bodyStart: 0,
+		chunkStart: 0,
+		mode: recorded,
+		declared: unreadLength,
+		written: 0,
+		isHead: isHead,
+		minor: e.line.minor,
+		closing: false,
+		draining: None,
+		bufferSize: memoryBufferSize,
+		writeTimeout: 0,
+		compressor: match mut compressor {
+			Some(writer) => Some(writer),
+			None => None,
+		},
+		compressing: false,
+		compressible: false,
+		failure: None,
+	}
+
+	match handler.Serve(mut request, Responder{state: state}) {
+		Ok(_) => {},
+		Err(cause) => {
+			if !e.record.sent {
+				e.response.Clear()
+				e.output.Clear()
+				failed := response{
+					header: mut e.response,
+					output: mut e.output,
+					scratch: mut e.scratch,
+					sink: toMemory,
+					record: mut e.record,
+					date: ref e.date,
+					requestHead: ref e.input,
+					status: 0,
+					start: 0,
+					bodyStart: 0,
+					chunkStart: 0,
+					mode: recorded,
+					declared: unreadLength,
+					written: 0,
+					isHead: isHead,
+					minor: e.line.minor,
+					closing: false,
+					draining: None,
+					bufferSize: memoryBufferSize,
+					writeTimeout: 0,
+					compressor: None,
+					compressing: false,
+					compressible: false,
+					failure: None,
+				}
+
+				Responder{state: failed}.Problem(ref cause)
+			}
+		},
+	}
+
+	e.status = e.record.status
+}
+
+// Status returns the response's status, or zero before Serve.
+func (e ref MemoryExchange) Status() int {
+	return e.status
+}
+
+// Header lends the response's fields.
+func (e ref MemoryExchange) Header() ref Header {
+	return ref e.response
+}
+
+// Body lends the response's body, as the handler wrote it.
+func (e ref MemoryExchange) Body() ref []byte {
+	return ref e.output
+}
+
+// NewMemoryExchange reads a request from its bytes, its head and its
+// whole body, or returns the status the server would refuse it with.
+func NewMemoryExchange(request ref []byte) Result<MemoryExchange, int> {
+	text := request.Clone()
+	fields := []field{}
+	line := emptyLine()
+	start := skipEmptyLines(ref text, 0)
+	end := findHeadEnd(ref text, start, 0) ?? return Err(StatusBadRequest)
+	match parseHead(mut text, start, end, mut fields, mut line) {
+		complete => {},
+		incomplete => return Err(StatusBadRequest),
+		refused(status) => return Err(status),
+	}
+
+	return Ok(MemoryExchange{
+		input: Header{text: text, fields: fields},
+		line: line,
+		path: []byte{},
+		params: newPathParams(),
+		spare: make([]byte, chunkLineLimit),
+		response: NewHeader(),
+		output: []byte{},
+		scratch: []byte{},
+		record: noOutcome(),
+		compressed: compressionSink{bytes: []byte{}},
+		date: []byte{},
+		remote: memoryRemote,
+		status: 0,
+	})
+}

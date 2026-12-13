@@ -1,0 +1,135 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quotedprintable
+
+import "io"
+
+// The longest line a Writer writes, and the room of its line: a line, a
+// soft line break's = and CR LF.
+const maxLineLength = 76
+const lineRoom = maxLineLength + 2
+
+// The upper-case hexadecimal digits a byte is written in.
+const upperHex = "0123456789ABCDEF"
+
+// A Writer encodes what is written to it in quoted-printable, written to
+// the writer under it a line at a time, which it holds a mut borrow of for
+// as long as it lives. It is an io.Writer; Close writes the last line.
+// With Binary, line breaks are data, encoded; without it, a line break,
+// CR, LF or CR LF, is written CR LF, the line break of RFC 2045.
+struct Writer<W: io.Writer> impl io.Writer {
+	Binary   bool
+	writer   mut W
+	line     []byte
+	carriage bool   // the byte before was a CR, written as a line break
+}
+
+// Write encodes p, lent, and returns its length. It is io.Writer's
+// method.
+func (w mut Writer<W>) Write(p ref []byte) Result<int, io.Error> {
+	for _, c := range p {
+		match {
+			*c >= '!' && *c <= '~' && *c != '=' => w.put(*c)?,
+			*c == ' ' || *c == '\t' => w.put(*c)?,
+			!w.Binary && (*c == '\n' || *c == '\r') => w.put(*c)?,
+			_ => w.encode(*c)?,
+		}
+	}
+
+	return Ok(len(p))
+}
+
+// Close writes the last line, its trailing space or tab encoded.
+func (w mut Writer<W>) Close() Result<(), io.Error> {
+	w.encodeLastSpace()?
+	return w.flush()
+}
+
+// Get lends the writer under the Writer, mut, for as long as the Writer is
+// lent.
+func (w mut Writer<W>) Get() mut W {
+	return mut w.writer
+}
+
+// put writes a byte as it is, or, for a CR or an LF, a line break, a CR LF
+// written once; a line at its longest gets a soft line break first.
+func (w mut Writer<W>) put(c byte) Result<(), io.Error> {
+	if c == '\n' || c == '\r' {
+		if w.carriage && c == '\n' {
+			w.carriage = false
+			return Ok(())
+		}
+
+		w.carriage = c == '\r'
+		w.encodeLastSpace()?
+		return w.lineBreak()
+	}
+
+	if len(w.line) == maxLineLength-1 {
+		w.softBreak()?
+	}
+
+	w.line.Push(c)
+	w.carriage = false
+	return Ok(())
+}
+
+// encode writes a byte =XX, after a soft line break when the line has no
+// room for it.
+func (w mut Writer<W>) encode(c byte) Result<(), io.Error> {
+	if maxLineLength-1-len(w.line) < 3 {
+		w.softBreak()?
+	}
+
+	w.line.Push('=')
+	w.line.Push(upperHex[int(c>>4)])
+	w.line.Push(upperHex[int(c&0xf)])
+	return Ok(())
+}
+
+// encodeLastSpace encodes the line's last byte when it is a space or a
+// tab, which a line cannot end with.
+func (w mut Writer<W>) encodeLastSpace() Result<(), io.Error> {
+	if len(w.line) == 0 {
+		return Ok(())
+	}
+
+	last := w.line[len(w.line)-1]
+	if last == ' ' || last == '\t' {
+		w.line.Truncate(len(w.line) - 1)
+		return w.encode(last)
+	}
+
+	return Ok(())
+}
+
+// softBreak ends the line with =, a soft line break.
+func (w mut Writer<W>) softBreak() Result<(), io.Error> {
+	w.line.Push('=')
+	return w.lineBreak()
+}
+
+// lineBreak ends the line with CR LF and writes it.
+func (w mut Writer<W>) lineBreak() Result<(), io.Error> {
+	w.line.Push('\r')
+	w.line.Push('\n')
+	return w.flush()
+}
+
+// flush writes the line to the writer under the Writer.
+func (w mut Writer<W>) flush() Result<(), io.Error> {
+	if len(w.line) > 0 {
+		w.writer.Write(ref w.line)?
+		w.line.Clear()
+	}
+
+	return Ok(())
+}
+
+// NewWriter returns a Writer into w, borrowing w mut for as long as the
+// Writer lives, its line breaks text, not Binary.
+func NewWriter<W: io.Writer>(w mut W) Writer<W> {
+	return Writer<W>{Binary: false, writer: w, line: make([]byte, 0, lineRoom), carriage: false}
+}

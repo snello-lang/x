@@ -1,0 +1,337 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package gzip reads and writes gzip files, RFC 1952: members, each a
+// header, which may name the file, carry a comment, extra fields and a
+// time, then a DEFLATE stream of package x/compress/flate, then the
+// CRC-32 and the length of the data, which a Reader checks. A file of
+// several members is read as one stream, as gzip -d reads it.
+//
+//	z := gzip.NewReader(mut f)?
+//	z.Header().Name // "notes.txt"
+//	io.Copy(mut out, mut z)?
+//
+//	w := gzip.NewWriterLevel(mut f, gzip.BestSpeed)?
+//	w.Header.Name = "report.csv"
+//	w.Write(ref data)?
+//	w.Close()?
+//
+// # Errors
+//
+// Nothing panics. A header that is no gzip header, and a CRC-32 or a
+// length that is not the data's, are io.Errors of the kind Other; a file
+// cut short is one of the kind UnexpectedEOF. A failure of the reader or
+// writer under is passed up.
+package gzip
+
+import (
+	"hash/crc32"
+	"io"
+	"time"
+
+	"compress/flate"
+)
+
+// The levels of compression, flate's: none, the fastest to the smallest,
+// the default, and Huffman codes alone.
+const NoCompression = 0
+const BestSpeed = 1
+const BestCompression = 9
+const DefaultCompression = -1
+const HuffmanOnly = -2
+
+// The operation a gzip error names.
+const operation = "gzip"
+
+// A header's fixed bytes, RFC 1952 section 2.3: the two of a gzip file,
+// the method, DEFLATE, then the flags, the time, the extra flags and the
+// system.
+const firstMagic u8 = 0x1f
+const secondMagic u8 = 0x8b
+const deflateMethod u8 = 8
+const fixedHeaderSize = 10
+
+// The flags: a header CRC, extra fields, a name and a comment; the three
+// high bits are reserved.
+const headerCRCFlag u8 = 0x02
+const extraFlag u8 = 0x04
+const nameFlag u8 = 0x08
+const commentFlag u8 = 0x10
+const reservedFlags u8 = 0xe0
+
+// The longest extra field, its length two bytes; the latest time a
+// header holds, in seconds since 1970, four bytes, a time outside them
+// written as none; and the longest name or comment read, a longer one
+// refused, so that a header cannot make a reader hold more.
+const maxExtraLength = 65535
+const maxModTime i64 = 4294967295
+const maxHeaderString = 512
+
+// The extra flags a writer sets for its level, and the system it names
+// unless told: 2 for the smallest, 4 for the fastest, and 255, unknown.
+const smallestExtraFlag u8 = 2
+const fastestExtraFlag u8 = 4
+const unknownSystem u8 = 255
+
+// A Header is the header of a gzip member: the name of the file it holds
+// and a comment, both Latin-1 in the file and strings here, extra fields,
+// the time the file was changed, none for a header's zero, and the system
+// it was written on.
+struct Header {
+	Name    string
+	Comment string
+	Extra   []byte
+	ModTime time.Time?
+	OS      byte
+}
+
+// A Reader decompresses a gzip file read from the reader under it, which
+// it holds a mut borrow of for as long as it lives. It is an io.Reader:
+// Read gives the data of every member, one after another, and zero at the
+// end, each member's CRC-32 and length checked. With Multistream(false) it
+// stops at the end of each member, and Next goes on to the next.
+struct Reader<R: io.Reader> impl io.Reader {
+	inner       flate.Reader<R>
+	header      Header
+	crc         u32
+	size        u32
+	multistream bool
+	memberEnded bool            // the member's trailer is read and checked
+	ended       bool            // the file has no member left
+	failure     io.Error?
+}
+
+// Header lends the header of the member being read.
+func (z ref Reader<R>) Header() ref Header {
+	return ref z.header
+}
+
+// Multistream sets whether the Reader reads on into the next member at the
+// end of one, which it does unless told not to.
+func (z mut Reader<R>) Multistream(on bool) {
+	z.multistream = on
+}
+
+// Next goes on to the next member once Read reached the end of one, with
+// Multistream(false), and reads its header; it reports whether there was
+// one, and is false at the file's end.
+func (z mut Reader<R>) Next() Result<bool, io.Error> {
+	if !z.memberEnded || z.ended {
+		return Ok(false)
+	}
+
+	match z.startMember() {
+		Ok(found) => {
+			z.ended = !found
+			return Ok(found)
+		},
+		Err(e) => {
+			z.failure = Some(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// Read decompresses into p, lent mut, and returns how many bytes it wrote:
+// zero at the end of the file, or at the end of a member with
+// Multistream(false). The first error is kept, and every later call
+// returns it. It is io.Reader's method.
+func (z mut Reader<R>) Read(p mut []byte) Result<int, io.Error> {
+	if failure := ref z.failure {
+		return Err(failure.Clone())
+	}
+
+	if len(p) == 0 {
+		return Ok(0)
+	}
+
+	match z.read(p) {
+		Ok(n) => return Ok(n),
+		Err(e) => {
+			z.failure = Some(e.Clone())
+			return Err(e)
+		},
+	}
+}
+
+// Get lends the reader under the Reader, mut, for as long as the Reader is
+// lent.
+func (z mut Reader<R>) Get() mut R {
+	return z.inner.Get()
+}
+
+// read reads the data of the members into p, checking each member's
+// trailer at its end and going on to the next one when it reads several.
+func (z mut Reader<R>) read(p mut []byte) Result<int, io.Error> {
+	for !z.ended && !z.memberEnded {
+		n := z.inner.Read(p)?
+		if n > 0 {
+			z.crc = crc32.Update(z.crc, crc32.IEEE, p[:n])
+			z.size += u32(n)
+			return Ok(n)
+		}
+
+		var trailer [8]u8
+		readExact(mut z.inner, mut trailer[:])?
+		if littleEndian(ref trailer[0:4]) != z.crc || littleEndian(ref trailer[4:8]) != z.size {
+			return Err(failure("checksum mismatch"))
+		}
+
+		z.memberEnded = true
+		if z.multistream {
+			z.ended = !z.startMember()?
+		}
+	}
+
+	return Ok(0)
+}
+
+// startMember reads the next member's header, if the file has one, and
+// starts reading its data; it reports whether there was one.
+func (z mut Reader<R>) startMember() Result<bool, io.Error> {
+	if !z.readHeader()? {
+		return Ok(false)
+	}
+
+	z.inner.Reset(ref []byte{})
+	z.crc = 0
+	z.size = 0
+	z.memberEnded = false
+	return Ok(true)
+}
+
+// readHeader reads a member's header, RFC 1952 section 2.3, and reports
+// whether there was one: none at the input's end.
+func (z mut Reader<R>) readHeader() Result<bool, io.Error> {
+	var fixed [10]u8
+	first := z.inner.ReadUnused(mut fixed[0:1])?
+	if first == 0 {
+		return Ok(false)
+	}
+
+	readExact(mut z.inner, mut fixed[1:fixedHeaderSize])?
+	if fixed[0] != firstMagic || fixed[1] != secondMagic || fixed[2] != deflateMethod || fixed[3]&reservedFlags != 0 {
+		return Err(failure("invalid header"))
+	}
+
+	flags := fixed[3]
+	headerCRC := crc32.Update(0, crc32.IEEE, fixed[:])
+	header := emptyHeader()
+	seconds := littleEndian(ref fixed[4:8])
+	if seconds != 0 {
+		header.ModTime = Some(time.Unix(i64(seconds), 0))
+	}
+
+	header.OS = fixed[9]
+	if flags&extraFlag != 0 {
+		var length [2]u8
+		readExact(mut z.inner, mut length[:])?
+		headerCRC = crc32.Update(headerCRC, crc32.IEEE, length[:])
+		header.Extra = make([]byte, int(length[0])|int(length[1])<<8)
+		readExact(mut z.inner, mut header.Extra)?
+		headerCRC = crc32.Update(headerCRC, crc32.IEEE, header.Extra)
+	}
+
+	if flags&nameFlag != 0 {
+		header.Name, headerCRC = readLatin1(mut z.inner, headerCRC)?
+	}
+
+	if flags&commentFlag != 0 {
+		header.Comment, headerCRC = readLatin1(mut z.inner, headerCRC)?
+	}
+
+	if flags&headerCRCFlag != 0 {
+		var check [2]u8
+		readExact(mut z.inner, mut check[:])?
+		if u32(check[0])|u32(check[1])<<8 != headerCRC&0xffff {
+			return Err(failure("header checksum mismatch"))
+		}
+	}
+
+	z.header = header
+	return Ok(true)
+}
+
+// NewReader reads the header of the gzip file r holds from its next byte
+// and returns a Reader of it, borrowing r mut for as long as the Reader
+// lives.
+func NewReader<R: io.Reader>(keep r mut R) Result<Reader<R>, io.Error> {
+	z := Reader<R>{
+		inner: flate.NewReader(r),
+		header: emptyHeader(),
+		crc: 0,
+		size: 0,
+		multistream: true,
+		memberEnded: false,
+		ended: false,
+		failure: None,
+	}
+
+	if !z.readHeader()? {
+		return Err(io.NewError(operation, "", "unexpected end of input", io.UnexpectedEOF))
+	}
+
+	return Ok(z)
+}
+
+// emptyHeader returns a header with no field, its system unknown.
+func emptyHeader() Header {
+	return Header{Name: "", Comment: "", Extra: []byte{}, ModTime: None, OS: unknownSystem}
+}
+
+// readLatin1 reads a string the header ends with a zero byte, Latin-1, and
+// returns it as UTF-8 with the header's CRC-32 after it; one longer than
+// 512 bytes is refused.
+func readLatin1<R: io.Reader>(inner mut flate.Reader<R>, crc u32) Result<(string, u32), io.Error> {
+	text := []byte{}
+	sum := crc
+	var one [1]u8
+	for {
+		readExact(mut inner, mut one[:])?
+		sum = crc32.Update(sum, crc32.IEEE, one[:])
+		if one[0] == 0 {
+			break
+		}
+
+		if len(text) >= maxHeaderString {
+			return Err(failure("header string longer than 512 bytes"))
+		}
+
+		if one[0] < 0x80 {
+			text.Push(one[0])
+		} else {
+			text.Push(0xc0 | one[0]>>6)
+			text.Push(0x80 | one[0]&0x3f)
+		}
+	}
+
+	return Ok((string(text), sum))
+}
+
+// readExact reads the bytes that follow a member's stream, or come before
+// it, into buffer, all of them, through the flate Reader; the input's end
+// before them is a file cut short.
+func readExact<R: io.Reader>(inner mut flate.Reader<R>, buffer mut []byte) Result<(), io.Error> {
+	at := 0
+	for at < len(buffer) {
+		n := inner.ReadUnused(mut buffer[at:])?
+		if n == 0 {
+			return Err(io.NewError(operation, "", "unexpected end of input", io.UnexpectedEOF))
+		}
+
+		at += n
+	}
+
+	return Ok(())
+}
+
+// littleEndian returns the u32 four bytes hold, the first lowest.
+func littleEndian(bytes ref []byte) u32 {
+	return u32(bytes[0]) | u32(bytes[1])<<8 | u32(bytes[2])<<16 | u32(bytes[3])<<24
+}
+
+// failure returns the error of input that is no gzip file.
+func failure(what ref string) io.Error {
+	return io.NewError(operation, "", what.Clone(), io.Other)
+}

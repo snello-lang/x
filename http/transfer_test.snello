@@ -1,0 +1,92 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"strconv"
+	"strings"
+)
+
+// readBody serves a request in memory and returns what reading its body
+// gave: the body, or the failure's status.
+func readBody(request ref string, limit i64) string {
+	exchange := NewMemoryExchange(request.Bytes()).Expect("an exchange")
+	exchange.Serve(ref Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		request.SetBodyLimit(limit)
+		body := request.Bytes()?
+		return Ok(respond.With(StatusOK).Bytes(ref body))
+	}))
+
+	return if exchange.Status() == StatusOK { string(exchange.Body().Clone()) } else { strconv.Itoa(exchange.Status()) }
+}
+
+// A body of a length and a chunked one are decoded: extensions skipped,
+// a trailer dropped; a malformed one, or one that ends early, is 400, and
+// one past its limit 413.
+func TestBodies() {
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", 0), ref "hello")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\nA\r\n world!!!!\r\n0\r\nT: v\r\n\r\n", 0), ref "hello world!!!!")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", 0), ref "abc")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n", 0), ref "400")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcd\r\n0\r\n\r\n", 0), ref "400")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nshort", 0), ref "400")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", 4), ref "413")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", 5), ref "hello")
+}
+
+// A chunked body's lines end in CR LF and hold no control character, so
+// that no reader before this one finds a line's end elsewhere: an LF
+// alone, a bare CR in an extension and an LF in one are refused.
+func TestChunkLinesRefused() {
+	for _, framing := range []string{
+		"5\nhello\n0\n\n",
+		"5;a\rb\r\nhello\r\n0\r\n\r\n",
+		"2;\nxx\r\n0\r\n\r\n",
+		"2\r\nxx\n0\r\n\r\n",
+		"0\r\nT: v\n\r\n",
+	} {
+		got := readBody("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"+framing, 0)
+		if got != "400" {
+			expect.Failf("%q: %s", framing, got)
+		}
+	}
+}
+
+// The limit counts a chunked body's framing: extensions past it are 413;
+// a trailer past its own limit is 400; a limit set below what was read
+// fails the next read with 413, not a fault.
+func TestBodyLimits() {
+	extension := ";x=" + strings.Repeat("a", 100).Expect("a run")
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1"+extension+"\r\nz\r\n0\r\n\r\n", 50), ref "413")
+	trailer := "X: " + strings.Repeat("b", 4000).Expect("a run") + "\r\n"
+	expect.Equal(ref readBody("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"+strings.Repeat(trailer, 5).Expect("a trailer")+"\r\n", 0), ref "400")
+
+	exchange := NewMemoryExchange("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 8\r\n\r\nabcdefgh".Bytes()).Expect("an exchange")
+	exchange.Serve(ref Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		buffer := make([]byte, 5)
+		request.Body().Read(mut buffer).Ok()
+		request.SetBodyLimit(2)
+		return match request.Body().Read(mut buffer) {
+			Ok(_) => Ok(respond.With(StatusOK).Empty()),
+			Err(cause) => Err(request.body.problemOf(ref cause)),
+		}
+	}))
+
+	expect.Equal(exchange.Status(), StatusRequestEntityTooLarge)
+}
+
+// A chunk's size is hexadecimal digits, then nothing, whitespace or an
+// extension.
+func TestParseChunkSize() {
+	expect.Equal(ref parseChunkSize("1aF".Bytes()), ref Some(431))
+	expect.Equal(ref parseChunkSize("0;ext=1".Bytes()), ref Some(0))
+	expect.Equal(ref parseChunkSize("10 ".Bytes()), ref Some(16))
+	expect.True(parseChunkSize("".Bytes()).IsNone())
+	expect.True(parseChunkSize("g".Bytes()).IsNone())
+	expect.True(parseChunkSize("1x".Bytes()).IsNone())
+	expect.True(parseChunkSize("1000000000000000".Bytes()).IsNone())
+	expect.Equal(ref parseChunkSize("00000000000000000005".Bytes()), ref Some(5))
+}

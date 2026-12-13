@@ -1,0 +1,152 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"strconv"
+)
+
+// A case of the parser's table: a head and the status it is refused with,
+// or zero when it is read.
+struct headCase {
+	head   string
+	status int
+}
+
+// RFC 9112's examples of the request line's four target forms, sections
+// 3.2.1 to 3.2.4, with LF line ends and empty lines before them, are
+// read; what the RFC refuses is refused with the status it gives.
+func TestParseHeadTable() {
+	cases := []headCase{
+		{head: "GET /pub/WWW/TheProject.html HTTP/1.1\r\nHost: www.example.org\r\n\r\n", status: 0},
+		{head: "GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1\r\nHost: www.example.org\r\n\r\n", status: 0},
+		{head: "GET http://www.example.org/ HTTP/1.1\r\n\r\n", status: StatusBadRequest},
+		{head: "CONNECT www.example.com:80 HTTP/1.1\r\nHost: www.example.com\r\n\r\n", status: 0},
+		{head: "OPTIONS * HTTP/1.1\r\nHost: www.example.org:8001\r\n\r\n", status: 0},
+		{head: "GET / HTTP/1.1\nHost: a\n\n", status: 0},
+		{head: "GET / HTTP/1.0\r\n\r\n", status: 0},
+		{head: "GET / HTTP/1.9\r\nHost: a\r\n\r\n", status: 0},
+		{head: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3, 3\r\n\r\n", status: 0},
+		{head: "GET / HTTP/1.1\r\nHost: a\r\nX-Empty:\r\n\r\n", status: 0},
+		{head: "GET / HTTP/1.1\r\nHost : a\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/1.1\r\nHost: a\r\nX-A: b\r\n c\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/1.1\r\nHost: a\r\nX-A: b\x00c\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/1.1\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/1.1\r\nHost: a b\r\n\r\n", status: StatusBadRequest},
+		{head: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", status: StatusBadRequest},
+		{head: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n", status: StatusBadRequest},
+		{head: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n", status: StatusBadRequest},
+		{head: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1e3\r\n\r\n", status: StatusBadRequest},
+		{head: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", status: StatusNotImplemented},
+		{head: "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", status: StatusNotImplemented},
+		{head: "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/2.0\r\nHost: a\r\n\r\n", status: StatusHTTPVersionNotSupported},
+		{head: "GET / HTTP/1.1 \r\nHost: a\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / XTTP/1.1\r\nHost: a\r\n\r\n", status: StatusBadRequest},
+		{head: "G(T / HTTP/1.1\r\nHost: a\r\n\r\n", status: StatusBadRequest},
+		{head: "GET  / HTTP/1.1\r\nHost: a\r\n\r\n", status: StatusBadRequest},
+		{head: "GET relative HTTP/1.1\r\nHost: a\r\n\r\n", status: StatusBadRequest},
+		{head: "GET * HTTP/1.1\r\nHost: a\r\n\r\n", status: StatusBadRequest},
+		{head: "GET ftp://a/ HTTP/1.1\r\nHost: a\r\n\r\n", status: StatusBadRequest},
+		{head: "GET / HTTP/1.1\r\nHost: a\r\nExpect: something\r\n\r\n", status: StatusExpectationFailed},
+		{head: "GET / HTTP/1.1\r\nHost: a\r\n: v\r\n\r\n", status: StatusBadRequest},
+	}
+
+	for _, example := range ref cases {
+		text := []byte(example.head.Clone())
+		fields := []field{}
+		line := emptyLine()
+		start := skipEmptyLines(ref text, 0)
+		end := findHeadEnd(ref text, start, 0).Expect("a whole head")
+		got := match parseHead(mut text, start, end, mut fields, mut line) {
+			complete => 0,
+			incomplete => -1,
+			refused(status) => status,
+		}
+
+		if got != example.status {
+			expect.Failf("%q: got %d, want %d", example.head, got, example.status)
+		}
+	}
+}
+
+// A head's parts are where the parser says, each field name canonical,
+// the absolute form's authority the host.
+func TestParseHeadParts() {
+	text := []byte("\r\nPOST http://Example.com:8080/a%20b?x=1 HTTP/1.0\r\ncontent-length: 12\r\nconnection: Keep-Alive\r\nX-Trace:  t1  \r\n\r\nbody")
+	fields := []field{}
+	line := emptyLine()
+	start := skipEmptyLines(ref text, 0)
+	end := findHeadEnd(ref text, start, 0).Expect("a whole head")
+	expect.True(parseHead(mut text, start, end, mut fields, mut line) == complete)
+	head := Header{text: text, fields: fields}
+	expect.Equal(ref head.at(line.method), ref "POST")
+	expect.Equal(ref head.at(line.host), ref "Example.com:8080")
+	expect.Equal(ref head.at(line.path), ref "/a%20b")
+	expect.Equal(ref head.at(line.query), ref "x=1")
+	expect.Equal(line.minor, 0)
+	expect.True(line.keepAlive)
+	expect.True(line.kind == lengthBody)
+	expect.Equal(line.length, 12)
+	expect.Equal(ref head.at(head.fields[0].name), ref "Content-Length")
+	expect.Equal(ref head.Get("x-trace"), ref Some("t1"))
+	expect.Equal(ref head.text[line.end:].Text(), ref "body")
+}
+
+// A head is not whole until its empty line; a chunked request asks for
+// 100 Continue and HTTP/1.1 keeps its connection unless asked to close.
+func TestFindHeadEnd() {
+	expect.True(findHeadEnd("GET / HTTP/1.1\r\nHost: a\r\n".Bytes(), 0, 0).IsNone())
+	expect.True(findHeadEnd("GET / HTTP/1.1\r\nHost: a\r\n\r".Bytes(), 0, 0).IsNone())
+	expect.Equal(ref findHeadEnd("GET / HTTP/1.1\r\nHost: a\r\n\r\nX".Bytes(), 0, 0), ref Some(27))
+	expect.Equal(ref findHeadEnd("GET / HTTP/1.1\nHost: a\n\nX".Bytes(), 0, 0), ref Some(24))
+
+	text := []byte("PUT /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\nExpect: 100-Continue\r\nConnection: close\r\n\r\n")
+	fields := []field{}
+	line := emptyLine()
+	end := findHeadEnd(ref text, 0, 0).Expect("a whole head")
+	expect.True(parseHead(mut text, 0, end, mut fields, mut line) == complete)
+	expect.True(line.kind == chunkedBody)
+	expect.True(line.expects)
+	expect.False(line.keepAlive)
+}
+
+// A path decodes its percent-encoding; a malformed one is refused.
+func TestDecodePath() {
+	output := []byte{}
+	expect.True(decodePath("/a%20b/%2F".Bytes(), mut output))
+	expect.Equal(ref output.Text(), ref "/a b//")
+	expect.False(decodePath("/a%2".Bytes(), mut output))
+	expect.False(decodePath("/a%zz".Bytes(), mut output))
+}
+
+// Content-Length takes digits, or the same digits repeated in a list.
+func TestParseContentLength() {
+	expect.Equal(ref parseContentLength("42".Bytes()), ref Some(42))
+	expect.Equal(ref parseContentLength("42 , 42".Bytes()), ref Some(42))
+	expect.True(parseContentLength("42, 43".Bytes()).IsNone())
+	expect.True(parseContentLength("".Bytes()).IsNone())
+	expect.True(parseContentLength("+1".Bytes()).IsNone())
+	expect.True(parseContentLength("9999999999999999999".Bytes()).IsNone())
+}
+
+// A body read as JSON gives the value; one that is no such value is a 400
+// problem.
+func TestRequestJSON() {
+	handler := Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		decoded := request.JSON<item>()?
+		return Ok(respond.With(StatusOK).Text(ref (decoded.name + " " + strconv.Itoa(decoded.count))))
+	})
+
+	good := NewMemoryExchange("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 24\r\n\r\n{\"name\":\"ada\",\"count\":3}".Bytes()).Expect("an exchange")
+	good.Serve(ref handler)
+	expect.Equal(ref good.Body().Text(), ref "ada 3")
+	bad := NewMemoryExchange("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n[1,2]".Bytes()).Expect("an exchange")
+	bad.Serve(ref handler)
+	expect.Equal(bad.Status(), StatusBadRequest)
+}

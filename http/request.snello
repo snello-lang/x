@@ -1,0 +1,795 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"encoding/json"
+	"io"
+
+	"mime"
+	"mime/multipart"
+	"url"
+)
+
+// The methods of RFC 9110 section 9 and RFC 5789's PATCH. A method is
+// case-sensitive: "get" is not GET.
+const MethodGet = "GET"
+const MethodHead = "HEAD"
+const MethodPost = "POST"
+const MethodPut = "PUT"
+const MethodPatch = "PATCH"
+const MethodDelete = "DELETE"
+const MethodConnect = "CONNECT"
+const MethodOptions = "OPTIONS"
+const MethodTrace = "TRACE"
+
+// The fields the server reads to frame and route a request, in their
+// canonical form, which the parser gives every name.
+const hostField = "Host"
+const contentLengthField = "Content-Length"
+const transferEncodingField = "Transfer-Encoding"
+const connectionField = "Connection"
+const expectField = "Expect"
+const contentTypeField = "Content-Type"
+const cookieField = "Cookie"
+
+// The protocol name and versions a request line carries, and the tokens
+// of the fields above the server acts on.
+const protocolName = "HTTP/"
+const http10 = "HTTP/1.0"
+const http11 = "HTTP/1.1"
+const chunkedCoding = "chunked"
+const closeToken = "close"
+const keepAliveToken = "keep-alive"
+const continueExpectation = "100-continue"
+
+// The media types of the two forms a request may post.
+const urlEncodedType = "application/x-www-form-urlencoded"
+const multipartFormType = "multipart/form-data"
+
+// The bytes besides letters and digits RFC 3986 allows in a host and its
+// port: an IP literal's brackets and colons, a name's sub-delims and
+// percent-encoding.
+const hostSymbols = "-._~!$&'()*+,;=:%[]"
+
+// The answer the parser gives a head: incomplete, read whole, or refused
+// with a status.
+enum headResult impl Copy, Clone, Eq {
+	incomplete
+	complete
+	refused(int)
+}
+
+// The framing of a message's body, RFC 9112 section 6.3: none, a length,
+// chunked, or, for a response alone, ended by the connection's close.
+enum bodyKind impl Copy, Clone, Eq {
+	noBody
+	lengthBody
+	chunkedBody
+	closeBody
+}
+
+// A Request is a request as the server read it, lent to the handler for
+// the request's life. Its head lives in the connection's buffer, each
+// field name made canonical where it was read; the accessors lend that
+// buffer, so reading a request allocates nothing. Its body is a reader,
+// Body, decoded from its framing; a form is read from it, or from the
+// query, on demand and kept for the rest of the request.
+//
+//	func (h ref Items) Serve(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+//		id := request.Param("id") ?? return Err(http.NotFound("no id"))
+//		return Ok(respond.With(http.StatusOK).Text("item " + id))
+//	}
+struct Request {
+	head   ref Header      // the connection's buffer of the head, its fields
+	line   requestLine     // where the request line's parts are in the head's text
+	path   mut []byte      // the path, decoded
+	params mut pathParams  // the path's values the router matched
+	body   Body
+	remote ref string      // the client's address
+	form   url.Values?     // the query and an urlencoded body's fields, once read
+	files  multipart.Form? // a multipart body, once read
+}
+
+// Method returns the request's method, GET.
+func (r ref Request) Method() ref string {
+	return r.head.at(r.line.method)
+}
+
+// Target returns the request target as the request line sent it,
+// /items/7?view=full.
+func (r ref Request) Target() ref string {
+	return r.head.at(r.line.target)
+}
+
+// Path returns the target's path, decoded, /items/7: a %2F is a slash in
+// it, as in every decoded path, which Param keeps apart.
+func (r ref Request) Path() ref string {
+	return r.path.Text()
+}
+
+// EscapedPath returns the target's path as it was sent, encoded.
+func (r ref Request) EscapedPath() ref string {
+	return r.head.at(r.line.path)
+}
+
+// RawQuery returns the target's query, after its ?, encoded, or an empty
+// text when it has none.
+func (r ref Request) RawQuery() ref string {
+	return r.head.at(r.line.query)
+}
+
+// Host returns the host the request is for: its Host field, or the
+// authority of a target in absolute form, which RFC 9112 section 3.2.2
+// has take its place.
+func (r ref Request) Host() ref string {
+	return r.head.at(r.line.host)
+}
+
+// Proto returns the request's protocol, HTTP/1.1 or HTTP/1.0.
+func (r ref Request) Proto() ref string {
+	return if r.line.minor == 0 { http10 } else { http11 }
+}
+
+// ProtoAtLeast reports whether the request's version is at least
+// major.minor.
+func (r ref Request) ProtoAtLeast(major int, minor int) bool {
+	return major < 1 || major == 1 && r.line.minor >= minor
+}
+
+// Header lends the request's fields.
+func (r ref Request) Header() ref Header {
+	return r.head
+}
+
+// RemoteAddr returns the client's address, 127.0.0.1:50338.
+func (r ref Request) RemoteAddr() ref string {
+	return r.remote
+}
+
+// ContentLength returns the body's length as Content-Length declares
+// it, or None for a chunked body; zero for a request with none.
+func (r ref Request) ContentLength() i64? {
+	return match r.body.state.kind {
+		chunkedBody => None,
+		_ => Some(r.body.state.declared),
+	}
+}
+
+// Param returns what the expression name of the route that matched the
+// request matched, decoded, or None when the route has none of that
+// name.
+func (r ref Request) Param(name ref string) ref string? {
+	return r.params.get(name)
+}
+
+// Body lends the reader of the request's body, which serves the bytes of
+// its framing decoded, and fails past the body's limit.
+func (r mut Request) Body() mut Body {
+	return mut r.body
+}
+
+// Bytes reads the whole body, up to its limit, and returns it, or the
+// problem it met: 413 past the limit, 400 for a body that is malformed
+// or ends early.
+func (r mut Request) Bytes() Result<[]byte, Problem> {
+	return r.body.readAll().MapErr(func(cause io.Error) Problem { return r.body.problemOf(ref cause) })
+}
+
+// Text reads the whole body as text.
+func (r mut Request) Text() Result<string, Problem> {
+	return Ok(string(r.Bytes()?))
+}
+
+// JSON reads the whole body as JSON, a value of T; a body that is no such
+// value is a 400 problem that says why.
+//
+//	item := request.JSON<Item>()?
+func (r mut Request) JSON<T>() Result<T, Problem> {
+	text := r.Text()?
+	return json.Unmarshal<T>(ref text).MapErr(func(cause json.Error) Problem { return BadRequest(ref ("the body is no JSON of the type asked for: " + cause.Error())) })
+}
+
+// SetBodyLimit makes limit the most bytes the body may hold, for this
+// request, its framing counted; zero or less is no limit. A limit below
+// what was read already fails the next read.
+func (r mut Request) SetBodyLimit(limit i64) {
+	r.body.state.limit = limit
+}
+
+// Cookie returns the value of the cookie name the request sent, or None:
+// the first of that name in its Cookie fields, as RFC 6265 section 5.4
+// orders them, most specific first.
+func (r ref Request) Cookie(name ref string) ref string? {
+	for _, entry := range ref r.head.fields {
+		if r.head.named(entry, cookieField) {
+			if found := cookieIn(r.head.at(entry.value), name) {
+				return Some(found)
+			}
+		}
+	}
+
+	return None
+}
+
+// Cookies returns every cookie the request sent, its name and its value,
+// lent.
+func (r ref Request) Cookies() []Field {
+	cookies := []Field{}
+	for _, field := range r.head.Values(cookieField) {
+		appendCookies(mut cookies, field)
+	}
+
+	return cookies
+}
+
+// Query returns the fields of the target's query, decoded. A query that
+// cannot be read gives the fields read before the fault, as a server
+// forgives a client's query.
+func (r ref Request) Query() url.Values {
+	return url.ParseQuery(r.RawQuery()).UnwrapOr(url.NewValues())
+}
+
+// Form returns the fields of the query and, for a POST, PUT or PATCH
+// of an urlencoded form, of its body, which it reads up to the body's
+// limit, the body's first: the form is read once and kept.
+func (r mut Request) Form() Result<ref url.Values, Problem> {
+	if r.form.IsNone() {
+		r.form = Some(r.readForm()?)
+	}
+
+	return match ref r.form {
+		Some(form) => Ok(form),
+		None => Err(BadRequest("no form")),
+	}
+}
+
+// FormValue returns the first value of the form field key, or None, for
+// a form that can be read; a form that cannot is no value.
+func (r mut Request) FormValue(key ref string) ref string? {
+	if r.Form().IsErr() {
+		return None
+	}
+
+	return match ref r.form {
+		Some(form) => form.Get(key),
+		None => None,
+	}
+}
+
+// MultipartForm reads a multipart/form-data body, its fields and files
+// together no more than limit bytes, and keeps it for the request.
+func (r mut Request) MultipartForm(limit int) Result<ref multipart.Form, Problem> {
+	if r.files.IsNone() {
+		boundary := r.multipartBoundary() ?? return Err(UnsupportedType("the body is no multipart/form-data"))
+		reader := multipart.NewReader(mut r.body, ref boundary)
+		match reader.ReadForm(limit) {
+			Ok(form) => r.files = Some(form),
+			Err(e) => return Err(r.body.problemOf(ref e)),
+		}
+	}
+
+	return match ref r.files {
+		Some(form) => Ok(form),
+		None => Err(BadRequest("no form")),
+	}
+}
+
+// readForm reads the query's fields, then an urlencoded body's.
+func (r mut Request) readForm() Result<url.Values, Problem> {
+	form := r.Query()
+	method := r.Method()
+	posted := *method == MethodPost || *method == MethodPut || *method == MethodPatch
+	if !posted {
+		return Ok(form)
+	}
+
+	if !r.isURLEncoded() {
+		return Ok(form)
+	}
+
+	body := r.Bytes()?
+	fields := url.ParseQuery(body.Text()).MapErr(func(refusal url.Error) Problem { return BadRequest(refusal.Error()) })?
+	for _, key := range fields.Keys() {
+		for _, value := range fields.GetAll(key) {
+			form.Add(key, value)
+		}
+	}
+
+	return Ok(form)
+}
+
+// isURLEncoded reports whether the body's type is an urlencoded form.
+func (r ref Request) isURLEncoded() bool {
+	value := r.head.Get(contentTypeField) ?? return false
+	kind := mime.ParseMediaType(value).Ok() ?? return false
+	return *kind.Type() == urlEncodedType
+}
+
+// multipartBoundary returns the boundary of a multipart/form-data body,
+// or None when the body is none.
+func (r ref Request) multipartBoundary() string? {
+	value := r.head.Get(contentTypeField)?
+	kind := mime.ParseMediaType(value).Ok()?
+	if *kind.Type() != multipartFormType {
+		return None
+	}
+
+	return Some(kind.Param("boundary")?.Clone())
+}
+
+// A requestLine is where the parts of a request's head are in the
+// connection's buffer, and what its fields say of its body and its
+// connection.
+struct requestLine impl Copy, Clone {
+	method    span
+	target    span
+	path      span     // the target's path, encoded; empty for * and an authority
+	origin    int      // where the path started before a prefix was taken off it
+	query     span     // after the ?, empty when there is none
+	host      span
+	minor     int      // the version's minor number, 0 or 1
+	end       int      // where the head ends, after its empty line
+	kind      bodyKind
+	length    i64      // the body's length, for a body of one
+	keepAlive bool     // the connection may carry another request after this one
+	expects   bool     // the request asks for 100 Continue
+	knownHost bool     // a Host field or an absolute target named the host
+}
+
+// emptyLine returns a request line with nothing parsed yet.
+func emptyLine() requestLine {
+	none := span{from: 0, to: 0}
+	return requestLine{
+		method: none,
+		target: none,
+		path: none,
+		origin: 0,
+		query: none,
+		host: none,
+		minor: 1,
+		end: 0,
+		kind: noBody,
+		length: 0,
+		keepAlive: false,
+		expects: false,
+		knownHost: false,
+	}
+}
+
+// findHeadEnd returns where the head that starts at from in text ends,
+// after its empty line, searching from scanned on, or None when text
+// holds no empty line yet. A line ends in CR LF, or in LF alone, which
+// RFC 9112 section 2.2 lets a recipient accept.
+func findHeadEnd(text ref []byte, from int, scanned int) int? {
+	at := max(from, scanned)
+	for at < len(text) {
+		lineEnd := text[at:].Index('\n') ?? return None
+		at += lineEnd + 1
+		if at < len(text) && text[at] == '\n' {
+			return Some(at + 1)
+		}
+
+		if at+1 < len(text) && text[at] == '\r' && text[at+1] == '\n' {
+			return Some(at + 2)
+		}
+	}
+
+	return None
+}
+
+// skipEmptyLines returns where the request at from starts, after the
+// empty lines RFC 9112 section 2.2 asks a server to skip before a
+// request line.
+func skipEmptyLines(text ref []byte, from int) int {
+	at := from
+	for at < len(text) {
+		if text[at] == '\n' {
+			at += 1
+		} else if text[at] == '\r' && at+1 < len(text) && text[at+1] == '\n' {
+			at += 2
+		} else {
+			break
+		}
+	}
+
+	return at
+}
+
+// parseHead reads the head in text from from to end, which ends with its
+// empty line, in one pass over its bytes: the request line's
+// parts and each field's name and value as spans of text, each name made
+// canonical where it is. It then reads what the fields say of the body
+// and the connection, refusing a request RFC 9112 refuses, with the
+// status it gives.
+func parseHead(text mut []byte, from int, end int, fields mut []field, line mut requestLine) headResult {
+	fields.Clear()
+	*line = emptyLine()
+	at := from
+
+	methodFrom := at
+	for at < end && isTokenByte(text[at]) {
+		at += 1
+	}
+
+	if at == methodFrom || text[at] != ' ' {
+		return refused(StatusBadRequest)
+	}
+
+	line.method = span{from: methodFrom, to: at}
+	at += 1
+
+	targetFrom := at
+	for at < end && text[at] > ' ' && text[at] != 0x7F {
+		at += 1
+	}
+
+	if at == targetFrom || text[at] != ' ' {
+		return refused(StatusBadRequest)
+	}
+
+	line.target = span{from: targetFrom, to: at}
+	at += 1
+
+	if end-at < len(http11)+1 || text[at:at+len(protocolName)].Text() != protocolName {
+		return refused(StatusBadRequest)
+	}
+
+	major := text[at+5]
+	minor := text[at+7]
+	if text[at+6] != '.' || !isDigit(major) || !isDigit(minor) {
+		return refused(StatusBadRequest)
+	}
+
+	if major != '1' {
+		return refused(StatusHTTPVersionNotSupported)
+	}
+
+	line.minor = if minor == '0' { 0 } else { 1 } // a later 1.x is read as 1.1, RFC 9112 section 2.3
+	at += len(http11)
+	at = lineEndAfter(text, at) ?? return refused(StatusBadRequest)
+	line.end = parseFields(text, at, end, fields) ?? return refused(StatusBadRequest)
+	return readFraming(text, fields, line)
+}
+
+// parseFields reads the fields of a head from at to end, which ends with
+// the head's empty line, each name made canonical where it is, and
+// returns where the head ends, or None for a field RFC 9112 refuses.
+func parseFields(text mut []byte, from int, end int, fields mut []field) int? {
+	at := from
+	for {
+		if text[at] == '\n' {
+			at += 1
+			break
+		}
+
+		if text[at] == '\r' {
+			if text[at+1] != '\n' {
+				return None
+			}
+
+			at += 2
+			break
+		}
+
+		nameFrom := at
+		for at < end && isTokenByte(text[at]) {
+			at += 1
+		}
+
+		// No name, or whitespace between it and its colon, which RFC
+		// 9112 section 5.1 refuses; a line that starts with whitespace is
+		// obs-fold, which section 5.2 has a server refuse.
+		if at == nameFrom || text[at] != ':' {
+			return None
+		}
+
+		nameTo := at
+		at += 1
+		for isSpace(text[at]) {
+			at += 1
+		}
+
+		valueFrom := at
+		for text[at] != '\r' && text[at] != '\n' {
+			character := text[at]
+			if character < ' ' && character != '\t' || character == 0x7F {
+				return None
+			}
+
+			at += 1
+		}
+
+		valueTo := at
+		for valueTo > valueFrom && isSpace(text[valueTo-1]) {
+			valueTo -= 1
+		}
+
+		at = lineEndAfter(text, at) ?? return None
+		canonicalInPlace(mut text[nameFrom:nameTo])
+		fields.Push(field{
+			name: span{from: nameFrom, to: nameTo},
+			value: span{from: valueFrom, to: valueTo},
+		})
+	}
+
+	return Some(at)
+}
+
+// lineEndAfter returns where the line ends after at, which must be its
+// CR LF or LF, or None.
+func lineEndAfter(text ref []byte, at int) int? {
+	return match {
+		text[at] == '\n' => Some(at + 1),
+		text[at] == '\r' && text[at+1] == '\n' => Some(at + 2),
+		_ => None,
+	}
+}
+
+// readFraming reads what the fields say of the request's host, body and
+// connection, and where its target's path and query are.
+func readFraming(text ref []byte, fields ref []field, line mut requestLine) headResult {
+	hosts := 0
+	lengths := 0
+	codings := 0
+	chunked := false
+	other := false
+	closing := false
+	keepAlive := false
+	var length i64? = None
+
+	for _, entry := range fields {
+		name := text[entry.name.from:entry.name.to].Text()
+		value := text[entry.value.from:entry.value.to]
+		match {
+			*name == hostField => {
+				hosts += 1
+				line.host = entry.value
+			},
+			*name == contentLengthField => {
+				lengths += 1
+				declared := parseContentLength(value) ?? return refused(StatusBadRequest)
+				if match length {
+					Some(framedLength) => framedLength != declared,
+					None => false,
+				} {
+					return refused(StatusBadRequest)
+				}
+
+				length = Some(declared)
+			},
+			*name == transferEncodingField => {
+				codings += 1
+				readCodings(value, mut chunked, mut other)
+			},
+			*name == connectionField => {
+				closing = closing || listHas(value, closeToken.Bytes())
+				keepAlive = keepAlive || listHas(value, keepAliveToken.Bytes())
+			},
+			*name == expectField => {
+				if !equalFold(trimSpace(value), continueExpectation.Bytes()) {
+					return refused(StatusExpectationFailed)
+				}
+
+				line.expects = line.minor == 1
+			},
+			_ => {},
+		}
+	}
+
+	if hosts > 1 || hosts == 0 && line.minor == 1 {
+		return refused(StatusBadRequest)
+	}
+
+	line.knownHost = hosts == 1
+	if line.knownHost && !isHost(text[line.host.from:line.host.to]) {
+		return refused(StatusBadRequest)
+	}
+
+	// A body framed both ways is refused rather than guessed, so that no
+	// two readers of the message frame it differently, as RFC 9112
+	// section 6.3 warns; HTTP/1.0 has no transfer coding, section 6.1.
+	if codings > 0 && (lengths > 0 || line.minor == 0) {
+		return refused(StatusBadRequest)
+	}
+
+	if codings > 0 {
+		if other || !chunked {
+			return refused(StatusNotImplemented)
+		}
+
+		line.kind = chunkedBody
+	} else if framedLength := length {
+		line.kind = if framedLength > 0 { lengthBody } else { noBody }
+		line.length = framedLength
+	}
+
+	line.keepAlive = !closing && (line.minor == 1 || keepAlive)
+	return readTarget(text, line)
+}
+
+// readCodings reads a Transfer-Encoding list: chunked must be its last
+// coding and its only one, since the server decodes no other.
+func readCodings(value ref []byte, chunked mut bool, other mut bool) {
+	start := 0
+	for start <= len(value) {
+		elementEnd := match value[start:].Index(',') {
+			Some(at) => start + at,
+			None => len(value),
+		}
+
+		coding := trimSpace(value[start:elementEnd])
+		if len(coding) > 0 {
+			if *chunked || !equalFold(coding, chunkedCoding.Bytes()) {
+				*other = true
+			} else {
+				*chunked = true
+			}
+		}
+
+		start = elementEnd + 1
+	}
+}
+
+// readTarget reads the request target's form, RFC 9112 section 3.2:
+// origin form, /path?query; absolute form, http://host/path?query, whose
+// authority is the host; authority form, host:port, for CONNECT alone;
+// and *, for OPTIONS alone.
+func readTarget(text ref []byte, line mut requestLine) headResult {
+	target := text[line.target.from:line.target.to]
+	method := text[line.method.from:line.method.to].Text()
+	at := line.target.from
+
+	// A backslash is no byte of a URI, RFC 3986 section 2; browsers read
+	// one in a path as a slash, so a target holding one could turn a
+	// redirect built from its path into one to another host.
+	if target.Index('\\').IsSome() {
+		return refused(StatusBadRequest)
+	}
+
+	if *method == MethodConnect {
+		if !isHost(target) {
+			return refused(StatusBadRequest)
+		}
+
+		if !line.knownHost {
+			line.host = line.target
+		}
+
+		return complete
+	}
+
+	if target[0] == '*' {
+		return if len(target) == 1 && *method == MethodOptions { complete } else { refused(StatusBadRequest) }
+	}
+
+	if target[0] != '/' {
+		schemeEnd := target.Find("://".Bytes()) ?? return refused(StatusBadRequest)
+		scheme := target[:schemeEnd]
+		if !equalFold(scheme, "http".Bytes()) && !equalFold(scheme, "https".Bytes()) {
+			return refused(StatusBadRequest)
+		}
+
+		authorityFrom := at + schemeEnd + 3
+		authorityTo := authorityFrom
+		for authorityTo < line.target.to && text[authorityTo] != '/' && text[authorityTo] != '?' {
+			authorityTo += 1
+		}
+
+		if authorityTo == authorityFrom || !isHost(text[authorityFrom:authorityTo]) {
+			return refused(StatusBadRequest)
+		}
+
+		line.host = span{from: authorityFrom, to: authorityTo}
+		at = authorityTo
+	}
+
+	pathTo := at
+	for pathTo < line.target.to && text[pathTo] != '?' {
+		pathTo += 1
+	}
+
+	line.path = span{from: at, to: pathTo}
+	line.origin = at
+	line.query = if pathTo < line.target.to { span{from: pathTo + 1, to: line.target.to} } else { span{from: pathTo, to: pathTo} }
+	return complete
+}
+
+// parseContentLength reads a Content-Length, one or more digits, or the
+// same digits repeated in a list, 42, 42, which RFC 9112 section 6.3 lets
+// a recipient read as one; None for anything else, or a length too large
+// for 63 bits.
+func parseContentLength(value ref []byte) i64? {
+	var length i64? = None
+	start := 0
+	for start <= len(value) {
+		elementEnd := match value[start:].Index(',') {
+			Some(at) => start + at,
+			None => len(value),
+		}
+
+		element := trimSpace(value[start:elementEnd])
+		if len(element) == 0 || len(element) > 18 {
+			return None
+		}
+
+		var length_ i64 = 0
+		for _, character := range element {
+			if !isDigit(character) {
+				return None
+			}
+
+			length_ = length_*10 + i64(character-'0')
+		}
+
+		if match length {
+			Some(previous) => previous != length_,
+			None => false,
+		} {
+			return None
+		}
+
+		length = Some(length_)
+		start = elementEnd + 1
+	}
+
+	return length
+}
+
+// isHost reports whether s is a host and an optional port as RFC 3986
+// writes them: letters, digits and the symbols an IP literal, a name and
+// its percent-encoding use, and nothing that ends a field or a line.
+func isHost(text ref []byte) bool {
+	for _, character := range text {
+		alphanumeric := character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || isDigit(character)
+		if !alphanumeric && hostSymbols.Bytes().Index(character).IsNone() {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isDigit reports whether c is a decimal digit.
+func isDigit(character byte) bool {
+	return character >= '0' && character <= '9'
+}
+
+// decodePath writes the path encoded, each %XX the byte it stands for,
+// into out, and reports whether every % was followed by two hexadecimal
+// digits.
+func decodePath(encoded ref []byte, output mut []byte) bool {
+	output.Clear()
+	at := 0
+	for at < len(encoded) {
+		character := encoded[at]
+		if character != '%' {
+			output.Push(character)
+			at += 1
+			continue
+		}
+
+		if at+2 >= len(encoded) {
+			return false
+		}
+
+		high := hexValue(encoded[at+1]) ?? return false
+		low := hexValue(encoded[at+2]) ?? return false
+		output.Push(high<<4 | low)
+		at += 3
+	}
+
+	return true
+}
+
+// hexValue returns the value of a hexadecimal digit, or None.
+func hexValue(character byte) byte? {
+	return match {
+		character >= '0' && character <= '9' => Some(character - '0'),
+		character >= 'a' && character <= 'f' => Some(character - 'a' + 10),
+		character >= 'A' && character <= 'F' => Some(character - 'A' + 10),
+		_ => None,
+	}
+}

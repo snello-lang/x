@@ -1,0 +1,39 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import "io"
+
+// A sink is where a logger's lines go: its writer, of whatever type,
+// behind a trait of the package's own that refines Send, so that a
+// Logger is one type whatever it writes to and its writer can be held
+// under a lock every task's clone shares. io.Writer itself is not Send,
+// so a trait value of it could not be put under the lock.
+trait sink: Send {
+	// writeLine writes one whole line, in one write; a failure drops the
+	// line, since a log has nowhere to report its own failure.
+	func (s mut Self) writeLine(line ref []byte)
+}
+
+// A writerOf is a sink over a writer of the type W.
+struct writerOf<W: io.Writer + Send> impl sink {
+	writer W
+}
+
+func (s mut writerOf<W>) writeLine(line ref []byte) {
+	_ = s.writer.Write(line)
+}
+
+// A textBuffer gathers what fmt writes, for a message Msgf formats: the
+// bytes fmt writes are added to its end.
+struct textBuffer impl io.Writer {
+	bytes []byte
+}
+
+// Write adds p to the end of the buffer, and never fails.
+func (b mut textBuffer) Write(p ref []byte) Result<int, io.Error> {
+	b.bytes.Extend(p)
+	return Ok(len(p))
+}

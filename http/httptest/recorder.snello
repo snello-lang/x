@@ -1,0 +1,137 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package httptest runs an x/http Handler in a test: Serve runs one on a
+// request built in memory, with no network, and gives a Recorder of its
+// response; NewServer serves one on a loopback port, for a client to
+// call.
+//
+//	request := httptest.NewRequest("GET", "/items/7")
+//	recorder := httptest.Serve(ref router, ref request)
+//	expect.Equal(recorder.Code(), http.StatusOK)
+package httptest
+
+import (
+	"strconv"
+
+	"http"
+)
+
+// The host a request built in memory is for, unless it names its own.
+const defaultHost = "example.com"
+
+// A Request is a request built in memory for Serve: its method, target,
+// fields and body, which Serve frames with a Content-Length.
+struct Request {
+	method string
+	target string
+	header http.Header
+	body   []byte
+}
+
+// Header lends the request's fields, to set before Serve.
+func (r mut Request) Header() mut http.Header {
+	return mut r.header
+}
+
+// SetBody makes body the request's body.
+func (r mut Request) SetBody(body ref []byte) {
+	r.body = body.Clone()
+}
+
+// SetBodyText makes text the request's body.
+func (r mut Request) SetBodyText(text ref string) {
+	r.body = text.Bytes().Clone()
+}
+
+// bytes returns the request as a client sends it: its line, a Host
+// field unless it set one, its fields, its body's length and its body.
+func (r ref Request) bytes() []byte {
+	output := []byte{}
+	output.Extend(r.method.Bytes())
+	output.Push(' ')
+	output.Extend(r.target.Bytes())
+	output.Extend(" HTTP/1.1\r\n".Bytes())
+	if !r.header.Has("Host") {
+		output.Extend("Host: ".Bytes())
+		output.Extend(defaultHost.Bytes())
+		output.Extend("\r\n".Bytes())
+	}
+
+	for _, field := range r.header.Fields() {
+		output.Extend(field.Name.Bytes())
+		output.Extend(": ".Bytes())
+		output.Extend(field.Value.Bytes())
+		output.Extend("\r\n".Bytes())
+	}
+
+	if len(r.body) > 0 && !r.header.Has("Content-Length") && !r.header.Has("Transfer-Encoding") {
+		output.Extend("Content-Length: ".Bytes())
+		output.Extend(strconv.Itoa(len(r.body)).Bytes())
+		output.Extend("\r\n".Bytes())
+	}
+
+	output.Extend("\r\n".Bytes())
+	output.Extend(ref r.body)
+	return output
+}
+
+// A Recorder is the response of a handler Serve ran: its status, its
+// fields and its body, as the handler wrote it, not framed. A request
+// the server would have refused before any handler has that status and
+// nothing else.
+struct Recorder {
+	exchange  http.MemoryExchange?
+	refused   int
+	empty     http.Header
+	emptyBody []byte
+}
+
+// Code returns the response's status.
+func (r ref Recorder) Code() int {
+	return match ref r.exchange {
+		Some(exchange) => exchange.Status(),
+		None => r.refused,
+	}
+}
+
+// Header lends the response's fields.
+func (r ref Recorder) Header() ref http.Header {
+	return match ref r.exchange {
+		Some(exchange) => exchange.Header(),
+		None => ref r.empty,
+	}
+}
+
+// Body lends the response's body.
+func (r ref Recorder) Body() ref []byte {
+	return match ref r.exchange {
+		Some(exchange) => exchange.Body(),
+		None => ref r.emptyBody,
+	}
+}
+
+// BodyText lends the response's body as text.
+func (r ref Recorder) BodyText() ref string {
+	return r.Body().Text()
+}
+
+// NewRequest returns a request of method for target, a path and query,
+// /items/7?view=full, or an absolute URL, with no field and no body.
+func NewRequest(method ref string, target ref string) Request {
+	return Request{method: method.Clone(), target: target.Clone(), header: http.NewHeader(), body: []byte{}}
+}
+
+// Serve runs handler on request, with no network, as a server would, and
+// returns its response.
+func Serve<H: http.Handler>(handler ref H, request ref Request) Recorder {
+	return match http.NewMemoryExchange(ref request.bytes()) {
+		Ok(exchange) => {
+			served := exchange
+			served.Serve(handler)
+			Recorder{exchange: Some(served), refused: 0, empty: http.NewHeader(), emptyBody: []byte{}}
+		},
+		Err(status) => Recorder{exchange: None, refused: status, empty: http.NewHeader(), emptyBody: []byte{}},
+	}
+}

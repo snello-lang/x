@@ -1,0 +1,97 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quotedprintable
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"slices"
+	"strings"
+)
+
+// A case of the writer: the input and what it encodes to.
+struct writeCase {
+	input string
+	want  string
+}
+
+// Text encodes as RFC 2045 section 6.7 says: lines of at most 76 characters,
+// a trailing space or tab encoded, line breaks CR LF.
+func TestWriter() {
+	a := "a"
+	space := " "
+	cases := []writeCase{
+		writeCase{input: "", want: ""},
+		writeCase{input: "foo bar", want: "foo bar"},
+		writeCase{input: "foo bar=", want: "foo bar=3D"},
+		writeCase{input: "foo bar\r", want: "foo bar\r\n"},
+		writeCase{input: "foo bar\r\r", want: "foo bar\r\n\r\n"},
+		writeCase{input: "foo bar\n", want: "foo bar\r\n"},
+		writeCase{input: "foo bar\r\n", want: "foo bar\r\n"},
+		writeCase{input: "foo bar\r\r\n", want: "foo bar\r\n\r\n"},
+		writeCase{input: "foo bar ", want: "foo bar=20"},
+		writeCase{input: "foo bar\t", want: "foo bar=09"},
+		writeCase{input: "foo bar  ", want: "foo bar =20"},
+		writeCase{input: "foo bar \n", want: "foo bar=20\r\n"},
+		writeCase{input: "foo bar \r", want: "foo bar=20\r\n"},
+		writeCase{input: "foo bar \r\n", want: "foo bar=20\r\n"},
+		writeCase{input: "foo bar  \n ", want: "foo bar =20\r\n=20"},
+		writeCase{input: "¡Hola Señor!", want: "=C2=A1Hola Se=C3=B1or!"},
+		writeCase{input: repeat(ref a, 75), want: repeat(ref a, 75)},
+		writeCase{input: repeat(ref a, 76), want: repeat(ref a, 75) + "=\r\na"},
+		writeCase{input: repeat(ref a, 72) + "=", want: repeat(ref a, 72) + "=3D"},
+		writeCase{input: repeat(ref a, 73) + "=", want: repeat(ref a, 73) + "=\r\n=3D"},
+		writeCase{input: repeat(ref a, 75) + "=", want: repeat(ref a, 75) + "=\r\n=3D"},
+		writeCase{input: repeat(ref space, 73), want: repeat(ref space, 72) + "=20"},
+		writeCase{input: repeat(ref space, 74), want: repeat(ref space, 73) + "=\r\n=20"},
+		writeCase{input: repeat(ref space, 76), want: repeat(ref space, 75) + "=\r\n=20"},
+		writeCase{input: repeat(ref space, 77), want: repeat(ref space, 75) + "=\r\n =20"},
+	}
+
+	for _, c := range ref cases {
+		out := bytes.NewBuffer([]byte{})
+		w := NewWriter(mut out)
+		w.Write(c.input.Bytes()).Expect("written")
+		w.Close().Expect("closed")
+		expect.Equal(ref out.String(), ref c.want)
+	}
+}
+
+// In Binary, line breaks are data, encoded, and read back as they were.
+func TestBinary() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out)
+	w.Binary = true
+	w.Write(ref []byte("a\r\nb\nc\r")).Expect("written")
+	w.Close().Expect("closed")
+	encoded := out.String()
+	expect.Equal(ref encoded, ref "a=0D=0Ab=0Ac=0D")
+	source := bytes.NewBuffer([]byte(ref encoded))
+	r := NewReader(mut source)
+	expect.Equal(ref io.ReadAll(mut r).Expect("read").Text(), ref "a\r\nb\nc\r")
+}
+
+// Any bytes, written and read back, are what they were.
+func TestRoundTrip() {
+	data := make([]byte, 5000)
+	for i := 0; i < len(data); i++ {
+		data[i] = u8(i * 31 % 256)
+	}
+
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out)
+	w.Binary = true
+	w.Write(ref data).Expect("written")
+	w.Close().Expect("closed")
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	r := NewReader(mut source)
+	expect.True(slices.Equal(ref io.ReadAll(mut r).Expect("read"), ref data))
+}
+
+// repeat returns s count times.
+func repeat(s ref string, count int) string {
+	return strings.Repeat(s, count).Expect("a text")
+}

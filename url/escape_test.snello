@@ -1,0 +1,34 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "expect"
+
+// Each component's escaping writes what it allows as it is.
+func TestEscape() {
+	expect.Equal(ref QueryEscape("a b&c=d/é*~"), ref "a+b%26c%3Dd%2F%C3%A9*%7E")
+	expect.Equal(ref PathEscape("a b/c:d@e!f"), ref "a%20b%2Fc:d@e!f")
+	expect.Equal(ref escape("/a b/c?d", pathPart), ref "/a%20b/c%3Fd")
+	expect.Equal(ref escape("a/b?c d", queryPart), ref "a/b?c%20d")
+	expect.Equal(ref escape("a:b", userPart), ref "a%3Ab")
+	expect.Equal(ref escape("a:b", passwordPart), ref "a:b")
+}
+
+// Unescaping decodes %XX, + only in a form value, and refuses a bad
+// escape.
+func TestUnescape() {
+	expect.Equal(ref QueryUnescape("a+b%26c").Expect("decoded"), ref "a b&c")
+	expect.Equal(ref PathUnescape("a+b%20c").Expect("decoded"), ref "a+b c")
+	expect.Equal(ref PathUnescape("%41%c3%a9").Expect("decoded"), ref "Aé")
+	expect.Equal(ref QueryUnescape("%zz").Err().Expect("refused").Kind, ref InvalidEscape)
+	expect.Equal(ref PathUnescape("abc%4").Err().Expect("refused").Text, ref "%4")
+}
+
+// A written form is valid when every byte is allowed or a full escape.
+func TestValidEncoding() {
+	expect.True(validEncoding("/a%20b", pathPart))
+	expect.False(validEncoding("/a b", pathPart))
+	expect.False(validEncoding("/a%2", pathPart))
+}

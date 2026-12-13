@@ -34,8 +34,8 @@ const nameOpen byte = '<'
 const nameClose byte = '>'
 
 // The openings of the groups after (?: a group named with P< or <, the
-// lookarounds and the atomic group refused by name, and Python's named
-// backreference and recursion.
+// lookarounds and the atomic group refused by name, and the named
+// backreference (?P=name) and the recursion (?P>name).
 const namedGroup = "P<"
 const lookahead = "="
 const negativeLookahead = "!"

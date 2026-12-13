@@ -1,0 +1,145 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mime
+
+import (
+	"expect"
+	"strconv"
+	"time"
+)
+
+// A case of ParseMediaType: the input, the type, and a parameter's name
+// and value, "" for none to check.
+struct parseCase {
+	input string
+	kind  string
+	name  string
+	value string
+}
+
+// Media types and dispositions read as RFC 2045 section 5.1 and RFC 6266
+// write them, RFC 2231's examples among them.
+func TestParseMediaType() {
+	cases := []parseCase{
+		parseCase{input: "form-data; name=\"foo\"", kind: "form-data", name: "name", value: "foo"},
+		parseCase{input: " form-data ; name=foo", kind: "form-data", name: "name", value: "foo"},
+		parseCase{input: "FORM-DATA;name=\"foo\"", kind: "form-data", name: "NAME", value: "foo"},
+		parseCase{input: "form-data; key=value;  blah=\"value\";name=\"foo\" ", kind: "form-data", name: "blah", value: "value"},
+		parseCase{input: "text/HTML; charset=UTF-8", kind: "text/html", name: "charset", value: "UTF-8"},
+		parseCase{input: "form-data; name=\"foo\";", kind: "form-data", name: "name", value: "foo"},
+		parseCase{input: "attachment; filename=\"C:\\dev\\go\\robots.txt\"", kind: "attachment", name: "filename", value: "C:\\dev\\go\\robots.txt"},
+		parseCase{input: "attachment; filename=\"\\\"quoted\\\"\"", kind: "attachment", name: "filename", value: "\"quoted\""},
+		parseCase{input: "message/external-body; access-type=URL; URL*0=\"ftp://\";URL*1=\"cs.utk.edu/pub/moore/bulk-mailer/bulk-mailer.tar\"", kind: "message/external-body", name: "url", value: "ftp://cs.utk.edu/pub/moore/bulk-mailer/bulk-mailer.tar"},
+		parseCase{input: "application/x-stuff; title*=us-ascii'en-us'This%20is%20%2A%2A%2Afun%2A%2A%2A", kind: "application/x-stuff", name: "title", value: "This is ***fun***"},
+		parseCase{input: "application/x-stuff; title*0*=us-ascii'en'This%20is%20even%20more%20; title*1*=%2A%2A%2Afun%2A%2A%2A%20; title*2=\"isn't it!\"", kind: "application/x-stuff", name: "title", value: "This is even more ***fun*** isn't it!"},
+		parseCase{input: "attachment; filename*=UTF-8''foo-%c3%a4-%e2%82%ac.html", kind: "attachment", name: "filename", value: "foo-\u00e4-\u20ac.html"},
+		parseCase{input: "attachment; filename=\"plain\"; filename*=utf-8''caf%C3%A9", kind: "attachment", name: "filename", value: "caf\u00e9"},
+		parseCase{input: "attachment; filename*=iso-8859-1''caf%E9", kind: "attachment", name: "filename", value: "caf\u00e9"},
+		parseCase{input: "foo; key=val1; key=val1", kind: "foo", name: "key", value: "val1"},
+	}
+
+	for _, c := range ref cases {
+		t := ParseMediaType(ref c.input).Expect("a media type")
+		expect.Equal(ref t.Type(), ref c.kind)
+		expect.Equal(ref t.Param(ref c.name), ref Some(ref c.value))
+	}
+}
+
+// Parameters keep their order, and an RFC 2231 value in an unknown
+// charset is left out.
+func TestParams() {
+	t := ParseMediaType("form-data; name=\"a\"; filename=b.txt").Expect("a disposition")
+	params := t.Params()
+	expect.Equal(ref len(params), ref 2)
+	expect.Equal(ref params[0].Name, ref "name")
+	expect.Equal(ref params[1].Value, ref "b.txt")
+	unknown := ParseMediaType("attachment; filename*=koi8-r''abc").Expect("a disposition")
+	expect.True(unknown.Param("filename").IsNone())
+}
+
+// A media type that is not one is refused, of the kind that says why.
+func TestRefused() {
+	expect.Equal(ref ParseMediaType("").Err().Expect("refused").Kind, ref NoMediaType)
+	expect.Equal(ref ParseMediaType("text html").Err().Expect("refused").Kind, ref ExpectedSlash)
+	expect.Equal(ref ParseMediaType("text/").Err().Expect("refused").Kind, ref ExpectedSubtype)
+	expect.Equal(ref ParseMediaType("text/html/x").Err().Expect("refused").Kind, ref UnexpectedContent)
+	expect.Equal(ref ParseMediaType("text/html; =x").Err().Expect("refused").Kind, ref InvalidParameter)
+	expect.Equal(ref ParseMediaType("text/html; x").Err().Expect("refused").Kind, ref InvalidParameter)
+	expect.Equal(ref ParseMediaType("text/html; x=\"open").Err().Expect("refused").Kind, ref InvalidParameter)
+	expect.Equal(ref ParseMediaType("foo; key=val1; key=the-key-appears-again").Err().Expect("refused").Kind, ref DuplicateParameter)
+	expect.Equal(ref ParseMediaType("").Err().Expect("refused").Error(), ref "mime: no media type")
+}
+
+// Media types are written with their parameters sorted, quoted or
+// encoded by RFC 2231 as they need, and read back as they were.
+func TestFormatMediaType() {
+	expect.Equal(ref FormatMediaType("noslash", ref []Param{Param{Name: "X", Value: "Y"}}), ref Some("noslash; x=Y"))
+	expect.True(FormatMediaType("foo bar/baz", ref []Param{}).IsNone())
+	expect.True(FormatMediaType("foo/bar baz", ref []Param{}).IsNone())
+	expect.True(FormatMediaType("foo/BAR", ref []Param{Param{Name: "bad attribute", Value: "baz"}}).IsNone())
+	expect.Equal(ref FormatMediaType("attachment", ref []Param{Param{Name: "filename", Value: "\u0104\u0104\u017d\u017d\u010c\u010c\u0160\u0160"}}), ref Some("attachment; filename*=utf-8''%C4%84%C4%84%C5%BD%C5%BD%C4%8C%C4%8C%C5%A0%C5%A0"))
+	expect.Equal(ref FormatMediaType("foo/BAR", ref []Param{Param{Name: "nonascii", Value: "not an ascii character: \u00e4"}}), ref Some("foo/bar; nonascii*=utf-8''not%20an%20ascii%20character%3A%20%C3%A4"))
+	sorted := FormatMediaType("foo/bar", ref []Param{Param{Name: "c", Value: "cv"}, Param{Name: "a", Value: "av"}, Param{Name: "b", Value: "bv"}})
+	expect.Equal(ref sorted, ref Some("foo/bar; a=av; b=bv; c=cv"))
+	expect.Equal(ref FormatMediaType("foo", ref []Param{Param{Name: "bar", Value: ""}}), ref Some("foo; bar=\"\""))
+	expect.Equal(ref FormatMediaType("foo", ref []Param{Param{Name: "bar", Value: "a\"b\\c"}}), ref Some("foo; bar=\"a\\\"b\\\\c\""))
+
+	written := FormatMediaType("Text/HTML", ref []Param{Param{Name: "title", Value: "caf\u00e9 \"one\""}, Param{Name: "charset", Value: "utf-8"}}).Expect("written")
+	read := ParseMediaType(ref written).Expect("read back")
+	expect.Equal(ref read.Type(), ref "text/html")
+	expect.Equal(ref read.Param("title"), ref Some("caf\u00e9 \"one\""))
+	expect.Equal(ref read.Param("charset"), ref Some("utf-8"))
+}
+
+// RFC 2231's value wins over the plain one in either order; its charset
+// applies to every piece; a piece missing ends the value; a charset
+// unknown leaves the whole value out; a charset left blank is US-ASCII.
+func TestRFC2231() {
+	first := ParseMediaType("attachment; filename*=UTF-8''%E2%82%AC.txt; filename=\"fallback.txt\"").Expect("a disposition")
+	expect.Equal(ref first.Param("filename"), ref Some("\u20ac.txt"))
+	expect.Equal(ref len(first.Params()), ref 1)
+	second := ParseMediaType("attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC.txt").Expect("a disposition")
+	expect.Equal(ref second.Param("filename"), ref Some("\u20ac.txt"))
+	latin := ParseMediaType("a/b; t*0*=iso-8859-1''%E9; t*1*=%E9; t*2=x").Expect("a type")
+	expect.Equal(ref latin.Param("t"), ref Some("\u00e9\u00e9x"))
+	unknown := ParseMediaType("a/b; t*0*=x-unknown''abc; t*1=def").Expect("a type")
+	expect.True(unknown.Param("t").IsNone())
+	blank := ParseMediaType("a/b; t*=''a%FFb").Expect("a type")
+	expect.Equal(ref blank.Param("t"), ref Some("a\ufffdb"))
+	gap := ParseMediaType("a/b; t*0=one; t*2=three").Expect("a type")
+	expect.Equal(ref gap.Param("t"), ref Some("one"))
+	ordered := ParseMediaType("a/b; t*1=two; t*0=one; t*10=x").Expect("a type")
+	expect.Equal(ref ordered.Param("t"), ref Some("onetwo"))
+	same := ParseMediaType("a/b; k=v; k=v; other=1").Expect("a type")
+	expect.Equal(ref len(same.Params()), ref 2)
+}
+
+// Many parameters parse in time that grows with them, not with their
+// square: 16,000 of them, plain and in pieces, well under a second.
+func TestManyParameters() {
+	plain := []byte("a/b")
+	pieces := []byte("a/b")
+	for i := 0; i < 16000; i++ {
+		plain.Extend(ref []byte("; p"))
+		plain.Extend(ref []byte(ref strconv.Itoa(i)))
+		plain.Extend(ref []byte("=v"))
+		pieces.Extend(ref []byte("; t*"))
+		pieces.Extend(ref []byte(ref strconv.Itoa(i)))
+		pieces.Extend(ref []byte("=x"))
+	}
+
+	began := time.Now()
+	expect.Equal(ref len(ParseMediaType(plain.Text()).Expect("a type").Params()), ref 16000)
+	expect.Equal(ref len(*ParseMediaType(pieces.Text()).Expect("a type").Param("t").Expect("joined")), ref 16000)
+	expect.True(time.Since(began).Milliseconds() < 1000)
+}
+
+// FormatMediaType refuses a name RFC 2231 keeps for its encoding and a
+// name given twice in any case, and sorts by the names it writes.
+func TestFormatRefused() {
+	expect.True(FormatMediaType("a/b", ref []Param{Param{Name: "title*", Value: "x"}}).IsNone())
+	expect.True(FormatMediaType("a/b", ref []Param{Param{Name: "a", Value: "x"}, Param{Name: "A", Value: "y"}}).IsNone())
+	expect.Equal(ref FormatMediaType("a/b", ref []Param{Param{Name: "a", Value: "x"}, Param{Name: "B", Value: "y"}}), ref Some("a/b; a=x; b=y"))
+}

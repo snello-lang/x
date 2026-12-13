@@ -1,0 +1,68 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import "expect"
+
+// A complete code builds, its first table no wider than its longest code.
+func TestCompleteCode() {
+	tables := make([]u32, tablesSize)
+	lengths := []u8{2, 2, 2, 3, 3}
+	expect.Equal(ref buildTable(mut tables, literalTableStart, ref lengths, literalCode, literalTableBits), ref Some(3))
+	// The code of symbol 0 is 00, read lowest bit first: entries 0 and 4.
+	expect.Equal(ref tables[0], ref literalEntry|2)
+	expect.Equal(ref tables[4], ref literalEntry|2)
+}
+
+// Lengths with more codes than a length has room for are no code.
+func TestOversubscribed() {
+	tables := make([]u32, tablesSize)
+	lengths := []u8{1, 1, 1}
+	expect.True(buildTable(mut tables, literalTableStart, ref lengths, literalCode, literalTableBits).IsNone())
+}
+
+// Lengths that leave codes unused are no code, but for one code of one
+// bit, whose other bit is an invalid entry.
+func TestIncomplete() {
+	tables := make([]u32, tablesSize)
+	expect.True(buildTable(mut tables, literalTableStart, ref []u8{2, 2, 2}, literalCode, literalTableBits).IsNone())
+	expect.True(buildTable(mut tables, lengthCodeTableStart, ref []u8{1}, lengthCodeCode, lengthCodeTableBits).IsNone())
+	expect.Equal(ref buildTable(mut tables, distanceTableStart, ref []u8{1}, distanceCode, distanceTableBits), ref Some(1))
+	expect.Equal(ref tables[distanceTableStart+1], ref invalidEntry|1)
+}
+
+// Lengths with no code at all give a table every entry of which is
+// invalid.
+func TestNoCode() {
+	tables := make([]u32, tablesSize)
+	expect.Equal(ref buildTable(mut tables, distanceTableStart, ref []u8{0, 0}, distanceCode, distanceTableBits), ref Some(1))
+	expect.Equal(ref tables[distanceTableStart]&invalidEntry, ref invalidEntry)
+	expect.Equal(ref tables[distanceTableStart+1]&invalidEntry, ref invalidEntry)
+}
+
+// A code longer than the first table's bits leads through a second table,
+// whose entry takes the code's whole length.
+func TestSecondTable() {
+	tables := make([]u32, tablesSize)
+	lengths := []u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15}
+	expect.Equal(ref buildTable(mut tables, literalTableStart, ref lengths, literalCode, literalTableBits), ref Some(9))
+	// The codes of 10 to 15 bits start with nine ones, which lead to one
+	// second table of six bits: its entry 0 is the code of 10 bits,
+	// 1111111110, and its entry 63 the code of 15 bits that is all ones.
+	pointer := tables[0x1ff]
+	expect.Equal(ref pointer&subtableEntry, ref subtableEntry)
+	expect.Equal(ref (pointer>>entryExtraShift)&entryExtraMask, ref 6)
+	subtable := int(pointer >> entryValueShift)
+	expect.Equal(ref tables[subtable]&entryBitsMask, ref 10)
+	expect.Equal(ref tables[subtable+63]&entryBitsMask, ref 15)
+}
+
+// The symbols RFC 1951 reserves decode as invalid entries.
+func TestReservedSymbols() {
+	expect.Equal(ref symbolEntry(286, literalCode), ref invalidEntry)
+	expect.Equal(ref symbolEntry(30, distanceCode), ref invalidEntry)
+	expect.Equal(ref symbolEntry(endOfBlock, literalCode), ref endEntry)
+	expect.Equal(ref symbolEntry(285, literalCode), ref 258<<entryValueShift)
+}

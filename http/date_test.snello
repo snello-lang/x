@@ -1,0 +1,83 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"strconv"
+	"time"
+)
+
+// RFC 9110 section 5.6.7's example, in each of its three forms, is the
+// same moment, and IMF-fixdate writes it back.
+func TestParseTimeForms() {
+	want := time.Unix(784111777, 0)
+	for _, text := range []string{"Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"} {
+		expect.Equal(ref ParseTime(ref text), ref Some(want))
+	}
+
+	output := []byte{}
+	AppendTime(mut output, want)
+	expect.Equal(ref output.Text(), ref "Sun, 06 Nov 1994 08:49:37 GMT")
+	expect.Equal(ref want.Format(TimeFormat), ref "Sun, 06 Nov 1994 08:49:37 GMT")
+}
+
+// Dates that are no date, or in no form, are refused.
+func TestParseTimeRefused() {
+	for _, text := range []string{
+		"",
+		"Sun, 31 Feb 1994 08:49:37 GMT",
+		"Sun, 06 Nov 1994 24:49:37 GMT",
+		"Sun, 06 Nov 1994 08:49:37 UTC",
+		"Xyz, 06 Nov 1994 08:49:37 GMT",
+		"Sun, 06 Foo 1994 08:49:37 GMT",
+		"Sunday, 06-Nov-94 08:49:37 UTC",
+		"Monday, 06-Nov-94 08:49:37 GMT x",
+		"Sun Nov 6 08:49:37 1994",
+		"Sun, 0a Nov 1994 08:49:37 GMT",
+	} {
+		expect.True(ParseTime(ref text).IsNone())
+	}
+}
+
+// Every day from 1900 to 2100 writes and reads back as itself, so the
+// conversion between days and dates is right at month, year and century
+// ends, leap days included.
+func TestDatesRoundTrip() {
+	start := daysFromCivil(1900, 1, 1)
+	end := daysFromCivil(2100, 12, 31)
+	for days := start; days <= end; days++ {
+		seconds := days*86400 + 3723
+		output := []byte{}
+		appendDate(mut output, seconds)
+		expect.Equal(ref ParseTime(output.Text()).Expect("a date").Unix(), ref seconds)
+		year, month, day := civilFromDays(days)
+		expect.Equal(daysFromCivil(year, month, day), days)
+	}
+
+	expect.Equal(daysFromCivil(1970, 1, 1), 0)
+	expect.Equal(daysFromCivil(2000, 3, 1), 11017)
+}
+
+// An RFC 850 year more than 50 years ahead is read a century earlier.
+func TestRFC850Century() {
+	now := time.Now().Year()
+	ahead := (now + 60) % 100
+	text := "Friday, 01-Jan-" + (if ahead < 10 { "0" } else { "" }) + strconv.Itoa(ahead) + " 00:00:00 GMT"
+	year := ParseTime(ref text).Expect("a date").Year()
+	expect.True(year <= now+50)
+	expect.Equal(year%100, ahead)
+}
+
+// A moment outside the years 0 to 9999 is written as the nearest one in
+// them.
+func TestDateOutOfRange() {
+	output := []byte{}
+	appendDate(mut output, daysFromCivil(12000, 1, 1)*86400)
+	expect.Equal(ref output.Text(), ref "Fri, 31 Dec 9999 23:59:59 GMT")
+	output.Clear()
+	appendDate(mut output, daysFromCivil(-5, 1, 1)*86400)
+	expect.HasSuffix(ref output.Text(), " Jan 0000 00:00:00 GMT")
+}

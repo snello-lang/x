@@ -1,0 +1,54 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// A problem's title is its status's reason unless set; it prints as one
+// line.
+func TestProblemText() {
+	expect.Equal(ref NotFound("no item 7").Error(), ref "404 Not Found: no item 7")
+	expect.Equal(ref ProblemOf(418, "").Error(), ref "418 ")
+	custom := Problem{Status: 409, Title: "Out of stock", Detail: ""}
+	expect.Equal(ref custom.Error(), ref "409 Out of stock")
+}
+
+// A JSON string escapes quotes, backslashes and control characters.
+func TestAppendJSONString() {
+	output := []byte{}
+	appendJSONString(mut output, "a\"b\\c\nd\x01".Bytes())
+	expect.Equal(ref output.Text(), ref "\"a\\\"b\\\\c\\u000ad\\u0001\"")
+}
+
+// JSON is taken with no Accept field, one that names JSON, or one that
+// takes anything.
+func TestAcceptsJSON() {
+	header := NewHeader()
+	expect.True(acceptsJSON(ref header))
+	header.Set("Accept", "text/html, */*;q=0.8")
+	expect.True(acceptsJSON(ref header))
+	header.Set("Accept", "application/json")
+	expect.True(acceptsJSON(ref header))
+	header.Set("Accept", "text/html")
+	expect.False(acceptsJSON(ref header))
+}
+
+// A problem is answered as RFC 9457's JSON object, its detail escaped.
+func TestProblemAnswered() {
+	exchange := NewMemoryExchange("GET / HTTP/1.1\r\nHost: a\r\n\r\n".Bytes()).Expect("an exchange")
+	exchange.Serve(ref Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Err(Conflict("item \"7\" is taken")) }))
+	expect.Equal(exchange.Status(), 409)
+	expect.Equal(ref exchange.Header().Get("content-type"), ref Some("application/problem+json"))
+	expect.Equal(ref exchange.Body().Text(), ref "{\"type\":\"about:blank\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"item \\\"7\\\" is taken\"}\n")
+}
+
+// A problem's title follows the status the response carries, a status
+// out of range sent as 500.
+func TestProblemStatusOutOfRange() {
+	exchange := NewMemoryExchange("GET / HTTP/1.1\r\nHost: a\r\n\r\n".Bytes()).Expect("an exchange")
+	exchange.Serve(ref Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Err(ProblemOf(42, "")) }))
+	expect.Equal(exchange.Status(), StatusInternalServerError)
+	expect.Contains(ref exchange.Body().Text(), "\"title\":\"Internal Server Error\",\"status\":500")
+}

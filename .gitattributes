@@ -4,6 +4,10 @@
 # is compared byte for byte.
 * text=auto eol=lf
 
+# The forms the mime packages are tested on are bytes as clients sent
+# them, their CR LF line breaks included, which no checkout may change.
+mime/testdata/** -text
+
 # Until GitHub's Linguist knows Snello, GitHub highlights its files
 # with the grammars of languages it knows: source with the one that
 # colors ownership, match, traits and generic types, snello.mod and
@@ -13,3 +17,31 @@
 *.snello    linguist-language=Rust linguist-detectable=false
 snello.mod  linguist-language=go.mod
 snello.lock linguist-language=go.sum
+
+# What a release holds for a program that requires it is what a build
+# and a test of its packages read: snello.mod, the Snello files, the
+# tests' testdata, the licences and the READMEs. git archive, which a
+# program's build fetches a release with, leaves out the rest, which is
+# the repository's and not the library's: a package's benchmarks, its
+# design notes and its examples, each a module of its own; the scripts
+# that write a table or a test's data, and the public suffix list
+# table.snello is written from, which holds the list and its licence's
+# notice; and the repository's own files, its images, release scripts,
+# changelogs, workflows, contributors' guides and tools' settings.
+/*/bench export-ignore
+/*/docs export-ignore
+/*/examples export-ignore
+generate.py export-ignore
+/http/cookiejar/public_suffix_list.dat export-ignore
+/_assets export-ignore
+/_release export-ignore
+/.github export-ignore
+/changelogs export-ignore
+/AGENTS.md export-ignore
+/CONTRIBUTING.md export-ignore
+/CHANGELOG.md export-ignore
+/SECURITY.md export-ignore
+/Makefile export-ignore
+/commitlint.config.mjs export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore

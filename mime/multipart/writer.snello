@@ -1,0 +1,239 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package multipart
+
+import (
+	"crypto/rand"
+	"io"
+)
+
+// The random bytes of a boundary, written in hexadecimal: 240 bits, which
+// no body's text repeats by chance, as RFC 2046 section 5.1.1 asks.
+const boundaryBytes = 30
+
+// The lower-case hexadecimal digits a boundary is written in.
+const lowerHex = "0123456789abcdef"
+
+// The characters a form-data Content-Type quotes its boundary for.
+const quotedBoundaryCharacters = "()<>@,;:\\\"/[]?= "
+
+// A Writer writes a multipart body to the writer under it, which it holds
+// a mut borrow of for as long as it lives, a part at a time: CreatePart
+// and the form's CreateFormField, CreateFormFile and WriteField start a
+// part, and the Writer is then the io.Writer of its body; Close writes the
+// last boundary.
+//
+//	w := multipart.NewWriter(mut body)?
+//	w.WriteField("title", "notes")?
+//	w.CreateFormFile("upload", "notes.txt")?
+//	w.Write(ref data)?
+//	w.Close()?
+//	request.Header.Set("Content-Type", ref w.FormDataContentType())
+struct Writer<W: io.Writer> impl io.Writer {
+	writer   mut W
+	boundary string
+	parts    int
+	closed   bool
+}
+
+// Boundary lends the boundary.
+func (w ref Writer<W>) Boundary() ref string {
+	return ref w.boundary
+}
+
+// SetBoundary sets the boundary in place of the random one, before any
+// part: one to 70 of the characters RFC 2046 allows, letters, digits and
+// '()+_,-./:=? and a space, but not last; any other is refused.
+func (w mut Writer<W>) SetBoundary(boundary ref string) Result<(), io.Error> {
+	if w.parts > 0 {
+		return Err(failure("boundary set after a part"))
+	}
+
+	bytes := boundary.Bytes()
+	if len(bytes) < 1 || len(bytes) > maxBoundaryLength || bytes[len(bytes)-1] == ' ' {
+		return Err(failure("invalid boundary"))
+	}
+
+	for _, c := range bytes {
+		letterOrDigit := *c >= 'a' && *c <= 'z' || *c >= 'A' && *c <= 'Z' || *c >= '0' && *c <= '9'
+		if !letterOrDigit && boundaryCharacters.IndexByte(*c).IsNone() {
+			return Err(failure("invalid boundary"))
+		}
+	}
+
+	w.boundary = boundary.Clone()
+	return Ok(())
+}
+
+// FormDataContentType returns the Content-Type of a form the Writer writes,
+// multipart/form-data with its boundary, quoted when it holds a character
+// a token cannot.
+func (w ref Writer<W>) FormDataContentType() string {
+	out := []byte("multipart/form-data; boundary=")
+	if w.boundary.ContainsAny(quotedBoundaryCharacters) {
+		out.Push('"')
+		out.Extend(w.boundary.Bytes())
+		out.Push('"')
+	} else {
+		out.Extend(w.boundary.Bytes())
+	}
+
+	return string(out)
+}
+
+// CreatePart starts a part with header, its names written sorted, so that
+// a part is written the same way every time, after the boundary; a header
+// name that is no token, or a value holding a CR or an LF, which would end
+// the header line and start another, is refused.
+func (w mut Writer<W>) CreatePart(header ref Header) Result<(), io.Error> {
+	if w.closed {
+		return Err(failure("part created after Close"))
+	}
+
+	out := []byte{}
+	if w.parts > 0 {
+		out.Extend(ref []byte("\r\n"))
+	}
+
+	out.Extend(ref []byte("--"))
+	out.Extend(w.boundary.Bytes())
+	out.Extend(ref []byte("\r\n"))
+	fields := header.Fields()
+	for _, f := range ref fields {
+		if !isToken(f.Name) || f.Value.ContainsAny("\r\n") {
+			return Err(failure("a header name that is no token, or a value with a line break"))
+		}
+	}
+
+	order := make([]int, len(fields))
+	for i := 0; i < len(order); i++ {
+		order[i] = i
+	}
+
+	order.SortBy(func(a ref int, b ref int) bool { return *fields[*a].Name < *fields[*b].Name })
+	for _, index := range ref order {
+		out.Extend(fields[*index].Name.Bytes())
+		out.Extend(ref []byte(": "))
+		out.Extend(fields[*index].Value.Bytes())
+		out.Extend(ref []byte("\r\n"))
+	}
+
+	out.Extend(ref []byte("\r\n"))
+	w.writer.Write(ref out)?
+	w.parts += 1
+	return Ok(())
+}
+
+// CreateFormField starts a form field's part.
+func (w mut Writer<W>) CreateFormField(fieldName ref string) Result<(), io.Error> {
+	header := NewHeader()
+	disposition := []byte("form-data; name=\"")
+	appendEscaped(mut disposition, fieldName)
+	disposition.Push('"')
+	header.Set("Content-Disposition", disposition.Text())
+	return w.CreatePart(ref header)
+}
+
+// CreateFormFile starts a form file's part, its type
+// application/octet-stream, RFC 7578 section 4.4's default.
+func (w mut Writer<W>) CreateFormFile(fieldName ref string, fileName ref string) Result<(), io.Error> {
+	header := NewHeader()
+	disposition := []byte("form-data; name=\"")
+	appendEscaped(mut disposition, fieldName)
+	disposition.Extend(ref []byte("\"; filename=\""))
+	appendEscaped(mut disposition, fileName)
+	disposition.Push('"')
+	header.Set("Content-Disposition", disposition.Text())
+	header.Set("Content-Type", "application/octet-stream")
+	return w.CreatePart(ref header)
+}
+
+// WriteField writes a form field, its name and its value, as a part.
+func (w mut Writer<W>) WriteField(fieldName ref string, value ref string) Result<(), io.Error> {
+	w.CreateFormField(fieldName)?
+	w.Write(value.Bytes())?
+	return Ok(())
+}
+
+// Write writes p, lent, to the current part's body and returns its
+// length; with no part started it fails. It is io.Writer's method.
+func (w mut Writer<W>) Write(p ref []byte) Result<int, io.Error> {
+	if w.parts == 0 || w.closed {
+		return Err(failure("write with no part"))
+	}
+
+	return w.writer.Write(p)
+}
+
+// Close writes the last boundary. A Writer closed again does nothing.
+func (w mut Writer<W>) Close() Result<(), io.Error> {
+	if w.closed {
+		return Ok(())
+	}
+
+	out := []byte{}
+	if w.parts > 0 {
+		out.Extend(ref []byte("\r\n"))
+	}
+
+	out.Extend(ref []byte("--"))
+	out.Extend(w.boundary.Bytes())
+	out.Extend(ref []byte("--\r\n"))
+	w.writer.Write(ref out)?
+	w.closed = true
+	return Ok(())
+}
+
+// Get lends the writer under the Writer, mut, for as long as the Writer is
+// lent.
+func (w mut Writer<W>) Get() mut W {
+	return mut w.writer
+}
+
+// NewWriter returns a Writer into w, borrowing w mut for as long as the
+// Writer lives, its boundary 30 random bytes in hexadecimal.
+func NewWriter<W: io.Writer>(keep w mut W) Result<Writer<W>, io.Error> {
+	random := make([]byte, boundaryBytes)
+	rand.Read(mut random)?
+	boundary := make([]byte, 0, 2*boundaryBytes)
+	for _, c := range ref random {
+		boundary.Push(lowerHex[int(*c>>4)])
+		boundary.Push(lowerHex[int(*c&0xf)])
+	}
+
+	return Ok(Writer<W>{writer: w, boundary: string(boundary), parts: 0, closed: false})
+}
+
+// appendEscaped writes a name after out as the HTML standard's
+// multipart/form-data encoding writes it in a quoted string: a " as %22, a
+// CR as %0D and an LF as %0A, so that no name can end the string or the
+// header line and start another.
+func appendEscaped(out mut []byte, s ref string) {
+	for _, c := range s.Bytes() {
+		match {
+			*c == '"' => out.Extend(ref []byte("%22")),
+			*c == '\r' => out.Extend(ref []byte("%0D")),
+			*c == '\n' => out.Extend(ref []byte("%0A")),
+			_ => out.Push(*c),
+		}
+	}
+}
+
+// isToken reports whether a header name is a token: one or more ASCII
+// characters past the space, none of RFC 5322's specials a name cannot
+// hold.
+func isToken(s ref string) bool {
+	if len(s) == 0 {
+		return false
+	}
+
+	for _, c := range s.Bytes() {
+		if *c <= ' ' || *c >= 0x7f || *c == ':' {
+			return false
+		}
+	}
+
+	return true
+}

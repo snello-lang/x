@@ -1,0 +1,198 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"os"
+	"os/exec"
+	"strconv"
+	"testing"
+	"time"
+)
+
+// The directory the file server's tests serve.
+const publicRoot = "testdata/public"
+
+// curl runs curl with args against the server at port, its head and
+// body printed, and returns what it printed.
+func curl(port int, path ref string, args ...string) string {
+	all := []string{"--silent", "--include", "--max-time", "5"}
+	for _, argument := range ref args {
+		all.Push(argument.Clone())
+	}
+
+	all.Push("http://127.0.0.1:" + strconv.Itoa(port) + path)
+	output := exec.Command("curl", all...).Output().Expect("curl ran")
+	return string(output.Stdout)
+}
+
+// startFiles serves the tests' directory under /static/.
+func startFiles() (Server<Router>, int) {
+	router := NewRouter()
+	router.Get("/static/{+path}", StripPrefix("/static", ServeDir(publicRoot))).Expect("a route")
+	return startServer(router, Settings{})
+}
+
+// A file is served with its type, length, ETag and Last-Modified; HEAD
+// sends the head alone; another method is 405.
+func TestServesFiles() {
+	server, port := startFiles()
+	whole := curl(port, "/static/hello.txt")
+	expect.HasPrefix(ref whole, "HTTP/1.1 200 OK\r\n")
+	expect.Contains(ref whole, "Content-Length: 13\r\n")
+	expect.Contains(ref whole, "Content-Type: text/plain; charset=utf-8\r\n")
+	expect.Contains(ref whole, "Etag: \"")
+	expect.Contains(ref whole, "Last-Modified: ")
+	expect.Contains(ref whole, "Accept-Ranges: bytes\r\n")
+	expect.HasSuffix(ref whole, "\r\n\r\nhello, world\n")
+
+	head := curl(port, "/static/hello.txt", "--head")
+	expect.Contains(ref head, "Content-Length: 13\r\n")
+	expect.HasSuffix(ref head, "\r\n\r\n")
+
+	binary := curl(port, "/static/digits.bin")
+	expect.Contains(ref binary, "Content-Type: application/octet-stream\r\n")
+	server.Close()
+}
+
+// One range is 206 with its Content-Range, several are
+// multipart/byteranges, an unsatisfiable one is 416, and one asking for
+// more than the file is the whole file.
+func TestRanges() {
+	server, port := startFiles()
+	one := curl(port, "/static/digits.bin", "--range", "2-5")
+	expect.HasPrefix(ref one, "HTTP/1.1 206 Partial Content\r\n")
+	expect.Contains(ref one, "Content-Range: bytes 2-5/36\r\n")
+	expect.HasSuffix(ref one, "\r\n\r\n2345")
+
+	suffix := curl(port, "/static/digits.bin", "--range", "-3")
+	expect.HasSuffix(ref suffix, "\r\n\r\nxyz")
+
+	several := curl(port, "/static/digits.bin", "--range", "0-1,10-11")
+	expect.Contains(ref several, "Content-Type: multipart/byteranges; boundary=")
+	expect.Contains(ref several, "Content-Range: bytes 0-1/36\r\n\r\n01\r\n")
+	expect.Contains(ref several, "Content-Range: bytes 10-11/36\r\n\r\nab\r\n")
+	length := strconv.Atoi(several[several.Index("Content-Length: ").Expect("a length")+16 : several.Index("Content-Length: ").Expect("a length")+16+several[several.Index("Content-Length: ").Expect("a length")+16:].Index("\r\n").Expect("an end")]).Expect("a number")
+	expect.Equal(len(several)-several.Index("\r\n\r\n").Expect("a head")-4, length)
+
+	beyond := curl(port, "/static/digits.bin", "--range", "100-200")
+	expect.HasPrefix(ref beyond, "HTTP/1.1 416 Range Not Satisfiable\r\n")
+	expect.Contains(ref beyond, "Content-Range: bytes */36\r\n")
+
+	overlapping := curl(port, "/static/digits.bin", "--range", "0-30,0-30")
+	expect.HasPrefix(ref overlapping, "HTTP/1.1 200 OK\r\n")
+	server.Close()
+}
+
+// Conditional requests are answered as RFC 9110 section 13.2.2 orders
+// them: a matching If-None-Match or a later If-Modified-Since is 304, a
+// failing If-Match or an earlier If-Unmodified-Since is 412, an If-Range
+// that does not match serves the whole file.
+func TestConditionalRequests() {
+	server, port := startFiles()
+	whole := curl(port, "/static/hello.txt")
+	tagFrom := whole.Index("Etag: ").Expect("an ETag") + 6
+	tag := whole[tagFrom : tagFrom+whole[tagFrom:].Index("\r\n").Expect("an end")]
+
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--header", "If-None-Match: "+tag), "HTTP/1.1 304 Not Modified\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--header", "If-None-Match: W/"+tag), "HTTP/1.1 304 Not Modified\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--header", "If-None-Match: \"other\""), "HTTP/1.1 200 OK\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--header", "If-Modified-Since: Fri, 31 Dec 9999 23:59:59 GMT"), "HTTP/1.1 304 Not Modified\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--header", "If-Match: \"other\""), "HTTP/1.1 412 Precondition Failed\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--header", "If-Match: "+tag), "HTTP/1.1 200 OK\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--header", "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT"), "HTTP/1.1 412 Precondition Failed\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--range", "0-1", "--header", "If-Range: \"other\""), "HTTP/1.1 200 OK\r\n")
+	expect.HasPrefix(ref curl(port, "/static/hello.txt", "--range", "0-1", "--header", "If-Range: "+tag), "HTTP/1.1 206 Partial Content\r\n")
+	server.Close()
+}
+
+// A directory serves its index, its path without the slash is
+// redirected, one without an index is 403; nothing outside the root is
+// reached; a missing file is 404; POST is 405.
+func TestDirectories() {
+	server, port := startFiles()
+	expect.HasSuffix(ref curl(port, "/static/docs/"), "<title>docs</title>\n")
+	redirect := curl(port, "/static/docs")
+	expect.HasPrefix(ref redirect, "HTTP/1.1 301 Moved Permanently\r\n")
+	expect.Contains(ref redirect, "Location: /static/docs/\r\n")
+	expect.HasPrefix(ref curl(port, "/static/plain/"), "HTTP/1.1 403 Forbidden\r\n")
+	expect.HasPrefix(ref curl(port, "/static/missing.txt"), "HTTP/1.1 404 Not Found\r\n")
+	expect.HasPrefix(ref curl(port, "/static/..%2F..%2Fhttp%2Ffs.snello", "--path-as-is"), "HTTP/1.1 400 Bad Request\r\n")
+	expect.HasPrefix(ref curl(port, "/static/%2e%2e/fs.snello", "--path-as-is"), "HTTP/1.1 301 Moved Permanently\r\n")
+	expect.HasPrefix(ref curl(port, "/static/a%5C..%5Cfs.snello", "--path-as-is"), "HTTP/1.1 400 Bad Request\r\n")
+	server.Close()
+
+	files := ServeDir(publicRoot)
+	exchange := NewMemoryExchange("POST /hello.txt HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n".Bytes()).Expect("an exchange")
+	exchange.Serve(ref files)
+	expect.Equal(exchange.Status(), StatusMethodNotAllowed)
+	expect.Equal(ref exchange.Header().Get("allow"), ref Some("GET, HEAD"))
+}
+
+// Ranges are read by RFC 9110 section 14.1.2.
+func TestParseRanges() {
+	expect.Equal(len(parseRanges("bytes=0-0, 5-".Bytes(), 10).Expect("ranges")), 2)
+	expect.Equal(len(parseRanges("items=0-1".Bytes(), 10).Expect("ignored")), 0)
+	expect.Equal(len(parseRanges("bytes=5-2".Bytes(), 10).Expect("ignored")), 0)
+	expect.True(parseRanges("bytes=10-".Bytes(), 10).IsNone())
+	expect.True(parseRanges("bytes=0-0".Bytes(), 0).IsNone())
+	only := parseRanges("bytes=-20".Bytes(), 10).Expect("a range")
+	expect.Equal(only[0].first, 0)
+	expect.Equal(only[0].last, 9)
+	expect.Equal(len(parseRanges("Bytes=0-1".Bytes(), 10).Expect("ranges")), 1) // the unit is a token, matched in any case
+}
+
+// A file's type comes from its extension; one with none is
+// application/octet-stream.
+func TestFileType() {
+	expect.Equal(ref fileType("/a/b.html"), ref "text/html; charset=utf-8")
+	expect.Equal(ref fileType("/a.d/readme"), ref "application/octet-stream")
+	expect.Equal(ref fileType("/a/b.unknownext"), ref "application/octet-stream")
+}
+
+// If-Match compares strongly, so a weak tag never matches; If-None-Match
+// weakly, W/ set aside; If-Range takes the file's strong tag alone.
+func TestEntityTagComparison() {
+	etag := "\"abc\""
+	expect.True(listMatches("\"abc\"".Bytes(), etag.Bytes(), true))
+	expect.False(listMatches("W/\"abc\"".Bytes(), etag.Bytes(), true))
+	expect.True(listMatches("\"x\", W/\"abc\"".Bytes(), etag.Bytes(), false))
+	expect.True(listMatches(" * ".Bytes(), etag.Bytes(), true))
+
+	header := NewHeader()
+	header.Set("If-Match", "W/\"abc\"")
+	expect.False(preconditionsHold(ref header, ref etag, 0))
+	header.Set("If-Range", "W/\"abc\"")
+	expect.False(rangeApplies(ref header, ref etag, 0))
+	header.Set("If-Range", "\"abc\"")
+	expect.True(rangeApplies(ref header, ref etag, 0))
+}
+
+// A HEAD answers as its GET would, from the file's information, and
+// reads none of its bytes: a sparse file of 4 GiB, which a read would
+// take seconds over, is answered at once with its whole length; and a
+// file the server may not open is 403 to both.
+func TestHeadReadsNoFile() {
+	scratch := testing.TempDir()
+	expect.IsOk(os.WriteFile(ref (scratch.Path() + "/huge.bin"), ref []byte{}, 0o644))
+	expect.IsOk(os.Truncate(ref (scratch.Path() + "/huge.bin"), 4<<30))
+	expect.IsOk(os.WriteFile(ref (scratch.Path() + "/locked.txt"), "secret".Bytes(), 0o644))
+	expect.IsOk(os.Chmod(ref (scratch.Path() + "/locked.txt"), 0))
+	router := NewRouter()
+	router.Get("/files/{+path}", StripPrefix("/files", ServeDir(scratch.Path()))).Expect("a route")
+	server, port := startServer(router, Settings{})
+
+	started := time.Now()
+	huge := curl(port, "/files/huge.bin", "--head")
+	expect.True(time.Since(started) < time.Second)
+	expect.HasPrefix(ref huge, "HTTP/1.1 200 OK\r\n")
+	expect.Contains(ref huge, "Content-Length: 4294967296\r\n")
+
+	expect.HasPrefix(ref curl(port, "/files/locked.txt"), "HTTP/1.1 403 ")
+	expect.HasPrefix(ref curl(port, "/files/locked.txt", "--head"), "HTTP/1.1 403 ")
+	server.Close()
+	expect.IsOk(os.Chmod(ref (scratch.Path() + "/locked.txt"), 0o644))
+}

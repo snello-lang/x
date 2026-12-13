@@ -1,0 +1,270 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "net"
+
+// The operation an Error of parsing names.
+const parseOp = "parse"
+
+// The bytes from which a byte is no control character, and the one
+// control character above them.
+const firstPrintable byte = 0x20
+const deleteByte byte = 0x7f
+
+// Parse reads s as a URL or a relative reference, as RFC 3986 defines
+// them, into one allocation: its text, the URL as it is written with the
+// scheme in lower case, then the decoded forms of the parts that hold
+// escapes. A URL that is not one is an Error, which names what was
+// wrong.
+//
+//	u := url.Parse("https://example.com:8443/a%20b?q=1#top")?
+//	u.Path()     // "/a b"
+//	u.RawQuery() // "q=1"
+func Parse(s ref string) Result<URL, Error> {
+	if hasControl(s) {
+		return Err(refused(parseOp, s, failure{kind: ControlCharacter, text: ""}))
+	}
+
+	bytes := s.Bytes()
+	at := s.IndexByte('#') ?? len(bytes)
+	p := match readPieces(bytes[:at].Text(), false) {
+		Ok(read) => read,
+		Err(f) => return Err(refused(parseOp, s, f)),
+	}
+
+	if at < len(bytes) {
+		fragment := bytes[at+1:].Text()
+		if f := checkEscapes(fragment).Err() {
+			return Err(refused(parseOp, s, f))
+		}
+
+		p.fragment = Some(written(fragment))
+	}
+
+	return Ok(assemble(ref p))
+}
+
+// ParseRequestURI reads s as the target of an HTTP request: an absolute
+// URL or an absolute path, with no fragment, a # read as part of the
+// path or the query.
+//
+//	u := url.ParseRequestURI("/items?id=7")?
+func ParseRequestURI(s ref string) Result<URL, Error> {
+	if hasControl(s) {
+		return Err(refused(parseOp, s, failure{kind: ControlCharacter, text: ""}))
+	}
+
+	p := match readPieces(s, true) {
+		Ok(read) => read,
+		Err(f) => return Err(refused(parseOp, s, f)),
+	}
+
+	return Ok(assemble(ref p))
+}
+
+// readPieces reads s, which holds no fragment and no control character,
+// into its parts as views of it, checked and allocating nothing; request
+// says it is the target of a request, which is absolute or an absolute
+// path.
+func readPieces(keep s ref string, request bool) Result<pieces, failure> {
+	p := pieces{
+		scheme: "",
+		opaque: "",
+		authority: false,
+		username: None,
+		password: None,
+		host: "",
+		path: written(""),
+		query: None,
+		fragment: None,
+	}
+
+	bytes := s.Bytes()
+	if len(bytes) == 0 && request {
+		return fail(EmptyURL, "")
+	}
+
+	if *s == "*" {
+		p.path = written(s)
+		return Ok(p)
+	}
+
+	start := schemeEnd(s)?
+	if start > 0 {
+		p.scheme = bytes[:start-1].Text()
+	}
+
+	end := len(bytes)
+	if at := bytes[start:].Text().IndexByte('?') {
+		p.query = Some(bytes[start+at+1:].Text())
+		end = start + at
+	}
+
+	rest := bytes[start:end].Text()
+	if !rest.HasPrefix("/") {
+		match {
+			start > 0 => {
+				p.opaque = rest
+				return Ok(p)
+			},
+			request => return fail(InvalidRequestTarget, ""),
+			firstSegmentHasColon(rest) => return fail(ColonInFirstSegment, ""),
+			_ => {},
+		}
+	}
+
+	pathStart := 0
+	if (start > 0 || !request) && rest.HasPrefix("//") {
+		authorityEnd := match rest.Bytes()[2:].Text().IndexByte('/') {
+			Some(at) => at + 2,
+			None => len(rest),
+		}
+
+		authority := rest.Bytes()[2:authorityEnd].Text()
+		host := authority
+		if at := authority.LastIndexByte('@') {
+			userinfo := authority.Bytes()[:at].Text()
+			for _, c := range userinfo.Bytes() {
+				if !allowed(*c, passwordPart) && *c != '%' {
+					return fail(InvalidUserinfo, ref string([]byte{*c}))
+				}
+			}
+
+			checkEscapes(userinfo)?
+			match userinfo.IndexByte(':') {
+				Some(colon) => {
+					p.username = Some(written(userinfo.Bytes()[:colon].Text()))
+					p.password = Some(written(userinfo.Bytes()[colon+1:].Text()))
+				},
+				None => p.username = Some(written(userinfo)),
+			}
+
+			host = authority.Bytes()[at+1:].Text()
+		}
+
+		checkHost(host)?
+		p.host = host
+		p.authority = true
+		pathStart = authorityEnd
+	}
+
+	path := rest.Bytes()[pathStart:].Text()
+	checkEscapes(path)?
+	p.path = written(path)
+	return Ok(p)
+}
+
+// hasControl reports whether s holds a control character, which no URL
+// holds as written, its fragment included.
+func hasControl(s ref string) bool {
+	for _, c := range s.Bytes() {
+		if *c < firstPrintable || *c == deleteByte {
+			return true
+		}
+	}
+
+	return false
+}
+
+// schemeEnd returns where what follows the scheme of s starts, after
+// its colon, or 0 for an s with no scheme: one that starts with no
+// letter, or holds a character a scheme cannot before its first colon.
+// An s that starts with a colon has a scheme missing.
+func schemeEnd(s ref string) Result<int, failure> {
+	bytes := s.Bytes()
+	for i, c := range bytes {
+		match {
+			isLetter(*c) => {},
+			isDigit(*c) || *c == '+' || *c == '-' || *c == '.' => {
+				if i == 0 {
+					return Ok(0)
+				}
+			},
+			*c == ':' => {
+				if i == 0 {
+					return fail(MissingScheme, "")
+				}
+
+				return Ok(i + 1)
+			},
+			_ => return Ok(0),
+		}
+	}
+
+	return Ok(0)
+}
+
+// checkHost checks a host as a URL writes it: an IPv6 literal between
+// brackets, its zone after %25, which net reads as an IPv6 address, or
+// a name of the characters RFC 3986's reg-name allows; then an optional
+// port, digits after a colon.
+func checkHost(host ref string) Result<(), failure> {
+	bytes := host.Bytes()
+	var port ref string = ""
+	if host.HasPrefix("[") {
+		close := bytes.Text().IndexByte(']') ?? return fail(MissingBracket, "")
+		literal := bytes[1:close].Text()
+		if !isIPv6(literal) {
+			return fail(InvalidAddress, literal)
+		}
+
+		port = bytes[close+1:].Text()
+		if len(port) > 0 && !port.HasPrefix(":") {
+			return fail(InvalidPort, port)
+		}
+	} else {
+		name := host
+		if colon := bytes.Text().LastIndexByte(':') {
+			name = bytes[:colon].Text()
+			port = bytes[colon:].Text()
+		}
+
+		nameBytes := name.Bytes()
+		for i := 0; i < len(nameBytes); i++ {
+			c := nameBytes[i]
+			match {
+				c == '%' => {
+					if i+2 >= len(nameBytes) || hexValue(nameBytes[i+1]) < 0 || hexValue(nameBytes[i+2]) < 0 {
+						return fail(InvalidEscape, nameBytes[i:].Text())
+					}
+
+					i += 2
+				},
+				!allowed(c, userPart) => return fail(InvalidHostCharacter, ref string([]byte{c})),
+				_ => {},
+			}
+		}
+	}
+
+	for _, c := range port.Bytes()[min(1, len(port)):] {
+		if !isDigit(*c) {
+			return fail(InvalidPort, port)
+		}
+	}
+
+	return Ok(())
+}
+
+// isIPv6 reports whether a literal between a host's brackets is an IPv6
+// address, as net reads one, with no copy: the address before its zone,
+// and a zone, when there is one, written after %25, not empty, and with
+// every % of it an escape.
+func isIPv6(literal ref string) bool {
+	address := literal
+	if percent := literal.IndexByte('%') {
+		zone := literal.Bytes()[percent:].Text()
+		if !zone.HasPrefix(zoneEscape) || len(zone) == len(zoneEscape) || checkEscapes(zone).Err().IsSome() {
+			return false
+		}
+
+		address = literal.Bytes()[:percent].Text()
+	}
+
+	return match net.ParseAddr(address).Ok() {
+		Some(parsed) => parsed.Is6(),
+		None => false,
+	}
+}

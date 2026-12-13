@@ -1,0 +1,96 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "expect"
+
+// The base every example of RFC 3986 section 5.4 is resolved against.
+const rfcBase = "http://a/b/c/d;p?q"
+
+// Every normal and abnormal example of RFC 3986 section 5.4 resolves as
+// the RFC gives it, http:g by its strict reading.
+func TestRFC3986Examples() {
+	examples := [][2]string{
+		// Section 5.4.1, normal examples.
+		[2]string{"g:h", "g:h"},
+		[2]string{"g", "http://a/b/c/g"},
+		[2]string{"./g", "http://a/b/c/g"},
+		[2]string{"g/", "http://a/b/c/g/"},
+		[2]string{"/g", "http://a/g"},
+		[2]string{"//g", "http://g"},
+		[2]string{"?y", "http://a/b/c/d;p?y"},
+		[2]string{"g?y", "http://a/b/c/g?y"},
+		[2]string{"#s", "http://a/b/c/d;p?q#s"},
+		[2]string{"g#s", "http://a/b/c/g#s"},
+		[2]string{"g?y#s", "http://a/b/c/g?y#s"},
+		[2]string{";x", "http://a/b/c/;x"},
+		[2]string{"g;x", "http://a/b/c/g;x"},
+		[2]string{"g;x?y#s", "http://a/b/c/g;x?y#s"},
+		[2]string{"", "http://a/b/c/d;p?q"},
+		[2]string{".", "http://a/b/c/"},
+		[2]string{"./", "http://a/b/c/"},
+		[2]string{"..", "http://a/b/"},
+		[2]string{"../", "http://a/b/"},
+		[2]string{"../g", "http://a/b/g"},
+		[2]string{"../..", "http://a/"},
+		[2]string{"../../", "http://a/"},
+		[2]string{"../../g", "http://a/g"},
+		// Section 5.4.2, abnormal examples.
+		[2]string{"../../../g", "http://a/g"},
+		[2]string{"../../../../g", "http://a/g"},
+		[2]string{"/./g", "http://a/g"},
+		[2]string{"/../g", "http://a/g"},
+		[2]string{"g.", "http://a/b/c/g."},
+		[2]string{".g", "http://a/b/c/.g"},
+		[2]string{"g..", "http://a/b/c/g.."},
+		[2]string{"..g", "http://a/b/c/..g"},
+		[2]string{"./../g", "http://a/b/g"},
+		[2]string{"./g/.", "http://a/b/c/g/"},
+		[2]string{"g/./h", "http://a/b/c/g/h"},
+		[2]string{"g/../h", "http://a/b/c/h"},
+		[2]string{"g;x=1/./y", "http://a/b/c/g;x=1/y"},
+		[2]string{"g;x=1/../y", "http://a/b/c/y"},
+		[2]string{"g?y/./x", "http://a/b/c/g?y/./x"},
+		[2]string{"g?y/../x", "http://a/b/c/g?y/../x"},
+		[2]string{"g#s/./x", "http://a/b/c/g#s/./x"},
+		[2]string{"g#s/../x", "http://a/b/c/g#s/../x"},
+		[2]string{"http:g", "http:g"},
+	}
+
+	base := Parse(rfcBase).Expect("the base")
+	for _, example := range ref examples {
+		reference := Parse(ref example[0]).Expect("a reference")
+		resolved := base.ResolveReference(ref reference)
+		expect.Equal(ref resolved.String(), ref example[1])
+		expect.Equal(ref base.Parse(ref example[0]).Expect("a reference").String(), ref example[1])
+	}
+}
+
+// Against an opaque base, a reference with an empty path keeps the
+// opaque part and the base's query, and one with a path is a path of the
+// base's scheme, the URL Parse reads from its text.
+func TestOpaqueBase() {
+	base := Parse("mailto:ada@example.com?subject=x").Expect("the base")
+	expect.Equal(ref base.ResolveReference(ref Parse("").Expect("empty")).String(), ref "mailto:ada@example.com?subject=x")
+	expect.Equal(ref base.ResolveReference(ref Parse("#top").Expect("a fragment")).String(), ref "mailto:ada@example.com?subject=x#top")
+	resolved := base.ResolveReference(ref Parse("x").Expect("a path"))
+	expect.Equal(ref resolved.String(), ref "mailto:x")
+	expect.Equal(ref resolved, ref Parse("mailto:x").Expect("the same URL"))
+}
+
+// Dot segments are removed as RFC 3986 section 5.2.4 says.
+func TestRemoveDotSegments() {
+	cases := [][2]string{
+		[2]string{"/a/b/c/./../../g", "/a/g"},
+		[2]string{"mid/content=5/../6", "mid/6"},
+		[2]string{"/..", "/"},
+		[2]string{"/.", "/"},
+		[2]string{"", ""},
+	}
+
+	for _, c := range ref cases {
+		expect.Equal(ref removeDotSegments(ref c[0]), ref c[1])
+	}
+}

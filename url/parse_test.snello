@@ -1,0 +1,86 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "expect"
+
+// A refusedCase is a URL and the kind of error it is refused with.
+struct refusedCase {
+	url  string
+	kind Kind
+}
+
+// Every kind of malformed URL is refused with its kind.
+func TestRefused() {
+	cases := []refusedCase{
+		refusedCase{url: "http://[::1", kind: MissingBracket},
+		refusedCase{url: "http://[::1]x", kind: InvalidPort},
+		refusedCase{url: "http://[1.2.3.4]/", kind: InvalidAddress},
+		refusedCase{url: "http://[nope]/", kind: InvalidAddress},
+		refusedCase{url: "http://host:8x/", kind: InvalidPort},
+		refusedCase{url: "http://ho st/", kind: InvalidHostCharacter},
+		refusedCase{url: "http://ho<st/", kind: InvalidHostCharacter},
+		refusedCase{url: "http://a b@host/", kind: InvalidUserinfo},
+		refusedCase{url: ":foo", kind: MissingScheme},
+		refusedCase{url: "http://h/a%zzb", kind: InvalidEscape},
+		refusedCase{url: "http://h/a%2", kind: InvalidEscape},
+		refusedCase{url: "http://h/\nx", kind: ControlCharacter},
+		refusedCase{url: "http://h/#%zz", kind: InvalidEscape},
+		refusedCase{url: "http://h/#a\nb", kind: ControlCharacter},
+	}
+
+	for _, c := range ref cases {
+		match Parse(ref c.url) {
+			Ok(u) => expect.Failf("%s parsed as %s", c.url, u.String()),
+			Err(e) => expect.Equal(ref e.Kind, ref c.kind),
+		}
+	}
+}
+
+// A relative path whose first segment holds a colon is refused, and one
+// that does not is a path.
+func TestColonInFirstSegment() {
+	expect.Equal(ref Parse("1a:b").Err().Expect("refused").Kind, ref ColonInFirstSegment)
+	expect.Equal(ref Parse("./a:b").Expect("a path").Path(), ref "./a:b")
+}
+
+// Hosts and ports are read as written.
+func TestHosts() {
+	u := Parse("http://[fe80::1%25en0]:80/").Expect("a URL")
+	expect.Equal(ref u.Hostname(), ref "fe80::1%en0")
+	expect.Equal(ref u.Port(), ref "80")
+	empty := Parse("http://host:/").Expect("a URL")
+	expect.Equal(ref empty.Hostname(), ref "host")
+	expect.Equal(ref empty.Port(), ref "")
+	escaped := Parse("http://ex%41mple.com/").Expect("a URL")
+	expect.Equal(ref escaped.Host(), ref "ex%41mple.com")
+}
+
+// A request's target is absolute or an absolute path, and keeps a #.
+func TestParseRequestURI() {
+	u := ParseRequestURI("/items?id=7#x").Expect("a target")
+	expect.Equal(ref u.Path(), ref "/items")
+	expect.Equal(ref u.RawQuery(), ref "id=7%23x")
+	expect.Equal(ref ParseRequestURI("items").Err().Expect("refused").Kind, ref InvalidRequestTarget)
+	expect.Equal(ref ParseRequestURI("").Err().Expect("refused").Kind, ref EmptyURL)
+	expect.Equal(ref ParseRequestURI("*").Expect("a target").Path(), ref "*")
+	expect.Equal(ref ParseRequestURI("http://h/a").Expect("a target").Host(), ref "h")
+}
+
+// A path RFC 3986 does not allow a character in is read as it is and
+// written back escaped.
+func TestLenientPath() {
+	u := Parse("http://h/a b").Expect("a URL")
+	expect.Equal(ref u.Path(), ref "/a b")
+	expect.Equal(ref u.String(), ref "http://h/a%20b")
+}
+
+// A ? alone keeps an empty query.
+func TestForceQuery() {
+	u := Parse("http://h/p?").Expect("a URL")
+	expect.True(u.ForceQuery())
+	expect.Equal(ref u.RawQuery(), ref "")
+	expect.Equal(ref u.String(), ref "http://h/p?")
+}

@@ -1,0 +1,302 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"bytes"
+	"expect"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"compress/gzip"
+)
+
+// A handler of the tests: each path answers with a body of another size,
+// type or way.
+struct bodies impl Handler {}
+
+func (b ref bodies) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	text := strings.Repeat("compress me, ", 400).Expect("a run")
+	path := request.Path()
+	if *path == "/small" {
+		return Ok(respond.With(StatusOK).Text("tiny"))
+	}
+
+	if *path == "/image" {
+		return Ok(respond.With(StatusOK).Header("Content-Type", "image/png").Text(ref text))
+	}
+
+	if *path == "/coded" {
+		return Ok(respond.With(StatusOK).Header("Content-Encoding", "br").Text(ref text))
+	}
+
+	if *path == "/noisy" {
+		body := respond.With(StatusOK).Stream()
+		piece := noise(20000)
+		for i := 0; i < 20; i++ {
+			body.Write(ref piece).Ok()
+		}
+
+		return Ok(body.End())
+	}
+
+	if *path == "/random" {
+		return Ok(respond.With(StatusOK).Header("Content-Type", "text/plain").Bytes(ref randomBytes(2000)))
+	}
+
+	if *path == "/tagged" {
+		return Ok(respond.With(StatusOK).Header("ETag", "\"v1\"").Header("Vary", "Accept-Encoding").Header("Content-Type", "text/plain").Text(ref text))
+	}
+
+	if *path == "/unchanged" {
+		return Ok(respond.With(StatusNotModified).Header("ETag", "\"v1\"").Header("Content-Type", "text/plain").Length(5200).Empty())
+	}
+
+	if *path == "/unknown" {
+		return Ok(respond.With(StatusNotModified).Header("ETag", "\"v1\"").Empty())
+	}
+
+	if *path == "/stream" {
+		body := respond.With(StatusOK).Header("Content-Type", "text/plain").Stream()
+		for i := 0; i < 50; i++ {
+			body.WriteString(ref text).Ok()
+		}
+
+		return Ok(body.End())
+	}
+
+	return Ok(respond.With(StatusOK).Header("Content-Type", "text/plain; charset=utf-8").Text(ref text))
+}
+
+// served returns the memory exchange of path served by Compressed with
+// accept as Accept-Encoding, none when empty.
+func served(path ref string, accept ref string) MemoryExchange {
+	field := if accept.Len() > 0 { "Accept-Encoding: " + accept + "\r\n" } else { "" }
+	exchange := NewMemoryExchange(("GET " + path + " HTTP/1.1\r\nHost: a\r\n" + field + "\r\n").Bytes()).Expect("an exchange")
+	exchange.Serve(ref Compressed(bodies{}))
+	return exchange
+}
+
+// inflated returns the gzip stream body decoded.
+func inflated(body ref []byte) []byte {
+	source := bytes.NewBuffer(body.Clone())
+	reader := gzip.NewReader(mut source).Expect("a gzip reader")
+	return io.ReadAll(mut reader).Expect("the body")
+}
+
+// A body worth compressing is sent with gzip to a client that accepts
+// it, and reads back; whole or streamed.
+func TestCompressesWhenAccepted() {
+	whole := served("/", "gzip, deflate, br")
+	expect.Equal(ref whole.Header().Get("content-encoding"), ref Some("gzip"))
+	expect.Equal(ref whole.Header().Get("vary"), ref Some("Accept-Encoding"))
+	expect.True(len(whole.Body()) < 200)
+	expect.Equal(ref string(inflated(whole.Body())), ref strings.Repeat("compress me, ", 400).Expect("a run"))
+
+	streamed := served("/stream", "*")
+	expect.Equal(ref streamed.Header().Get("content-encoding"), ref Some("gzip"))
+	expect.Equal(len(inflated(streamed.Body())), 50*400*13)
+}
+
+// A client that does not accept gzip, or weighs it zero, a small body,
+// a type already compressed and a body coded already are sent as they
+// are.
+func TestLeavesAlone() {
+	for _, accept := range []string{"", "br", "gzip;q=0", "gzip; q=0.000, br"} {
+		exchange := served("/", ref accept)
+		expect.True(exchange.Header().Get("content-encoding").IsNone())
+	}
+
+	expect.True(served("/small", "gzip").Header().Get("content-encoding").IsNone())
+	expect.True(served("/image", "gzip").Header().Get("content-encoding").IsNone())
+	expect.Equal(ref served("/coded", "gzip").Header().Get("content-encoding"), ref Some("br"))
+}
+
+// A response compressed over a connection keeps a Content-Length when
+// sent whole, or streamed and compressed to less than the buffer.
+func TestCompressedFraming() {
+	server, port := startServer(Compressed(bodies{}), Settings{})
+	whole := exchange(port, "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+	expect.Contains(ref whole, "Content-Length: ")
+	expect.Contains(ref whole, "Content-Encoding: gzip\r\n")
+	body := whole.Bytes()[whole.Index("\r\n\r\n").Expect("a head")+4:]
+	expect.Equal(len(inflated(body)), 400*13)
+
+	streamed := exchange(port, "GET /stream HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+	expect.Contains(ref streamed, "Content-Encoding: gzip\r\n")
+	expect.Contains(ref streamed, "Content-Length: ") // its compressed bytes fit the buffer, so it ends whole
+	streamedBody := streamed.Bytes()[streamed.Index("\r\n\r\n").Expect("a head")+4:]
+	expect.Equal(len(inflated(streamedBody)), 50*400*13)
+	noisy := exchange(port, "GET /noisy HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+	expect.Contains(ref noisy, "Transfer-Encoding: chunked\r\n")
+	expect.Equal(len(inflated(ref dechunk(ref noisy))), 400000)
+	server.Close()
+}
+
+// noise returns size letters from a linear congruential generator, text
+// that compresses to more than the output buffer.
+func noise(size int) []byte {
+	letters := make([]byte, size)
+	var state u32 = 12345
+	for i := 0; i < size; i++ {
+		state = state*1103515245 + 12345
+		letters[i] = byte('a' + (state>>16)%26)
+	}
+
+	return letters
+}
+
+// randomBytes returns size bytes of every value from a linear
+// congruential generator, which gzip makes larger, not smaller.
+func randomBytes(size int) []byte {
+	bytes := make([]byte, size)
+	var state u32 = 54321
+	for i := 0; i < size; i++ {
+		state = state*1103515245 + 12345
+		bytes[i] = byte(state >> 16)
+	}
+
+	return bytes
+}
+
+// Weights read zero only when every digit is.
+func TestWeightAboveZero() {
+	expect.True(weightAboveZero("gzip".Bytes()))
+	expect.True(weightAboveZero("gzip;q=0.5".Bytes()))
+	expect.True(weightAboveZero("gzip;q=1".Bytes()))
+	expect.False(weightAboveZero("gzip;q=0".Bytes()))
+	expect.False(weightAboveZero("gzip; q=0.00".Bytes()))
+}
+
+// Types already compressed are left alone, by any case.
+func TestCompressibleType() {
+	expect.True(compressibleType("text/html; charset=utf-8".Bytes()))
+	expect.True(compressibleType("image/svg+xml".Bytes()))
+	expect.False(compressibleType("IMAGE/PNG".Bytes()))
+	expect.False(compressibleType("video/mp4".Bytes()))
+	expect.False(compressibleType("application/zip".Bytes()))
+	expect.True(compressibleType("application/json".Bytes()))
+}
+
+// A strong ETag becomes weak when the body is compressed; a weak one stays.
+func TestWeakenEntityTag() {
+	header := NewHeader()
+	header.Set("ETag", "\"abc\"")
+	weakenEntityTag(mut header)
+	expect.Equal(ref header.Get("etag"), ref Some("W/\"abc\""))
+	weakenEntityTag(mut header)
+	expect.Equal(ref header.Get("etag"), ref Some("W/\"abc\""))
+}
+
+// servedRequest returns the memory exchange of request served by
+// Compressed.
+func servedRequest(request ref string) MemoryExchange {
+	exchange := NewMemoryExchange(request.Bytes()).Expect("an exchange")
+	exchange.Serve(ref Compressed(bodies{}))
+	return exchange
+}
+
+// A compressed response varies by Accept-Encoding once, whatever the
+// handler set, and its strong ETag turns weak; a HEAD says what the GET
+// would and sends no body; a 304 carries the fields of the 200 it stands
+// for when its type and length say that 200 would have been compressed,
+// and none when it says nothing of either.
+func TestCompressedVariant() {
+	tagged := served("/tagged", "gzip")
+	expect.Equal(ref tagged.Header().Get("content-encoding"), ref Some("gzip"))
+	expect.Equal(len(tagged.Header().Values("vary")), 1)
+	expect.Equal(ref tagged.Header().Get("etag"), ref Some("W/\"v1\""))
+
+	head := servedRequest("HEAD /tagged HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+	expect.Equal(ref head.Header().Get("content-encoding"), ref Some("gzip"))
+	expect.Equal(ref head.Header().Get("etag"), ref Some("W/\"v1\""))
+	expect.True(head.Header().Get("content-length").IsNone())
+	expect.Equal(len(head.Body()), 0)
+
+	unchanged := served("/unchanged", "gzip")
+	expect.Equal(unchanged.Status(), StatusNotModified)
+	expect.Equal(ref unchanged.Header().Get("vary"), ref Some("Accept-Encoding"))
+	expect.Equal(ref unchanged.Header().Get("etag"), ref Some("W/\"v1\""))
+	expect.Equal(len(unchanged.Body()), 0)
+
+	unknown := served("/unknown", "gzip")
+	expect.True(unknown.Header().Get("vary").IsNone())
+	expect.Equal(ref unknown.Header().Get("etag"), ref Some("\"v1\""))
+}
+
+// gzip is accepted when the client names it with a weight above zero, or
+// names none and weighs * above zero; a refusal of gzip wins over *, and
+// a weight's q is read in either case.
+func TestAcceptsGzip() {
+	cases := []string{"gzip", "*", "br, *;q=0.5", "gzip;q=0, *", "Gzip;Q=0", "identity, *;q=0", "br"}
+	accepted := []bool{true, true, true, false, false, false, false}
+	for i, value := range ref cases {
+		header := NewHeader()
+		header.Set("Accept-Encoding", value)
+		expect.Equal(acceptsGzip(ref header), accepted[i])
+	}
+
+	expect.False(weightAboveZero("gzip;Q=0".Bytes()))
+}
+
+// A layer of the program's own around Compressed, which knows nothing of
+// compression, leaves it as it is: the body is compressed all the same.
+struct ownLayer<H: Handler> impl Handler {
+	handler H
+}
+
+func (o ref ownLayer<H>) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	return o.handler.Serve(request, respond)
+}
+
+func TestOwnLayerKeepsCompression() {
+	exchange := NewMemoryExchange("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n".Bytes()).Expect("an exchange")
+	exchange.Serve(ref ownLayer<compressed<bodies>>{handler: Compressed(bodies{})})
+	expect.Equal(ref exchange.Header().Get("content-encoding"), ref Some("gzip"))
+}
+
+// servedFile returns the exchange of request served by ServeDir of
+// directory under /files/, through Compressed.
+func servedFile(directory ref string, request ref string) MemoryExchange {
+	router := NewRouter()
+	router.Get("/files/{+path}", StripPrefix("/files", ServeDir(directory))).Expect("a route")
+	exchange := NewMemoryExchange(request.Bytes()).Expect("an exchange")
+	exchange.Serve(ref Compressed(router))
+	return exchange
+}
+
+// A file's HEAD says what its GET would, gzip, Vary and a weak ETag for a
+// file worth compressing; a 304 says the same of the 200 it stands for,
+// and of a file too small to compress says neither.
+func TestFileVariants() {
+	scratch := testing.TempDir()
+	expect.IsOk(os.WriteFile(ref (scratch.Path() + "/large.txt"), ref strings.Repeat("compress me, ", 400).Expect("a run").Bytes(), 0o644))
+	expect.IsOk(os.WriteFile(ref (scratch.Path() + "/small.txt"), "tiny".Bytes(), 0o644))
+
+	get := servedFile(scratch.Path(), "GET /files/large.txt HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+	head := servedFile(scratch.Path(), "HEAD /files/large.txt HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+	expect.Equal(ref get.Header().Get("content-encoding"), ref Some("gzip"))
+	expect.Equal(ref head.Header().Get("content-encoding"), ref Some("gzip"))
+	expect.Equal(ref head.Header().Get("vary"), ref get.Header().Get("vary"))
+	expect.Equal(ref head.Header().Get("etag"), ref get.Header().Get("etag"))
+	expect.HasPrefix(get.Header().Get("etag") ?? "", "W/")
+
+	tag := get.Header().Get("etag") ?? ""
+	unchanged := servedFile(scratch.Path(), ref ("GET /files/large.txt HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + tag + "\r\n\r\n"))
+	expect.Equal(unchanged.Status(), StatusNotModified)
+	expect.Equal(ref unchanged.Header().Get("etag"), ref Some(tag.Clone()))
+	expect.Equal(ref unchanged.Header().Get("vary"), ref Some("Accept-Encoding"))
+
+	small := servedFile(scratch.Path(), "GET /files/small.txt HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+	smallTag := small.Header().Get("etag") ?? ""
+	expect.False(smallTag.HasPrefix("W/"))
+	smallUnchanged := servedFile(scratch.Path(), ref ("GET /files/small.txt HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\nIf-None-Match: " + smallTag + "\r\n\r\n"))
+	expect.Equal(smallUnchanged.Status(), StatusNotModified)
+	expect.Equal(ref smallUnchanged.Header().Get("etag"), ref Some(smallTag.Clone()))
+	expect.True(smallUnchanged.Header().Get("vary").IsNone())
+}

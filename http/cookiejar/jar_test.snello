@@ -1,0 +1,219 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cookiejar
+
+import (
+	"expect"
+	"strconv"
+	"time"
+
+	"http"
+	"http/httptest"
+	"url"
+)
+
+// A list of the tests' public suffixes: com, co.uk and test.
+struct testSuffixes impl PublicSuffixList {}
+
+func (t ref testSuffixes) PublicSuffix(domain ref string) string {
+	for _, suffix := range []string{"co.uk", "com", "test"} {
+		if *domain == suffix || domain.HasSuffix(ref ("." + suffix)) {
+			return suffix
+		}
+	}
+
+	labels := domain.Split(".")
+	return labels[len(labels)-1].Clone()
+}
+
+// store gives the jar the cookies of a Set-Cookie line from a response to
+// target.
+func store(jar ref Jar, target ref string, line ref string) {
+	cookie := http.ParseSetCookie(line).Expect("a cookie")
+	jar.SetCookies(ref url.Parse(target).Expect("a URL"), ref []http.Cookie{cookie})
+}
+
+// sent returns the cookies the jar gives a request to target, as a Cookie
+// field writes them.
+func sent(jar ref Jar, target ref string) string {
+	output := []byte{}
+	for _, cookie := range jar.Cookies(ref url.Parse(target).Expect("a URL")) {
+		if len(output) > 0 {
+			output.Extend("; ".Bytes())
+		}
+
+		output.Extend(cookie.Name.Bytes())
+		output.Push('=')
+		output.Extend(cookie.Value.Bytes())
+	}
+
+	return string(output)
+}
+
+// A cookie with no Domain goes to its host alone; one with a Domain to
+// the domain and every name under it.
+func TestDomains() {
+	jar := New(testSuffixes{})
+	store(ref jar, "http://www.example.com/", "host=1")
+	store(ref jar, "http://www.example.com/", "wide=2; Domain=example.com")
+	expect.Equal(ref sent(ref jar, "http://www.example.com/"), ref "host=1; wide=2")
+	expect.Equal(ref sent(ref jar, "http://example.com/"), ref "wide=2")
+	expect.Equal(ref sent(ref jar, "http://a.www.example.com/"), ref "wide=2")
+	expect.Equal(ref sent(ref jar, "http://other.com/"), ref "")
+}
+
+// A cookie for a public suffix, or for a domain that does not cover the
+// host, is refused; for an IP address the Domain must be the address.
+func TestRefusals() {
+	jar := New(testSuffixes{})
+	store(ref jar, "http://www.example.com/", "suffix=1; Domain=com")
+	store(ref jar, "http://www.example.co.uk/", "suffix=2; Domain=co.uk")
+	store(ref jar, "http://www.example.com/", "far=3; Domain=other.com")
+	store(ref jar, "http://www.example.com/", "secure=4; Secure")
+	store(ref jar, "http://192.0.2.1/", "address=5; Domain=0.2.1")
+	store(ref jar, "http://192.0.2.1/", "same=6; Domain=192.0.2.1")
+	expect.Equal(ref sent(ref jar, "http://www.example.com/"), ref "")
+	expect.Equal(ref sent(ref jar, "http://anything.com/"), ref "")
+	expect.Equal(ref sent(ref jar, "http://192.0.2.1/"), ref "same=6")
+}
+
+// A cookie with no Path gets its request's directory; the cookies with
+// longer paths go first.
+func TestPaths() {
+	jar := New(testSuffixes{})
+	store(ref jar, "http://example.com/docs/page", "short=1")
+	store(ref jar, "http://example.com/", "root=2")
+	store(ref jar, "http://example.com/", "deep=3; Path=/docs/api")
+	expect.Equal(ref sent(ref jar, "http://example.com/docs/api/x"), ref "deep=3; short=1; root=2")
+	expect.Equal(ref sent(ref jar, "http://example.com/docsx"), ref "root=2")
+	expect.Equal(ref sent(ref jar, "http://example.com/other"), ref "root=2")
+}
+
+// A cookie set again replaces the one of its name, domain and path; an
+// expired one removes it.
+func TestReplaceAndExpire() {
+	jar := New(testSuffixes{})
+	store(ref jar, "http://example.com/", "id=1")
+	store(ref jar, "http://example.com/", "id=2")
+	expect.Equal(ref sent(ref jar, "http://example.com/"), ref "id=2")
+	store(ref jar, "http://example.com/", "id=gone; Max-Age=0")
+	expect.Equal(ref sent(ref jar, "http://example.com/"), ref "")
+	store(ref jar, "http://example.com/", "old=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT")
+	expect.Equal(ref sent(ref jar, "http://example.com/"), ref "")
+	store(ref jar, "http://example.com/", "brief=1; Max-Age=1")
+	expect.Equal(ref sent(ref jar, "http://example.com/"), ref "brief=1")
+	time.Sleep(1100 * time.Millisecond)
+	expect.Equal(ref sent(ref jar, "http://example.com/"), ref "")
+}
+
+// A Domain that is not ASCII is compared by its Punycode name, as the
+// host a URL carries is written.
+func TestInternationalDomains() {
+	jar := New(testSuffixes{})
+	store(ref jar, "http://www.xn--bcher-kva.example/", "id=1; Domain=BÜCHER.example")
+	expect.Equal(ref sent(ref jar, "http://xn--bcher-kva.example/"), ref "id=1")
+	expect.Equal(ref sent(ref jar, "http://shop.xn--bcher-kva.example/"), ref "id=1")
+}
+
+// A client with the jar keeps a server's cookie and sends it back.
+func TestWithClient() {
+	router := http.NewRouter()
+	router.Get("/login", http.Func(func(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+		return Ok(respond.With(http.StatusOK).Cookie(ref http.Cookie{Name: "session", Value: "abc", Path: "/", Expires: None}).Text("in"))
+	})).Expect("a route")
+
+	router.Get("/me", http.Func(func(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+		return Ok(respond.With(http.StatusOK).Text(request.Cookie("session") ?? "none"))
+	})).Expect("a route")
+
+	server := httptest.NewServer(router).Expect("a server")
+	client := http.NewClientWithJar(http.ClientSettings{}, New(testSuffixes{}))
+	client.Get(ref (server.URL() + "/login")).Send().Expect("a response").Text().Expect("a body")
+	expect.Equal(ref client.Get(ref (server.URL() + "/me")).Send().Expect("a response").Text().Expect("a body"), ref "abc")
+}
+
+// A domain keeps fifty cookies and the jar three thousand: past either
+// the oldest gives way. A Max-Age past 400 days is held to 400 days.
+func TestLimits() {
+	jar := New(testSuffixes{})
+	store(ref jar, "http://example.com/", "first=v")
+	for i := 0; i < mostPerDomain; i++ {
+		store(ref jar, "http://example.com/", ref ("n" + strconv.Itoa(i) + "=v"))
+	}
+
+	kept := sent(ref jar, "http://example.com/")
+	expect.Equal(len(kept.Split("; ")), mostPerDomain)
+	expect.False(kept.Contains("first="))
+
+	full := New(testSuffixes{})
+	for domain := 0; domain < mostCookies/mostPerDomain; domain++ {
+		target := "http://d" + strconv.Itoa(domain) + ".example.com/"
+		for i := 0; i < mostPerDomain; i++ {
+			store(ref full, ref target, ref ("n" + strconv.Itoa(i) + "=v"))
+		}
+	}
+
+	store(ref full, "http://last.example.com/", "late=v")
+	expect.Equal(len(*full.entries.Get().Lock().Get()), mostCookies)
+	expect.Equal(ref sent(ref full, "http://last.example.com/"), ref "late=v")
+	expect.False(sent(ref full, "http://d0.example.com/").Contains("n0="))
+
+	lasting := New(testSuffixes{})
+	store(ref lasting, "http://example.com/", "long=v; Max-Age=999999999")
+	guard := lasting.entries.Get().Lock()
+	expires := guard.Get()[0].expires.Expect("an expiry")
+	expect.True(expires.Before(time.Now().Add(time.Duration(mostLifetime+60) * time.Second)))
+}
+
+// A jar made with the pinned list refuses a cookie set for a suffix of
+// its private section, so that one site does not set one for every other
+// under it.
+func TestPinnedListRefuses() {
+	jar := New(PublicSuffixes())
+	store(ref jar, "http://someone.github.io/", "wide=1; Domain=github.io")
+	store(ref jar, "http://someone.github.io/", "own=2")
+	expect.Equal(ref sent(ref jar, "http://other.github.io/"), ref "")
+	expect.Equal(ref sent(ref jar, "http://someone.github.io/"), ref "own=2")
+}
+
+// entryOf returns an entry of the tests for domain, made at created and
+// expiring at expires.
+func entryOf(name ref string, domain ref string, created time.Time, expires time.Time?) entry {
+	return entry{
+		name: name.Clone(),
+		value: "v",
+		domain: domain.Clone(),
+		path: "/",
+		secure: false,
+		hostOnly: true,
+		expires: expires,
+		created: created,
+	}
+}
+
+// Making room drops the cookies that have expired before any that has
+// not, however old: a full domain with one expired cookie keeps its
+// oldest live one.
+func TestExpiredGoFirst() {
+	now := time.Now()
+	entries := []entry{}
+	for i := 0; i < mostPerDomain; i++ {
+		entries.Push(entryOf(ref ("n" + strconv.Itoa(i)), "example.com", now.Add(time.Duration(i)*time.Second), None))
+	}
+
+	entries[mostPerDomain-1].expires = Some(now.Add(-time.Second))
+	makeRoom(mut entries, "example.com", now)
+	expect.Equal(len(entries), mostPerDomain-1)
+	expect.Equal(ref entries[0].name, ref "n0")
+}
+
+// An Expires past 400 days is held to 400 days, as a Max-Age is.
+func TestExpiresCapped() {
+	jar := New(testSuffixes{})
+	store(ref jar, "http://example.com/", "far=v; Expires=Fri, 01 Jan 2100 00:00:00 GMT")
+	guard := jar.entries.Get().Lock()
+	expires := guard.Get()[0].expires.Expect("an expiry")
+	expect.True(expires.Before(time.Now().Add(time.Duration(mostLifetime+60) * time.Second)))
+}

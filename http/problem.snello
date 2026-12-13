@@ -1,0 +1,222 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "encoding/json"
+
+// The media type of a problem, RFC 9457 section 3, and the type a
+// problem has when it names none, section 4.2.1.
+const problemType = "application/problem+json"
+const blankProblemType = "about:blank"
+
+// The field a request names the media types it accepts in.
+const acceptField = "Accept"
+
+// The hexadecimal digits a JSON string's \u escape writes.
+const hexDigits = "0123456789abcdef"
+
+// A Problem is a failure a handler returns, answered as RFC 9457's
+// problem details: its status, a title, which is the status's reason
+// unless set, a detail of this occurrence, and a type, a URI naming the
+// kind of problem, about:blank unless set. A handler's ? passes one up,
+// and the server answers it, unless the response had begun.
+//
+//	item := store.Find(id) ?? return Err(http.NotFound("no item " + id))
+struct Problem impl Error {
+	Status int
+	Title  string = ""
+	Detail string = ""
+	Type   string = blankProblemType
+}
+
+// Error returns the problem as one line: its status, title and detail.
+func (p ref Problem) Error() string {
+	output := []byte{}
+	p.appendLine(mut output, p.Status)
+	return string(output)
+}
+
+// clone returns a copy of the problem.
+func (p ref Problem) clone() Problem {
+	return Problem{Status: p.Status, Title: p.Title.Clone(), Detail: p.Detail.Clone(), Type: p.Type.Clone()}
+}
+
+// title returns the problem's title, or, when it set none, the reason of
+// status, the one the response carries.
+func (p ref Problem) title(status int) ref string {
+	return if p.Title.Len() > 0 { ref p.Title } else { StatusText(status) }
+}
+
+// writeJSON writes the problem as RFC 9457 section 3.1's JSON object to
+// the response's body.
+func (p ref Problem) writeJSON(w mut response) {
+	w.scratch.Clear()
+	w.scratch.Extend("{\"type\":".Bytes())
+	appendJSONString(w.scratch, p.Type.Bytes())
+	w.scratch.Extend(",\"title\":".Bytes())
+	appendJSONString(w.scratch, p.title(w.status).Bytes())
+	w.scratch.Extend(",\"status\":".Bytes())
+	appendDecimal(w.scratch, i64(w.status))
+	if p.Detail.Len() > 0 {
+		w.scratch.Extend(",\"detail\":".Bytes())
+		appendJSONString(w.scratch, p.Detail.Bytes())
+	}
+
+	w.scratch.Extend("}\n".Bytes())
+	w.writeScratch()
+}
+
+// writeText writes the problem as a line of plain text to the response's
+// body.
+func (p ref Problem) writeText(w mut response) {
+	w.scratch.Clear()
+	p.appendLine(w.scratch, w.status)
+	w.scratch.Push('\n')
+	w.writeScratch()
+}
+
+// appendLine writes the problem's status, title and detail on one line.
+func (p ref Problem) appendLine(output mut []byte, status int) {
+	appendDecimal(output, i64(status))
+	output.Push(' ')
+	output.Extend(p.title(status).Bytes())
+	if p.Detail.Len() > 0 {
+		output.Extend(": ".Bytes())
+		output.Extend(p.Detail.Bytes())
+	}
+}
+
+// ProblemOf returns the problem of status with detail.
+func ProblemOf(status int, detail ref string) Problem {
+	return Problem{Status: status, Detail: detail.Clone()}
+}
+
+// BadRequest returns a 400 problem: the request is malformed.
+func BadRequest(detail ref string) Problem {
+	return ProblemOf(StatusBadRequest, detail)
+}
+
+// Unauthorized returns a 401 problem: the request has no valid
+// credentials.
+func Unauthorized(detail ref string) Problem {
+	return ProblemOf(StatusUnauthorized, detail)
+}
+
+// Forbidden returns a 403 problem: the credentials do not allow it.
+func Forbidden(detail ref string) Problem {
+	return ProblemOf(StatusForbidden, detail)
+}
+
+// NotFound returns a 404 problem: nothing is at the target.
+func NotFound(detail ref string) Problem {
+	return ProblemOf(StatusNotFound, detail)
+}
+
+// Conflict returns a 409 problem: the request conflicts with the
+// target's state.
+func Conflict(detail ref string) Problem {
+	return ProblemOf(StatusConflict, detail)
+}
+
+// ContentTooLarge returns a 413 problem: the body is larger than the
+// server takes.
+func ContentTooLarge(detail ref string) Problem {
+	return ProblemOf(StatusRequestEntityTooLarge, detail)
+}
+
+// UnsupportedType returns a 415 problem: the body's type is not one the
+// target takes.
+func UnsupportedType(detail ref string) Problem {
+	return ProblemOf(StatusUnsupportedMediaType, detail)
+}
+
+// UnprocessableContent returns a 422 problem: the body is well formed
+// but its content cannot be acted on.
+func UnprocessableContent(detail ref string) Problem {
+	return ProblemOf(StatusUnprocessableEntity, detail)
+}
+
+// TooManyRequests returns a 429 problem: the client sent too many in too
+// little time.
+func TooManyRequests(detail ref string) Problem {
+	return ProblemOf(StatusTooManyRequests, detail)
+}
+
+// InternalError returns a 500 problem: the server failed.
+func InternalError(detail ref string) Problem {
+	return ProblemOf(StatusInternalServerError, detail)
+}
+
+// ServiceUnavailable returns a 503 problem: the server cannot answer
+// now.
+func ServiceUnavailable(detail ref string) Problem {
+	return ProblemOf(StatusServiceUnavailable, detail)
+}
+
+// acceptsJSON reports whether a request's Accept field takes a problem
+// as JSON: no Accept field, one that names JSON, or one that takes
+// anything.
+func acceptsJSON(head ref Header) bool {
+	named := false
+	for _, entry := range ref head.fields {
+		if head.named(entry, acceptField) {
+			named = true
+			text := head.text[entry.value.from:entry.value.to]
+			if text.Find("json".Bytes()).IsSome() || text.Find("*/*".Bytes()).IsSome() {
+				return true
+			}
+		}
+	}
+
+	return !named
+}
+
+// appendJSONString writes text as a JSON string, RFC 8259 section 7: a
+// quote and a backslash escaped, and control characters as \u escapes.
+func appendJSONString(output mut []byte, text ref []byte) {
+	output.Push('"')
+	for _, character := range text {
+		if character == '"' || character == '\\' {
+			output.Push('\\')
+			output.Push(character)
+		} else if character < ' ' {
+			output.Extend("\\u00".Bytes())
+			output.Push(hexDigits.Bytes()[character>>4])
+			output.Push(hexDigits.Bytes()[character&15])
+		} else {
+			output.Push(character)
+		}
+	}
+
+	output.Push('"')
+}
+
+// problemFromJSON reads a problem written as RFC 9457 section 3.1's JSON
+// object, its members type, title and detail, with status, the response's
+// own: section 3.1.2 makes the member status advisory, and a member that
+// differed must not make a failure read as a success. A body that is no
+// object is None.
+func problemFromJSON(text ref string, status int) Problem? {
+	document := json.Parse(text).Ok()?
+	root := document.Root()
+	if document.Kind(root) != json.ObjectKind {
+		return None
+	}
+
+	problem := Problem{Status: status, Title: "", Detail: "", Type: blankProblemType}
+	if node := document.Get(root, "title") {
+		problem.Title = document.String(node) ?? ""
+	}
+
+	if node := document.Get(root, "detail") {
+		problem.Detail = document.String(node) ?? ""
+	}
+
+	if node := document.Get(root, "type") {
+		problem.Type = document.String(node) ?? blankProblemType
+	}
+
+	return Some(problem)
+}

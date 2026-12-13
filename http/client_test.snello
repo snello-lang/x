@@ -1,0 +1,567 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+	"time"
+
+	"url"
+)
+
+// clientRoutes returns the router the client's tests call.
+func clientRoutes() Router {
+	router := NewRouter()
+	router.Get("/hello", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(StatusOK).Text("hello")) })).Expect("a route")
+	router.Get("/redirect/{count}", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		count := strconv.Atoi(request.Param("count") ?? "0").UnwrapOr(0)
+		target := if count <= 1 { "/hello" } else { "/redirect/" + strconv.Itoa(count-1) }
+		return Ok(respond.Redirect(StatusFound, ref target))
+	})).Expect("a route")
+
+	router.Any("/see-other", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.Redirect(StatusSeeOther, "/method")) })).Expect("a route")
+	router.Any("/temporary", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.Redirect(StatusTemporaryRedirect, "/method")) })).Expect("a route")
+	router.Any("/method", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		body := request.Bytes()?
+		reply := request.Method() + " " + string(body) + " " + (request.Header().Get("Authorization") ?? "-")
+		return Ok(respond.With(StatusOK).Text(ref reply))
+	})).Expect("a route")
+
+	router.Get("/cookie/set", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		return Ok(respond.With(StatusOK).Cookie(ref Cookie{Name: "id", Value: "seven", Path: "/", Expires: None}).Text("set"))
+	})).Expect("a route")
+
+	router.Get("/cookie/echo", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(StatusOK).Text(request.Cookie("id") ?? "none")) })).Expect("a route")
+	router.Get("/auth", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(StatusOK).Text(request.Header().Get("Authorization") ?? "none")) })).Expect("a route")
+	router.Get("/big", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(StatusOK).Header("Content-Type", "text/plain").Text(ref strings.Repeat("abc", 3000).Expect("a run"))) })).Expect("a route")
+	router.Get("/slow", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		time.Sleep(500 * time.Millisecond)
+		return Ok(respond.With(StatusOK).Text("late"))
+	})).Expect("a route")
+
+	router.Get("/port", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(StatusOK).Text(request.RemoteAddr())) })).Expect("a route")
+	router.Get("/conflict", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Err(Conflict("item 7 is taken")) })).Expect("a route")
+	router.Get("/teapot", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(418).Text("short and stout")) })).Expect("a route")
+	router.Get("/query", Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Ok(respond.With(StatusOK).Text(request.RawQuery())) })).Expect("a route")
+	router.Post("/items", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		request.Bytes()?
+		return Ok(respond.With(StatusCreated).Header("Content-Type", "application/json").Text("{\"name\":\"ada\",\"count\":3}"))
+	})).Expect("a route")
+
+	return router
+}
+
+// A jar of the tests: it keeps every cookie it is given and sends them
+// all.
+struct allCookies impl CookieJar {
+	kept sync.Arc<sync.Mutex<[]Cookie>>
+}
+
+func (a ref allCookies) SetCookies(target ref url.URL, cookies ref []Cookie) {
+	guard := a.kept.Get().Lock()
+	for _, cookie := range cookies {
+		guard.Get().Push(Cookie{Name: cookie.Name.Clone(), Value: cookie.Value.Clone(), Expires: None})
+	}
+}
+
+func (a ref allCookies) Cookies(target ref url.URL) []Cookie {
+	guard := a.kept.Get().Lock()
+	cookies := []Cookie{}
+	for _, cookie := range ref *guard.Get() {
+		cookies.Push(Cookie{Name: cookie.Name.Clone(), Value: cookie.Value.Clone(), Expires: None})
+	}
+
+	return cookies
+}
+
+// base returns the URL of the server at port.
+func base(port int) string {
+	return "http://127.0.0.1:" + strconv.Itoa(port)
+}
+
+// An item of the tests' JSON.
+struct item impl Reflect {
+	name  string
+	count int
+}
+
+// A GET reads its response's status, fields and body in one line; the
+// connection goes back to the pool and the next request reuses it.
+func TestClientGetAndPool() {
+	server, port := startServer(clientRoutes(), Settings{})
+	client := NewClient(ClientSettings{})
+	response := client.Get(ref (base(port) + "/hello")).Send().Expect("a response")
+	expect.Equal(response.StatusCode(), StatusOK)
+	expect.Equal(ref response.Status(), ref "200 OK")
+	expect.Equal(ref response.ContentLength(), ref Some(i64(5)))
+	expect.Equal(ref response.Text().Expect("a body"), ref "hello")
+
+	ports := []string{}
+	for i := 0; i < 5; i++ {
+		ports.Push(client.Get(ref (base(port) + "/port")).Send().Expect("a response").Text().Expect("a body"))
+	}
+
+	for _, seen := range ref ports {
+		expect.Equal(seen, ref ports[0])
+	}
+
+	server.Close()
+}
+
+// The package's functions send through the default client.
+func TestDefaultClient() {
+	server, port := startServer(clientRoutes(), Settings{})
+	expect.Equal(ref Get(ref (base(port) + "/hello")).Send().Expect("a response").Text().Expect("a body"), ref "hello")
+	expect.Equal(Head(ref (base(port) + "/hello")).Send().Expect("a response").StatusCode(), StatusOK)
+	server.Close()
+}
+
+// A body set as JSON goes with its type; a body read as JSON gives the
+// value; a query step adds to the URL's query, encoded.
+func TestClientJSONAndQuery() {
+	server, port := startServer(clientRoutes(), Settings{})
+	created := Post(ref (base(port) + "/items")).JSON(ref item{name: "ada", count: 3}).Send().Expect("a response")
+	expect.Equal(created.StatusCode(), StatusCreated)
+	decoded := created.JSON<item>().Expect("an item")
+	expect.Equal(ref decoded.name, ref "ada")
+	expect.Equal(decoded.count, 3)
+
+	query := Get(ref (base(port) + "/query?a=1")).Query("b", "two words").Send().Expect("a response").Text().Expect("a body")
+	expect.Equal(ref query, ref "a=1&b=two+words")
+	server.Close()
+}
+
+// A non-2xx status is a problem: the server's own, read from its
+// problem+json, as it answered it, or one of the status with the body as
+// detail; a 2xx response passes.
+func TestErrorForStatus() {
+	server, port := startServer(clientRoutes(), Settings{})
+	conflict := Get(ref (base(port) + "/conflict")).Send().Expect("a response").ErrorForStatus().Err().Expect("a problem")
+	expect.Equal(conflict.Status, StatusConflict)
+	expect.Equal(ref conflict.Title, ref "Conflict")
+	expect.Equal(ref conflict.Detail, ref "item 7 is taken")
+
+	teapot := Get(ref (base(port) + "/teapot")).Send().Expect("a response").ErrorForStatus().Err().Expect("a problem")
+	expect.Equal(teapot.Status, 418)
+	expect.Equal(ref teapot.Detail, ref "short and stout")
+
+	expect.True(Get(ref (base(port) + "/hello")).Send().Expect("a response").ErrorForStatus().IsOk())
+	server.Close()
+}
+
+// A handler that calls another service passes that service's problem to
+// its own client with ?, nothing written to map it.
+func TestProblemsCrossServices() {
+	upstream, upstreamPort := startServer(clientRoutes(), Settings{})
+	gateway := NewRouter()
+	gateway.Get("/item", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		text := Get(ref (base(upstreamPort) + "/conflict")).Send()?.ErrorForStatus()?.Text()?
+		return Ok(respond.With(StatusOK).Text(ref text))
+	})).Expect("a route")
+
+	gateway.Get("/down", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+		text := Get("http://127.0.0.1:1/").Send()?.Text()?
+		return Ok(respond.With(StatusOK).Text(ref text))
+	})).Expect("a route")
+
+	server, port := startServer(gateway, Settings{})
+	passed := Get(ref (base(port) + "/item")).Send().Expect("a response")
+	expect.Equal(passed.StatusCode(), StatusConflict)
+	expect.Contains(ref passed.Text().Expect("a body"), "\"detail\":\"item 7 is taken\"")
+	expect.Equal(Get(ref (base(port) + "/down")).Send().Expect("a response").StatusCode(), StatusBadGateway)
+	server.Close()
+	upstream.Close()
+}
+
+// Redirects are followed, ten at most; 303 turns a POST into a GET with
+// no body, 307 keeps both.
+func TestClientRedirects() {
+	server, port := startServer(clientRoutes(), Settings{})
+	client := NewClient(ClientSettings{})
+	followed := client.Get(ref (base(port) + "/redirect/5")).Send().Expect("a response")
+	expect.Equal(ref followed.URL().Path(), ref "/hello")
+	expect.Equal(ref followed.Text().Expect("a body"), ref "hello")
+
+	tooMany := client.Get(ref (base(port) + "/redirect/11")).Send().Err().Expect("a problem")
+	expect.Equal(tooMany.Status, StatusBadGateway)
+	limited := NewClient(ClientSettings{Redirects: 0})
+	expect.Equal(limited.Get(ref (base(port) + "/redirect/1")).Send().Expect("a response").StatusCode(), StatusFound)
+
+	seeOther := client.Post(ref (base(port) + "/see-other")).Text("data").Send().Expect("a response")
+	expect.Equal(ref seeOther.Text().Expect("a body"), ref "GET  -")
+	temporary := client.Post(ref (base(port) + "/temporary")).Text("data").Send().Expect("a response")
+	expect.Equal(ref temporary.Text().Expect("a body"), ref "POST data -")
+	server.Close()
+}
+
+// Credentials go from the URL's user or BasicAuth, and a redirect to
+// another host drops them.
+func TestClientBasicAuth() {
+	server, port := startServer(clientRoutes(), Settings{})
+	fromURL := Get(ref ("http://ada:secret@127.0.0.1:" + strconv.Itoa(port) + "/auth")).Send().Expect("a response")
+	expect.Equal(ref fromURL.Text().Expect("a body"), ref "Basic YWRhOnNlY3JldA==")
+	set := Get(ref (base(port) + "/auth")).BasicAuth("ada", "secret").Send().Expect("a response")
+	expect.Equal(ref set.Text().Expect("a body"), ref "Basic YWRhOnNlY3JldA==")
+
+	original := Get("http://a.test/x").BasicAuth("ada", "secret").resolved().Expect("a request")
+	elsewhere := original.redirected(url.Parse("http://b.test/y").Expect("a URL"), StatusFound)
+	expect.False(elsewhere.header.Has("Authorization"))
+	same := original.redirected(url.Parse("http://a.test/z").Expect("a URL"), StatusFound)
+	expect.True(same.header.Has("Authorization"))
+	server.Close()
+}
+
+// The jar is given the cookies a response sets and sends them back; a
+// request's own Cookie step adds one.
+func TestClientCookies() {
+	server, port := startServer(clientRoutes(), Settings{})
+	jar := allCookies{kept: sync.NewArc(sync.NewMutex([]Cookie{}))}
+	client := NewClientWithJar(ClientSettings{}, jar)
+	client.Get(ref (base(port) + "/cookie/set")).Send().Expect("a response").Text().Expect("a body")
+	expect.Equal(ref client.Get(ref (base(port) + "/cookie/echo")).Send().Expect("a response").Text().Expect("a body"), ref "seven")
+	expect.Equal(ref Get(ref (base(port) + "/cookie/echo")).Cookie("id", "eight").Send().Expect("a response").Text().Expect("a body"), ref "eight")
+	server.Close()
+}
+
+// The client asks for gzip and decodes it, the coding's fields taken off;
+// a request that names its own Accept-Encoding gets the body as it is.
+func TestClientGzip() {
+	server, port := startServer(Compressed(clientRoutes()), Settings{})
+	decoded := Get(ref (base(port) + "/big")).Send().Expect("a response")
+	expect.True(decoded.Header().Get("Content-Encoding").IsNone())
+	expect.True(decoded.ContentLength().IsNone())
+	expect.Equal(len(decoded.Bytes().Expect("a body")), 9000)
+
+	raw := Get(ref (base(port) + "/big")).Header("Accept-Encoding", "gzip").Send().Expect("a response")
+	expect.Equal(ref raw.Header().Get("Content-Encoding"), ref Some("gzip"))
+	expect.True(len(raw.Bytes().Expect("a body")) < 9000)
+	server.Close()
+}
+
+// A request past its timeout is a 504 problem; one in a cancelled scope,
+// or past a task.Within deadline, stops.
+func TestClientTimeoutAndCancellation() {
+	server, port := startServer(clientRoutes(), Settings{})
+	failed := Get(ref (base(port) + "/slow")).Timeout(100 * time.Millisecond).Send().Err().Expect("a timeout")
+	expect.Equal(failed.Status, StatusGatewayTimeout)
+	outcome := task.Within(100*time.Millisecond, func() bool { return Get(ref (base(port) + "/slow")).Send().IsOk() })
+	expect.True(outcome.IsNone())
+	server.Close()
+}
+
+// A request the client cannot send is a 500 problem that says why:
+// https://, another scheme, a malformed URL, a method that is no token.
+func TestClientRefusals() {
+	https := Get("https://example.com/").Send().Err().Expect("a problem")
+	expect.Equal(https.Status, StatusInternalServerError)
+	expect.Contains(ref https.Detail, "HTTPS is not built yet")
+	expect.True(Get("ftp://example.com/").Send().IsErr())
+	expect.True(Get("http://[::1").Send().IsErr())
+	expect.True(defaultClient.Get().Request("B AD", "http://a.test/").Send().IsErr())
+}
+
+// cannedServer answers one connection with reply after reading its
+// request, sends what it read on seen, and closes.
+func cannedServer(reply string, seen chan<- string) int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener, sent chan<- string, answer string) {
+		connection := owned.Accept().Expect("a connection")
+		buffer := make([]byte, 4096)
+		count := connection.Read(mut buffer).UnwrapOr(0)
+		sent <- string(buffer[:count])
+		connection.WriteString(ref answer).Ok()
+	}(listener, seen, reply)
+
+	return port
+}
+
+// A body ended by the connection's close, interim 1xx responses before
+// the final one, and a chunked body are read as RFC 9112 frames them.
+func TestClientFramings() {
+	seen := make(chan string, 3)
+	client := NewClient(ClientSettings{})
+	closed := cannedServer("HTTP/1.1 200 OK\r\n\r\nuntil the close", seen.Clone())
+	expect.Equal(ref client.Get(ref (base(closed) + "/")).Send().Expect("a response").Text().Expect("a body"), ref "until the close")
+
+	interim := cannedServer("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok", seen.Clone())
+	created := client.Get(ref (base(interim) + "/")).Send().Expect("a response")
+	expect.Equal(created.StatusCode(), StatusCreated)
+	expect.True(created.Header().Get("Link").IsNone())
+
+	chunked := cannedServer("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", seen.Clone())
+	expect.Equal(ref client.Get(ref (base(chunked) + "/")).Send().Expect("a response").Text().Expect("a body"), ref "abcde")
+	request := <-seen ?? ""
+	expect.HasPrefix(ref request, "GET / HTTP/1.1\r\nHost: 127.0.0.1:")
+	expect.Contains(ref request, "User-Agent: snello-http-client/1.1\r\n")
+	expect.Contains(ref request, "Accept-Encoding: gzip\r\n")
+}
+
+// A request through a proxy is sent to it in absolute form, with the
+// proxy's credentials.
+func TestClientProxy() {
+	seen := make(chan string, 1)
+	proxyPort := cannedServer("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nproxied", seen.Clone())
+	proxy := parseProxyConfig(ref ("http://user:pass@127.0.0.1:" + strconv.Itoa(proxyPort)), "skip.test")
+	pool := connectionPool{idle: []idleConnection{}, counts: []hostCount{}}
+	client := Client{shared: sync.NewArc(clientShared{settings: ClientSettings{}, pool: sync.NewMutex(pool), proxy: proxy, jar: None})}
+	response := client.Get("http://far.example.test/page?x=1").Send().Expect("a response")
+	expect.Equal(ref response.Text().Expect("a body"), ref "proxied")
+	request := <-seen ?? ""
+	expect.HasPrefix(ref request, "GET http://far.example.test/page?x=1 HTTP/1.1\r\n")
+	expect.Contains(ref request, "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+}
+
+// cannedReplies answers one connection after another, each with the next
+// reply after reading its request, and closes each after its reply.
+func cannedReplies(replies []string) int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener, answers []string) {
+		for _, answer := range ref answers {
+			connection := owned.Accept().Expect("a connection")
+			buffer := make([]byte, 4096)
+			connection.Read(mut buffer).UnwrapOr(0)
+			connection.WriteString(answer).Ok()
+		}
+	}(listener, replies)
+
+	return port
+}
+
+// Sixteen interim responses are read and the seventeenth refused, and a
+// head's bytes are counted from the first interim response's, so that
+// heads each under the limit cannot pass it together.
+func TestClientInterimLimits() {
+	early := "HTTP/1.1 103 Early Hints\r\n\r\n"
+	final := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	sixteen := cannedReplies([]string{strings.Repeat(early, 16).Expect("a run") + final})
+	expect.Equal(Get(ref (base(sixteen) + "/")).Send().Expect("a response").StatusCode(), StatusOK)
+	seventeen := cannedReplies([]string{strings.Repeat(early, 17).Expect("a run") + final})
+	expect.Equal(Get(ref (base(seventeen) + "/")).Send().Err().Expect("a problem").Status, StatusBadGateway)
+
+	small := NewClient(ClientSettings{MaxHeaderBytes: 64})
+	alone := cannedReplies([]string{"HTTP/1.1 200 OK\r\nX-Pad: aaaaaaaaaa\r\nContent-Length: 0\r\n\r\n"})
+	expect.Equal(small.Get(ref (base(alone) + "/")).Send().Expect("a response").StatusCode(), StatusOK)
+	large := cannedReplies([]string{"HTTP/1.1 200 OK\r\nX-Pad: " + strings.Repeat("a", 60).Expect("a run") + "\r\nContent-Length: 0\r\n\r\n"})
+	expect.Equal(small.Get(ref (base(large) + "/")).Send().Err().Expect("a problem").Status, StatusBadGateway) // read whole in one read
+	together := cannedReplies([]string{"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nX-Pad: aaaaaaaaaa\r\nContent-Length: 0\r\n\r\n"})
+	expect.Equal(small.Get(ref (base(together) + "/")).Send().Err().Expect("a problem").Status, StatusBadGateway)
+}
+
+// A problem's status member is not the status: a 503 whose problem says
+// 200 stays a 503, its title kept.
+func TestProblemStatusFromTheLine() {
+	body := "{\"status\":200,\"title\":\"Busy\"}"
+	port := cannedReplies([]string{"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: " + strconv.Itoa(body.Len()) + "\r\n\r\n" + body})
+	problem := Get(ref (base(port) + "/")).Send().Expect("a response").ErrorForStatus().Err().Expect("a problem")
+	expect.Equal(problem.Status, StatusServiceUnavailable)
+	expect.Equal(ref problem.Title, ref "Busy")
+}
+
+// The program's own cookies go with the jar's in one Cookie field; a
+// name that is no token is left out; a redirect to another host drops
+// the program's cookies and keeps them on the same host.
+func TestClientCookiesWithJar() {
+	seen := make(chan string, 1)
+	port := cannedServer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", seen.Clone())
+	jar := allCookies{kept: sync.NewArc(sync.NewMutex([]Cookie{Cookie{Name: "id", Value: "seven", Expires: None}}))}
+	client := NewClientWithJar(ClientSettings{}, jar)
+	client.Get(ref (base(port) + "/")).Cookie("theme", "dark").Cookie("b ad", "x").Send().Expect("a response")
+	request := <-seen ?? ""
+	expect.Contains(ref request, "\r\nCookie: theme=dark; id=seven\r\n")
+
+	original := Get("http://a.test/x").Cookie("theme", "dark").resolved().Expect("a request")
+	expect.Equal(ref original.redirected(url.Parse("http://b.test/y").Expect("a URL"), StatusFound).cookies, ref "")
+	expect.Equal(ref original.redirected(url.Parse("http://a.test/z").Expect("a URL"), StatusFound).cookies, ref "theme=dark")
+}
+
+// A HEAD stays a HEAD through a 301 or 302, where another method becomes
+// a GET.
+func TestRedirectKeepsHead() {
+	head := Head("http://a.test/x").resolved().Expect("a request")
+	expect.Equal(ref head.redirected(url.Parse("http://a.test/y").Expect("a URL"), StatusMovedPermanently).method, ref "HEAD")
+	expect.Equal(ref head.redirected(url.Parse("http://a.test/y").Expect("a URL"), StatusFound).method, ref "HEAD")
+	post := Post("http://a.test/x").Text("data").resolved().Expect("a request")
+	expect.Equal(ref post.redirected(url.Parse("http://a.test/y").Expect("a URL"), StatusMovedPermanently).method, ref "GET")
+}
+
+// A kept connection the server closed is tried again on a new one for a
+// GET; a POST, which a second sending could repeat, is not.
+func TestClientRetryOnStaleConnection() {
+	reply := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	fresh := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh"
+	client := NewClient(ClientSettings{})
+	again := cannedReplies([]string{reply.Clone(), fresh.Clone()})
+	expect.Equal(ref client.Get(ref (base(again) + "/")).Send().Expect("a response").Text().Expect("a body"), ref "ok")
+	time.Sleep(50 * time.Millisecond)
+	expect.Equal(ref client.Get(ref (base(again) + "/")).Send().Expect("a response").Text().Expect("a body"), ref "fresh")
+
+	once := cannedReplies([]string{reply.Clone(), fresh.Clone()})
+	expect.Equal(ref client.Post(ref (base(once) + "/")).Text("a").Send().Expect("a response").Text().Expect("a body"), ref "ok")
+	time.Sleep(50 * time.Millisecond)
+	expect.Equal(client.Post(ref (base(once) + "/")).Text("b").Send().Err().Expect("a problem").Status, StatusBadGateway)
+	expect.Equal(ref client.Get(ref (base(once) + "/")).Send().Expect("a response").Text().Expect("a body"), ref "fresh")
+}
+
+// A body read whole stops at MaxBodyBytes; an error's body is read to a
+// bound of its own, its first bytes the problem's detail.
+func TestClientBodyLimits() {
+	server, port := startServer(clientRoutes(), Settings{})
+	small := NewClient(ClientSettings{MaxBodyBytes: 100})
+	expect.Equal(small.Get(ref (base(port) + "/big")).Send().Expect("a response").Text().Err().Expect("a problem").Status, StatusBadGateway)
+	expect.Equal(ref small.Get(ref (base(port) + "/hello")).Send().Expect("a response").Text().Expect("a body"), ref "hello")
+	server.Close()
+
+	huge := strings.Repeat("x", 70000).Expect("a run")
+	errorPort := cannedReplies([]string{"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 70000\r\n\r\n" + huge})
+	problem := Get(ref (base(errorPort) + "/")).Send().Expect("a response").ErrorForStatus().Err().Expect("a problem")
+	expect.Equal(problem.Status, 418)
+	expect.Equal(problem.Detail.Len(), problemDetailLimit)
+}
+
+// The pool closes the connections idle past the timeout as it is swept,
+// and keeps the others.
+func TestPoolSweep() {
+	server, port := startServer(clientRoutes(), Settings{})
+	client := NewClient(ClientSettings{})
+	client.Get(ref (base(port) + "/hello")).Send().Expect("a response").Text().Expect("a body")
+	key := "127.0.0.1:" + strconv.Itoa(port)
+	{
+		pool := client.shared.Get().pool.Lock()
+		pool.Get().sweep(time.Now(), time.Second)
+		expect.Equal(len(pool.Get().idle), 1)
+		pool.Get().sweep(time.Now().Add(2*time.Second), time.Second)
+		expect.Equal(len(pool.Get().idle), 0)
+		expect.Equal(pool.Get().count(ref key), 0)
+	}
+
+	server.Close()
+}
+
+// After 101 the connection speaks another protocol, and it does not go
+// back to the pool.
+func TestSwitchingProtocolsNotKept() {
+	port := cannedReplies([]string{"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"})
+	client := NewClient(ClientSettings{})
+	{
+		response := client.Get(ref (base(port) + "/")).Send().Expect("a response")
+		expect.Equal(response.StatusCode(), StatusSwitchingProtocols)
+	}
+
+	expect.Equal(len(client.shared.Get().pool.Lock().Get().idle), 0)
+}
+
+// textOf returns the body of a GET of target through client, or None
+// when the request or the read fails.
+func textOf(client ref Client, target ref string) string? {
+	response := client.Get(target).Send().Ok() ?? return None
+	return response.Text().Ok()
+}
+
+// One client serves many tasks at once through clones of its handle:
+// every request is answered, and the connections come from the one pool
+// the clones share, never more than the tasks running at once.
+func TestClientSharedAcrossTasks() {
+	server, port := startServer(clientRoutes(), Settings{})
+	client := NewClient(ClientSettings{})
+	tasks := 8
+	done := make(chan bool, tasks)
+	for i := 0; i < tasks; i++ {
+		spawn func(shared Client, target string, finished chan<- bool) {
+			answered := true
+			for request := 0; request < 50; request++ {
+				answered = answered && (textOf(ref shared, ref target) ?? "") == "hello"
+			}
+
+			finished <- answered
+		}(client.Clone(), base(port)+"/hello", done.Clone())
+	}
+
+	for i := 0; i < tasks; i++ {
+		expect.True(<-done ?? false)
+	}
+
+	key := "127.0.0.1:" + strconv.Itoa(port)
+	{
+		pool := client.shared.Get().pool.Lock()
+		expect.True(len(pool.Get().idle) >= 1)
+		expect.True(pool.Get().count(ref key) <= tasks)
+	}
+
+	server.Close()
+}
+
+// Only a connection's end, a reset or a broken pipe is a kept connection
+// gone stale; any other failure says the server answered, and is not
+// sent again.
+func TestStaleFailure() {
+	expect.True(staleFailure(io.UnexpectedEOF))
+	expect.True(staleFailure(io.Reset))
+	expect.True(staleFailure(io.BrokenPipe))
+	expect.False(staleFailure(io.Other))
+	expect.False(staleFailure(io.TimedOut))
+	expect.False(staleFailure(io.Cancelled))
+}
+
+// The body's framing is the client's: a Content-Length the program set
+// gives way to the body's own, so no byte of the body is left to be read
+// as the next request.
+func TestClientOwnsFraming() {
+	seen := make(chan string, 1)
+	port := cannedServer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", seen.Clone())
+	Post(ref (base(port) + "/")).Header("Content-Length", "5").Header("Transfer-Encoding", "chunked").Text("more than five bytes").Send().Expect("a response")
+	request := <-seen ?? ""
+	expect.Contains(ref request, "\r\nContent-Length: 20\r\n")
+	expect.False(request.Contains("Content-Length: 5\r\n"))
+	expect.False(request.Contains("Transfer-Encoding"))
+}
+
+// cannedTogether answers connections as they come, each in a task of its
+// own after wait, the nth with the nth reply, and closes each after its
+// reply.
+func cannedTogether(replies []string, wait time.Duration) int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener, answers []string, pause time.Duration) {
+		for _, answer := range ref answers {
+			connection := owned.Accept().Expect("a connection")
+			spawn func(accepted net.Conn, reply string, delay time.Duration) {
+				buffer := make([]byte, 4096)
+				accepted.Read(mut buffer).UnwrapOr(0)
+				time.Sleep(delay)
+				accepted.WriteString(ref reply).Ok()
+			}(connection, answer.Clone(), pause)
+		}
+	}(listener, replies, wait)
+
+	return port
+}
+
+// With two kept connections the server has closed, the retry dials a
+// new one rather than taking the second stale one.
+func TestRetryDials() {
+	ok := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	port := cannedTogether([]string{ok.Clone(), ok.Clone(), "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh"}, 100*time.Millisecond)
+	client := NewClient(ClientSettings{})
+	done := make(chan bool, 2)
+	for i := 0; i < 2; i++ {
+		spawn func(shared Client, target string, finished chan<- bool) {
+			finished <- (textOf(ref shared, ref target) ?? "") == "ok"
+		}(client.Clone(), base(port)+"/", done.Clone())
+	}
+
+	expect.True(<-done ?? false)
+	expect.True(<-done ?? false)
+	expect.Equal(len(client.shared.Get().pool.Lock().Get().idle), 2)
+	time.Sleep(50 * time.Millisecond)
+	expect.Equal(ref textOf(ref client, ref (base(port)+"/")), ref Some("fresh"))
+}

@@ -1,0 +1,94 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// Every kind of segment is read: a literal, decoded; an expression of
+// one segment; one of the rest; a trailing slash, a segment of its own.
+func TestParseTemplate() {
+	parsed := parseTemplate(MethodGet, "/items/{id}/a%20b/{+rest}").Expect("a template")
+	expect.Equal(ref parsed.method, ref "GET")
+	expect.Equal(len(parsed.segments), 4)
+	expect.True(parsed.segments[1].kind == wildSegment)
+	expect.Equal(ref parsed.segments[2].text, ref "a b")
+	expect.True(parsed.segments[3].kind == restSegment)
+	expect.Equal(ref parsed.segments[3].text, ref "rest")
+
+	slash := parseTemplate(anyMethod, "/static/").Expect("a template")
+	expect.Equal(len(slash.segments), 2)
+	expect.Equal(ref slash.segments[1].text, ref slashSegment)
+	expect.False(slash.lastIsRest())
+
+	dotted := parseTemplate(anyMethod, "/{user.id}").Expect("a template")
+	expect.Equal(ref dotted.segments[0].text, ref "user.id")
+}
+
+// Templates outside the subset a route matches are refused, each with
+// its reason.
+func TestParseTemplateRefused() {
+	for _, text := range []string{
+		"",
+		"items",
+		"/a//b",
+		"/{+a}/b",
+		"/a{b}",
+		"/{a}.json",
+		"/{a}/{a}",
+		"/{}",
+		"/{#a}",
+		"/{/a}",
+		"/{a.}",
+		"/{a..b}",
+		"/a%2",
+	} {
+		expect.True(parseTemplate(anyMethod, ref text).IsErr())
+	}
+
+	expect.True(parseTemplate("G(T", "/a").IsErr())
+}
+
+// A route wins over another when it matches a strict subset of its
+// requests: by method, by path, both; two that overlap with neither
+// winning, or the same twice, conflict.
+func TestRouteRelations() {
+	cases := [][5]string{
+		{"", "/a", "", "/a", "equivalent"},
+		{"", "/a", "", "/b", "disjoint"},
+		{"", "/{x}", "", "/a", "moreGeneral"},
+		{"", "/a/{+x}", "", "/a/b", "moreGeneral"},
+		{"", "/a/{+x}", "", "/a/", "moreGeneral"},
+		{"", "/a/", "", "/a/b", "disjoint"},
+		{"", "/{+x}", "", "/a/{x}", "moreGeneral"},
+		{"GET", "/a", "", "/a", "moreSpecific"},
+		{"GET", "/a", "HEAD", "/a", "moreGeneral"},
+		{"GET", "/a", "POST", "/a", "disjoint"},
+		{"GET", "/{x}", "", "/a", "overlaps"},
+		{"", "/{x}/b", "", "/a/{y}", "overlaps"},
+		{"", "/{x}", "", "/", "disjoint"},
+		{"", "/a/{x}", "", "/a/", "disjoint"},
+	}
+
+	for _, example := range ref cases {
+		parsed := parseTemplate(ref example[0], ref example[1]).Expect("a template")
+		other := parseTemplate(ref example[2], ref example[3]).Expect("a template")
+		got := match parsed.compare(ref other) {
+			equivalent => "equivalent",
+			moreGeneral => "moreGeneral",
+			moreSpecific => "moreSpecific",
+			overlaps => "overlaps",
+			disjoint => "disjoint",
+		}
+
+		if got != example[4] {
+			expect.Failf("%s %s against %s %s: got %s, want %s", example[0], example[1], example[2], example[3], got, example[4])
+		}
+	}
+
+	conflicting := parseTemplate(MethodGet, "/{x}").Expect("a template")
+	expect.True(conflicting.conflicts(ref parseTemplate(anyMethod, "/a").Expect("a template")))
+	expect.True(conflicting.conflicts(ref parseTemplate(MethodGet, "/{y}").Expect("a template")))
+	expect.False(conflicting.conflicts(ref parseTemplate(MethodGet, "/a").Expect("a template")))
+}

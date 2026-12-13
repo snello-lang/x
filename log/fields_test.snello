@@ -1,0 +1,86 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package log
+
+import (
+	"expect"
+	"time"
+)
+
+// A quotingCase is a string and how each form writes it as a value.
+struct quotingCase {
+	value string
+	text  string
+	json  string
+}
+
+// Strings are quoted in the text form when they must be, and escaped in
+// the JSON form as RFC 8259 says.
+func TestQuoting() {
+	cases := []quotingCase{
+		quotingCase{value: "plain", text: "plain", json: "\"plain\""},
+		quotingCase{value: "", text: "\"\"", json: "\"\""},
+		quotingCase{value: "a b", text: "\"a b\"", json: "\"a b\""},
+		quotingCase{value: "k=v", text: "\"k=v\"", json: "\"k=v\""},
+		quotingCase{value: "say \"hi\"", text: "\"say \\\"hi\\\"\"", json: "\"say \\\"hi\\\"\""},
+		quotingCase{value: "back\\slash", text: "back\\slash", json: "\"back\\\\slash\""},
+		quotingCase{value: "line\nbreak", text: "\"line\\nbreak\"", json: "\"line\\nbreak\""},
+		quotingCase{value: "tab\there", text: "\"tab\\there\"", json: "\"tab\\there\""},
+		quotingCase{value: "bell\x07", text: "\"bell\\a\"", json: "\"bell\\u0007\""},
+		quotingCase{value: "café", text: "café", json: "\"café\""},
+		quotingCase{value: "no\u00a0break", text: "\"no\\u00a0break\"", json: "\"no\u00a0break\""},
+		quotingCase{value: "sep\u2028", text: "\"sep\\u2028\"", json: "\"sep\\u2028\""},
+	}
+
+	for _, c := range ref cases {
+		text := []byte{}
+		appendTextValue(mut text, ref c.value)
+		expect.Equal(ref text.Text(), ref c.text)
+		json := []byte{}
+		appendJSONString(mut json, ref c.value)
+		expect.Equal(ref json.Text(), ref c.json)
+	}
+}
+
+// A byte that is not UTF-8 is quoted in the text form and written as
+// � in the JSON form.
+func TestInvalidUTF8() {
+	bad := []byte{'a', 0xff, 'b'}
+	expect.True(needsTextQuote(bad.Text()))
+	json := []byte{}
+	appendJSONString(mut json, bad.Text())
+	expect.Equal(ref json.Text(), ref "\"a\\ufffdb\"")
+}
+
+// A time is written in RFC 3339 in UTC with milliseconds, its fields
+// padded.
+func TestAppendTime() {
+	b := []byte{}
+	appendTime(mut b, time.Unix(1, 5000000))
+	expect.Equal(ref b.Text(), ref "1970-01-01T00:00:01.005Z")
+}
+
+// A number is padded with zeros to its width, and a negative one is
+// written whole.
+func TestAppendPadded() {
+	b := []byte{}
+	appendPadded(mut b, 7, 3)
+	b.Push(' ')
+	appendPadded(mut b, 123, 3)
+	b.Push(' ')
+	appendPadded(mut b, 12345, 4)
+	b.Push(' ')
+	appendPadded(mut b, -5, 4)
+	expect.Equal(ref b.Text(), ref "007 123 12345 -5")
+}
+
+// A key that must be quoted is quoted whole, with its groups' path.
+func TestQuotedKey() {
+	f := emptyFields(textForm)
+	f.group("my group")
+	f.integer("a", 1)
+	f.integer("b c", 2)
+	expect.Equal(ref f.line.Text(), ref " \"my group.a\"=1 \"my group.b c\"=2")
+}

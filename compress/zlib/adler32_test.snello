@@ -1,0 +1,23 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package zlib
+
+import (
+	"expect"
+	"os"
+)
+
+// The Adler-32 of nothing is one, of a word the RFC's example sum, and of
+// the text, past many blocks of 5,552 bytes, the one zlib's own library
+// gives.
+func TestAdler32() {
+	expect.Equal(ref updateAdler(adlerStart, ref []byte{}), ref u32(1))
+	expect.Equal(ref updateAdler(adlerStart, ref []byte("Wikipedia")), ref u32(0x11e60398))
+	text := os.ReadFile("../testdata/text.in").Expect("the text")
+	want := os.ReadFile("../testdata/text.adler32").Expect("its sum")
+	expect.Equal(ref updateAdler(adlerStart, ref text), ref bigEndian(ref want))
+	halves := updateAdler(updateAdler(adlerStart, text[:7000]), text[7000:])
+	expect.Equal(ref halves, ref bigEndian(ref want))
+}

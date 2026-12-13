@@ -1,0 +1,80 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"testing"
+
+	"x/compress/flate"
+)
+
+// The stream every decompression row reads: 100,000 bytes of text, which
+// zlib wrote at level 6.
+const textStream = "../../../testdata/text-6.deflate"
+
+// The text every compression row writes: 100,000 bytes.
+const textInput = "../../../testdata/text.in"
+
+// The bytes a row reads its output into at a time.
+const readSize = 32768
+
+// BenchmarkInflate decompresses the text, read from memory, into a buffer
+// of 32 KiB a read.
+func BenchmarkInflate() {
+	source := sliceReader{data: os.ReadFile(textStream).Expect("the stream"), at: 0}
+	out := make([]byte, readSize)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source.at = 0
+		z := flate.NewReader(mut source)
+		for {
+			n := z.Read(mut out).Expect("the text")
+			if n == 0 {
+				break
+			}
+		}
+	}
+}
+
+func BenchmarkDeflate1() {
+	deflateText(1)
+}
+
+func BenchmarkDeflate6() {
+	deflateText(6)
+}
+
+func BenchmarkDeflate9() {
+	deflateText(9)
+}
+
+// deflateText compresses the text at level into a buffer kept from one
+// run to the next.
+func deflateText(level int) {
+	text := os.ReadFile(textInput).Expect("the text")
+	out := bytes.NewBuffer(make([]byte, 0, len(text)))
+	testing.ReportAllocs()
+	for testing.Loop() {
+		out.Reset()
+		z := flate.NewWriter(mut out, level).Expect("a writer")
+		z.Write(ref text).Expect("the text")
+		z.Close().Expect("the end")
+	}
+}
+
+// A sliceReader reads its data from memory, from at on.
+struct sliceReader impl io.Reader {
+	data []byte
+	at   int
+}
+
+func (r mut sliceReader) Read(p mut []byte) Result<int, io.Error> {
+	n := p.Copy(r.data[r.at:])
+	r.at += n
+	return Ok(n)
+}
