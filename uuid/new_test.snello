@@ -1,0 +1,112 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import (
+	"expect"
+	"sync"
+	"time"
+)
+
+// count is how many UUIDs a test makes, in each task; tasks how many
+// tasks make them at once.
+const count = 10_000
+const tasks = 4
+
+// A random UUID has version 4 and the RFC's variant, and no two are
+// alike.
+func TestNewRandom() {
+	seen := make(map[UUID]bool)
+	for i := 0; i < count; i++ {
+		id := expect.IsOk(NewRandom())
+		expect.Equal(ref id.Version(), ref 4)
+		expect.Equal(ref id.Variant(), ref RFC4122)
+		seen[id] = true
+	}
+
+	expect.Equal(ref len(seen), ref count)
+}
+
+// A version 7 UUID has its version, the RFC's variant and the time it
+// was count, and each orders after the one count before it.
+func TestNewV7() {
+	before := time.Now().UnixMilli()
+	last := expect.IsOk(NewV7())
+	for i := 0; i < count; i++ {
+		id := expect.IsOk(NewV7())
+		expect.Equal(ref id.Version(), ref 7)
+		expect.Equal(ref id.Variant(), ref RFC4122)
+		expect.Equal(ref id.Cmp(ref last), ref Greater)
+		last = id
+	}
+
+	after := time.Now().UnixMilli()
+	moment := expect.IsSome(last.Time()).UnixMilli()
+	expect.True(moment >= before)
+	expect.True(moment <= after+i64(count/4096+1)) // a stamp runs ahead of the clock by a millisecond for each 4,096 in one
+}
+
+// UUIDs count by several tasks at once are all different, and each
+// task's order as it count them.
+func TestNewV7FromTasks() {
+	all := sync.NewArc(sync.NewMutex([]UUID{}))
+	wg := sync.NewWaitGroup()
+	for i := 0; i < tasks; i++ {
+		wg.Spawn(func(shared sync.Arc<sync.Mutex<[]UUID>>) {
+			mine := []UUID{}
+			for k := 0; k < count; k++ {
+				mine.Push(expect.IsOk(NewV7()))
+			}
+
+			for k := 1; k < count; k++ {
+				expect.Equal(ref mine[k].Cmp(ref mine[k-1]), ref Greater)
+			}
+
+			guard := shared.Get().Lock()
+			guard.Get().Extend(ref mine)
+		}, all.Clone())
+	}
+
+	wg.Wait()
+	stamps := make(map[u64]bool)
+	for _, id := range all.Get().Lock().Get() {
+		stamps[id.high] = true // the stamp, the version between its bits
+	}
+
+	expect.Equal(ref len(stamps), ref (tasks * count))
+}
+
+// A UUID made after another task's, which it received on a channel,
+// orders after it.
+func TestNewV7AfterAnotherTask() {
+	for i := 0; i < tasks; i++ {
+		received := make(chan UUID, 1)
+		wg := sync.NewWaitGroup()
+		wg.Spawn(func(out chan UUID) {
+			out <- expect.IsOk(NewV7())
+		}, received.Clone())
+
+		wg.Wait()
+		other := <-received ?? Nil
+		expect.Equal(ref expect.IsOk(NewV7()).Cmp(ref other), ref Greater)
+	}
+}
+
+// A stamp is the clock's when it is above the last, and one above the
+// last otherwise: when the clock has stood still or stepped back.
+func TestNextStamp() {
+	ahead := lastStamp.Load() + 1000 // a quarter of a millisecond ahead, which the next tests do not see
+	expect.Equal(ref nextStamp(ahead), ref ahead)
+	expect.Equal(ref nextStamp(ahead), ref (ahead + 1))
+	expect.Equal(ref nextStamp(0), ref (ahead + 2))
+}
+
+// The stamp of a moment is its milliseconds then the fraction of the
+// millisecond in 4,096ths, and a moment before 1970 is the stamp zero.
+func TestClockStamp() {
+	expect.Equal(ref clockStamp(time.Unix(0, 1_500_000)), ref (u64(1)<<fractionBits | 2048))
+	expect.Equal(ref clockStamp(time.Unix(0, 999_999)), ref u64(4095))
+	expect.Equal(ref clockStamp(time.Unix(-1, 0)), ref u64(0))
+}

@@ -1,0 +1,81 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import "expect"
+
+// A text Parse refuses, and the Error it gives.
+struct refusal {
+	text   string
+	wanted Error
+}
+
+// Every form, in either case, reads as the same UUID.
+func TestParseForms() {
+	want := expect.IsOk(Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+	for _, text := range []string{
+		"F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6",
+		"urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+		"URN:UUID:F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6",
+		"{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}",
+		"f81d4fae7dec11d0a76500a0c91e6bf6",
+		"F81D4FAE7DEC11D0A76500A0C91E6BF6",
+	} {
+		expect.Equal(ref expect.IsOk(Parse(ref text)), ref want)
+		expect.Equal(ref expect.IsOk(ParseBytes(text.Bytes())), ref want)
+	}
+}
+
+// Text of no form's length, and a byte where a form holds another, are
+// refused at the byte at fault: the first, when there are several.
+func TestParseRefused() {
+	for _, each := range []refusal{
+		{text: "", wanted: Error{Kind: InvalidLength, Offset: 0, Byte: 0}},
+		{text: "f81d4fae-7dec-11d0-a765-00a0c91e6bf", wanted: Error{Kind: InvalidLength, Offset: 35, Byte: 0}},
+		{text: "f81d4fae-7dec-11d0-a765-00a0c91e6bf6 ", wanted: Error{Kind: InvalidLength, Offset: 37, Byte: 0}},
+		{text: "g81d4fae-7dec-11d0-a765-00a0c91e6bf6", wanted: Error{Kind: InvalidCharacter, Offset: 0, Byte: 'g'}},
+		{text: "f81d4fae-7dec-11d0-a765-00a0c91e6bfG", wanted: Error{Kind: InvalidCharacter, Offset: 35, Byte: 'G'}},
+		{text: "f81d4fae07dec-11d0-a765-00a0c91e6bf", wanted: Error{Kind: InvalidLength, Offset: 35, Byte: 0}},
+		{text: "f81d4fae07dec-11d0-a765-00a0c91e6bf6", wanted: Error{Kind: InvalidCharacter, Offset: 8, Byte: '0'}},
+		{text: "f81d4fae-7dec-11d0-a765000a0c91e6bf6", wanted: Error{Kind: InvalidCharacter, Offset: 23, Byte: '0'}},
+		{text: "f81d4fa--7dec-11d0-a765-00a0c91e6bf6", wanted: Error{Kind: InvalidCharacter, Offset: 7, Byte: '-'}},
+		{text: "f81d4fae-7dec-11d0-a765-00a0c91e6bfé", wanted: Error{Kind: InvalidLength, Offset: 37, Byte: 0}},
+		{text: "f81d4fae-7dec-11d0-a765-00a0c91e6bé", wanted: Error{Kind: InvalidCharacter, Offset: 34, Byte: 0xc3}},
+		{text: "+81d4fae-7dec-11d0-a765-00a0c91e6bf6", wanted: Error{Kind: InvalidCharacter, Offset: 0, Byte: '+'}},
+		{text: "[f81d4fae-7dec-11d0-a765-00a0c91e6bf6}", wanted: Error{Kind: InvalidCharacter, Offset: 0, Byte: '['}},
+		{text: "{f81d4fae-7dec-11d0-a765-00a0c91e6bf6]", wanted: Error{Kind: InvalidCharacter, Offset: 37, Byte: ']'}},
+		{text: "{f81d4fae-7dec-11d0-a765-00a0c91e6bfx}", wanted: Error{Kind: InvalidCharacter, Offset: 36, Byte: 'x'}},
+		{text: "{g81d4fae-7dec-11d0-a765-00a0c91e6bf6]", wanted: Error{Kind: InvalidCharacter, Offset: 1, Byte: 'g'}},
+		{text: "urn:uuix:f81d4fae-7dec-11d0-a765-00a0c91e6bf6", wanted: Error{Kind: InvalidCharacter, Offset: 7, Byte: 'x'}},
+		{text: "urn\x1auuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6", wanted: Error{Kind: InvalidCharacter, Offset: 3, Byte: 0x1a}},
+		{text: "urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf-", wanted: Error{Kind: InvalidCharacter, Offset: 44, Byte: '-'}},
+		{text: "f81d4fae-7dec11d0-a765-00a0c91e6bf6", wanted: Error{Kind: InvalidLength, Offset: 35, Byte: 0}},
+		{text: "f81d4fae7dec11d0a76500a0c91e6bf-", wanted: Error{Kind: InvalidCharacter, Offset: 31, Byte: '-'}},
+		{text: "f81d4fae7dec11d0a76500a0c91e6bf6".Replace("1", "z", 1), wanted: Error{Kind: InvalidCharacter, Offset: 2, Byte: 'z'}},
+		{text: "f81d4fae-7dec-11d0-a765-00a0c91e6bf6".Replace("-", ":", 4), wanted: Error{Kind: InvalidCharacter, Offset: 8, Byte: ':'}},
+	} {
+		got := expect.IsErr(Parse(ref each.text))
+		if got != each.wanted {
+			expect.Failf("%q: got %v, want %v", each.text, got.Error(), each.wanted.Error())
+		}
+	}
+}
+
+// The URN form's prefix is as long as its length says.
+func TestPrefixLength() {
+	expect.Equal(ref prefixLength, ref len(urnPrefix))
+}
+
+// FromBytes takes 16 bytes and refuses any other count.
+func TestFromBytes() {
+	for _, count := range []int{0, 15, 17} {
+		bytes := make([]byte, count)
+		got := expect.IsErr(FromBytes(ref bytes))
+		expect.Equal(ref got, ref Error{Kind: InvalidLength, Offset: count, Byte: 0})
+	}
+
+	bytes := make([]byte, byteLength)
+	expect.Equal(ref expect.IsOk(FromBytes(ref bytes)), ref Nil)
+}

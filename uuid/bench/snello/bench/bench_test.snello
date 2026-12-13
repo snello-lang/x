@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"testing"
+
+	"x/uuid"
+)
+
+// The UUID the reading rows read: RFC 9562's version 4 example, in the
+// text form and in the URN form.
+const text = "919108f7-52d1-4320-9bac-f847db4148a8"
+const urn = "urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8"
+
+func BenchmarkNewRandom() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = uuid.NewRandom()
+	}
+}
+
+func BenchmarkNewV7() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = uuid.NewV7()
+	}
+}
+
+func BenchmarkParse() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = uuid.Parse(text)
+	}
+}
+
+func BenchmarkParseURN() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = uuid.Parse(urn)
+	}
+}
+
+func BenchmarkString() {
+	id := uuid.Parse(text) ?? return
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = id.String()
+	}
+}
+
+func BenchmarkAppendText() {
+	id := uuid.Parse(text) ?? return
+	output := []byte{}
+	testing.ReportAllocs()
+	for testing.Loop() {
+		output.Clear()
+		id.AppendText(mut output)
+	}
+}

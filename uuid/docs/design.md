@@ -1,0 +1,86 @@
+# x/uuid: the design
+
+Status: built and measured. This note is the package's design; where building it changed a decision, the section says so and why. The README holds its use and its measurements.
+
+## What it is
+
+UUIDs as RFC 9562 defines them: read from text and bytes, written to both, and made, version 4 from random bits and version 7 ordered by time. A UUID names a thing with no registry to ask, a row of a database, a request, a file, and is the key a program hands out and reads back.
+
+The names are those of Google's `uuid` package for Go, which the Go programs reaching for UUIDs use, and of Rust's `uuid` crate where they agree: `Parse`, `ParseBytes`, `FromBytes`, `NewRandom`, `NewV7`, `Nil`, `Max`, `String`, `URN`, `Version`, `Variant`, `Time`. `AppendText` is named as the standard library names the form that appends to a program's buffer, `strconv.AppendInt`.
+
+## The value
+
+A `UUID` is a struct of two `u64` words, whose bytes, high to low, are the UUID's sixteen bytes in order. Two words, and not an array of sixteen bytes, for three reasons:
+
+- **The traits are derived.** `Eq`, `Ord` and `Hash` are written by the compiler from the fields; an array is not `Eq` in Snello, so `[16]byte` would need them written by hand.
+- **The order is the RFC's.** Comparing the first words, then the second, compares the bytes in order, which is the order of the text form and the one RFC 9562's section 6.11 names for sorting; version 7 UUIDs then order by the time they were made.
+- **The work is on words.** Reading and writing the version and variant bits, and building a UUID from random words, is a shift and a mask on a register.
+
+The value is `Copy`: 16 bytes, passed as two words, never allocated. Its zero value is the nil UUID, so a `var id uuid.UUID` is `Nil`.
+
+## Reading
+
+`Parse` reads the four forms a UUID is written in, told apart by length alone, so no form is tried and abandoned:
+
+| Length | Form |
+|---|---|
+| 36 | the text form, `f81d4fae-7dec-11d0-a765-00a0c91e6bf6`, RFC 9562's |
+| 45 | the URN form, `urn:uuid:` and the text form, RFC 9562's section 4 |
+| 38 | the text form between braces, as Windows writes a GUID |
+| 32 | the digits alone |
+
+Digits are read in either case, as the RFC asks of a reader; `urn:uuid:` in any case too, since RFC 8141 makes a URN's `urn` and its namespace case-insensitive. Its colons are compared exactly: or-ing in the lower-case bit, as the letters are compared, would take the control character 0x1a for a colon.
+
+The digits are read by a table of 256 values, each byte's digit or 0xff, as `encoding/hex` reads them. Every digit of the text is read first and the values or'ed together, and one comparison against 15 then says whether all were digits; only text that fails is gone over a second time, to find the first byte at fault. The common case, text that is a UUID, has no branch per digit.
+
+`ParseBytes` reads the same forms from bytes, for a program holding a request's or a file's bytes. `FromBytes` takes the sixteen bytes of the binary form.
+
+A refusal is an `Error` with a `Kind`, `InvalidLength` or `InvalidCharacter`, the offset and the byte at fault. It holds no copy of the text, so a refusal allocates nothing either; the message is made only when it is asked for.
+
+## Writing
+
+`String` writes the text form in lower case, as the RFC writes it, and `URN` the URN form. Each byte is written by two reads of a table of the 256 pairs of digits, into an array on the stack, which becomes the string: one allocation, the string's own. `AppendText` writes into the program's buffer and allocates nothing, for a program writing many UUIDs into one response or file.
+
+A UUID is JSON as a string of its text form, through `encoding/json`'s `Marshaler` and `Unmarshaler`; any form `Parse` reads is read back. A refusal's offset counts from the string's opening quote, which `encoding/json` adds the value's place to: the byte at fault, or the quote for a length no form has. A string written with escapes, which no writer of UUIDs makes but JSON allows, is unescaped by `encoding/json` first, and a refusal of it is at the quote, since an offset in the unescaped text is none in the JSON.
+
+## Making
+
+**Version 4,** `NewRandom`, is 122 bits from `crypto/rand`, the system's secure generator, with the version and variant bits set. They are read as two `rand.Uint64` calls rather than one read of sixteen bytes. Measured from outside the package, by a C program calling the generator in a loop on an Apple M1 under macOS 27.2.1, macOS's `arc4random_buf` serves eight bytes or fewer in 37 ns and anything above in about 215 ns, so two reads take 74 ns where one takes 215; on the same machine in Docker's Linux, kernel 7.0.14 with glibc 2.41's `getrandom`, two take 68.5 ns and one 61 ns, which is level.
+
+A pool of random bytes read ahead, which would spare most calls, is not built. Google's package has one, off by default, which reads 256 bytes at a time under a lock, and its documentation warns it may be a bad fit for security-sensitive programs: the bits of UUIDs not yet made lie in the program's memory, where a leak of it, a core file or a read past a buffer, gives them away. With it on, its `NewRandom` takes 34 ns where `x/uuid`'s takes 88, the one row behind; the README reports it first.
+
+**Version 7,** `NewV7`, is RFC 9562's section 5.7: 48 bits of milliseconds since the start of 1970, the version, 12 bits, the variant, and 62 random bits. The 12 bits are the fraction of the millisecond in 4,096ths, the finer time section 6.2 allows as its method 3, so UUIDs made in one millisecond order by the time within it.
+
+The order within the program is kept by a stamp: the 60 bits of milliseconds and fraction. A package `sync.Atomic<u64>` holds the last stamp taken, and each new UUID takes the clock's stamp when it is above the last and the last plus one otherwise, by a compare and swap. So:
+
+- UUIDs made one after another order as they were made, in one task or across tasks, with no lock: a compare and swap that loses to another task's is tried again with the stamp that task took.
+- A clock that steps back, or stands still between two calls, does not turn the order back; the stamps go on from the last.
+- A program making more than 4,096 a millisecond runs its stamps ahead of the clock until it makes fewer. Section 6.2 allows a maker to do so, and the alternative, waiting for the clock, would stall a task.
+- After the clock steps back by some time, the stamps go on from the last one, so for up to that time the time a UUID holds, which `Time` gives, is ahead of the clock. The order is kept over the time's accuracy, as section 6.2 allows: a key that sorted before one made earlier would break the order an index keeps.
+
+The random bits are not a counter: two UUIDs differ in their stamps, made by one program, and in their 62 random bits, made by two.
+
+`Time` gives back the milliseconds of a version 7 UUID. It does not read the 12 bits after them: the RFC lets a maker fill them with random bits, and a reader cannot tell which a UUID made elsewhere holds. Versions 1 and 6 hold 60 bits of 100-nanosecond ticks since the start of the Gregorian calendar, 15 October 1582, in two orders, which `Time` reads too, since a program reading UUIDs others made meets them.
+
+## Memory
+
+A `UUID` is a `Copy` value of two words, holding no borrow and owning nothing, so no lifetime reaches past a call. `Parse` borrows its text for the call and keeps nothing of it; a refusal holds an offset and a byte, never the text. `String`, `URN` and `MarshalJSON` write into an array on the stack and return the string made of it, which the caller owns; `AppendText` writes into a buffer the caller lends `mut`. The one value shared between tasks is the last stamp, a `sync.Atomic<u64>`, changed by compare and swap, which no task holds. Nothing in the package needs a collector, and nothing is freed by anything but its owner going out of scope.
+
+## What is left out
+
+- **Versions 3 and 5**, names hashed with MD5 and SHA-1, wait for `x/crypto`.
+- **Making versions 1 and 6:** they hold a machine's address, which RFC 9562 advises against for new UUIDs; version 7 takes their place. They are read, as any version is, with their version, variant and time.
+- **Version 8**, whose bits are each maker's own, has nothing for a package to make; it is read.
+- **A pool of random bytes,** for the reason above.
+
+## Tests
+
+- Every UUID RFC 9562's appendices give, versions 1, 3, 4, 5, 6, 7 and 8, and its section 4's, read in each case and written back in lower case, with their version, variant, URN and bytes; the time of the version 1, 6 and 7 examples, which the RFC made at one moment, 2022-02-22 19:22:22 UTC, and a version 1 time before 1970.
+- Each form read alike; every kind of refusal at the byte at fault, the first of several, with a byte of UTF-8 and the control character a lower-case colon would take among them.
+- The variant of each pattern of the ninth byte's high bits; the nil and max UUIDs below and above every example; a UUID as a map's key.
+- 10,000 version 4 UUIDs all different; 10,000 version 7 UUIDs each after the one before; four tasks making 10,000 each, each task's in order and all 40,000 stamps different; a UUID made after one another task made and sent on a channel, after it; the stamp after a clock that stood still and one that stepped back.
+- JSON written and read back, escapes included, and refused with its offset.
+
+## Measured
+
+Every row on the README's machine beside Google's `uuid`, the package Go programs reach for, 93,657 modules importing it on pkg.go.dev, with its pool of random bytes off, as a program gets it, and on: the time of one operation, its allocations and their bytes. The rows are what a program does with UUIDs: make one of each version, parse the text form and the URN form, write the text form as a string and into a kept buffer. The package keeps nothing but the last stamp, so there is no memory to measure beyond each row's own.

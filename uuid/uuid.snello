@@ -1,0 +1,293 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package uuid reads, writes and makes UUIDs as RFC 9562 defines them:
+// the 128 bits that name a thing with no registry to ask, written as 32
+// hexadecimal digits in five groups.
+//
+//	id := uuid.NewV7()?                  // ordered by time: a database key
+//	token := uuid.NewRandom()?           // 122 random bits
+//	id = uuid.Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bf6")?
+//	id.String()                          // "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"
+//	id.Version()                         // 1
+//
+// A UUID is a value of 16 bytes: it is copied as an int is, allocates
+// nothing, and compares, orders and hashes by its bytes, so it is a key
+// of a map and sorts as its text does.
+package uuid
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// textLength is the length of the text form, 32 digits and 4 hyphens;
+// urnPrefix the start of the URN form, prefixLength its bytes, and
+// urnLength the form's length; byteLength the bytes of a UUID.
+const textLength = 36
+const urnPrefix = "urn:uuid:"
+const prefixLength = 9
+const urnLength = prefixLength + textLength
+const byteLength = 16
+
+// wordBytes is the bytes of one of a UUID's two words, and byteBits
+// the bits of a byte.
+const wordBytes = 8
+const byteBits u64 = 8
+
+// The groups of the text form: the hyphen after each of the first four,
+// where each group starts, and its digits.
+const firstHyphen = 8
+const secondHyphen = 13
+const thirdHyphen = 18
+const fourthHyphen = 23
+const firstGroup = 0
+const secondGroup = firstHyphen + 1
+const thirdGroup = secondHyphen + 1
+const fourthGroup = thirdHyphen + 1
+const fifthGroup = fourthHyphen + 1
+const longGroupDigits = 8
+const shortGroupDigits = 4
+const lastGroupDigits = 12
+const hyphen byte = '-'
+
+// Where the groups' bits lie in the words: the first group above the
+// second and the third in the first word, the fourth above the fifth in
+// the second; groupMask keeps a group of four digits.
+const firstGroupShift u64 = 32
+const secondGroupShift u64 = 16
+const fourthGroupShift u64 = 48
+const groupMask u64 = 0xffff
+
+// versionShift and versionMask place the version, the high four bits
+// of the seventh byte, in the first word.
+const versionShift u64 = 12
+const versionMask u64 = 0xf
+
+// variantShift places the variant, the high three bits of the ninth
+// byte, at the bottom of the second word.
+const variantShift u64 = 61
+
+// millisecondShift places the 48 bits of milliseconds a version 7 UUID
+// starts with at the bottom of the first word; twelveBits keeps the 12
+// bits under the version, the fraction of a millisecond of version 7
+// and a part of the time of versions 1 and 6.
+const millisecondShift u64 = 16
+const twelveBits u64 = 0xfff
+
+// Versions 1 and 6 hold a time in 100-nanosecond ticks since the start
+// of 15 October 1582, the Gregorian calendar's: gregorianTicks is the
+// ticks from then to the start of 1970, ticksPerSecond the ticks of a
+// second and nanosecondsPerTick a tick's nanoseconds. Version 1 puts the
+// time's low 32 bits first, then its middle 16, then its high 12;
+// version 6 its high 32, middle 16 and low 12, so that it orders by
+// time.
+const gregorianTicks i64 = 0x01b2_1dd2_1381_4000
+const ticksPerSecond i64 = 10_000_000
+const nanosecondsPerTick i64 = 100
+const version1HighShift u64 = 48
+const version1MiddleShift u64 = 32
+const version6HighShift u64 = 28
+const version6MiddleShift u64 = 12
+
+// pairs holds the two lower-case digits of every byte, in order, so
+// that a byte is written by two reads of it.
+const pairs = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+
+// quote begins and ends a UUID's JSON, and escape begins an escape in
+// it.
+const quote byte = '"'
+const escape byte = '\\'
+
+// Nil is the nil UUID, its 128 bits all zero, which stands for no UUID.
+var Nil = UUID{high: 0, low: 0}
+
+// Max is the max UUID, its 128 bits all one, which RFC 9562 keeps as a
+// sentinel above every other.
+var Max = UUID{high: 0xffff_ffff_ffff_ffff, low: 0xffff_ffff_ffff_ffff}
+
+// A Variant is the layout a UUID's bits follow, which its variant bits,
+// the high bits of the ninth byte, name.
+enum Variant impl Copy, Clone, Eq {
+	// NCS is the layout of the Apollo Network Computing System, a high
+	// bit of 0, kept by the RFC for those UUIDs; the nil UUID has it.
+	NCS
+	// RFC4122 is the layout RFC 4122 defined and RFC 9562 keeps, high
+	// bits of 10: every version this package reads or makes.
+	RFC4122
+	// Microsoft is the layout of Microsoft's older GUIDs, high bits of
+	// 110, kept by the RFC for those.
+	Microsoft
+	// Future is high bits of 111, kept by the RFC for a layout to
+	// come; the max UUID has it.
+	Future
+}
+
+// A UUID is the 128 bits RFC 9562 defines, held as two words whose
+// bytes, high to low, are the UUID's bytes in order: the first word the
+// first eight. Comparing the words compares the bytes, so a UUID orders
+// as its bytes do and as its text does, and version 7 UUIDs order by the
+// time they were made. Its zero value is the nil UUID.
+struct UUID impl Copy, Clone, Eq, Ord, Hash, json.Marshaler, json.Unmarshaler {
+	high u64
+	low  u64
+}
+
+// String returns the text form, five groups of lower-case digits joined
+// by hyphens, as the RFC writes a UUID:
+// f81d4fae-7dec-11d0-a765-00a0c91e6bf6.
+func (id UUID) String() string {
+	var text [textLength]byte
+	id.write(mut text[:])
+	return string(text[:])
+}
+
+// URN returns the text form after urn:uuid:, the URN RFC 9562 gives a
+// UUID: urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6.
+func (id UUID) URN() string {
+	var text [urnLength]byte
+	for i, character := range urnPrefix.Bytes() {
+		text[i] = *character
+	}
+
+	id.write(mut text[prefixLength:])
+	return string(text[:])
+}
+
+// AppendText appends the text form to output, which grows as Push grows
+// it: a program writing many UUIDs into one buffer it keeps allocates
+// nothing for them.
+func (id UUID) AppendText(output mut []byte) {
+	var text [textLength]byte
+	id.write(mut text[:])
+	output.Extend(ref text[:])
+}
+
+// Bytes returns the 16 bytes, in the order the RFC lays them out, the
+// form a database or a binary protocol stores.
+func (id UUID) Bytes() [byteLength]byte {
+	var bytes [byteLength]byte
+	for i := 0; i < wordBytes; i++ {
+		shift := byteBits * u64(wordBytes-1-i)
+		bytes[i] = byte(id.high >> shift)
+		bytes[wordBytes+i] = byte(id.low >> shift)
+	}
+
+	return bytes
+}
+
+// Version returns the version, 0 to 15, the high four bits of the
+// seventh byte: 4 for a random UUID, 7 for one ordered by time. It is
+// read whatever the variant, and means a version only for RFC4122.
+func (id UUID) Version() int {
+	return int((id.high >> versionShift) & versionMask)
+}
+
+// Variant returns the layout the UUID's variant bits name.
+func (id UUID) Variant() Variant {
+	bits := id.low >> variantShift
+	return match {
+		bits < 0b100 => NCS,
+		bits < 0b110 => RFC4122,
+		bits < 0b111 => Microsoft,
+		_ => Future,
+	}
+}
+
+// Time returns the moment a UUID of a version that holds one was made:
+// for version 7 its first 48 bits, milliseconds since the start of 1970;
+// for versions 1 and 6 their 60 bits of 100-nanosecond ticks since the
+// start of the Gregorian calendar. It is None for any other version or
+// variant, whose bits hold no time. Version 7's 12 bits after the
+// milliseconds are not read: the RFC lets a maker fill them with a finer
+// time or with random bits, and a reader cannot tell which.
+func (id UUID) Time() time.Time? {
+	if id.Variant() != RFC4122 {
+		return None
+	}
+
+	middle := id.high >> secondGroupShift & groupMask
+	return match id.Version() {
+		1 => Some(gregorianTime((id.high&twelveBits)<<version1HighShift | middle<<version1MiddleShift | id.high>>firstGroupShift)),
+		6 => Some(gregorianTime(id.high>>firstGroupShift<<version6HighShift | middle<<version6MiddleShift | id.high&twelveBits)),
+		7 => Some(time.UnixMilli(i64(id.high >> millisecondShift))),
+		_ => None,
+	}
+}
+
+// MarshalJSON writes the UUID as a JSON string of its text form.
+func (id ref UUID) MarshalJSON() Result<string, json.Error> {
+	var text [textLength + 2]byte
+	text[0] = quote
+	id.write(mut text[1 : textLength+1])
+	text[textLength+1] = quote
+	return Ok(string(text[:]))
+}
+
+// UUID.UnmarshalJSON reads a JSON string holding any form Parse reads,
+// and refuses any other value. A refusal's offset counts from the
+// string's opening quote: the byte at fault, or the quote for a length
+// no form has. A string written with escapes is unescaped first, and
+// its refusal is at the quote, since an offset in the unescaped text is
+// none in the JSON.
+func UUID.UnmarshalJSON(text ref string) Result<UUID, json.Error> {
+	bytes := text.Bytes()
+	if len(bytes) < 2 || bytes[0] != quote || bytes[len(bytes)-1] != quote {
+		return Err(json.Error.At(0, "a UUID is a string"))
+	}
+
+	inner := bytes[1 : len(bytes)-1]
+	if inner.Index(ref escape).IsSome() {
+		unescaped := json.Unmarshal<string>(text)?
+		return match ParseBytes(unescaped.Bytes()) {
+			Ok(id) => Ok(id),
+			Err(e) => Err(json.Error.At(0, errorPrefix+e.reason())),
+		}
+	}
+
+	return match ParseBytes(inner) {
+		Ok(id) => Ok(id),
+		Err(e) => {
+			at := match e.Kind {
+				InvalidLength => 0,
+				InvalidCharacter => 1 + e.Offset, // past the opening quote
+			}
+
+			Err(json.Error.At(at, errorPrefix+e.reason()))
+		},
+	}
+}
+
+// write writes the text form at the start of text, which has room for
+// it.
+func (id UUID) write(text mut []byte) {
+	writeDigits(mut text, firstGroup, id.high>>firstGroupShift, longGroupDigits)
+	text[firstHyphen] = hyphen
+	writeDigits(mut text, secondGroup, id.high>>secondGroupShift, shortGroupDigits)
+	text[secondHyphen] = hyphen
+	writeDigits(mut text, thirdGroup, id.high, shortGroupDigits)
+	text[thirdHyphen] = hyphen
+	writeDigits(mut text, fourthGroup, id.low>>fourthGroupShift, shortGroupDigits)
+	text[fourthHyphen] = hyphen
+	writeDigits(mut text, fifthGroup, id.low, lastGroupDigits)
+}
+
+// gregorianTime returns the moment ticks, 100-nanosecond ticks since the
+// start of the Gregorian calendar, stands for.
+func gregorianTime(ticks u64) time.Time {
+	sinceEpoch := i64(ticks) - gregorianTicks // ticks are 60 bits, so the difference fits
+	return time.Unix(sinceEpoch/ticksPerSecond, sinceEpoch%ticksPerSecond*nanosecondsPerTick)
+}
+
+// writeDigits writes the low digits of word, a digit for each four bits,
+// at text[at:], two at a time from the last.
+func writeDigits(text mut []byte, at int, word u64, digits int) {
+	rest := word
+	for i := at + digits - 2; i >= at; i -= 2 {
+		pair := 2 * int(rest&0xff)
+		text[i] = pairs[pair]
+		text[i+1] = pairs[pair+1]
+		rest >>= byteBits
+	}
+}

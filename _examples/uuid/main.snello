@@ -1,0 +1,69 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command uuid makes keys for rows of a table, ordered as they were
+// made, reads a UUID a user sent in any of its forms, and refuses one
+// that is no UUID.
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"x/uuid"
+)
+
+// keys is how many keys the program makes.
+const keys = 1000
+
+// A row of a table, its key a UUID.
+struct row {
+	ID   uuid.UUID @json.Name("id")
+	Name string    @json.Name("name")
+}
+
+func main() {
+	made := []uuid.UUID{}
+	for i := 0; i < keys; i++ {
+		id := uuid.NewV7() ?? return
+		made.Push(id)
+	}
+
+	ordered := true
+	for i := 1; i < len(made); i++ {
+		ordered = ordered && made[i].Cmp(ref made[i-1]) == Greater
+	}
+
+	fmt.Println("keys made:", len(made), "in order:", ordered, "version:", made[0].Version())
+
+	token := uuid.NewRandom() ?? return
+	fmt.Println("token version:", token.Version(), "variant RFC 4122:", token.Variant() == uuid.RFC4122)
+
+	for _, given := range []string{
+		"F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6",
+		"urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+		"{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}",
+	} {
+		match uuid.Parse(ref given) {
+			Ok(id) => fmt.Println(id.String(), "version", id.Version()),
+			Err(e) => fmt.Println(e.Error()),
+		}
+	}
+
+	match uuid.Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bfz") {
+		Ok(id) => fmt.Println("read", id.String()),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	example := uuid.Parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f") ?? return
+	if moment := example.Time() {
+		fmt.Println("made at", moment.Format(time.RFC3339))
+	}
+
+	text := json.Marshal(ref row{ID: example, Name: "first"}) ?? return
+	fmt.Println(text)
+	back := json.Unmarshal<row>(ref text) ?? return
+	fmt.Println("read back the same:", back.ID == example)
+}

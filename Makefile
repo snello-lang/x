@@ -12,7 +12,8 @@
 #
 # The benchmarks set each library beside its counterpart in Go, run on
 # one machine whose numbers are named with it: make bench runs every
-# package's rows in Snello and the same rows in Go, COUNT runs each, or
+# package's rows in Snello and the same rows in Go, COUNT runs each (a
+# run of snello test for each, since its -count repeats tests only), or
 # the packages BENCHED names (make bench BENCHED="regexp url"), regexp's
 # over the corpus its generator writes to REGEXP_CORPUS; make bench-http
 # loads x/http, fasthttp and net/http with wrk, COUNT rounds; make
@@ -73,7 +74,7 @@ bench:
 	for p in $(BENCHED); do \
 		echo "== $$p"; \
 		if [ "$$p" = regexp ]; then (cd regexp/bench/go && go run ./corpus "$(REGEXP_CORPUS)") || status=1; fi; \
-		(cd $$p/bench/snello && REGEXP_CORPUS="$(REGEXP_CORPUS)" $(SNELLO) test -bench . -count $(COUNT) ./bench) || status=1; \
+		for round in $$(seq $(COUNT)); do (cd $$p/bench/snello && REGEXP_CORPUS="$(REGEXP_CORPUS)" $(SNELLO) test -bench . ./bench) || status=1; done; \
 		(cd $$p/bench/go && REGEXP_CORPUS="$(REGEXP_CORPUS)" go test -run '^$$' -bench . -benchmem -count $(COUNT)) || status=1; \
 	done; \
 	exit $$status
