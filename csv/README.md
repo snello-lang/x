@@ -8,7 +8,8 @@ import "x/csv"
 
 ```go
 r := csv.NewReader(mut file)
-for record := r.Read()? {
+for {
+	record := r.Read()? ?? break
 	name := record.Field(0) ?? continue   // lent: nothing copied
 }
 
@@ -17,7 +18,9 @@ w.Write(ref []string{"Ada", "London, UK"})?   // Ada,"London, UK": quoted where 
 w.Flush()?
 
 struct City { Name string @csv.Name("name"); Population int @csv.Name("population") }
-for city := r.Decode<City>()? { ... }        // the header matched to the fields by name
+for {
+	city := r.Decode<City>()? ?? break       // the header matched to the fields by name
+}
 w.Encode(ref city)?
 ```
 

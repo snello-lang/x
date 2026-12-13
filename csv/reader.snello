@@ -166,7 +166,8 @@ struct Reader<R: io.Reader> {
 // refused is an Error that says where, and the next Read reads the
 // record after it.
 //
-//	for record := r.Read()? {
+//	for {
+//		record := r.Read()? ?? break
 //		fmt.Println(record.Field(0) ?? "")
 //	}
 func (r mut Reader<R>) Read() Result<ref Record?, Error> {
@@ -202,7 +203,9 @@ func (r mut Reader<R>) ReadAll() Result<[][]string, Error> {
 // compiled.
 //
 //	struct City { Name string @csv.Name("name"); Population int @csv.Name("population") }
-//	for city := r.Decode<City>()? { ... }
+//	for {
+//		city := r.Decode<City>()? ?? break
+//	}
 func (r mut Reader<R>) Decode<T>() Result<T?, Error> {
 	return match T {
 		struct => {
