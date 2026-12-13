@@ -1,0 +1,516 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"encoding/base64"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"url"
+)
+
+// The operation a client's errors name.
+const sendOperation = "send request"
+
+// The fields a client writes besides the program's.
+const userAgentField = "User-Agent"
+const authorizationField = "Authorization"
+const proxyAuthorizationField = "Proxy-Authorization"
+
+// What the client calls itself, RFC 9110 section 10.1.5, and the scheme
+// of Basic authentication, RFC 7617.
+const userAgent = "snello-http-client/1.1"
+const basicScheme = "Basic "
+
+// The port of http:// when a URL names none, and the scheme a client
+// speaks.
+const httpPort = 80
+const httpScheme = "http"
+
+// The bytes a client reads a response's head into first, and the most
+// interim 1xx responses it reads before the final one.
+const responseBufferSize = 4096
+const mostInterimResponses = 16
+
+// A clientShared is what a client's handles share: its settings, its pool
+// of idle connections, its proxy and its cookie jar.
+struct clientShared {
+	settings ClientSettings
+	pool     sync.Mutex<connectionPool>
+	proxy    proxyConfig
+	jar      CookieJar?
+}
+
+// acquire returns an idle connection to key, the newest one not idle too
+// long, or reserves the room for a new one, None; it fails when key has
+// as many connections as the settings allow.
+func (c ref clientShared) acquire(key ref string) Result<net.Conn?, io.Error> {
+	guard := c.pool.Lock()
+	pool := guard.Get()
+	pool.sweep(time.Now(), c.settings.IdleTimeout)
+	index := len(pool.idle) - 1
+	for index >= 0 {
+		if pool.idle[index].key == *key {
+			entry := pool.idle.Remove(index)
+			return Ok(Some(entry.connection))
+		}
+
+		index -= 1
+	}
+
+	if c.settings.MaxConnsPerHost > 0 && pool.count(key) >= c.settings.MaxConnsPerHost {
+		return Err(io.NewError(sendOperation, key.Clone(), "every connection the client may open to the host is in use", io.Other))
+	}
+
+	pool.reserve(key)
+	return Ok(None)
+}
+
+// reserveNew reserves the room for a new connection to key, as acquire
+// does when no idle one is left.
+func (c ref clientShared) reserveNew(key ref string) Result<net.Conn?, io.Error> {
+	guard := c.pool.Lock()
+	pool := guard.Get()
+	if c.settings.MaxConnsPerHost > 0 && pool.count(key) >= c.settings.MaxConnsPerHost {
+		return Err(io.NewError(sendOperation, key.Clone(), "every connection the client may open to the host is in use", io.Other))
+	}
+
+	pool.reserve(key)
+	return Ok(None)
+}
+
+// release gives a connection back to the pool, idle, when it may carry
+// another request, or closes it and frees its room.
+func (c ref clientShared) release(key ref string, connection net.Conn, reusable bool) {
+	guard := c.pool.Lock()
+	pool := guard.Get()
+	now := time.Now()
+	pool.sweep(now, c.settings.IdleTimeout)
+	if reusable {
+		pool.idle.Push(idleConnection{key: key.Clone(), connection: connection, since: now})
+		return
+	}
+
+	pool.forget(key)
+}
+
+// A connectionPool is a client's idle connections, newest last, and how
+// many connections, idle or in use, each key has.
+struct connectionPool {
+	idle   []idleConnection
+	counts []hostCount
+}
+
+// sweep closes the idle connections of every key idle longer than
+// timeout, so that a host the client does not ask again holds no socket.
+func (p mut connectionPool) sweep(now time.Time, timeout time.Duration) {
+	kept := 0
+	for i := 0; i < len(p.idle); i++ {
+		if now.Sub(p.idle[i].since) < timeout {
+			p.idle.Swap(kept, i)
+			kept += 1
+		} else {
+			p.forget(ref p.idle[i].key.Clone())
+		}
+	}
+
+	p.idle.Truncate(kept) // the stale ones are closed as they are dropped
+}
+
+// count returns how many connections key has.
+func (p ref connectionPool) count(key ref string) int {
+	for _, entry := range ref p.counts {
+		if entry.key == *key {
+			return entry.count
+		}
+	}
+
+	return 0
+}
+
+// reserve counts one more connection to key.
+func (p mut connectionPool) reserve(key ref string) {
+	for i := 0; i < len(p.counts); i++ {
+		if p.counts[i].key == *key {
+			p.counts[i].count += 1
+			return
+		}
+	}
+
+	p.counts.Push(hostCount{key: key.Clone(), count: 1})
+}
+
+// forget counts one connection to key fewer.
+func (p mut connectionPool) forget(key ref string) {
+	for i := 0; i < len(p.counts); i++ {
+		if p.counts[i].key == *key {
+			p.counts[i].count -= 1
+			if p.counts[i].count <= 0 {
+				p.counts.Remove(i)
+			}
+
+			return
+		}
+	}
+}
+
+// An idleConnection is a connection waiting in the pool, and since when.
+struct idleConnection {
+	key        string
+	connection net.Conn
+	since      time.Time
+}
+
+// A hostCount is how many connections a key has.
+struct hostCount {
+	key   string
+	count int
+}
+
+// A route is where a request goes: the host and port it connects to, the
+// proxy's or the server's, the pool's key, and whether it goes through a
+// proxy, which takes the target in absolute form.
+struct requestRoute {
+	host    string
+	port    int
+	key     string
+	proxied bool
+}
+
+// routeOf returns where request goes, through the proxy unless its host
+// is one that bypasses it; a URL that is no http:// one is an error.
+func routeOf(shared ref clientShared, target ref url.URL) Result<requestRoute, io.Error> {
+	scheme := target.Scheme()
+	if *scheme != httpScheme {
+		reason := if *scheme == "https" { "HTTPS is not built yet: the client speaks http:// alone" } else { "the client speaks http:// alone" }
+		return Err(io.NewError(sendOperation, target.String(), reason, io.Other))
+	}
+
+	host := target.Hostname()
+	if host.Len() == 0 {
+		return Err(io.NewError(sendOperation, target.String(), "the URL names no host", io.Other))
+	}
+
+	port := portOf(target)?
+	if proxy := shared.proxy.proxyFor(host, target.Port()) {
+		if *proxy.Scheme() != httpScheme {
+			return Err(io.NewError(sendOperation, proxy.String(), "the proxy is no http:// one", io.Other))
+		}
+
+		proxyPort := portOf(proxy)?
+		return Ok(requestRoute{host: proxy.Hostname().Clone(), port: proxyPort, key: "proxy " + proxy.Host(), proxied: true})
+	}
+
+	return Ok(requestRoute{host: host.Clone(), port: port, key: host + ":" + strconv.Itoa(port), proxied: false})
+}
+
+// portOf returns a URL's port, 80 when it names none.
+func portOf(target ref url.URL) Result<int, io.Error> {
+	text := target.Port()
+	if text.Len() == 0 {
+		return Ok(httpPort)
+	}
+
+	return strconv.Atoi(text).MapErr(func(cause strconv.Error) io.Error { return io.NewError(sendOperation, target.String(), "the URL's port is no number", io.Other) })
+}
+
+// send makes one exchange: it writes request on a connection to
+// route, a pooled one when the pool has one, and reads the response's
+// head; a pooled connection the server closed meanwhile is dropped and
+// the request sent once more on a new one, as RFC 9112 section 9.3.1
+// allows for a request that changes nothing.
+func send(shared ref sync.Arc<clientShared>, request ref outgoing, route ref requestRoute, deadline time.Time?) Result<Response, io.Error> {
+	output := writeRequest(shared.Get(), request, route)
+	for attempt := 0; attempt < 2; attempt++ {
+		pooled := if attempt == 0 { shared.Get().acquire(ref route.key)? } else { shared.Get().reserveNew(ref route.key)? } // a retry dials, so that it cannot meet another stale connection
+		reused := pooled.IsSome()
+		connection := match pooled {
+			Some(open) => open,
+			None => match dial(route, deadline) {
+				Ok(dialed) => dialed,
+				Err(cause) => {
+					shared.Get().pool.Lock().Get().forget(ref route.key)
+					return Err(cause)
+				},
+			},
+		}
+
+		if deadlineSet := deadline {
+			connection.SetDeadline(deadlineSet).Ok()
+		} else {
+			connection.SetDeadline(time.Time{}).Ok()
+		}
+
+		match exchangeOn(connection, ref output, request, route, shared.Clone()) {
+			Ok(response) => return Ok(response),
+			Err(cause) => {
+				shared.Get().pool.Lock().Get().forget(ref route.key)
+				if !(reused && idempotent(ref request.method) && staleFailure(cause.Kind())) {
+					return Err(cause)
+				}
+			},
+		}
+	}
+
+	return Err(io.NewError(sendOperation, request.target.String(), "the connection closed before the response", io.UnexpectedEOF))
+}
+
+// dial opens a connection to route, before deadline when there is one.
+func dial(route ref requestRoute, deadline time.Time?) Result<net.Conn, io.Error> {
+	return match deadline {
+		Some(moment) => net.DialTimeout(ref route.host, route.port, moment.Sub(time.Now())),
+		None => net.Dial(ref route.host, route.port),
+	}
+}
+
+// exchangeOn writes the request's bytes on connection and reads the
+// response's head; the response takes the connection.
+func exchangeOn(connection net.Conn, output ref []byte, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
+	owned := connection
+	owned.Write(output)?
+	return readResponse(owned, request, route, shared)
+}
+
+// readResponse reads a response's head from connection: its status line
+// and fields, interim 1xx responses passed over, and what its fields say
+// of its body, RFC 9112 section 6.3.
+func readResponse(connection net.Conn, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
+	owned := connection
+	settings := ref shared.Get().settings
+	buffer := make([]byte, responseBufferSize)
+	filled := 0
+	start := 0
+	scanned := 0 // where the search for the head's end goes on from, so that each byte is searched once
+	interim := 0
+	for {
+		if end := findHeadEnd(buffer[0:filled], start, scanned) {
+			if end > settings.MaxHeaderBytes {
+				return Err(malformedResponse("the head is larger than its limit")) // the bytes from the first interim response's on
+			}
+
+			fields := []field{}
+			status, minor := parseStatusLine(buffer[start:end]) ?? return Err(malformedResponse("the status line is malformed"))
+			lineEnd := start + (buffer[start:end].Index('\n') ?? 0) + 1
+			if parseFields(mut buffer, lineEnd, end, mut fields).IsNone() {
+				return Err(malformedResponse("a field is malformed"))
+			}
+
+			if status >= 100 && status < 200 && status != StatusSwitchingProtocols {
+				interim += 1
+				if interim > mostInterimResponses {
+					return Err(malformedResponse("more interim responses than the client reads"))
+				}
+
+				start = end // an interim response: the final one follows, its bytes counted with the head's
+				continue
+			}
+
+			return responseOf(owned, buffer, filled, start, end, fields, status, minor, request, route, shared.Clone())
+		}
+
+		scanned = max(start, filled-3)
+		if filled >= settings.MaxHeaderBytes {
+			return Err(malformedResponse("the head is larger than its limit"))
+		}
+
+		if filled == len(buffer) {
+			grown := min(2*len(buffer), settings.MaxHeaderBytes+1)
+			for len(buffer) < grown {
+				buffer.Push(0)
+			}
+		}
+
+		count := match owned.Read(mut buffer[filled:]) {
+			Ok(read) => read,
+			Err(cause) => return Err(if filled > 0 && staleFailure(cause.Kind()) { malformedResponse("the connection ended in the response's head") } else { cause }),
+		}
+
+		if count == 0 {
+			if filled > 0 {
+				return Err(malformedResponse("the connection ended in the response's head"))
+			}
+
+			return Err(io.NewError(sendOperation, request.target.String(), "the connection closed before the response", io.UnexpectedEOF))
+		}
+
+		filled += count
+	}
+}
+
+// responseOf makes the response whose head is buffer from start to end,
+// its body framed by its fields.
+func responseOf(connection net.Conn, buffer []byte, filled int, start int, end int, fields []field, status int, minor int, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
+	text := buffer
+	header := Header{text: text[0:end].Clone(), fields: fields}
+	buffered := text[end:filled].Clone()
+	isHead := request.method == MethodHead
+	kind, length, framed := responseFraming(ref header, status, isHead, minor)?
+	reusable := framed && status != StatusSwitchingProtocols // after 101 the connection speaks another protocol
+	decoded := request.addedGzip && kind != noBody && equalFold(trimSpace((header.Get(contentEncodingField) ?? "").Bytes()), gzipCoding.Bytes())
+	if decoded {
+		header.Del(contentEncodingField)
+		header.Del(contentLengthField)
+	}
+
+	return Ok(Response{
+		status: status,
+		minor: minor,
+		header: header,
+		raw: rawBody{connection: Some(connection), buffered: buffered, spare: []byte{}, state: newFramingState(kind, length, 0)},
+		decoded: decoded,
+		reusable: reusable,
+		target: request.target.Clone(),
+		limit: shared.Get().settings.MaxBodyBytes,
+		pool: Some(shared),
+		key: route.key.Clone(),
+	})
+}
+
+// responseFraming reads what a response's fields say of its body, RFC
+// 9112 section 6.3: none for HEAD and 1xx, 204 and 304; chunked when it
+// is the last transfer coding, else ended by the close; its length; or
+// ended by the close. It also says whether the connection may carry
+// another request: not after a body ended by the close, a response with
+// both framings, or Connection: close.
+func responseFraming(header ref Header, status int, isHead bool, minor int) Result<(bodyKind, i64, bool), io.Error> {
+	keepAlive := !header.hasToken(connectionField, closeToken) && (minor == 1 || header.hasToken(connectionField, keepAliveToken))
+	if isHead || status < 200 || status == StatusNoContent || status == StatusNotModified {
+		return Ok((noBody, 0, keepAlive))
+	}
+
+	codings := header.Values(transferEncodingField)
+	if len(codings) > 0 {
+		chunked := false
+		other := false
+		for _, value := range codings {
+			readCodings(value.Bytes(), mut chunked, mut other)
+		}
+
+		both := header.Has(contentLengthField)
+		if chunked && !other {
+			return Ok((chunkedBody, 0, keepAlive && !both))
+		}
+
+		return Ok((closeBody, 0, false))
+	}
+
+	if value := header.Get(contentLengthField) {
+		length := parseContentLength(value.Bytes()) ?? return Err(malformedResponse("the Content-Length is malformed"))
+		return Ok((if length > 0 { lengthBody } else { noBody }, length, keepAlive))
+	}
+
+	return Ok((closeBody, 0, false))
+}
+
+// parseStatusLine reads a status line, HTTP/1.1 200 OK, and returns its
+// status and minor version.
+func parseStatusLine(line ref []byte) (int, int)? {
+	if len(line) < 12 || line[0:5].Text() != protocolName || line[5] != '1' || line[6] != '.' || !isDigit(line[7]) || line[8] != ' ' {
+		return None
+	}
+
+	status := digitsOfLength(line[9:12], 3, 3)?
+	if len(line) > 12 && line[12] != ' ' && line[12] != '\r' && line[12] != '\n' {
+		return None
+	}
+
+	return Some((status, if line[7] == '0' { 0 } else { 1 }))
+}
+
+// writeRequest returns the bytes of request as it goes on its route: the
+// request line, the target in absolute form through a proxy, then Host,
+// the program's fields, those the client adds, and the body.
+func writeRequest(shared ref clientShared, request ref outgoing, route ref requestRoute) []byte {
+	output := []byte{}
+	output.Extend(request.method.Bytes())
+	output.Push(' ')
+	if route.proxied {
+		output.Extend(request.target.Scheme().Bytes())
+		output.Extend("://".Bytes())
+		output.Extend(request.target.Host().Bytes())
+	}
+
+	output.Extend(request.target.RequestURI().Bytes())
+	output.Extend(" HTTP/1.1\r\n".Bytes())
+	if !request.header.Has(hostField) {
+		output.Extend("Host: ".Bytes())
+		output.Extend(request.target.Host().Bytes())
+		output.Extend(lineEnd.Bytes())
+	}
+
+	request.header.appendTo(mut output)
+	if !request.header.Has(userAgentField) {
+		output.Extend("User-Agent: ".Bytes())
+		output.Extend(userAgent.Bytes())
+		output.Extend(lineEnd.Bytes())
+	}
+
+	if request.addedGzip {
+		output.Extend("Accept-Encoding: gzip\r\n".Bytes())
+	}
+
+	if !request.header.Has(authorizationField) {
+		if user := request.target.Username() {
+			appendBasic(mut output, authorizationField, user, request.target.Password() ?? "")
+		}
+	}
+
+	if route.proxied && !request.header.Has(proxyAuthorizationField) {
+		if proxy := ref shared.proxy.proxy {
+			if user := proxy.Username() {
+				appendBasic(mut output, proxyAuthorizationField, user, proxy.Password() ?? "")
+			}
+		}
+	}
+
+	needsLength := len(request.body) > 0 || request.method == MethodPost || request.method == MethodPut || request.method == MethodPatch
+	if needsLength {
+		output.Extend("Content-Length: ".Bytes())
+		appendDecimal(mut output, i64(len(request.body)))
+		output.Extend(lineEnd.Bytes())
+	}
+
+	output.Extend(lineEnd.Bytes())
+	output.Extend(ref request.body)
+	return output
+}
+
+// appendBasic writes a field of Basic credentials, RFC 7617: the user
+// and the password, joined by a colon, in base64.
+func appendBasic(output mut []byte, name ref string, user ref string, password ref string) {
+	credentials := []byte{}
+	credentials.Extend(user.Bytes())
+	credentials.Push(':')
+	credentials.Extend(password.Bytes())
+	output.Extend(name.Bytes())
+	output.Extend(": ".Bytes())
+	output.Extend(basicScheme.Bytes())
+	output.Extend(base64.Std.EncodeToString(ref credentials).Bytes())
+	output.Extend(lineEnd.Bytes())
+}
+
+// idempotent reports whether method changes nothing a second sending
+// could change again, RFC 9110 section 9.2.2.
+func idempotent(method ref string) bool {
+	return *method == MethodGet || *method == MethodHead || *method == MethodOptions || *method == MethodTrace || *method == MethodPut || *method == MethodDelete
+}
+
+// malformedResponse returns the error of a response the client cannot
+// read.
+func malformedResponse(reason string) io.Error {
+	return io.NewError("read response", "", reason, io.Other)
+}
+
+// staleFailure reports whether kind is how a kept connection the server
+// closed fails before any byte of the response: its end, a reset or a
+// broken pipe, the one failure RFC 9112 section 9.3.1 lets a client send
+// a request again for.
+func staleFailure(kind io.Kind) bool {
+	return kind == io.UnexpectedEOF || kind == io.Reset || kind == io.BrokenPipe
+}

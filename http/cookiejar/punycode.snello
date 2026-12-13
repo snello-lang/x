@@ -1,0 +1,142 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cookiejar
+
+// The parameters of Punycode, RFC 3492 section 5, and the prefix of a
+// label it encodes, IDNA's "xn--".
+const base = 36
+const tMin = 1
+const tMax = 26
+const skew = 38
+const damp = 700
+const initialBias = 72
+const initialN = 128
+const acePrefix = "xn--"
+
+// The most a label's Punycode may count to before the encoding is
+// refused, well inside an int, as RFC 3492 section 6.4 asks a encoder to
+// guard against overflow.
+const encodeLimit = 1 << 40
+
+// toASCII returns host with each label that is not ASCII encoded by
+// Punycode, RFC 3492, after "xn--", as IDNA writes a host name, or None
+// when a label cannot be encoded. A host that is all ASCII comes back as
+// it is, lower-cased.
+func toASCII(host ref string) string? {
+	output := []byte{}
+	for i, label := range host.Split(".") {
+		if i > 0 {
+			output.Push('.')
+		}
+
+		if isASCII(label) {
+			output.Extend(label.ToLower().Bytes())
+			continue
+		}
+
+		output.Extend(acePrefix.Bytes())
+		encode(ref label.ToLower().Runes(), mut output)?
+	}
+
+	return Some(string(output))
+}
+
+// encode writes runes in Punycode, RFC 3492 section 6.3: the basic code
+// points as they are, a delimiter, then the others as variable-length
+// integers of their insertions.
+func encode(runes ref []rune, output mut []byte) ()? {
+	basic := 0
+	for _, character := range runes {
+		if *character < 0x80 {
+			output.Push(byte(*character))
+			basic += 1
+		}
+	}
+
+	if basic > 0 {
+		output.Push('-')
+	}
+
+	codePoint := initialN
+	delta := 0
+	bias := initialBias
+	handled := basic
+	for handled < len(runes) {
+		next := 0x10FFFF + 1
+		for _, character := range runes {
+			code := int(*character)
+			if code >= codePoint && code < next {
+				next = code
+			}
+		}
+
+		delta += (next - codePoint) * (handled + 1)
+		if delta > encodeLimit {
+			return None
+		}
+
+		codePoint = next
+		for _, character := range runes {
+			code := int(*character)
+			if code < codePoint {
+				delta += 1
+			}
+
+			if code == codePoint {
+				remainder := delta
+				position := base
+				for {
+					threshold := if position <= bias { tMin } else if position >= bias+tMax { tMax } else { position - bias }
+					if remainder < threshold {
+						break
+					}
+
+					output.Push(digit(threshold + (remainder-threshold)%(base-threshold)))
+					remainder = (remainder - threshold) / (base - threshold)
+					position += base
+				}
+
+				output.Push(digit(remainder))
+				bias = adapt(delta, handled+1, handled == basic)
+				delta = 0
+				handled += 1
+			}
+		}
+
+		delta += 1
+		codePoint += 1
+	}
+
+	return Some(())
+}
+
+// adapt returns the bias after a delta, RFC 3492 section 6.1.
+func adapt(delta int, points int, first bool) int {
+	scaled := if first { delta / damp } else { delta / 2 }
+	scaled += scaled / points
+	position := 0
+	for scaled > ((base-tMin)*tMax)/2 {
+		scaled /= base - tMin
+		position += base
+	}
+
+	return position + (base-tMin+1)*scaled/(scaled+skew)
+}
+
+// digit returns the Punycode digit of value, 0 to 35: a to z, then 0 to 9.
+func digit(value int) byte {
+	return if value < 26 { byte('a' + value) } else { byte('0' + value - 26) }
+}
+
+// isASCII reports whether text is all ASCII.
+func isASCII(text ref string) bool {
+	for _, character := range text.Bytes() {
+		if character >= 0x80 {
+			return false
+		}
+	}
+
+	return true
+}

@@ -1,0 +1,795 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	"compress/gzip"
+)
+
+// What a response's errors name as their operation.
+const writeResponseOperation = "write response"
+
+// The field a response's date is in, which the server writes unless the
+// handler did.
+const dateField = "Date"
+
+// The status a final status outside 200 to 999 is sent as.
+const invalidStatusFallback = StatusInternalServerError
+
+// The line a chunked body ends with: a chunk of size zero and an empty
+// trailer.
+const lastChunk = "0\r\n\r\n"
+
+// The declared length before the handler's Content-Length is read, and
+// when it set none.
+const unreadLength i64 = -2
+const noLength i64 = -1
+
+// The most of a large write one write deadline covers: a body written
+// in one call goes in slices this long, each with a deadline of its own.
+const writeSlice = 65536
+
+// Where a response's bytes go: the connection's write half, or memory,
+// for a response a test records, which keeps the body alone.
+enum responseSink {
+	toSocket(mut net.ConnWriter, mut time.Time) // the socket, and the write deadline it has
+	toMemory
+}
+
+// How a response's body is framed, RFC 9112 section 6.3: not decided
+// while the body fits the buffer; a length declared; chunked; ended by
+// the connection's close, for an HTTP/1.0 client; no body at all, for
+// HEAD and a status that carries none; or kept as it is, in memory.
+enum framing impl Copy, Clone, Eq {
+	undecided
+	declaredLength
+	chunkedFraming
+	closeDelimited
+	bodiless
+	recorded
+}
+
+// A Responder is how a handler answers a request: a value the handler
+// owns and uses up, one step at a time. With gives a ResponseHead, for a
+// status and fields; its Text, Bytes or Empty sends the body whole, and its
+// Stream gives a BodyWriter, whose End ends it; the last step gives back
+// a Sent, which the handler returns. Each step takes the value it is
+// called on, so the compiler refuses a second response, a field after
+// the body began, and a handler that returns without answering.
+//
+//	return Ok(respond.With(http.StatusOK).Header("Content-Type", "text/plain").Text("hello"))
+struct Responder {
+	state response
+}
+
+// With starts the response with status, a final status from 200 to 999;
+// any other is sent as 500, since an informational one is Inform's.
+func (keep r Responder) With(status int) ResponseHead {
+	r.state.status = if status < 200 || status > 999 { invalidStatusFallback } else { status }
+	return ResponseHead{state: r.state}
+}
+
+// Inform sends an informational response at once, status from 100 to
+// 199 but 101, with fields, as 103 Early Hints needs, and leaves the
+// Responder for the final response. Another status sends nothing, and so
+// does any to an HTTP/1.0 client, which RFC 9110 section 15.2 says no
+// server sends one to.
+func (r mut Responder) Inform(status int, fields ref Header) {
+	if status < 100 || status > 199 || status == StatusSwitchingProtocols || r.state.minor == 0 {
+		return
+	}
+
+	r.state.writeInformational(status, fields)
+}
+
+// Redirect answers with a redirect to location, status 3xx, and no body.
+func (r Responder) Redirect(status int, location ref string) Sent {
+	return r.With(status).Header(locationField, location).Empty()
+}
+
+// Problem answers with problem, its status the response's.
+func (r Responder) Problem(problem ref Problem) Sent {
+	return r.With(problem.Status).Problem(problem)
+}
+
+// A ResponseHead is a response with its status, taking fields before
+// its body.
+struct ResponseHead {
+	state response
+}
+
+// Header adds a field, name and value, as Header's Add does.
+func (keep h ResponseHead) Header(name ref string, value ref string) ResponseHead {
+	h.state.header.Add(name, value)
+	return h
+}
+
+// Cookie adds a Set-Cookie field of c, unless its name is no token.
+func (keep h ResponseHead) Cookie(cookie ref Cookie) ResponseHead {
+	line := cookie.String()
+	if line.Len() > 0 {
+		h.state.header.Add(setCookieField, ref line)
+	}
+
+	return h
+}
+
+// Length declares the body's length, so that a body streamed is sent as
+// it is written, with no chunks.
+func (keep h ResponseHead) Length(length i64) ResponseHead {
+	h.state.declared = if length >= 0 { length } else { noLength }
+	return h
+}
+
+// Text sends text as the whole body.
+func (h ResponseHead) Text(text ref string) Sent {
+	return h.Bytes(text.Bytes())
+}
+
+// Bytes sends body as the whole body, with its length, which takes the
+// place of any length declared before.
+func (h ResponseHead) Bytes(body ref []byte) Sent {
+	h.state.declared = i64(len(body))
+	h.state.write(body).Ok()
+	return h.state.end()
+}
+
+// Empty sends the response with no body.
+func (h ResponseHead) Empty() Sent {
+	return h.state.end()
+}
+
+// Stream gives the writer of the body, for a body written in pieces.
+func (keep h ResponseHead) Stream() BodyWriter {
+	return BodyWriter{state: h.state}
+}
+
+// Problem sends problem as the body, as application/problem+json, or as
+// plain text to a client that accepts no JSON, with the fields set so
+// far.
+func (h ResponseHead) Problem(problem ref Problem) Sent {
+	h.state.header.Set(contentTypeOptionsField, noSniff)
+	if acceptsJSON(h.state.requestHead) {
+		h.state.header.Set(contentTypeField, problemType)
+		problem.writeJSON(mut h.state)
+	} else {
+		h.state.header.Set(contentTypeField, plainTextType)
+		problem.writeText(mut h.state)
+	}
+
+	return h.state.end()
+}
+
+// standsFor says whether the 200 a 304 stands for would have been
+// compressed, for a handler that knows its representation's type and
+// length without sending them, as ServeDir does.
+func (keep h ResponseHead) standsFor(gzipped bool) ResponseHead {
+	h.state.standsForGzip = gzipped
+	return h
+}
+
+// A BodyWriter writes a response's body in pieces: what fits the output
+// buffer is held, and the rest sent as it comes.
+struct BodyWriter impl io.Writer {
+	state response
+}
+
+// Write writes p to the body, and returns its length. It is io.Writer's
+// method.
+func (b mut BodyWriter) Write(buffer ref []byte) Result<int, io.Error> {
+	return b.state.write(buffer)
+}
+
+// WriteString writes text to the body, as Write does.
+func (b mut BodyWriter) WriteString(text ref string) Result<int, io.Error> {
+	return b.state.write(text.Bytes())
+}
+
+// Flush sends what the body has buffered, its head with it, so that the
+// client sees it now: the body that follows is chunked, or ended by the
+// connection's close, unless its length was declared.
+func (b mut BodyWriter) Flush() Result<(), io.Error> {
+	b.state.finishCompression(false)
+	return b.state.flush()
+}
+
+// End ends the body and the response.
+func (b BodyWriter) End() Sent {
+	return b.state.end()
+}
+
+// A Sent is the token of a response sent, which a handler returns: only
+// the package makes one, at a response's last step. It says the status
+// and the body's length, which a layer that logs reads.
+struct Sent impl Copy, Clone {
+	status int
+	length i64
+}
+
+// Status returns the response's status.
+func (s ref Sent) Status() int {
+	return s.status
+}
+
+// Length returns how many bytes of body the handler wrote.
+func (s ref Sent) Length() i64 {
+	return s.length
+}
+
+// An outcome is what the server learns of a response after its handler:
+// whether a byte of its final response was sent, after which a failure
+// can no longer be answered, whether it ended, its status and body's length, and whether
+// the connection may carry another request.
+struct outcome {
+	sent     bool
+	ended    bool
+	status   int
+	written  i64
+	reusable bool
+}
+
+// A response is the state the steps of a response pass along: the
+// connection's buffers and sink, lent, and how far the response is.
+struct response {
+	header        mut Header
+	output        mut []byte
+	scratch       mut []byte                        // a head or a chunk's size line, before it goes into out
+	sink          responseSink
+	record        mut outcome
+	date          ref []byte                        // the Date line the server keeps for the current second
+	requestHead   ref Header                        // the request's fields, which say whether it takes a problem as JSON
+	status        int
+	start         int                               // where this response starts in out, after the responses before it not yet sent
+	bodyStart     int                               // where the body starts in out, while its head is not written
+	chunkStart    int                               // where the bytes of the chunk not yet framed start in out
+	mode          framing
+	declared      i64                               // the body's declared length, or below zero
+	written       i64                               // the body's bytes the handler wrote
+	isHead        bool                              // the request was HEAD
+	minor         int                               // the request's minor version
+	closing       bool                              // the connection closes after this response
+	draining      ref sync.Atomic<bool>?            // the server's shutdown, which closes the connection after this response
+	bufferSize    int                               // the bytes output holds before they are sent
+	writeTimeout  time.Duration                     // how long each write of the socket may wait, from when it starts; zero is none
+	compressor    mut gzip.Writer<compressionSink>? // the Compressed layer's, which a body worth compressing goes through
+	compressing   bool                              // the body goes through the compressor
+	headEncoded   bool                              // a HEAD response says the encoding GET would have
+	compressible  bool                              // a Compressed layer lets the body be compressed
+	standsForGzip bool                              // a 304's 200 would have been compressed, as its handler knows
+	failure       io.Error?                         // the first error, which every later write returns
+}
+
+// write writes buffer to the body: held while it fits the output
+// buffer, sent when it fills, and sent straight from buffer when buffer
+// alone fills it, so that a large write is not copied.
+func (w mut response) write(buffer ref []byte) Result<int, io.Error> {
+	if failure := ref w.failure {
+		return Err(failure.Clone())
+	}
+
+	if w.isHead || !bodyAllowed(w.status) {
+		w.written += i64(len(buffer))
+		return Ok(len(buffer))
+	}
+
+	if w.compressing {
+		w.written += i64(len(buffer))
+		return w.writeCompressed(buffer)
+	}
+
+	if w.mode == undecided && w.declaredOrNone() >= 0 {
+		if w.startCompression(w.declared) {
+			w.written += i64(len(buffer))
+			return w.writeCompressed(buffer)
+		}
+
+		w.mode = declaredLength
+		w.writeHead()
+	}
+
+	// A streamed body is compressed once what it holds reaches the size
+	// worth compressing, before any of it is sent.
+	if w.mode == undecided && w.startCompression(i64(len(*w.output)-w.bodyStart+len(buffer))) {
+		w.written += i64(len(buffer))
+		return w.writeCompressed(buffer)
+	}
+
+	if w.mode == declaredLength && w.written+i64(len(buffer)) > w.declared {
+		return w.fail(io.NewError(writeResponseOperation, "", "the body is longer than its declared length", io.Other))
+	}
+
+	w.written += i64(len(buffer))
+	if len(buffer) >= w.bufferSize && w.mode != recorded {
+		return w.writeLarge(buffer)
+	}
+
+	w.output.Extend(buffer)
+	if len(*w.output) >= w.bufferSize {
+		w.flush()?
+	}
+
+	return Ok(len(buffer))
+}
+
+// startCompression starts compressing the body when a Compressed layer
+// let it, the request accepts gzip, so the server lent a compressor, and
+// a body of size is worth it: its fields say so,
+// its length is no longer known, and the body held so far goes through
+// the compressor. It reports whether it started.
+func (w mut response) startCompression(size i64) bool {
+	if !w.compressible || w.compressor.IsNone() || !bodyAllowed(w.status) || !w.worthCompressing(size) {
+		return false
+	}
+
+	if w.isHead {
+		w.markEncodedVariant() // HEAD says what GET would, RFC 9110 section 9.3.2, and compresses nothing; its length unknown
+		w.declared = noLength
+		w.headEncoded = true
+		return false
+	}
+
+	w.markEncodedVariant()
+	w.header.Set(contentEncodingField, gzipCoding)
+	w.declared = noLength
+	w.compressing = true
+	if compressor := w.compressor {
+		if len(*w.output) > w.bodyStart {
+			compressor.Write(w.output[w.bodyStart:]).Ok()
+			w.output.Truncate(w.bodyStart)
+		}
+	}
+
+	w.pullCompressed()
+	return true
+}
+
+// sizeSoFar returns the size a body is judged worth compressing by,
+// written bytes of it having been written: for a HEAD, which writes no
+// body and says what its GET would, the length it declares when that is
+// more.
+func (w mut response) sizeSoFar(written i64) i64 {
+	if w.isHead {
+		return max(written, w.declaredOrNone())
+	}
+
+	return written
+}
+
+// worthCompressing reports whether a body of size, as the response's
+// fields describe it, is worth compressing: as long as the least that
+// gains, coded by nothing yet, whole, and of a type not compressed
+// already.
+func (w ref response) worthCompressing(size i64) bool {
+	if size < compressionMinimum || w.header.Has(contentEncodingField) || w.header.Has(contentRangeField) {
+		return false
+	}
+
+	if mediaType := w.header.Get(contentTypeField) {
+		return compressibleType(mediaType.Bytes())
+	}
+
+	return true
+}
+
+// markEncodedVariant gives the response the fields of a response that
+// varies by Accept-Encoding: Vary, once, and its ETag made weak, the
+// compressed body being another representation, which RFC 9110 section
+// 8.8.3 forbids a strong tag to share.
+func (w mut response) markEncodedVariant() {
+	if !w.header.hasToken(varyField, acceptEncodingField) {
+		w.header.Add(varyField, acceptEncodingField)
+	}
+
+	weakenEntityTag(w.header)
+	if w.isHead && w.status != StatusNotModified { // a 304 has no body to name a coding of, to a HEAD as to a GET
+		w.header.Set(contentEncodingField, gzipCoding)
+	}
+}
+
+// writeCompressed writes buffer through the compressor, and its output
+// to the body.
+func (w mut response) writeCompressed(buffer ref []byte) Result<int, io.Error> {
+	if compressor := w.compressor {
+		if cause := compressor.Write(buffer).Err() {
+			return w.fail(cause)
+		}
+	}
+
+	w.pullCompressed()
+	if len(*w.output) >= w.bufferSize {
+		w.flush()?
+	}
+
+	return Ok(len(buffer))
+}
+
+// finishCompression ends the compressor's stream, or flushes it when
+// last is false, so that what was written so far can be read, and moves
+// what it wrote to the body.
+func (w mut response) finishCompression(last bool) {
+	if !w.compressing {
+		return
+	}
+
+	if compressor := w.compressor {
+		if last {
+			compressor.Close().Ok()
+		} else {
+			compressor.Flush().Ok()
+		}
+	}
+
+	w.pullCompressed()
+}
+
+// pullCompressed moves what the compressor wrote into its sink to the
+// output, as the body's bytes.
+func (w mut response) pullCompressed() {
+	if compressor := w.compressor {
+		sink := compressor.Get()
+		w.output.Extend(ref sink.bytes)
+		sink.bytes.Clear()
+	}
+}
+
+// writeLarge sends what is held, then buffer from where it is, framed as
+// a chunk when the body is chunked.
+func (w mut response) writeLarge(buffer ref []byte) Result<int, io.Error> {
+	w.flush()?
+	if w.mode == chunkedFraming {
+		appendHex(w.output, i64(len(buffer)))
+		w.output.Extend(lineEnd.Bytes())
+		w.send()?
+	}
+
+	match w.sink {
+		toSocket(writer, armed) => {
+			if cause := armedWrite(*writer, *armed, buffer, w.writeTimeout).Err() {
+				return w.fail(cause)
+			}
+		},
+		toMemory => w.output.Extend(buffer),
+	}
+
+	if w.mode == chunkedFraming {
+		w.output.Extend(lineEnd.Bytes())
+	}
+
+	w.chunkStart = len(*w.output)
+	return Ok(len(buffer))
+}
+
+// writeScratch writes what scratch holds as the body, which the response
+// has not begun: a problem's, built there.
+func (w mut response) writeScratch() {
+	w.written += i64(len(*w.scratch))
+	if !w.isHead && bodyAllowed(w.status) {
+		w.output.Extend(*w.scratch)
+	}
+}
+
+// flush sends what is buffered, deciding the body's framing first if it
+// is not decided.
+func (w mut response) flush() Result<(), io.Error> {
+	if failure := ref w.failure {
+		return Err(failure.Clone())
+	}
+
+	if w.mode == undecided && !w.compressing {
+		w.startCompression(w.sizeSoFar(i64(len(*w.output) - w.bodyStart)))
+	}
+
+	if w.mode == undecided {
+		w.mode = match {
+			w.isHead || !bodyAllowed(w.status) => bodiless,
+			w.declaredOrNone() >= 0 => declaredLength,
+			w.minor == 1 => chunkedFraming,
+			_ => closeDelimited,
+		}
+
+		w.closing = w.closing || w.mode == closeDelimited
+		w.writeHead()
+	}
+
+	w.frameChunk()
+	return w.send()
+}
+
+// end ends the response: a body that fit the buffer gets its head, with
+// its length, before it, and a chunked one its last chunk. It records
+// the outcome for the server and gives the Sent.
+func (w mut response) end() Sent {
+	if (w.mode == undecided || w.mode == recorded) && !w.compressing {
+		w.startCompression(w.sizeSoFar(w.written))
+	}
+
+	// A 304 carries the fields of the 200 it stands for, RFC 9110 section
+	// 15.4.5: those of the compressed variant when that 200 would have been
+	// compressed, which its handler says, or its type and length show.
+	if w.status == StatusNotModified && w.compressible && w.compressor.IsSome() {
+		if w.standsForGzip || w.header.Has(contentTypeField) && w.worthCompressing(w.declaredOrNone()) {
+			w.markEncodedVariant()
+		}
+	}
+
+	if w.compressing {
+		w.finishCompression(true)
+		if w.mode == undecided {
+			w.declared = i64(len(*w.output) - w.bodyStart) // the compressed body, whole, is sent with its length
+		}
+	}
+
+	match w.mode {
+		undecided => {
+			w.mode = declaredLength
+			if w.declaredOrNone() < 0 && bodyAllowed(w.status) && (!w.isHead || w.written > 0) && !w.headEncoded {
+				w.declared = w.written
+			}
+
+			// A length declared and not met leaves the client waiting for
+			// the rest, which only the close tells it will not come. A
+			// compressed body's length is its own, which the body meets.
+			if !w.isHead && !w.compressing && bodyAllowed(w.status) && w.written < w.declared {
+				w.closing = true
+			}
+
+			w.writeHead()
+		},
+		chunkedFraming => {
+			w.frameChunk()
+			w.output.Extend(lastChunk.Bytes())
+		},
+		declaredLength => {
+			// A body shorter than it declared leaves the client waiting
+			// for the rest, which only the close tells it will not come.
+			if !w.isHead && bodyAllowed(w.status) && w.written < w.declared {
+				w.closing = true
+			}
+		},
+		closeDelimited | bodiless | recorded => {},
+	}
+
+	if w.mode != recorded && len(*w.output) >= w.bufferSize {
+		w.send().Ok()
+	}
+
+	w.record.ended = true
+	w.record.status = w.status
+	w.record.written = w.written
+	w.record.reusable = !w.closing && w.failure.IsNone()
+	return Sent{status: w.status, length: w.written}
+}
+
+// send writes out to the socket and empties it; in memory it keeps it.
+func (w mut response) send() Result<(), io.Error> {
+	match w.sink {
+		toSocket(writer, armed) => {
+			if cause := armedWrite(*writer, *armed, ref *w.output, w.writeTimeout).Err() {
+				w.failure = Some(cause.Clone())
+				w.record.sent = true // a write that failed may have sent a part: no other response may follow it
+				return Err(cause)
+			}
+
+			w.output.Clear()
+			w.start = 0
+			w.bodyStart = 0
+			w.chunkStart = 0
+			w.record.sent = true
+		},
+		toMemory => {},
+	}
+
+	return Ok(())
+}
+
+// declaredOrNone returns the body's declared length, from Length or from
+// a Content-Length field the handler set, read once, or below zero when
+// it declared none.
+func (w mut response) declaredOrNone() i64 {
+	if w.declared == unreadLength {
+		w.declared = match w.header.Get(contentLengthField) {
+			Some(value) => parseContentLength(value.Bytes()) ?? noLength,
+			None => noLength,
+		}
+	}
+
+	return w.declared
+}
+
+// writeHead writes the response's head, its status line and fields, at
+// bodyStart, before the bytes of body buffered after it.
+func (w mut response) writeHead() {
+	if w.mode == recorded {
+		return
+	}
+
+	w.scratch.Clear()
+	w.scratch.Extend(http11.Bytes())
+	w.scratch.Push(' ')
+	appendStatus(w.scratch, w.status)
+	if !w.header.Has(dateField) {
+		w.scratch.Extend(*w.date)
+	}
+
+	w.header.Del(transferEncodingField)
+	w.header.Del(contentLengthField)
+	lengthKnown := w.mode == declaredLength || w.mode == bodiless && w.isHead
+	if lengthKnown && w.declaredOrNone() >= 0 && (bodyAllowed(w.status) || w.isHead) {
+		w.scratch.Extend("Content-Length: ".Bytes())
+		appendDecimal(w.scratch, w.declared)
+		w.scratch.Extend(lineEnd.Bytes())
+	}
+
+	if w.mode == chunkedFraming && bodyAllowed(w.status) {
+		w.scratch.Extend("Transfer-Encoding: chunked\r\n".Bytes())
+	}
+
+	w.closing = w.closing || w.header.hasToken(connectionField, closeToken)
+	if draining := w.draining {
+		w.closing = w.closing || draining.Load()
+	}
+
+	w.header.appendTo(w.scratch)
+	if w.closing && w.minor == 1 && !w.header.hasToken(connectionField, closeToken) {
+		w.scratch.Extend("Connection: close\r\n".Bytes())
+	} else if !w.closing && w.minor == 0 {
+		w.scratch.Extend("Connection: keep-alive\r\n".Bytes())
+	}
+
+	w.scratch.Extend(lineEnd.Bytes())
+	insertAt(w.output, w.bodyStart, w.scratch)
+	w.chunkStart = w.bodyStart + len(*w.scratch)
+}
+
+// writeInformational sends an informational response, its status line,
+// fields and an empty line, at once: an interim response, which does not
+// count as the final one begun.
+func (w mut response) writeInformational(code int, fields ref Header) {
+	if w.mode == recorded {
+		return
+	}
+
+	w.scratch.Clear()
+	w.scratch.Extend(http11.Bytes())
+	w.scratch.Push(' ')
+	appendStatus(w.scratch, code)
+	fields.appendTo(w.scratch)
+	w.scratch.Extend(lineEnd.Bytes())
+	w.output.Extend(*w.scratch)
+	match w.sink {
+		toSocket(writer, armed) => {
+			if cause := armedWrite(*writer, *armed, ref *w.output, w.writeTimeout).Err() {
+				w.failure = Some(cause)
+				w.record.sent = true // a part may have gone: no other response may follow it
+			}
+
+			w.output.Clear()
+			w.start = 0
+			w.bodyStart = 0
+			w.chunkStart = 0
+		},
+		toMemory => {},
+	}
+}
+
+// frameChunk frames the bytes written since the last chunk as a chunk:
+// its size in hexadecimal and a line end before them, a line end after.
+func (w mut response) frameChunk() {
+	if w.mode != chunkedFraming {
+		return
+	}
+
+	size := len(*w.output) - w.chunkStart
+	if size > 0 {
+		w.scratch.Clear()
+		appendHex(w.scratch, i64(size))
+		w.scratch.Extend(lineEnd.Bytes())
+		insertAt(w.output, w.chunkStart, w.scratch)
+		w.output.Extend(lineEnd.Bytes())
+	}
+
+	w.chunkStart = len(*w.output)
+}
+
+// fail keeps e as the response's error and returns it.
+func (w mut response) fail(cause io.Error) Result<int, io.Error> {
+	w.failure = Some(cause.Clone())
+	return Err(cause)
+}
+
+// armedWrite writes bytes to the socket in slices, each of which may wait
+// at most timeout from when it starts, zero being none: the time a slice
+// takes is bounded rather than the whole response's, so that a long
+// response a client keeps reading is written to its end, and one it
+// stops reading fails. armed is the write deadline the socket has, set
+// again when it does not stand.
+func armedWrite(writer mut net.ConnWriter, armed mut time.Time, bytes ref []byte, timeout time.Duration) Result<int, io.Error> {
+	written := 0
+	for written < len(bytes) {
+		end := min(written+writeSlice, len(bytes))
+		if due := dueDeadline(*armed, timeout, time.Now()) {
+			writer.SetWriteDeadline(due).Ok()
+			*armed = due
+		}
+
+		written += writer.Write(bytes[written:end])?
+	}
+
+	return Ok(written)
+}
+
+// appendStatus writes a status line's code, its reason and its end.
+func appendStatus(output mut []byte, code int) {
+	output.Push(byte('0' + code/100))
+	output.Push(byte('0' + code/10%10))
+	output.Push(byte('0' + code%10))
+	output.Push(' ')
+	output.Extend(StatusText(code).Bytes())
+	output.Extend(lineEnd.Bytes())
+}
+
+// appendDecimal writes value, zero or more, in decimal digits.
+func appendDecimal(output mut []byte, value i64) {
+	appendDigits(output, value, 10)
+}
+
+// appendHex writes value, zero or more, in lower-case hexadecimal digits.
+func appendHex(output mut []byte, value i64) {
+	appendDigits(output, value, 16)
+}
+
+// appendDigits writes value, zero or more, in base, 10 or 16: the
+// digits from the lowest, then turned around.
+func appendDigits(output mut []byte, value i64, base i64) {
+	start := len(output)
+	remaining := value
+	for {
+		digit := byte(remaining % base)
+		output.Push(if digit < 10 { '0' + digit } else { 'a' + digit - 10 })
+		remaining /= base
+		if remaining == 0 {
+			break
+		}
+	}
+
+	for i, j := start, len(output)-1; i < j; i, j = i+1, j-1 {
+		output.Swap(i, j)
+	}
+}
+
+// insertAt puts piece into buffer at at, moving the bytes after it on.
+func insertAt(buffer mut []byte, at int, piece ref []byte) {
+	tail := len(buffer) - at
+	buffer.Extend(piece)
+	for i := tail - 1; i >= 0; i-- {
+		buffer[at+len(piece)+i] = buffer[at+i]
+	}
+
+	(mut buffer[at : at+len(piece)]).Copy(piece)
+}
+
+// noOutcome returns the record of a response that has done nothing yet.
+func noOutcome() outcome {
+	return outcome{sent: false, ended: false, status: 0, written: 0, reusable: false}
+}
+
+// weakenEntityTag makes a strong ETag weak, W/ before it: the compressed
+// body is another representation, which RFC 9110 section 8.8.3 forbids a
+// strong tag to share with the one not compressed.
+func weakenEntityTag(header mut Header) {
+	tag := match header.Get(etagField) {
+		Some(value) => value.Clone(),
+		None => return,
+	}
+
+	if tag.HasPrefix("\"") {
+		header.Set(etagField, ref ("W/" + tag))
+	}
+}

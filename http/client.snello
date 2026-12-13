@@ -1,0 +1,478 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"encoding/json"
+	"io"
+	"strconv"
+	"sync"
+	"time"
+
+	"url"
+)
+
+// The most bytes of a redirect's body the client reads and drops, so
+// that its connection can carry the next request; a longer one closes
+// the connection.
+const redirectDrainLimit i64 = 262144
+
+// The fields a redirect to another host drops, which carry credentials,
+// and those a request names that change what the client adds.
+const cookieRequestField = "Cookie"
+const rangeRequestField = "Range"
+
+// The types of the bodies a request's steps set.
+const plainTextBody = "text/plain; charset=utf-8"
+const jsonBody = "application/json"
+
+// The client Get and the other package functions send through, made the
+// first time one is called.
+var defaultClient = sync.NewLazy(newDefaultClient)
+
+// A CookieJar keeps a client's cookies: SetCookies is given those a
+// response to target set, and Cookies returns those to send with a
+// request to target. A jar is shared by every task a client serves, so
+// it keeps them in sync's types. x/http/cookiejar's Jar is one.
+trait CookieJar: Send {
+	func (j ref Self) SetCookies(target ref url.URL, cookies ref []Cookie)
+
+	func (j ref Self) Cookies(target ref url.URL) []Cookie
+}
+
+// ClientSettings are a client's limits, each with a default, so a literal
+// writes only what differs:
+//
+//   - Timeout bounds a whole request, its redirects and its body's
+//     reading included, 30 seconds unless set; zero is none;
+//   - MaxConnsPerHost bounds the connections to a host, idle or in use,
+//     a request past it failing at once rather than waiting; zero is no
+//     bound;
+//   - IdleTimeout closes a pooled connection idle that long, before the
+//     server, which closes idle ones too, is likely to: the client looks
+//     each time it takes or gives back a connection, so a client that
+//     sends nothing more keeps its idle ones until it is dropped;
+//   - Redirects is the most redirects followed; zero follows none;
+//   - Compression asks for gzip and decodes it, unless a request names
+//     its own Accept-Encoding or a Range;
+//   - MaxHeaderBytes bounds a response's head;
+//   - MaxBodyBytes bounds a body read whole, by Bytes, Text or JSON, a
+//     larger one a 502 problem; Body reads one of any size in pieces.
+struct ClientSettings impl Clone {
+	Timeout         time.Duration = 30 * time.Second
+	MaxConnsPerHost int           = 512
+	IdleTimeout     time.Duration = 10 * time.Second
+	Redirects       int           = 10
+	Compression     bool          = true
+	MaxHeaderBytes  int           = 1048576
+	MaxBodyBytes    i64           = 67108864
+}
+
+// A Client sends requests over HTTP/1.1: it keeps connections alive in a
+// pool by host, follows redirects, goes through the proxy HTTP_PROXY
+// names for http:// requests, sends and keeps cookies through its jar,
+// and asks for gzip and decodes it. It is a handle: a clone is the same
+// client, its pool shared, so many tasks send through one. The package's
+// Get, Post and the others send through a default client.
+//
+//	client := http.NewClient(http.ClientSettings{Timeout: 5 * time.Second})
+//	text := client.Get("http://api.test/items/7").Send()?.Text()?
+struct Client impl Clone {
+	shared sync.Arc<clientShared>
+}
+
+// Get starts a GET request to target.
+func (c ref Client) Get(target ref string) ClientRequest {
+	return c.Request(MethodGet, target)
+}
+
+// Head starts a HEAD request to target.
+func (c ref Client) Head(target ref string) ClientRequest {
+	return c.Request(MethodHead, target)
+}
+
+// Post starts a POST request to target.
+func (c ref Client) Post(target ref string) ClientRequest {
+	return c.Request(MethodPost, target)
+}
+
+// Put starts a PUT request to target.
+func (c ref Client) Put(target ref string) ClientRequest {
+	return c.Request(MethodPut, target)
+}
+
+// Patch starts a PATCH request to target.
+func (c ref Client) Patch(target ref string) ClientRequest {
+	return c.Request(MethodPatch, target)
+}
+
+// Delete starts a DELETE request to target.
+func (c ref Client) Delete(target ref string) ClientRequest {
+	return c.Request(MethodDelete, target)
+}
+
+// Request starts a request of method to target, an http:// URL.
+func (c ref Client) Request(method ref string, target ref string) ClientRequest {
+	return ClientRequest{
+		client: c.Clone(),
+		method: method.Clone(),
+		target: target.Clone(),
+		header: NewHeader(),
+		query: url.NewValues(),
+		body: []byte{},
+		timeout: None,
+		cookies: "",
+		failure: None,
+	}
+}
+
+// Clone returns a handle on the same client.
+func (c ref Client) Clone() Client {
+	return Client{shared: c.shared.Clone()}
+}
+
+// prepare sets what the client adds to a request before each hop: its
+// Cookie field, the program's own cookies and those the jar keeps for
+// this hop's URL, none when both are none, so that a redirect sends
+// each hop the jar's cookies for its own path; the body's framing, its
+// own; and whether it asks for gzip.
+func (c ref Client) prepare(request mut outgoing) {
+	shared := c.shared.Get()
+	value := []byte{}
+	value.Extend(request.cookies.Bytes())
+	if jar := ref shared.jar {
+		for _, cookie := range ref jar.Cookies(ref request.target) {
+			if len(value) > 0 {
+				value.Extend("; ".Bytes())
+			}
+
+			value.Extend(cookie.Name.Bytes())
+			value.Push('=')
+			appendCookieValue(mut value, cookie.Value.Bytes())
+		}
+	}
+
+	// The framing is the client's, from the body it sends: a length the
+	// program set apart from the body would leave the rest of the body
+	// read as the next request on the connection.
+	request.header.Del(cookieRequestField)
+	request.header.Del(contentLengthField)
+	request.header.Del(transferEncodingField)
+	if len(value) > 0 {
+		request.header.Set(cookieRequestField, value.Text())
+	}
+
+	request.addedGzip = shared.settings.Compression && !request.header.Has(acceptEncodingField) && !request.header.Has(rangeRequestField) && request.method != MethodHead
+}
+
+// A ClientRequest is a request being made: each step takes it and gives
+// it back with one more thing set, and Send, which takes it for good,
+// sends it, so the compiler refuses a request sent twice. A step that
+// cannot be done, a body that cannot be written as JSON, makes Send fail
+// with the reason.
+//
+//	response := http.Post("http://api.test/items")
+//		.Header("Authorization", ref token)
+//		.JSON(ref item)
+//		.Send()?
+//		.ErrorForStatus()?
+struct ClientRequest {
+	client  Client
+	method  string
+	target  string
+	header  Header
+	query   url.Values
+	body    []byte
+	timeout time.Duration?
+	cookies string         // the program's own cookies, name=value pairs, apart from the jar's
+	failure Problem?
+}
+
+// Header adds a field, name and value.
+func (r ClientRequest) Header(name ref string, value ref string) ClientRequest {
+	taken := r
+	taken.header.Add(name, value)
+	return taken
+}
+
+// Query adds key and value to the URL's query, encoded.
+func (r ClientRequest) Query(key ref string, value ref string) ClientRequest {
+	taken := r
+	taken.query.Add(key, value)
+	return taken
+}
+
+// BasicAuth sets Basic credentials, RFC 7617, in place of a user the URL
+// names.
+func (r ClientRequest) BasicAuth(user ref string, password ref string) ClientRequest {
+	field := []byte{}
+	appendBasic(mut field, authorizationField, user, password)
+	taken := r
+	taken.header.Set(authorizationField, field[len(authorizationField)+2:len(field)-2].Text())
+	return taken
+}
+
+// Cookie adds a cookie, name and value, which the request sends beside
+// the jar's; a name that is no token adds none, so that no name carries
+// a cookie of its own.
+func (r ClientRequest) Cookie(name ref string, value ref string) ClientRequest {
+	if !isToken(name.Bytes()) {
+		return r
+	}
+
+	pairs := []byte{}
+	pairs.Extend(r.cookies.Bytes())
+	if len(pairs) > 0 {
+		pairs.Extend("; ".Bytes())
+	}
+
+	pairs.Extend(name.Bytes())
+	pairs.Push('=')
+	appendCookieValue(mut pairs, value.Bytes())
+	taken := r
+	taken.cookies = string(pairs)
+	return taken
+}
+
+// Timeout bounds this request, in place of the client's Timeout.
+func (r ClientRequest) Timeout(limit time.Duration) ClientRequest {
+	taken := r
+	taken.timeout = Some(limit)
+	return taken
+}
+
+// Body sets the body to body, of contentType.
+func (r ClientRequest) Body(contentType ref string, body ref []byte) ClientRequest {
+	taken := r
+	taken.body = body.Clone()
+	taken.header.Set(contentTypeField, contentType)
+	return taken
+}
+
+// Text sets the body to text, as text/plain in UTF-8.
+func (r ClientRequest) Text(text ref string) ClientRequest {
+	return r.Body(plainTextBody, text.Bytes())
+}
+
+// Form sets the body to form, urlencoded, as a browser posts a form.
+func (r ClientRequest) Form(form ref url.Values) ClientRequest {
+	return r.Body(urlEncodedType, form.Encode().Bytes())
+}
+
+// JSON sets the body to value written as JSON.
+func (r ClientRequest) JSON<T>(value ref T) ClientRequest {
+	return match json.Marshal(value) {
+		Ok(text) => r.Body(jsonBody, text.Bytes()),
+		Err(cause) => {
+			taken := r
+			taken.failure = Some(InternalError(ref ("the body cannot be written as JSON: " + cause.Error())))
+			taken
+		},
+	}
+}
+
+// Send sends the request and returns the response, following redirects:
+// 301, 302 and 303 as a GET with no body, but HEAD, and 307 and 308 with
+// the method and body they had, RFC 9110 section 15.4; Authorization and
+// Cookie are dropped when a redirect leaves the host. A failure is a
+// Problem, as a server answers one, so that a handler's ? passes it on:
+// a request the client cannot send, a URL it cannot read or one not
+// http://, is 500; a connection refused, reset or answered wrong, 502; a
+// timeout, 504; a cancelled task, 503; each with its reason as detail.
+// A request made in a cancelled scope, or past a task.Within deadline,
+// stops as every socket call does.
+func (r ClientRequest) Send() Result<Response, Problem> {
+	if failure := ref r.failure {
+		return Err(failure.clone())
+	}
+
+	client := r.client.Clone()
+	settings := ref client.shared.Get().settings
+	limit := r.timeout ?? settings.Timeout
+	var deadline time.Time? = None
+	if limit > 0 {
+		deadline = Some(time.Now().Add(limit))
+	}
+
+	current := r.resolved()?
+	redirects := 0
+	for {
+		client.prepare(mut current)
+		route := routeOf(client.shared.Get(), ref current.target).MapErr(func(cause io.Error) Problem { return InternalError(ref cause.Error()) })?
+		response := send(ref client.shared, ref current, ref route, deadline).MapErr(problemOfTransport)?
+		if jar := ref client.shared.Get().jar {
+			jar.SetCookies(ref current.target, ref response.Cookies())
+		}
+
+		if !isRedirect(response.status) || settings.Redirects == 0 || response.header.Get(locationField).IsNone() {
+			return Ok(response)
+		}
+
+		if redirects >= settings.Redirects {
+			return Err(ProblemOf(StatusBadGateway, ref ("stopped after " + strconv.Itoa(settings.Redirects) + " redirects, at " + current.target.String())))
+		}
+
+		location := (response.header.Get(locationField) ?? "").Clone()
+		next := current.target.Parse(ref location).MapErr(func(cause url.Error) Problem { return ProblemOf(StatusBadGateway, ref ("a redirect to " + location + ": " + cause.Error())) })?
+		status := response.status
+		answered := response
+		answered.discard(redirectDrainLimit)
+		current = current.redirected(next, status)
+		redirects += 1
+	}
+}
+
+// resolved reads the request's URL, its query steps added to it.
+func (r ref ClientRequest) resolved() Result<outgoing, Problem> {
+	if !isToken(r.method.Bytes()) {
+		return Err(InternalError("the method is no token"))
+	}
+
+	var text string = r.target.Clone()
+	if r.query.Len() > 0 {
+		separator := if text.Contains("?") { "&" } else { "?" }
+		fragment := text.Index("#")
+		text = match fragment {
+			Some(at) => text[:at] + separator + r.query.Encode() + text[at:],
+			None => text + separator + r.query.Encode(),
+		}
+	}
+
+	parsed := url.Parse(ref text).MapErr(func(cause url.Error) Problem { return InternalError(ref ("the URL cannot be read: " + cause.Error())) })?
+	header := r.header.Clone()
+	cookies := []byte{}
+	for _, value := range header.Values(cookieRequestField) {
+		if len(cookies) > 0 {
+			cookies.Extend("; ".Bytes())
+		}
+
+		cookies.Extend(value.Bytes())
+	}
+
+	if r.cookies.Len() > 0 {
+		if len(cookies) > 0 {
+			cookies.Extend("; ".Bytes())
+		}
+
+		cookies.Extend(r.cookies.Bytes())
+	}
+
+	header.Del(cookieRequestField) // the program's cookies, a field it set or a Cookie step, are kept apart from the jar's
+	return Ok(outgoing{method: r.method.Clone(), target: parsed, header: header, cookies: string(cookies), body: r.body.Clone(), addedGzip: false})
+}
+
+// An outgoing is a request as the client sends it, its URL read: what a
+// redirect changes for the next request.
+struct outgoing {
+	method    string
+	target    url.URL
+	header    Header
+	cookies   string  // the program's own cookies
+	body      []byte
+	addedGzip bool    // the client asks for gzip, which it decodes
+}
+
+// redirected returns the request a redirect of status sends to next: GET
+// with no body after 301, 302 and 303, but for HEAD; the same method and
+// body after 307 and 308; its credentials dropped when the host changes.
+func (r ref outgoing) redirected(next url.URL, status int) outgoing {
+	keepsBody := status == StatusTemporaryRedirect || status == StatusPermanentRedirect
+	method := if keepsBody || r.method == MethodHead { r.method.Clone() } else { MethodGet }
+	header := r.header.Clone()
+	if !keepsBody {
+		header.Del(contentTypeField)
+		header.Del(contentLengthField)
+	}
+
+	sameHost := equalFold(next.Host().Bytes(), r.target.Host().Bytes())
+	if !sameHost {
+		header.Del(authorizationField)
+	}
+
+	header.Del(hostField)
+	return outgoing{
+		method: method,
+		target: next,
+		header: header,
+		cookies: if sameHost { r.cookies.Clone() } else { "" },
+		body: if keepsBody { r.body.Clone() } else { []byte{} },
+		addedGzip: false,
+	}
+}
+
+// NewClient returns a client with settings, its proxy read from the
+// environment, and no cookie jar.
+func NewClient(settings ClientSettings) Client {
+	return newClient(settings, None)
+}
+
+// NewClientWithJar returns a client with settings and jar, which keeps
+// the cookies its responses set and sends them.
+func NewClientWithJar(settings ClientSettings, jar CookieJar) Client {
+	return newClient(settings, Some(jar))
+}
+
+// Get starts a GET request to target on the default client.
+//
+//	text := http.Get("http://api.test/items/7").Send()?.Text()?
+func Get(target ref string) ClientRequest {
+	return defaultClient.Get().Get(target)
+}
+
+// Head starts a HEAD request to target on the default client.
+func Head(target ref string) ClientRequest {
+	return defaultClient.Get().Head(target)
+}
+
+// Post starts a POST request to target on the default client.
+func Post(target ref string) ClientRequest {
+	return defaultClient.Get().Post(target)
+}
+
+// Put starts a PUT request to target on the default client.
+func Put(target ref string) ClientRequest {
+	return defaultClient.Get().Put(target)
+}
+
+// Patch starts a PATCH request to target on the default client.
+func Patch(target ref string) ClientRequest {
+	return defaultClient.Get().Patch(target)
+}
+
+// Delete starts a DELETE request to target on the default client.
+func Delete(target ref string) ClientRequest {
+	return defaultClient.Get().Delete(target)
+}
+
+// newDefaultClient returns the default client.
+func newDefaultClient() Client {
+	return NewClient(ClientSettings{})
+}
+
+// newClient returns a client with settings and jar.
+func newClient(settings ClientSettings, jar CookieJar?) Client {
+	pool := connectionPool{idle: []idleConnection{}, counts: []hostCount{}}
+	shared := clientShared{settings: settings, pool: sync.NewMutex(pool), proxy: proxyFromEnvironment(), jar: jar}
+	return Client{shared: sync.NewArc(shared)}
+}
+
+// isRedirect reports whether status is one a client follows.
+func isRedirect(status int) bool {
+	return status == StatusMovedPermanently || status == StatusFound || status == StatusSeeOther || status == StatusTemporaryRedirect || status == StatusPermanentRedirect
+}
+
+// problemOfTransport returns the problem of a request a connection could
+// not carry: 504 for a timeout, 503 for a cancelled task, 502 for the
+// rest, its reason the detail.
+func problemOfTransport(cause io.Error) Problem {
+	kind := cause.Kind()
+	status := match {
+		kind == io.TimedOut => StatusGatewayTimeout,
+		kind == io.Cancelled => StatusServiceUnavailable,
+		_ => StatusBadGateway,
+	}
+
+	return ProblemOf(status, ref cause.Error())
+}

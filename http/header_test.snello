@@ -1,0 +1,91 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// Names are stored in their canonical form and found by any case; Values
+// gives every value in order, Del removes them all.
+func TestHeaderNamesByAnyCase() {
+	header := NewHeader()
+	header.Add("content-TYPE", "text/plain")
+	header.Add("x-trace-id", "a")
+	header.Add("X-Trace-Id", "b")
+	expect.Equal(ref header.Get("Content-Type"), ref Some("text/plain"))
+	expect.Equal(ref header.Get("CONTENT-type"), ref Some("text/plain"))
+	expect.EqualSlice(ref header.Values("x-trace-id"), ref []ref string{"a", "b"})
+	expect.Equal(ref header.Fields()[0].Name, ref "Content-Type")
+	expect.Equal(header.Len(), 3)
+	header.Del("X-TRACE-ID")
+	expect.Equal(header.Len(), 1)
+	expect.True(header.Get("x-trace-id").IsNone())
+	expect.Equal(ref header.Get("content-type"), ref Some("text/plain"))
+}
+
+// Set replaces every value of a name and keeps the text from growing.
+func TestHeaderSetReclaims() {
+	header := NewHeader()
+	header.Set("Accept", "x")
+	for i := 0; i < 100; i++ {
+		header.Set("Cache-Control", "no-cache")
+	}
+
+	expect.Equal(header.Len(), 2)
+	expect.Equal(len(header.text), len("AcceptxCache-Controlno-cache"))
+}
+
+// A value's line breaks and NUL become spaces, so a value cannot start a
+// field of its own; a name that is no token is not added.
+func TestHeaderRefusesInjection() {
+	header := NewHeader()
+	header.Add("Location", "/a\r\nSet-Cookie: x=1\x00")
+	header.Add("Bad Name", "v")
+	header.Add("", "v")
+	header.Add("Bad:Name", "v")
+	expect.Equal(header.Len(), 1)
+	expect.Equal(ref header.Get("location"), ref Some("/a  Set-Cookie: x=1 "))
+	output := []byte{}
+	header.appendTo(mut output)
+	expect.Equal(ref output.Text(), ref "Location: /a  Set-Cookie: x=1 \r\n")
+}
+
+// The canonical form uppercases a name's first letter and each one after
+// a hyphen.
+func TestCanonicalHeaderKey() {
+	cases := [][2]string{
+		{"content-type", "Content-Type"},
+		{"ETAG", "Etag"},
+		{"x-forwarded-for", "X-Forwarded-For"},
+		{"a-", "A-"},
+		{"-a", "-A"},
+		{"has space", "has space"},
+	}
+
+	for _, example := range ref cases {
+		expect.Equal(ref CanonicalHeaderKey(ref example[0]), ref example[1])
+	}
+}
+
+// A list's elements are compared without case and without the
+// whitespace around them.
+func TestHasToken() {
+	header := NewHeader()
+	header.Add("Connection", "Keep-Alive ,  Upgrade")
+	header.Add("Connection", "close")
+	expect.True(header.hasToken("connection", "keep-alive"))
+	expect.True(header.hasToken("connection", "upgrade"))
+	expect.True(header.hasToken("connection", "CLOSE"))
+	expect.False(header.hasToken("connection", "keep"))
+	expect.False(header.hasToken("upgrade", "close"))
+}
+
+// A clone holds its own fields.
+func TestHeaderClone() {
+	header := NewHeader()
+	header.Add("A", "1")
+	example := header.Clone()
+	header.Set("A", "2")
+	expect.Equal(ref example.Get("a"), ref Some("1"))
+}

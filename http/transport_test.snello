@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"sync"
+)
+
+// A status line gives its status and version; a malformed one none.
+func TestParseStatusLine() {
+	expect.Equal(ref parseStatusLine("HTTP/1.1 404 Not Found\r\n".Bytes()), ref Some((404, 1)))
+	expect.Equal(ref parseStatusLine("HTTP/1.0 200\r\n".Bytes()), ref Some((200, 0)))
+	expect.True(parseStatusLine("HTTP/2 200 OK\r\n".Bytes()).IsNone())
+	expect.True(parseStatusLine("HTTP/1.1 20 OK\r\n".Bytes()).IsNone())
+	expect.True(parseStatusLine("HTTP/1.1 2000 OK\r\n".Bytes()).IsNone())
+}
+
+// A response's framing follows RFC 9112 section 6.3.
+func TestResponseBodyFraming() {
+	header := NewHeader()
+	expect.Equal(ref responseFraming(ref header, 204, false, 1).Expect("framing"), ref (noBody, i64(0), true))
+	expect.Equal(ref responseFraming(ref header, 200, true, 1).Expect("framing"), ref (noBody, i64(0), true))
+	expect.Equal(ref responseFraming(ref header, 200, false, 1).Expect("framing"), ref (closeBody, i64(0), false))
+	header.Set("Content-Length", "12")
+	expect.Equal(ref responseFraming(ref header, 200, false, 1).Expect("framing"), ref (lengthBody, i64(12), true))
+	expect.Equal(ref responseFraming(ref header, 200, false, 0).Expect("framing"), ref (lengthBody, i64(12), false))
+	header.Set("Transfer-Encoding", "chunked")
+	expect.Equal(ref responseFraming(ref header, 200, false, 1).Expect("framing"), ref (chunkedBody, i64(0), false))
+	header.Del("Content-Length")
+	header.Set("Transfer-Encoding", "gzip")
+	expect.Equal(ref responseFraming(ref header, 200, false, 1).Expect("framing"), ref (closeBody, i64(0), false))
+	header.Del("Transfer-Encoding")
+	header.Set("Content-Length", "x")
+	expect.True(responseFraming(ref header, 200, false, 1).IsErr())
+}
+
+// The pool hands back the newest idle connection of a key, counts the
+// connections of each, and refuses past the most it allows.
+func TestPoolCounts() {
+	pool := connectionPool{idle: []idleConnection{}, counts: []hostCount{}}
+	shared := clientShared{settings: ClientSettings{MaxConnsPerHost: 2}, pool: sync.NewMutex(pool), proxy: parseProxyConfig("", ""), jar: None}
+	expect.True(shared.acquire("a:80").Expect("room").IsNone())
+	expect.True(shared.acquire("a:80").Expect("room").IsNone())
+	expect.True(shared.acquire("a:80").IsErr())
+	expect.True(shared.acquire("b:80").Expect("room").IsNone())
+	shared.pool.Lock().Get().forget("a:80")
+	expect.True(shared.acquire("a:80").Expect("room").IsNone())
+}
+
+// A request is written as it goes on its route: absolute form through a
+// proxy, a length for a POST, the client's fields after the program's.
+func TestWriteRequest() {
+	shared := clientShared{settings: ClientSettings{}, pool: sync.NewMutex(connectionPool{idle: []idleConnection{}, counts: []hostCount{}}), proxy: parseProxyConfig("", ""), jar: None}
+	request := Post("http://a.test:8080/p?q=1").Header("X-Trace", "t").Body("text/plain", "xy".Bytes()).resolved().Expect("a request")
+	direct := writeRequest(ref shared, ref request, ref requestRoute{host: "a.test", port: 8080, key: "a.test:8080", proxied: false})
+	expect.Equal(ref direct.Text(), ref "POST /p?q=1 HTTP/1.1\r\nHost: a.test:8080\r\nX-Trace: t\r\nContent-Type: text/plain\r\nUser-Agent: snello-http-client/1.1\r\nContent-Length: 2\r\n\r\nxy")
+	proxied := writeRequest(ref shared, ref request, ref requestRoute{host: "proxy", port: 3128, key: "proxy", proxied: true})
+	expect.HasPrefix(ref proxied.Text(), "POST http://a.test:8080/p?q=1 HTTP/1.1\r\n")
+}

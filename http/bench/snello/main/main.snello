@@ -1,0 +1,39 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// The x/http server of the HTTP harness, the twin of the Go ones beside
+// it: GET /hello answers "hello" as text, and POST /echo answers the
+// body it was sent, on 127.0.0.1 and the port its argument names.
+//
+//	snello run ./main 8080
+package main
+
+import (
+	"os"
+	"strconv"
+
+	"x/http"
+)
+
+// The port served when the argument names none.
+const defaultPort = 8080
+
+func main() {
+	port := if len(os.Args) > 1 { strconv.Atoi(ref os.Args[1]).UnwrapOr(defaultPort) } else { defaultPort }
+	router := http.NewRouter()
+	router.Get("/hello", http.Func(hello)).Expect("the route")
+	router.Post("/echo", http.Func(echo)).Expect("the route")
+	http.ListenAndServe("127.0.0.1", port, router).Expect("served")
+}
+
+// hello answers the measured GET.
+func hello(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	return Ok(respond.With(http.StatusOK).Header("Content-Type", "text/plain; charset=utf-8").Text("hello"))
+}
+
+// echo answers the measured POST with its body, read whole.
+func echo(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	body := request.Bytes()?
+	return Ok(respond.With(http.StatusOK).Header("Content-Type", "text/plain; charset=utf-8").Bytes(ref body))
+}

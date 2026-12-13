@@ -1,0 +1,39 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package httptest
+
+import (
+	"expect"
+	"net"
+	"time"
+)
+
+// A test server answers on its loopback port while it is in scope, and
+// shuts down as it leaves it, with nothing written to stop it.
+func TestServer() {
+	var port = 0
+	{
+		server := NewServer(echo{}).Expect("a server")
+		port = server.Port()
+		expect.HasPrefix(ref server.URL(), "http://127.0.0.1:")
+		connection := net.Dial("127.0.0.1", port).Expect("a connection")
+		connection.WriteString("GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").Expect("sent")
+		connection.SetReadDeadline(time.Now().Add(2 * time.Second)).Expect("a deadline")
+		reply := []byte{}
+		buffer := make([]byte, 4096)
+		for {
+			match connection.Read(mut buffer) {
+				Ok(0) => break,
+				Ok(count) => reply.Extend(buffer[:count]),
+				Err(_) => break,
+			}
+		}
+
+		expect.HasPrefix(ref reply.Text(), "HTTP/1.1 201 Created\r\n")
+		expect.HasSuffix(ref reply.Text(), "GET /x  ")
+	}
+
+	expect.True(net.Dial("127.0.0.1", port).IsErr())
+}

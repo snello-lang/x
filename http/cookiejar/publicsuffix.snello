@@ -1,0 +1,98 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cookiejar
+
+import (
+	"set"
+	"sync"
+)
+
+// The marks of a rule of the public suffix list: a wildcard label, and an
+// exception to a wildcard.
+const wildcardLabel = "*"
+const exceptionMark = "!"
+
+// publicRules is publicsuffix.org's list, the version table.snello
+// holds, read at its first use and shared by every jar made with it.
+var publicRules = sync.NewLazy(readPublicRules)
+
+// A suffixRules is a public suffix list read: its rules, each a domain,
+// a wildcard *.ck or an exception !www.ck, in a set by their text,
+// shared by the jars made with it.
+struct suffixRules impl PublicSuffixList, Clone {
+	rules sync.Arc<set.Set<string>>
+}
+
+// PublicSuffix returns the public suffix of domain by the list's
+// algorithm, publicsuffix.org's: the rule that matches the most labels
+// wins, an exception over the rest, and a domain no rule matches has its
+// last label as its suffix, the implicit rule *.
+func (s ref suffixRules) PublicSuffix(domain ref string) string {
+	labels := domain.Split(".")
+	count := len(labels)
+	for start := 0; start < count; start++ {
+		candidate := join(ref labels, start)
+		if s.rules.Get().Contains(ref (exceptionMark + candidate)) {
+			return join(ref labels, start+1)
+		}
+
+		if s.rules.Get().Contains(ref candidate) {
+			return candidate
+		}
+
+		if start+1 < count && s.rules.Get().Contains(ref (wildcardLabel + "." + join(ref labels, start+1))) {
+			return candidate
+		}
+	}
+
+	return labels[count-1].Clone()
+}
+
+// PublicSuffixes returns publicsuffix.org's Public Suffix List, the
+// version pinned with the package, for New:
+//
+//	jar := cookiejar.New(cookiejar.PublicSuffixes())
+func PublicSuffixes() suffixRules {
+	return publicRules.Get().Clone()
+}
+
+// parseRules reads a public suffix list: a rule a line, comments after
+// //, empty lines skipped, each rule lower-cased and its labels encoded
+// by Punycode, as hosts are compared.
+func parseRules(text ref string) suffixRules {
+	rules := set.Set<string>{}
+	for _, line := range text.Split("\n") {
+		rule := line.TrimSpace()
+		if rule.Len() == 0 || rule.HasPrefix("//") {
+			continue
+		}
+
+		exception := rule.HasPrefix(exceptionMark)
+		body := rule.TrimPrefix(exceptionMark)
+		encoded := toASCII(ref body.Clone()) ?? continue
+		rules.Insert(if exception { exceptionMark + encoded } else { encoded })
+	}
+
+	return suffixRules{rules: sync.NewArc(rules)}
+}
+
+// readPublicRules reads the pinned list, for publicRules.
+func readPublicRules() suffixRules {
+	return parseRules(listText)
+}
+
+// join returns the labels from start on, joined by dots.
+func join(labels ref []ref string, start int) string {
+	output := []byte{}
+	for i := start; i < len(labels); i++ {
+		if i > start {
+			output.Push('.')
+		}
+
+		output.Extend(labels[i].Bytes())
+	}
+
+	return string(output)
+}

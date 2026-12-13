@@ -1,0 +1,53 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"time"
+
+	"log"
+)
+
+// The message of a request's line and the keys of its fields.
+const requestMessage = "request"
+const methodKey = "method"
+const targetKey = "target"
+const statusKey = "status"
+const bytesKey = "bytes"
+const tookKey = "took"
+const remoteKey = "remote"
+
+// A logged is the layer Logged makes: it serves its handler and logs a
+// line for each request.
+struct logged<H: Handler> impl Handler {
+	handler H
+	logger  log.Logger
+}
+
+// Serve serves the handler and logs the request's line after it: the
+// status and length of what the handler sent, or the status of the
+// problem the server answers for it.
+func (l ref logged<H>) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	started := time.Now()
+	result := l.handler.Serve(request, respond)
+	status, length := match ref result {
+		Ok(sent) => (sent.Status(), sent.Length()),
+		Err(problem) => (problem.Status, i64(0)),
+	}
+
+	l.logger.Info().Str(methodKey, request.Method()).Str(targetKey, request.Target()).Int(statusKey, status).Int(bytesKey, int(length)).Dur(tookKey, time.Since(started)).Str(remoteKey, request.RemoteAddr()).Msg(requestMessage)
+	return result
+}
+
+// Logged returns a layer that serves handler and logs a line for each
+// request through logger, at the info level, after its response: its
+// method, target, status, the body's bytes, the time the handler took
+// and the client's address.
+//
+//	http.ListenAndServe("127.0.0.1", 8080, http.Logged(router, log.NewText(os.Stderr())))
+//	// time=... level=INFO method=GET target=/items/7 status=200 bytes=12 took=41µs remote=127.0.0.1:50338 msg=request
+func Logged<H: Handler>(handler H, logger log.Logger) logged<H> {
+	return logged<H>{handler: handler, logger: logger}
+}

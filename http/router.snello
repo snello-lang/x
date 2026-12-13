@@ -1,0 +1,697 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+// The fields a refusal and a redirect set.
+const allowField = "Allow"
+const locationField = "Location"
+const contentTypeOptionsField = "X-Content-Type-Options"
+
+// The type and the sniffing rule of a response of plain text.
+const plainTextType = "text/plain; charset=utf-8"
+const noSniff = "nosniff"
+
+// The node index that is no node.
+const noNode = -1
+
+// The method of a route for every method.
+const anyMethod = ""
+
+// A Handler answers a request: Serve reads the request and answers
+// through respond, which it uses up, returning the Sent its last step
+// gives, or a Problem for the server to answer. One handler serves every
+// connection at once, so what it changes is held in sync's types.
+trait Handler: Send {
+	func (h ref Self) Serve(request mut Request, respond Responder) Result<Sent, Problem>
+}
+
+// A Router answers a request with the handler of the most specific route
+// that matches its method and path. A route's path is an RFC 6570 URI
+// template whose expressions are whole segments:
+//
+//	router.Get("/items/{id}", items)?       // GET and HEAD of /items/7
+//	router.Post("/items", create)?          // POST of /items
+//	router.Get("/static/{+path}", files)?   // GET of every path under /static/
+//	router.Any("/health", health)?          // every method of /health
+//
+// {name} matches one segment and {+name}, last, the rest of the path;
+// Param gives what each matched, decoded. One route is more specific
+// than another when it matches a strict subset of its requests: a
+// literal segment beats an expression, {name} beats {+name}, a method
+// beats every method. Two routes that match a request in common, neither
+// more specific, conflict, and the second is refused. A path matched
+// under other methods only is answered 405 with its Allow field; a path
+// with . or .. segments is redirected to its form without them, and one
+// that has no route but whose form with a trailing slash has one to that
+// form, with 301; anything else is answered 404, each as a Problem.
+struct Router impl Handler {
+	routes []route
+	nodes  []node
+	roots  []root
+}
+
+// Get routes the GET and HEAD requests template matches to handler.
+func (r mut Router) Get(template ref string, handler Handler) Result<(), RouteError> {
+	return r.Route(MethodGet, template, handler)
+}
+
+// Post routes the POST requests template matches to handler.
+func (r mut Router) Post(template ref string, handler Handler) Result<(), RouteError> {
+	return r.Route(MethodPost, template, handler)
+}
+
+// Put routes the PUT requests template matches to handler.
+func (r mut Router) Put(template ref string, handler Handler) Result<(), RouteError> {
+	return r.Route(MethodPut, template, handler)
+}
+
+// Patch routes the PATCH requests template matches to handler.
+func (r mut Router) Patch(template ref string, handler Handler) Result<(), RouteError> {
+	return r.Route(MethodPatch, template, handler)
+}
+
+// Delete routes the DELETE requests template matches to handler.
+func (r mut Router) Delete(template ref string, handler Handler) Result<(), RouteError> {
+	return r.Route(MethodDelete, template, handler)
+}
+
+// Options routes the OPTIONS requests template matches to handler.
+func (r mut Router) Options(template ref string, handler Handler) Result<(), RouteError> {
+	return r.Route(MethodOptions, template, handler)
+}
+
+// Any routes the requests of every method template matches to handler.
+func (r mut Router) Any(template ref string, handler Handler) Result<(), RouteError> {
+	return r.Route(anyMethod, template, handler)
+}
+
+// Route routes the requests of method template matches to handler, or
+// refuses a template it cannot read or one that conflicts with a route
+// it holds, naming both.
+func (r mut Router) Route(method ref string, template ref string, handler Handler) Result<(), RouteError> {
+	parsed := parseTemplate(method, template)?
+	for _, existing := range ref r.routes {
+		if parsed.conflicts(ref existing.pattern) {
+			return Err(routeError(template, "it conflicts with "+describe(ref existing.pattern)+": both match some requests and neither is more specific"))
+		}
+	}
+
+	r.insert(ref parsed, len(r.routes))
+	r.routes.Push(route{pattern: parsed, handler: handler})
+	return Ok(())
+}
+
+// Serve answers request with the handler of the most specific route that
+// matches it, a redirect, a 405 or a 404. It is Handler's method.
+func (r ref Router) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	escaped := request.head.text[request.line.path.from:request.line.path.to]
+	method := request.head.text[request.line.method.from:request.line.method.to].Text()
+	if len(escaped) == 0 && *method == MethodOptions && *request.Target() == "*" {
+		return Ok(respond.With(StatusOK).Empty()) // OPTIONS *, RFC 9110 section 9.3.7: the server's own, which needs no route
+	}
+
+	if len(escaped) == 0 || escaped[0] != '/' {
+		return Err(BadRequest("the request's target has no path"))
+	}
+
+	if !isClean(escaped) {
+		return Ok(redirectKeepingQuery(respond, request, ref cleanPath(escaped)))
+	}
+
+	if index := r.find(method, escaped, mut *request.params) {
+		return r.routes[index].handler.Serve(request, respond)
+	}
+
+	withSlash := []byte{}
+	withSlash.Extend(escaped)
+	withSlash.Push('/')
+	if r.find(method, ref withSlash, mut *request.params).IsSome() {
+		return Ok(redirectKeepingQuery(respond, request, ref withSlash))
+	}
+
+	allowed := r.allowedMethods(escaped, mut *request.params)
+	if allowed.Len() > 0 {
+		return Ok(respond.With(StatusMethodNotAllowed).Header(allowField, ref allowed).Problem(ref ProblemOf(StatusMethodNotAllowed, "")))
+	}
+
+	return Err(NotFound(""))
+}
+
+// insert puts the route into the tree: its method's root, then a node
+// for each segment, the route's index at the last.
+func (r mut Router) insert(parsed ref pattern, index int) {
+	current := r.rootOf(ref parsed.method)
+	for _, part := range ref parsed.segments {
+		current = match part.kind {
+			literalSegment => r.literalChild(current, ref part.text),
+			wildSegment => {
+				if r.nodes[current].wild == noNode {
+					r.nodes[current].wild = r.newNode()
+				}
+
+				r.nodes[current].wild
+			},
+			restSegment => {
+				if r.nodes[current].rest == noNode {
+					r.nodes[current].rest = r.newNode()
+				}
+
+				r.nodes[current].rest
+			},
+		}
+	}
+
+	r.nodes[current].route = index
+}
+
+// rootOf returns the root of a method's routes, made if the tree has
+// none.
+func (r mut Router) rootOf(method ref string) int {
+	for _, root := range ref r.roots {
+		if root.method == *method {
+			return root.node
+		}
+	}
+
+	created := r.newNode()
+	r.roots.Push(root{method: method.Clone(), node: created})
+	return created
+}
+
+// literalChild returns the child of parent for a literal segment, made
+// if it has none.
+func (r mut Router) literalChild(parent int, text ref string) int {
+	for _, literal := range ref r.nodes[parent].literals {
+		if literal.text == *text {
+			return literal.node
+		}
+	}
+
+	created := r.newNode()
+	r.nodes[parent].literals.Push(child{text: text.Clone(), node: created})
+	return created
+}
+
+// newNode adds a node with no child and no route, and returns its index.
+func (r mut Router) newNode() int {
+	r.nodes.Push(node{route: noNode, literals: []child{}, wild: noNode, rest: noNode})
+	return len(r.nodes) - 1
+}
+
+// find returns the route of the most specific route that matches a
+// request, its path's values put in params: its method's routes first,
+// GET's for HEAD, then those of every method.
+func (r ref Router) find(method ref string, path ref []byte, params mut pathParams) int? {
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt == 1 && *method != MethodHead {
+			continue
+		}
+
+		for _, root := range ref r.roots {
+			wanted := match attempt {
+				0 => root.method == *method,
+				1 => root.method == MethodGet,
+				_ => root.method.Len() == 0,
+			}
+
+			if wanted {
+				if index := r.matchPath(root.node, path, params) {
+					params.settle(ref r.routes[index].pattern, path)
+					return Some(index)
+				}
+			}
+		}
+	}
+
+	return None
+}
+
+// matchPath walks the tree from start along path's segments: a literal
+// child first, then a wildcard, which matches any segment but a trailing
+// slash, then a rest, which matches the rest of the path, going back to
+// the last choice when a branch ends with no route. The walk is a loop
+// over a stack of choices, so that it needs no more of the task's stack
+// for a longer path. The segments the wildcards matched are kept in
+// params, as offsets into the path.
+func (r ref Router) matchPath(start int, path ref []byte, params mut pathParams) int? {
+	params.frames.Clear()
+	params.captures.Clear()
+	params.frames.Push(frame{node: start, at: 0, stage: 0, captured: 0})
+	for len(params.frames) > 0 {
+		top := len(params.frames) - 1
+		choice := params.frames[top]
+		params.captures.Truncate(choice.captured)
+		current := ref r.nodes[choice.node]
+		if choice.at == len(path) {
+			if current.route != noNode {
+				return Some(current.route)
+			}
+
+			params.frames.Truncate(top)
+			continue
+		}
+
+		segmentFrom, segmentTo, next := nextSegment(path, choice.at)
+		params.frames[top].stage += 1
+		match choice.stage {
+			0 => {
+				for _, literal := range ref current.literals {
+					if segmentEquals(path[segmentFrom:segmentTo], literal.text.Bytes()) {
+						params.frames.Push(frame{
+							node: literal.node,
+							at: next,
+							stage: 0,
+							captured: len(params.captures),
+						})
+
+						break
+					}
+				}
+			},
+			1 => {
+				if current.wild != noNode && path[segmentFrom:segmentTo].Text() != slashSegment {
+					params.captures.Push(span{from: segmentFrom, to: segmentTo})
+					params.frames.Push(frame{
+						node: current.wild,
+						at: next,
+						stage: 0,
+						captured: len(params.captures),
+					})
+				}
+			},
+			2 => {
+				if current.rest != noNode && r.nodes[current.rest].route != noNode {
+					params.captures.Push(span{from: choice.at + 1, to: len(path)})
+					return Some(r.nodes[current.rest].route)
+				}
+			},
+			_ => {
+				params.frames.Truncate(top)
+			},
+		}
+	}
+
+	return None
+}
+
+// allowedMethods returns the methods under which path has a route, for
+// the Allow field of a 405, sorted, HEAD with GET: an empty text when it
+// has none.
+func (r ref Router) allowedMethods(path ref []byte, params mut pathParams) string {
+	methods := []string{}
+	for _, root := range ref r.roots {
+		if root.method.Len() > 0 && r.matchPath(root.node, path, params).IsSome() {
+			methods.Push(root.method.Clone())
+			if root.method == MethodGet {
+				methods.Push(MethodHead)
+			}
+		}
+	}
+
+	methods.Sort()
+	allowed := []byte{}
+	for i, method := range ref methods {
+		if i > 0 && *method == methods[i-1] {
+			continue
+		}
+
+		if len(allowed) > 0 {
+			allowed.Extend(", ".Bytes())
+		}
+
+		allowed.Extend(method.Bytes())
+	}
+
+	return string(allowed)
+}
+
+// A route is a template read and its handler, a trait value: one
+// allocation per route, made as the router is built.
+struct route {
+	pattern pattern
+	handler Handler
+}
+
+// A node is a node of the routing tree: the route whose pattern ends at
+// it, its literal children, its wildcard child and its rest child.
+struct node {
+	route    int
+	literals []child
+	wild     int
+	rest     int
+}
+
+// A child is a literal segment's text, decoded, and its node.
+struct child {
+	text string
+	node int
+}
+
+// A root is the root of a method's routes, empty for every method.
+struct root {
+	method string
+	node   int
+}
+
+// A frame is a choice the path's walk may come back to: a node, where in
+// the path it is, which of its children it tries next, and how many
+// captures were made before it.
+struct frame impl Copy, Clone {
+	node     int
+	at       int
+	stage    int
+	captured int
+}
+
+// pathParams holds a request's path values, each a wildcard's name and
+// the segment it matched, decoded, in one buffer, and the router's
+// scratch for its walk: kept by the connection and reused for each
+// request.
+struct pathParams {
+	text     []byte
+	entries  []param
+	captures []span
+	frames   []frame
+}
+
+// get returns the value of the wildcard name.
+func (p ref pathParams) get(name ref string) ref string? {
+	for _, entry := range ref p.entries {
+		if p.text[entry.name.from:entry.name.to].Text() == *name {
+			return Some(p.text[entry.value.from:entry.value.to].Text())
+		}
+	}
+
+	return None
+}
+
+// set makes value the value of the wildcard name.
+func (p mut pathParams) set(name ref string, value ref string) {
+	nameFrom := len(p.text)
+	p.text.Extend(name.Bytes())
+	valueFrom := len(p.text)
+	p.text.Extend(value.Bytes())
+	p.entries.Push(param{
+		name: span{from: nameFrom, to: valueFrom},
+		value: span{from: valueFrom, to: len(p.text)},
+	})
+}
+
+// settle puts the names of the pattern's wildcards with the segments
+// they captured, decoded, in the entries; a trailing slash's rest, which
+// has no name, gives none.
+func (p mut pathParams) settle(matched ref pattern, path ref []byte) {
+	p.clear()
+	captured := 0
+	for _, part := range ref matched.segments {
+		if part.kind == literalSegment {
+			continue
+		}
+
+		if captured >= len(p.captures) {
+			break
+		}
+
+		capture := p.captures[captured]
+		captured += 1
+		if part.text.Len() == 0 {
+			continue
+		}
+
+		nameFrom := len(p.text)
+		p.text.Extend(part.text.Bytes())
+		valueFrom := len(p.text)
+		decoded := decodeInto(path[capture.from:capture.to], mut p.text)
+		if !decoded {
+			p.text.Truncate(valueFrom)
+			p.text.Extend(path[capture.from:capture.to])
+		}
+
+		p.entries.Push(param{
+			name: span{from: nameFrom, to: valueFrom},
+			value: span{from: valueFrom, to: len(p.text)},
+		})
+	}
+}
+
+// clear removes every entry and keeps the buffers.
+func (p mut pathParams) clear() {
+	p.text.Clear()
+	p.entries.Clear()
+}
+
+// A param is where a path value's name and value are in its text.
+struct param impl Copy, Clone {
+	name  span
+	value span
+}
+
+// A funcHandler is a function as a Handler, since a function's type
+// implements no trait.
+struct funcHandler impl Handler {
+	serve func(request mut Request, respond Responder) Result<Sent, Problem>
+}
+
+// Serve calls the function.
+func (function ref funcHandler) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	return function.serve(request, respond)
+}
+
+// A prefixStripper serves its handler the request with a prefix taken
+// off its path.
+struct prefixStripper<H: Handler> impl Handler {
+	prefix  string
+	handler H
+}
+
+// Serve serves the request, its path without the prefix, or answers 404
+// when its path does not start with it at a segment's boundary, and 400
+// when what is left, decoded, holds a . or .. segment, which an encoded
+// slash can bring.
+func (s ref prefixStripper<H>) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	escaped := request.head.text[request.line.path.from:request.line.path.to]
+	prefix := s.prefix.Bytes()
+	if !escaped.HasPrefix(prefix) {
+		return Err(NotFound(""))
+	}
+
+	rest := escaped[len(prefix):]
+	atBoundary := len(rest) == 0 || rest[0] == '/' || len(prefix) > 0 && prefix[len(prefix)-1] == '/'
+	if !atBoundary {
+		return Err(NotFound(""))
+	}
+
+	request.line.path.from += len(prefix)
+	if !decodePath(request.head.text[request.line.path.from:request.line.path.to], request.path) {
+		return Err(BadRequest("the path's percent-encoding is malformed"))
+	}
+
+	if hasDotSegment(*request.path) {
+		return Err(BadRequest("the path holds a . or .. segment"))
+	}
+
+	return s.handler.Serve(request, respond)
+}
+
+// NewRouter returns a router with no route.
+func NewRouter() Router {
+	return Router{routes: []route{}, nodes: []node{}, roots: []root{}}
+}
+
+// Func returns a Handler that calls serve.
+func Func(serve func(request mut Request, respond Responder) Result<Sent, Problem>) funcHandler {
+	return funcHandler{serve: serve}
+}
+
+// StripPrefix returns a Handler that serves handler the requests whose
+// escaped path starts with prefix, the prefix taken off, and answers 404
+// to the rest.
+func StripPrefix<H: Handler>(prefix ref string, handler H) prefixStripper<H> {
+	return prefixStripper<H>{prefix: prefix.Clone(), handler: handler}
+}
+
+// newPathParams returns path values with nothing in them.
+func newPathParams() pathParams {
+	return pathParams{text: []byte{}, entries: []param{}, captures: []span{}, frames: []frame{}}
+}
+
+// redirectKeepingQuery answers 301 with a redirect to path, after the
+// prefix a StripPrefix before the router took off, with the request's
+// query after it.
+func redirectKeepingQuery(respond Responder, request ref Request, path ref []byte) Sent {
+	target := []byte{}
+	target.Extend(request.head.text[request.line.origin:request.line.path.from])
+	target.Extend(path)
+	query := request.head.text[request.line.query.from:request.line.query.to]
+	if len(query) > 0 {
+		target.Push('?')
+		target.Extend(query)
+	}
+
+	return respond.Redirect(StatusMovedPermanently, target.Text())
+}
+
+// describe returns a route as an error names it: its method and its
+// template.
+func describe(parsed ref pattern) string {
+	return if parsed.method.Len() > 0 { parsed.method + " " + parsed.text } else { parsed.text.Clone() }
+}
+
+// nextSegment returns where the segment of path at at is, the slash
+// before it not counted, and where the next one starts: a path's
+// trailing slash is a segment of its own, /.
+func nextSegment(path ref []byte, at int) (int, int, int) {
+	if at+1 == len(path) {
+		return (at, at+1, at+1)
+	}
+
+	from := at + 1
+	end := match path[from:].Index('/') {
+		Some(offset) => from + offset,
+		None => len(path),
+	}
+
+	return (from, end, end)
+}
+
+// segmentEquals reports whether a request's segment, encoded, is the
+// literal, decoded: each %XX compared as the byte it stands for.
+func segmentEquals(encoded ref []byte, literal ref []byte) bool {
+	at := 0
+	index := 0
+	for at < len(encoded) {
+		if index >= len(literal) {
+			return false
+		}
+
+		character := encoded[at]
+		at += 1
+		if character == '%' && at+1 < len(encoded) {
+			if high := hexValue(encoded[at]) {
+				if low := hexValue(encoded[at+1]) {
+					character = high<<4 | low
+					at += 2
+				}
+			}
+		}
+
+		if character != literal[index] {
+			return false
+		}
+
+		index += 1
+	}
+
+	return index == len(literal)
+}
+
+// decodeInto appends encoded, each %XX the byte it stands for, to out,
+// and reports whether every % was followed by two hexadecimal digits.
+func decodeInto(encoded ref []byte, output mut []byte) bool {
+	at := 0
+	for at < len(encoded) {
+		character := encoded[at]
+		if character != '%' {
+			output.Push(character)
+			at += 1
+			continue
+		}
+
+		if at+2 >= len(encoded) {
+			return false
+		}
+
+		high := hexValue(encoded[at+1]) ?? return false
+		low := hexValue(encoded[at+2]) ?? return false
+		output.Push(high<<4 | low)
+		at += 3
+	}
+
+	return true
+}
+
+// isClean reports whether path, starting with a slash, has no empty
+// segment but a trailing slash, and no . or .. segment.
+func isClean(path ref []byte) bool {
+	at := 1
+	for at <= len(path) {
+		end := match path[at:].Index('/') {
+			Some(offset) => at + offset,
+			None => len(path),
+		}
+
+		piece := path[at:end]
+		last := end == len(path)
+		if len(piece) == 0 && !last || isDotSegment(piece) {
+			return false
+		}
+
+		at = end + 1
+	}
+
+	return true
+}
+
+// cleanPath returns path, which starts with a slash, with its empty
+// segments, its . segments and each .. with the segment before it taken
+// out, its trailing slash kept, as RFC 3986 section 5.2.4 removes dot
+// segments.
+func cleanPath(path ref []byte) []byte {
+	cleaned := []byte{'/'}
+	at := 1
+	for at <= len(path) {
+		end := match path[at:].Index('/') {
+			Some(offset) => at + offset,
+			None => len(path),
+		}
+
+		piece := path[at:end]
+		if segmentEquals(piece, "..".Bytes()) {
+			if len(cleaned) > 1 {
+				trimmed := cleaned[:len(cleaned)-1].FindLast("/".Bytes()) ?? 0
+				cleaned.Truncate(trimmed + 1)
+			}
+		} else if len(piece) > 0 && !segmentEquals(piece, ".".Bytes()) {
+			cleaned.Extend(piece)
+			cleaned.Push('/')
+		}
+
+		at = end + 1
+	}
+
+	lastSegment := path[(path.FindLast("/".Bytes()) ?? 0)+1:]
+	trailing := len(path) > 1 && path[len(path)-1] == '/' || isDotSegment(lastSegment)
+	if !trailing && len(cleaned) > 1 {
+		cleaned.Truncate(len(cleaned) - 1)
+	}
+
+	return cleaned
+}
+
+// isDotSegment reports whether an encoded segment is . or .., %2E counted
+// as a dot, as RFC 3986 section 6.2.2.2 normalizes it.
+func isDotSegment(piece ref []byte) bool {
+	return segmentEquals(piece, ".".Bytes()) || segmentEquals(piece, "..".Bytes())
+}
+
+// hasDotSegment reports whether a decoded path holds a . or .. segment.
+func hasDotSegment(path ref []byte) bool {
+	at := 0
+	for at <= len(path) {
+		end := match path[at:].Index('/') {
+			Some(offset) => at + offset,
+			None => len(path),
+		}
+
+		piece := path[at:end]
+		if piece.Text() == "." || piece.Text() == ".." {
+			return true
+		}
+
+		at = end + 1
+	}
+
+	return false
+}

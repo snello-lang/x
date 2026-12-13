@@ -1,0 +1,68 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package httptest
+
+import (
+	"io"
+	"net"
+	"strconv"
+	"time"
+
+	"http"
+)
+
+// The address a test server listens on, and how long its shutdown lets
+// the requests under way finish.
+const loopback = "127.0.0.1"
+const closeGrace = 5 * time.Second
+
+// A Server is a handler served on a loopback port, in a task of its own,
+// for a client of a test to call at URL. It implements Drop: it shuts
+// down when it goes out of scope, on every path out of the test, so a
+// test writes nothing to stop it, and a block ends it sooner.
+//
+//	server := httptest.NewServer(router)?
+//	response := http.Get(ref (server.URL() + "/items/7"))?
+struct Server<H: http.Handler> impl Drop {
+	server http.Server<H>
+	port   int
+}
+
+// URL returns the server's address, http://127.0.0.1:port.
+func (s ref Server<H>) URL() string {
+	return "http://" + loopback + ":" + strconv.Itoa(s.port)
+}
+
+// Port returns the port the server listens on.
+func (s ref Server<H>) Port() int {
+	return s.port
+}
+
+// Drop shuts the server down as it goes out of scope, letting the
+// requests under way finish.
+func (s mut Server<H>) Drop() {
+	s.server.Shutdown(closeGrace)
+}
+
+// NewServer serves handler on a loopback port the system picks, with the
+// default settings, until it goes out of scope, and fails when it
+// cannot listen.
+func NewServer<H: http.Handler>(handler H) Result<Server<H>, io.Error> {
+	return NewServerSettings(handler, http.Settings{})
+}
+
+// NewServerSettings is NewServer with settings.
+func NewServerSettings<H: http.Handler>(handler H, settings http.Settings) Result<Server<H>, io.Error> {
+	listener := net.Listen(loopback, 0)?
+	port := listener.Port()
+	server := http.NewServer(loopback, port, handler, settings)
+	spawn serve(server.Clone(), listener)
+	return Ok(Server<H>{server: server, port: port})
+}
+
+// serve serves on listener until the server is shut down.
+func serve<H: http.Handler>(server http.Server<H>, listener net.Listener) {
+	server.Serve(listener).Ok()
+}

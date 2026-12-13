@@ -1,0 +1,44 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"expect"
+	"strconv"
+)
+
+// A response read to its end gives its connection back to the pool as it
+// is dropped; one dropped before its end closes the connection, and the
+// next request opens another.
+func TestResponseReturnsConnection() {
+	server, port := startServer(clientRoutes(), Settings{})
+	client := NewClient(ClientSettings{})
+	{
+		client.Get(ref (base(port) + "/hello")).Send().Expect("a response").Text().Expect("a body")
+	}
+
+	expect.Equal(len(client.shared.Get().pool.Lock().Get().idle), 1)
+	{
+		client.Get(ref (base(port) + "/big")).Send().Expect("a response")
+	}
+
+	pool := client.shared.Get().pool.Lock()
+	expect.Equal(len(pool.Get().idle), 0)
+	expect.Equal(pool.Get().count(ref ("127.0.0.1:" + strconv.Itoa(port))), 0)
+	server.Close()
+}
+
+// Cookies a response sets are read by RFC 6265 section 5.2.
+func TestResponseCookies() {
+	server, port := startServer(clientRoutes(), Settings{})
+	client := NewClient(ClientSettings{})
+	response := client.Get(ref (base(port) + "/cookie/set")).Send().Expect("a response")
+	cookies := response.Cookies()
+	expect.Equal(len(cookies), 1)
+	expect.Equal(ref cookies[0].Name, ref "id")
+	expect.Equal(ref cookies[0].Path, ref "/")
+	expect.Equal(ref response.Proto(), ref "HTTP/1.1")
+	server.Close()
+}

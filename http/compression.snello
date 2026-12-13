@@ -1,0 +1,182 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"io"
+
+	"compress/gzip"
+)
+
+// The fields of content coding, RFC 9110 section 8.4 and 12.5.3, and the
+// cache's key a coded response varies by, section 12.5.5.
+const contentEncodingField = "Content-Encoding"
+const acceptEncodingField = "Accept-Encoding"
+const contentRangeField = "Content-Range"
+const varyField = "Vary"
+const gzipCoding = "gzip"
+const anyCoding = "*"
+
+// The level responses are compressed at, the fastest, which spends the
+// least time a byte saved, and the least body worth compressing: below
+// it the coding's 18 bytes of frame and the time cost more than they
+// save.
+const compressionLevel = 1
+const compressionMinimum i64 = 1024
+
+// The media types already compressed, which compressing again only costs
+// time: archives, compressed streams and fonts, which hold their own
+// compression, and bytes of no kind known.
+const compressedTypes = "application/gzip application/x-gzip application/zip application/zstd application/x-7z-compressed application/x-rar-compressed application/x-bzip2 application/x-xz application/vnd.rar font/woff font/woff2 application/octet-stream"
+
+// A compressed is the layer Compressed makes: it serves its handler with
+// a response that compresses its body with gzip, when the request
+// accepts gzip and the response is worth compressing.
+struct compressed<H: Handler> impl Handler {
+	handler H
+}
+
+// Serve serves the handler, letting its response be compressed. The
+// server lends a response a compressor, made in the request's frame over
+// the connection's sink, when the request accepts gzip; it allocates
+// nothing until a body is compressed, so a response sent as it is costs
+// no more for the layer.
+func (c ref compressed<H>) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	allowed := respond
+	allowed.state.compressible = true
+	return c.handler.Serve(request, allowed)
+}
+
+// A compressionSink is what a response's compressor writes into, which
+// the response moves to its output as the body's bytes; the connection
+// keeps it from one request to the next.
+struct compressionSink impl io.Writer {
+	bytes []byte
+}
+
+// Write keeps buffer. It is io.Writer's method.
+func (s mut compressionSink) Write(buffer ref []byte) Result<int, io.Error> {
+	s.bytes.Extend(buffer)
+	return Ok(len(buffer))
+}
+
+// Compressed returns a layer that serves handler, compressing a response
+// with gzip when the request accepts gzip, RFC 9110 section 12.5.3, its
+// status carries a body, it set no Content-Encoding or Content-Range, its
+// type is not one already compressed (images but SVG, audio, video,
+// archives, fonts), and its body reaches 1,024 bytes; anything else is
+// sent as it is. A compressed response says Content-Encoding: gzip and
+// Vary: Accept-Encoding, and a body sent whole keeps a Content-Length,
+// of the compressed bytes.
+//
+//	http.ListenAndServe("127.0.0.1", 8080, http.Compressed(router))
+func Compressed<H: Handler>(handler H) compressed<H> {
+	return compressed<H>{handler: handler}
+}
+
+// acceptsGzip reports whether a request's Accept-Encoding takes gzip,
+// RFC 9110 section 12.5.3: gzip listed with a weight above zero, or, when
+// gzip is not listed, * with one; gzip listed with a weight of zero is
+// refused whatever * says.
+func acceptsGzip(head ref Header) bool {
+	var named bool? = None
+	var any bool? = None
+	for _, entry := range ref head.fields {
+		if !head.named(entry, acceptEncodingField) {
+			continue
+		}
+
+		value := head.text[entry.value.from:entry.value.to]
+		start := 0
+		for start <= len(value) {
+			end := match value[start:].Index(',') {
+				Some(offset) => start + offset,
+				None => len(value),
+			}
+
+			element := trimSpace(value[start:end])
+			coding := element
+			if semicolon := element.Index(';') {
+				coding = trimSpace(element[:semicolon])
+			}
+
+			if equalFold(coding, gzipCoding.Bytes()) {
+				named = Some(weightAboveZero(element))
+			} else if coding.Text() == anyCoding {
+				any = Some(weightAboveZero(element))
+			}
+
+			start = end + 1
+		}
+	}
+
+	return named ?? any ?? false
+}
+
+// weightAboveZero reports whether an element of a list with weights,
+// RFC 9110 section 12.4.2, has none or one above zero: its parameter q,
+// by any case, of 0, 0.0 or 0.000 is zero.
+func weightAboveZero(element ref []byte) bool {
+	parameters := element
+	for {
+		semicolon := parameters.Index(';') ?? return true
+		parameters = parameters[semicolon+1:]
+		parameter := trimSpace(parameters[0:parameters.Index(';') ?? len(parameters)])
+		equals := parameter.Index('=') ?? continue
+		if !equalFold(trimSpace(parameter[:equals]), "q".Bytes()) {
+			continue
+		}
+
+		for _, character := range trimSpace(parameter[equals+1:]) {
+			if character >= '1' && character <= '9' {
+				return true
+			}
+
+			if character != '0' && character != '.' {
+				return false
+			}
+		}
+
+		return false
+	}
+}
+
+// compressibleType reports whether a body of media type, a
+// Content-Type's value, is worth compressing: one not already
+// compressed. A body with no type is.
+func compressibleType(mediaType ref []byte) bool {
+	end := mediaType.Index(';') ?? len(mediaType)
+	kind := trimSpace(mediaType[:end])
+	if hasPrefixFold(kind, "image/".Bytes()) {
+		return equalFold(kind, "image/svg+xml".Bytes())
+	}
+
+	if hasPrefixFold(kind, "audio/".Bytes()) || hasPrefixFold(kind, "video/".Bytes()) {
+		return false
+	}
+
+	listed := compressedTypes.Bytes()
+	start := 0
+	for start < len(listed) {
+		stop := match listed[start:].Index(' ') {
+			Some(offset) => start + offset,
+			None => len(listed),
+		}
+
+		if equalFold(listed[start:stop], kind) {
+			return false
+		}
+
+		start = stop + 1
+	}
+
+	return true
+}
+
+// hasPrefixFold reports whether text starts with prefix, compared
+// without case.
+func hasPrefixFold(text ref []byte, prefix ref []byte) bool {
+	return len(text) >= len(prefix) && equalFold(text[:len(prefix)], prefix)
+}

@@ -1,0 +1,425 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"io"
+	"net"
+	"time"
+)
+
+// The most bytes a chunk's size line, with its extensions, or a line of
+// its trailer may hold: the size of the buffer such lines are read into.
+const chunkLineLimit = 4096
+
+// The most hexadecimal digits of a chunk's size, leading zeros not
+// counted, so that it fits in 60 bits.
+const chunkSizeDigits = 15
+
+// The most bytes a chunked body's trailer section may hold, the default
+// limit of a head's.
+const trailerLimit i64 = 16384
+
+// What a body's errors name as their operation.
+const readBodyOperation = "read body"
+
+// Where a body's bytes come from past what was read with its head: a
+// server's read half of its connection, a client's connection, or
+// nowhere, for a request built in memory, whose whole body was given
+// with it.
+enum bodySource {
+	fromSocket(mut net.ConnReader, mut time.Time) // a server's socket, and the read deadline it has
+	fromConnection(mut net.Conn)
+	fromMemory
+}
+
+// Where a chunked body's reader is in RFC 9112 section 7.1's grammar.
+enum chunkPhase impl Copy, Clone, Eq {
+	sizeLine
+	data
+	dataEnd
+	trailer
+	done
+}
+
+// A Body is the reader of a request's body: it serves the body's bytes,
+// decoded from its framing, a length or chunks, from what the connection
+// read past the head first and then from the socket, straight into the
+// caller's slice; it never reads past the body's end into the next
+// request but for a chunked body's lines, whose extra bytes it keeps for
+// the connection. Past its limit it fails, and the connection closes
+// after the response.
+struct Body impl io.Reader {
+	source   bodySource
+	buffered ref []byte    // the bytes read past the head: the body's first, perhaps the next request's
+	spare    mut []byte    // a chunked body's lines read from the socket, and what came after its end
+	state    framingState
+	timeout  time.Duration // how long each read of a server's socket may wait, from when it starts; zero is none
+}
+
+// Read reads the body's next bytes into buffer, and returns how many, 0
+// at its end. It is io.Reader's method. The limit counts a chunked body's
+// framing with its data, so that sizes and extensions cannot carry
+// unbounded bytes past it.
+func (b mut Body) Read(buffer mut []byte) Result<int, io.Error> {
+	if failure := ref b.state.failure {
+		return Err(failure.Clone())
+	}
+
+	if len(buffer) == 0 {
+		return Ok(0)
+	}
+
+	room := len(buffer)
+	if b.state.limit > 0 {
+		left := b.state.limit - b.state.total - b.state.framing
+		if left < 0 {
+			return b.refuseSize()
+		}
+
+		room = int(min(i64(room), left+1)) // one byte past the limit tells a body over it
+	}
+
+	var result Result<int, io.Error> = match b.state.kind {
+		noBody => Ok(0),
+		lengthBody => b.readLength(mut buffer[0:room]),
+		chunkedBody => b.readChunked(mut buffer[0:room]),
+		closeBody => b.readUntilClose(mut buffer[0:room]),
+	}
+
+	match result {
+		Ok(count) => {
+			b.state.total += i64(count)
+			if b.state.limit > 0 && b.state.total+b.state.framing > b.state.limit {
+				return b.refuseSize()
+			}
+
+			return Ok(count)
+		},
+		Err(cause) => return b.fail(cause),
+	}
+}
+
+// Ended reports whether the body has been read to its end.
+func (b ref Body) Ended() bool {
+	return match b.state.kind {
+		noBody => true,
+		lengthBody => b.state.remaining == 0,
+		chunkedBody => b.state.phase == done,
+		closeBody => b.state.closed,
+	}
+}
+
+// problemOf returns the problem a failure to read the body is answered
+// with: 413 past the limit, 408 when the client stopped sending it, 400
+// else.
+func (b ref Body) problemOf(cause ref io.Error) Problem {
+	return match {
+		b.state.tooLarge => ContentTooLarge(ref cause.Error()),
+		cause.Kind() == io.TimedOut => ProblemOf(StatusRequestTimeout, ref cause.Error()),
+		_ => BadRequest(ref cause.Error()),
+	}
+}
+
+// readAll reads the rest of the body, up to its limit.
+func (b mut Body) readAll() Result<[]byte, io.Error> {
+	return io.ReadAll(mut *b)
+}
+
+// drain reads the rest of the body into discard and drops it, so that
+// the connection can carry the next request, and reports whether it
+// reached the body's end within most bytes; a body longer than that is
+// left, and the connection closed.
+func (b mut Body) drain(discard mut []byte, most i64) bool {
+	b.state.limit = 0
+	started := b.state.total + b.state.framing
+	for !b.Ended() {
+		if b.state.total+b.state.framing-started >= most || b.state.failure.IsSome() {
+			return false
+		}
+
+		match b.Read(discard) {
+			Ok(0) => return b.Ended(),
+			Ok(_) => {},
+			Err(_) => return false,
+		}
+	}
+
+	return true
+}
+
+// readLength reads a body of a declared length.
+func (b mut Body) readLength(buffer mut []byte) Result<int, io.Error> {
+	if b.state.remaining == 0 {
+		return Ok(0)
+	}
+
+	want := int(min(i64(len(buffer)), b.state.remaining))
+	count := b.take(mut buffer[0:want])?
+	b.state.remaining -= i64(count)
+	return Ok(count)
+}
+
+// readUntilClose reads a body that the connection's close ends, RFC 9112
+// section 6.3: whatever comes, until the other side closes.
+func (b mut Body) readUntilClose(buffer mut []byte) Result<int, io.Error> {
+	if b.state.closed {
+		return Ok(0)
+	}
+
+	if b.state.used < len(b.buffered) || b.state.spareFrom < b.state.spareTo {
+		return b.take(buffer)
+	}
+
+	count := readFrom(mut b.source, buffer, b.timeout)?
+	if count == 0 {
+		b.state.closed = true
+	}
+
+	return Ok(count)
+}
+
+// readChunked reads a chunked body, RFC 9112 section 7.1: each chunk's
+// size, in hexadecimal, its extensions skipped, then its data and a line
+// end, then a chunk of size zero, then a trailer, which is read and
+// dropped, as section 7.1.2 lets a recipient do.
+func (b mut Body) readChunked(buffer mut []byte) Result<int, io.Error> {
+	for {
+		match b.state.phase {
+			sizeLine => {
+				size := parseChunkSize(b.line()?) ?? return Err(malformed("a chunk's size is malformed"))
+				b.state.remaining = size
+				b.state.phase = if size == 0 { trailer } else { data }
+			},
+			data => {
+				want := int(min(i64(len(buffer)), b.state.remaining))
+				count := b.take(mut buffer[0:want])?
+				b.state.remaining -= i64(count)
+				if b.state.remaining == 0 {
+					b.state.phase = dataEnd
+				}
+
+				return Ok(count)
+			},
+			dataEnd => {
+				if len(b.line()?) != 0 {
+					return Err(malformed("a chunk's data is longer than its size"))
+				}
+
+				b.state.phase = sizeLine
+			},
+			trailer => {
+				length := len(b.line()?)
+				b.state.trailer += i64(length + 2)
+				if b.state.trailer > trailerLimit {
+					return Err(malformed("a chunked body's trailer is too long"))
+				}
+
+				if length == 0 {
+					b.state.phase = done
+				}
+			},
+			done => return Ok(0),
+		}
+	}
+}
+
+// take copies the body's next bytes into p: from what was read with the
+// head, then from the spare buffer, then from the socket, no more than p
+// holds, which the caller bounds by what is left of the body.
+func (b mut Body) take(buffer mut []byte) Result<int, io.Error> {
+	if b.state.used < len(b.buffered) {
+		count := buffer.Copy(b.buffered[b.state.used:])
+		b.state.used += count
+		return Ok(count)
+	}
+
+	if b.state.spareFrom < b.state.spareTo {
+		count := buffer.Copy(b.spare[b.state.spareFrom:b.state.spareTo])
+		b.state.spareFrom += count
+		return Ok(count)
+	}
+
+	count := readFrom(mut b.source, buffer, b.timeout)?
+
+	if count == 0 {
+		return Err(io.NewError(readBodyOperation, "", "the body ended early", io.UnexpectedEOF))
+	}
+
+	return Ok(count)
+}
+
+// line returns the next line of a chunked body's framing, without its
+// line end, from what was read with the head, or else from the spare
+// buffer, which it fills from the socket until the line is whole.
+func (b mut Body) line() Result<ref []byte, io.Error> {
+	if b.state.spareFrom == b.state.spareTo && b.state.used < len(b.buffered) {
+		rest := b.buffered[b.state.used:]
+		if newline := rest.Index('\n') {
+			b.state.used += newline + 1
+			b.state.framing += i64(newline + 1)
+			return framingLine(rest[:newline])
+		}
+
+		// The line goes on past what was read: its start moves to the
+		// spare buffer, where the rest is read after it.
+		b.state.spareFrom = 0
+		b.state.spareTo = (mut b.spare[0:chunkLineLimit]).Copy(rest)
+		b.state.used = len(b.buffered)
+	}
+
+	for {
+		if newline := b.spare[b.state.spareFrom:b.state.spareTo].Index('\n') {
+			start := b.state.spareFrom
+			b.state.spareFrom += newline + 1
+			b.state.framing += i64(newline + 1)
+			return framingLine(b.spare[start : start+newline])
+		}
+
+		if b.state.spareTo-b.state.spareFrom >= chunkLineLimit {
+			return Err(malformed("a chunked body's line is too long"))
+		}
+
+		if b.state.spareFrom > 0 {
+			length := b.state.spareTo - b.state.spareFrom
+			b.spare.CopyWithin(b.state.spareFrom, b.state.spareTo)
+			b.state.spareFrom = 0
+			b.state.spareTo = length
+		}
+
+		count := readFrom(mut b.source, mut b.spare[b.state.spareTo:chunkLineLimit], b.timeout)?
+
+		if count == 0 {
+			return Err(io.NewError(readBodyOperation, "", "the body ended early", io.UnexpectedEOF))
+		}
+
+		b.state.spareTo += count
+	}
+}
+
+// refuseSize fails the body as larger than its limit.
+func (b mut Body) refuseSize() Result<int, io.Error> {
+	b.state.tooLarge = true
+	return b.fail(io.NewError(readBodyOperation, "", "the request body is larger than its limit", io.Other))
+}
+
+// fail keeps the body's error and returns it.
+func (b mut Body) fail(cause io.Error) Result<int, io.Error> {
+	b.state.failure = Some(cause.Clone())
+	return Err(cause)
+}
+
+// A framingState is how far a body's reader is in its framing, which a
+// reader made for each read, as a client's response makes one, keeps
+// between reads.
+struct framingState {
+	used      int        // of the bytes read past the head, taken
+	spareFrom int        // what the spare buffer holds, from and to
+	spareTo   int
+	kind      bodyKind
+	declared  i64        // the Content-Length, or zero
+	remaining i64        // the bytes left of the body, or of its chunk
+	phase     chunkPhase
+	limit     i64        // the most bytes it may hold; zero or less is no limit
+	total     i64        // the bytes it has served
+	framing   i64        // the bytes of a chunked body's sizes, extensions and trailer it has read
+	trailer   i64        // the bytes of its trailer
+	tooLarge  bool       // it failed past its limit
+	closed    bool       // a body ended by the connection's close has seen it
+	failure   io.Error?  // the first error, which every later read returns
+}
+
+// newFramingState returns the state of a body of kind, of length when it
+// has one, held to limit, nothing read.
+func newFramingState(kind bodyKind, length i64, limit i64) framingState {
+	return framingState{
+		used: 0,
+		spareFrom: 0,
+		spareTo: 0,
+		kind: kind,
+		declared: length,
+		remaining: length,
+		phase: sizeLine,
+		limit: limit,
+		total: 0,
+		framing: 0,
+		trailer: 0,
+		tooLarge: false,
+		closed: false,
+		failure: None,
+	}
+}
+
+// parseChunkSize reads a chunk's size line: one hexadecimal digit or
+// more, then nothing, or extensions after whitespace or a semicolon,
+// which are skipped; None for anything else, or a size past 60 bits.
+func parseChunkSize(line ref []byte) i64? {
+	var size i64 = 0
+	digits := 0
+	significant := 0
+	for digits < len(line) {
+		value := hexValue(line[digits]) ?? break
+		size = size<<4 | i64(value)
+		digits += 1
+		if size > 0 {
+			significant += 1
+		}
+	}
+
+	if digits == 0 || significant > chunkSizeDigits {
+		return None
+	}
+
+	if digits < len(line) && line[digits] != ';' && !isSpace(line[digits]) {
+		return None
+	}
+
+	return Some(size)
+}
+
+// framingLine returns a line of a chunked body's framing without its CR
+// LF. RFC 9112 section 7.1 ends each such line with CR LF, and section
+// 5.5's field text holds no control character but a tab; a line that
+// ends in LF alone or holds one is refused, so that no reader before
+// this one can find the line's end somewhere else.
+func framingLine(line ref []byte) Result<ref []byte, io.Error> {
+	if len(line) == 0 || line[len(line)-1] != '\r' {
+		return Err(malformed("a chunked body's line does not end in CR LF"))
+	}
+
+	content := line[:len(line)-1]
+	for _, character := range content {
+		if character < ' ' && character != '\t' || character == 0x7F {
+			return Err(malformed("a chunked body's line holds a control character"))
+		}
+	}
+
+	return Ok(content)
+}
+
+// malformed returns the error of a body whose framing is malformed.
+func malformed(reason string) io.Error {
+	return io.NewError(readBodyOperation, "", reason, io.Other)
+}
+
+// readFrom reads what source has next into buffer: 0 at its end. A read
+// of a server's socket waits at most timeout from when it starts, as the
+// time between two reads of a body is bounded rather than the whole
+// body's, so that a slow body that keeps coming is read to its end; the
+// deadline is set when the one the socket has does not stand.
+func readFrom(source mut bodySource, buffer mut []byte, timeout time.Duration) Result<int, io.Error> {
+	return match source {
+		fromSocket(reader, armed) => {
+			if due := dueDeadline(**armed, timeout, time.Now()) {
+				reader.SetReadDeadline(due).Ok()
+				**armed = due
+			}
+
+			reader.Read(buffer)
+		},
+		fromConnection(connection) => connection.Read(buffer),
+		fromMemory => Ok(0),
+	}
+}

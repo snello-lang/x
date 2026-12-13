@@ -1,0 +1,25 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// A status has RFC 9110's reason phrase; one unknown has none.
+func TestStatusText() {
+	expect.Equal(ref StatusText(StatusOK), ref "OK")
+	expect.Equal(ref StatusText(404), ref "Not Found")
+	expect.Equal(ref StatusText(StatusRequestEntityTooLarge), ref "Content Too Large")
+	expect.Equal(ref StatusText(431), ref "Request Header Fields Too Large")
+	expect.Equal(ref StatusText(299), ref "")
+}
+
+// Informational responses, 204 and 304 carry no body.
+func TestBodyAllowed() {
+	expect.False(bodyAllowed(100))
+	expect.False(bodyAllowed(StatusNoContent))
+	expect.False(bodyAllowed(StatusNotModified))
+	expect.True(bodyAllowed(200))
+	expect.True(bodyAllowed(404))
+}

@@ -1,0 +1,488 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"crypto/rand"
+	"io"
+	"os"
+
+	"mime"
+)
+
+// The fields of files served, RFC 9110 sections 8.8, 13 and 14.
+const etagField = "ETag"
+const lastModifiedField = "Last-Modified"
+const acceptRangesField = "Accept-Ranges"
+const rangeField = "Range"
+const ifMatchField = "If-Match"
+const ifNoneMatchField = "If-None-Match"
+const ifModifiedSinceField = "If-Modified-Since"
+const ifUnmodifiedSinceField = "If-Unmodified-Since"
+const ifRangeField = "If-Range"
+
+// The unit a range counts in, and the type of a response of several.
+const bytesUnit = "bytes"
+const byterangesType = "multipart/byteranges; boundary="
+
+// The type of a file whose extension names none, bytes of no kind
+// known, RFC 2046 section 4.5.1, and the file a directory serves.
+const defaultFileType = "application/octet-stream"
+const indexFile = "index.html"
+
+// The most ranges a request may ask for before the whole file is served
+// in their place, as RFC 9110 section 14.2 lets a server ignore a Range.
+const mostRanges = 100
+
+// The bytes read from a file at a time.
+const fileChunk = 65536
+
+// The random bytes of a multipart/byteranges boundary.
+const boundaryBytes = 16
+
+// A dirServer is the Handler ServeDir makes: it serves the files under
+// its root.
+struct dirServer impl Handler {
+	root string
+}
+
+// Serve serves the file at the request's path under the root: GET and
+// HEAD alone, a directory by its index.
+func (d ref dirServer) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	method := request.Method()
+	if *method != MethodGet && *method != MethodHead {
+		return Ok(respond.With(StatusMethodNotAllowed).Header(allowField, "GET, HEAD").Problem(ref ProblemOf(StatusMethodNotAllowed, "")))
+	}
+
+	path := request.path.Clone()
+	if len(path) == 0 || path[0] != '/' || hasDotSegment(ref path) || path.Index('\\').IsSome() || path.Index(0).IsSome() {
+		return Err(BadRequest("the path names no file under the directory"))
+	}
+
+	full := d.root.Clone() + string(path)
+	info := statFile(ref full)?
+	if !info.IsDir() {
+		return serveFile(request, respond, ref full, ref info)
+	}
+
+	if path[len(path)-1] != '/' {
+		withSlash := request.head.text[request.line.path.from:request.line.path.to].Clone()
+		withSlash.Push('/')
+		return Ok(redirectKeepingQuery(respond, request, ref withSlash))
+	}
+
+	index := full + indexFile
+	indexInfo := match os.Stat(ref index) {
+		Ok(found) => found,
+		Err(_) => return Err(Forbidden("the directory has no index")),
+	}
+
+	if indexInfo.IsDir() {
+		return Err(Forbidden("the directory has no index"))
+	}
+
+	return serveFile(request, respond, ref index, ref indexInfo)
+}
+
+// A byteRange is a range of a file's bytes, both ends counted.
+struct byteRange impl Copy, Clone {
+	first i64
+	last  i64
+}
+
+// ServeDir returns a Handler that serves the files under root, the
+// request's path naming one: the type from the file's extension through
+// x/mime, application/octet-stream when it names none; Last-Modified and
+// an ETag, "mtime-size" in hexadecimal; conditional requests, RFC 9110
+// section 13; ranges, section 14, several as multipart/byteranges. A
+// directory serves its index.html, a path to one without its slash is
+// redirected to it, and one without an index is 403; a path that holds a
+// . or .. segment once decoded, a backslash or a NUL is 400, so that
+// nothing outside root is reached.
+//
+//	router.Get("/static/{+path}", http.StripPrefix("/static", http.ServeDir("./public")))?
+func ServeDir(root ref string) dirServer {
+	trimmed := root.Bytes()
+	end := len(trimmed)
+	for end > 1 && trimmed[end-1] == '/' {
+		end -= 1
+	}
+
+	return dirServer{root: string(trimmed[:end])}
+}
+
+// ServeFile answers request with the file at path, as ServeDir answers
+// with a file.
+func ServeFile(request mut Request, respond Responder, path ref string) Result<Sent, Problem> {
+	info := statFile(path)?
+	if info.IsDir() {
+		return Err(Forbidden("the path is a directory"))
+	}
+
+	return serveFile(request, respond, path, ref info)
+}
+
+// serveFile answers with the file at path, whose information is info:
+// the conditions of RFC 9110 section 13.2.2 in its order, then its range.
+func serveFile(request mut Request, respond Responder, path ref string, info ref os.FileInfo) Result<Sent, Problem> {
+	head := request.head
+	size := info.Size()
+	modified := info.ModTime().Unix()
+	etag := entityTag(modified, size)
+	lastModified := []byte{}
+	appendDate(mut lastModified, modified)
+	isGet := *request.Method() == MethodGet
+
+	if !preconditionsHold(head, ref etag, modified) {
+		return Ok(respond.With(StatusPreconditionFailed).Empty())
+	}
+
+	kind := fileType(path)
+	if notModified(head, ref etag, modified) {
+		gzipped := compressibleType(kind.Bytes()) && size >= compressionMinimum
+		return Ok(respond.With(StatusNotModified).Header(etagField, ref etag).Header(lastModifiedField, lastModified.Text()).standsFor(gzipped).Empty())
+	}
+
+	var ranges []byteRange = []byteRange{}
+	if isGet && rangeApplies(head, ref etag, modified) {
+		if value := head.Get(rangeField) {
+			match parseRanges(value.Bytes(), size) {
+				Some(parsed) => ranges = parsed,
+				None => {
+					contentRange := []byte("bytes */")
+					appendDecimal(mut contentRange, size)
+					return Ok(respond.With(StatusRequestedRangeNotSatisfiable).Header(contentRangeField, contentRange.Text()).Empty())
+				},
+			}
+		}
+	}
+
+	file := match os.Open(path) {
+		Ok(opened) => opened,
+		Err(cause) => return Err(fileProblem(ref cause)),
+	}
+
+	headed := respond.With(if len(ranges) == 0 { StatusOK } else { StatusPartialContent }).Header(etagField, ref etag).Header(lastModifiedField, lastModified.Text()).Header(acceptRangesField, bytesUnit)
+	if len(ranges) == 0 {
+		body := headed.Header(contentTypeField, ref kind).Length(size).Stream()
+		if isGet {
+			copyRange(mut file, mut body, byteRange{first: 0, last: size - 1}) // a HEAD's length is the file's, its bytes unread
+		}
+
+		return Ok(body.End())
+	}
+
+	if len(ranges) == 1 {
+		only := ranges[0]
+		contentRange := appendContentRange([]byte{}, only, size)
+		body := headed.Header(contentTypeField, ref kind).Header(contentRangeField, contentRange.Text()).Length(only.last - only.first + 1).Stream()
+		copyRange(mut file, mut body, only)
+		return Ok(body.End())
+	}
+
+	boundary := randomBoundary()
+	parts := multipartLength(ref ranges, ref boundary, ref kind, size)
+	body := headed.Header(contentTypeField, byterangesType+boundary).Length(parts).Stream()
+	for _, part := range ref ranges {
+		partHead := partHeader(ref boundary, ref kind, *part, size)
+		body.Write(ref partHead).Ok()
+		copyRange(mut file, mut body, *part)
+		body.WriteString(lineEnd).Ok()
+	}
+
+	body.WriteString("--" + boundary + "--" + lineEnd).Ok()
+	return Ok(body.End())
+}
+
+// statFile returns the information of the file at path, or the problem
+// of its absence, 404, or of its refusal, 403.
+func statFile(path ref string) Result<os.FileInfo, Problem> {
+	return os.Stat(path).MapErr(func(cause io.Error) Problem { return fileProblem(ref cause) })
+}
+
+// fileProblem returns the problem of a file that cannot be served.
+func fileProblem(cause ref io.Error) Problem {
+	kind := cause.Kind()
+	return match {
+		kind == io.NotExist => NotFound(""),
+		kind == io.Permission => Forbidden(""),
+		_ => InternalError("the file cannot be read"),
+	}
+}
+
+// entityTag returns a file's strong entity tag, its modification time and
+// size in hexadecimal, "5f3c1a2b-1d4": a file changed in either has
+// another, RFC 9110 section 8.8.3.
+func entityTag(modified i64, size i64) string {
+	tag := []byte{'"'}
+	appendHex(mut tag, max(modified, 0))
+	tag.Push('-')
+	appendHex(mut tag, size)
+	tag.Push('"')
+	return string(tag)
+}
+
+// fileType returns the media type of a file by its name's extension, or
+// application/octet-stream.
+func fileType(path ref string) string {
+	name := path.Bytes()
+	slash := name.FindLast("/".Bytes()) ?? -1
+	dot := name.FindLast(".".Bytes()) ?? return defaultFileType
+	if dot < slash {
+		return defaultFileType
+	}
+
+	return mime.TypeByExtension(ref string(name[dot:])) ?? defaultFileType
+}
+
+// preconditionsHold evaluates If-Match, or else If-Unmodified-Since, the
+// first two steps of RFC 9110 section 13.2.2: false answers 412.
+func preconditionsHold(head ref Header, etag ref string, modified i64) bool {
+	if value := head.Get(ifMatchField) {
+		return listMatches(value.Bytes(), etag.Bytes(), true)
+	}
+
+	if value := head.Get(ifUnmodifiedSinceField) {
+		if since := ParseTime(value) {
+			return modified <= since.Unix()
+		}
+	}
+
+	return true
+}
+
+// notModified evaluates If-None-Match, or else If-Modified-Since, steps
+// three and four, for a GET or HEAD: true answers 304. A request of
+// another method never reaches it, ServeDir answering those 405.
+func notModified(head ref Header, etag ref string, modified i64) bool {
+	if value := head.Get(ifNoneMatchField) {
+		return listMatches(value.Bytes(), etag.Bytes(), false)
+	}
+
+	if value := head.Get(ifModifiedSinceField) {
+		if since := ParseTime(value) {
+			return modified <= since.Unix()
+		}
+	}
+
+	return false
+}
+
+// rangeApplies evaluates If-Range, section 13.1.5: a Range is served when
+// the request has none, or its entity tag is the file's, compared
+// strongly, or its date is the file's modification time exactly.
+func rangeApplies(head ref Header, etag ref string, modified i64) bool {
+	value := head.Get(ifRangeField) ?? return true
+	text := trimSpace(value.Bytes())
+	if len(text) > 0 && (text[0] == '"' || text[0] == 'W') {
+		return text.Equal(etag.Bytes())
+	}
+
+	since := ParseTime(value) ?? return false
+	return since.Unix() == modified
+}
+
+// listMatches reports whether a list of entity tags, or *, matches etag:
+// strongly, for If-Match, where a weak tag never matches, or weakly, for
+// If-None-Match, where W/ is set aside, section 8.8.3.2.
+func listMatches(list ref []byte, etag ref []byte, strong bool) bool {
+	if trimSpace(list).Text() == "*" {
+		return true
+	}
+
+	start := 0
+	for start < len(list) {
+		end := match list[start:].Index(',') {
+			Some(offset) => start + offset,
+			None => len(list),
+		}
+
+		element := trimSpace(list[start:end])
+		weak := element.HasPrefix("W/".Bytes())
+		tag := if weak { element[2:] } else { element }
+		if tag.Equal(etag) && (!strong || !weak) {
+			return true
+		}
+
+		start = end + 1
+	}
+
+	return false
+}
+
+// parseRanges reads a Range field of bytes, section 14.1.2, against a
+// file of size: each range first-last, first-, or -suffix. It returns
+// the satisfiable ranges; an empty list when the field is to be
+// ignored, malformed, in another unit, of more than 100 ranges or of
+// more bytes than the file, which section 14.2 lets a server answer
+// with the whole file; and None when no range is satisfiable, 416.
+func parseRanges(value ref []byte, size i64) ([]byteRange)? {
+	text := trimSpace(value)
+	if !hasPrefixFold(text, "bytes=".Bytes()) { // a range unit is compared without case, RFC 9110 section 14.1
+		return Some([]byteRange{})
+	}
+
+	ranges := []byteRange{}
+	var total i64 = 0
+	count := 0
+	start := 6
+	for start <= len(text) {
+		end := match text[start:].Index(',') {
+			Some(offset) => start + offset,
+			None => len(text),
+		}
+
+		element := trimSpace(text[start:end])
+		start = end + 1
+		if len(element) == 0 {
+			continue
+		}
+
+		count += 1
+		if count > mostRanges {
+			return Some([]byteRange{})
+		}
+
+		dash := element.Index('-') ?? return Some([]byteRange{})
+		firstText := element[:dash]
+		lastText := element[dash+1:]
+		var parsed byteRange = byteRange{first: 0, last: 0}
+		if len(firstText) == 0 {
+			suffix := decimal(lastText) ?? return Some([]byteRange{})
+			if suffix == 0 {
+				continue
+			}
+
+			parsed = byteRange{first: max(size-suffix, 0), last: size - 1}
+		} else {
+			first := decimal(firstText) ?? return Some([]byteRange{})
+			var last i64 = size - 1
+			if len(lastText) > 0 {
+				last = decimal(lastText) ?? return Some([]byteRange{})
+				if last < first {
+					return Some([]byteRange{})
+				}
+			}
+
+			if first >= size {
+				continue
+			}
+
+			parsed = byteRange{first: first, last: min(last, size-1)}
+		}
+
+		if size == 0 {
+			continue
+		}
+
+		total += parsed.last - parsed.first + 1
+		ranges.Push(parsed)
+	}
+
+	if len(ranges) == 0 {
+		return None
+	}
+
+	if total > size {
+		return Some([]byteRange{})
+	}
+
+	return Some(ranges)
+}
+
+// decimal returns the number text writes in decimal digits, up to 18,
+// or None.
+func decimal(text ref []byte) i64? {
+	if len(text) == 0 || len(text) > 18 {
+		return None
+	}
+
+	var value i64 = 0
+	for _, character := range text {
+		if !isDigit(character) {
+			return None
+		}
+
+		value = value*10 + i64(character-'0')
+	}
+
+	return Some(value)
+}
+
+// copyRange copies the bytes of part of the file to the body.
+func copyRange(file mut os.File, body mut BodyWriter, part byteRange) {
+	if file.Seek(io.Start(u64(part.first))).IsErr() {
+		return
+	}
+
+	buffer := make([]byte, int(min(i64(fileChunk), part.last-part.first+1)))
+	left := part.last - part.first + 1
+	for left > 0 {
+		count := match file.Read(mut buffer[:int(min(i64(len(buffer)), left))]) {
+			Ok(0) => return,
+			Ok(count) => count,
+			Err(_) => return,
+		}
+
+		if body.Write(buffer[:count]).IsErr() {
+			return
+		}
+
+		left -= i64(count)
+	}
+}
+
+// appendContentRange writes a Content-Range of part: bytes first-last/size.
+func appendContentRange(output []byte, part byteRange, size i64) []byte {
+	written := output
+	written.Extend("bytes ".Bytes())
+	appendDecimal(mut written, part.first)
+	written.Push('-')
+	appendDecimal(mut written, part.last)
+	written.Push('/')
+	appendDecimal(mut written, size)
+	return written
+}
+
+// partHeader returns the head of a part of a multipart/byteranges body:
+// its boundary, its type and its Content-Range.
+func partHeader(boundary ref string, kind ref string, part byteRange, size i64) []byte {
+	header := []byte("--")
+	header.Extend(boundary.Bytes())
+	header.Extend(lineEnd.Bytes())
+	header.Extend("Content-Type: ".Bytes())
+	header.Extend(kind.Bytes())
+	header.Extend(lineEnd.Bytes())
+	header.Extend("Content-Range: ".Bytes())
+	header = appendContentRange(header, part, size)
+	header.Extend(lineEnd.Bytes())
+	header.Extend(lineEnd.Bytes())
+	return header
+}
+
+// multipartLength returns the length of a multipart/byteranges body of
+// ranges, so that it is sent with a Content-Length.
+func multipartLength(ranges ref []byteRange, boundary ref string, kind ref string, size i64) i64 {
+	var length i64 = 0
+	for _, part := range ranges {
+		length += i64(len(partHeader(boundary, kind, *part, size))) + part.last - part.first + 1 + 2
+	}
+
+	return length + i64(boundary.Len()) + 6
+}
+
+// randomBoundary returns a boundary of random bytes in hexadecimal, which
+// no file's bytes repeat by chance.
+func randomBoundary() string {
+	random := make([]byte, boundaryBytes)
+	rand.Read(mut random).Ok()
+	boundary := []byte{}
+	for _, character := range ref random {
+		boundary.Push(hexDigits.Bytes()[*character>>4])
+		boundary.Push(hexDigits.Bytes()[*character&15])
+	}
+
+	return string(boundary)
+}

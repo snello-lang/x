@@ -1,0 +1,335 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+// The characters RFC 9110 section 5.6.2 allows in a token besides
+// letters and digits.
+const tokenSymbols = "!#$%&'*+-.^_`|~"
+
+// What separates a field's name from its value, and ends its line, as a
+// message is written.
+const fieldSeparator = ": "
+const lineEnd = "\r\n"
+
+// A Header is a message's fields: each name, in its canonical form,
+// Content-Type, with its value, in the order they came, held in one
+// buffer of text and one list of where each is in it. Get, Values and Has
+// find a name by any case, as RFC 9110 section 5.1 compares names. A
+// lookup is a scan: a message has about ten fields, where a scan beats a
+// table and allocates nothing.
+//
+//	h := http.NewHeader()
+//	h.Set("content-type", "text/plain")
+//	h.Get("Content-Type") // Some("text/plain")
+struct Header impl Clone {
+	text   []byte  // the names and the values, one after another; a request's also holds its line and what follows its head
+	fields []field // in the order they came
+}
+
+// Get returns the value of the first field named name, compared without
+// case, or None.
+func (h ref Header) Get(name ref string) ref string? {
+	for _, entry := range ref h.fields {
+		if h.named(entry, name) {
+			return Some(h.at(entry.value))
+		}
+	}
+
+	return None
+}
+
+// Values returns the value of every field named name, in order.
+func (h ref Header) Values(name ref string) []ref string {
+	values := []ref string{}
+	for _, entry := range ref h.fields {
+		if h.named(entry, name) {
+			values.Push(h.at(entry.value))
+		}
+	}
+
+	return values
+}
+
+// Has reports whether a field is named name.
+func (h ref Header) Has(name ref string) bool {
+	return h.Get(name).IsSome()
+}
+
+// Len returns how many fields the header holds.
+func (h ref Header) Len() int {
+	return len(h.fields)
+}
+
+// Fields returns every field, its name and its value, lent, in order.
+func (h ref Header) Fields() []Field {
+	fields := []Field{}
+	for _, entry := range ref h.fields {
+		fields.Push(Field{Name: h.at(entry.name), Value: h.at(entry.value)})
+	}
+
+	return fields
+}
+
+// Add adds a field after the ones the header holds: name in its
+// canonical form, value with each CR, LF and NUL made a space, as RFC 9110
+// section 5.5 lets a field's text be mended, so that no value ends its
+// line and starts another field. A name that is no token is not a field
+// name and is not added.
+func (h mut Header) Add(name ref string, value ref string) {
+	if !isToken(name.Bytes()) {
+		return
+	}
+
+	nameFrom := len(h.text)
+	appendCanonical(mut h.text, name.Bytes())
+	nameAt := span{from: nameFrom, to: len(h.text)}
+	valueFrom := len(h.text)
+	for _, character := range value.Bytes() {
+		h.text.Push(if character == '\r' || character == '\n' || character == 0 { ' ' } else { character })
+	}
+
+	h.fields.Push(field{name: nameAt, value: span{from: valueFrom, to: len(h.text)}})
+}
+
+// Set makes value the one value of name, after the fields of other
+// names.
+func (h mut Header) Set(name ref string, value ref string) {
+	h.Del(name)
+	h.Add(name, value)
+}
+
+// Del removes every field named name, and the text they held: the fields
+// after them move forward, so that a header set again and again does not
+// grow.
+func (h mut Header) Del(name ref string) {
+	if !h.Has(name) {
+		return
+	}
+
+	kept := 0
+	end := 0
+	for i := 0; i < len(h.fields); i++ {
+		entry := h.fields[i]
+		if h.named(entry, name) {
+			continue
+		}
+
+		nameAt := h.moveForward(entry.name, end)
+		valueAt := h.moveForward(entry.value, nameAt.to)
+		h.fields[kept] = field{name: nameAt, value: valueAt}
+		end = valueAt.to
+		kept += 1
+	}
+
+	h.fields.Truncate(kept)
+	h.text.Truncate(end)
+}
+
+// Clear removes every field and keeps the buffers, for the next message.
+func (h mut Header) Clear() {
+	h.text.Clear()
+	h.fields.Clear()
+}
+
+// Clone returns a copy of the header.
+func (h ref Header) Clone() Header {
+	return Header{text: h.text.Clone(), fields: h.fields.Clone()}
+}
+
+// at lends the text at s.
+func (h ref Header) at(location span) ref string {
+	return h.text[location.from:location.to].Text()
+}
+
+// named reports whether f is named name, compared without case.
+func (h ref Header) named(entry field, name ref string) bool {
+	return equalFold(h.text[entry.name.from:entry.name.to], name.Bytes())
+}
+
+// hasToken reports whether a field named name lists token, compared
+// without case, as RFC 9110 section 5.6.1 writes a list: Connection:
+// keep-alive, Upgrade.
+func (h ref Header) hasToken(name ref string, token ref string) bool {
+	for _, entry := range ref h.fields {
+		if h.named(entry, name) && listHas(h.text[entry.value.from:entry.value.to], token.Bytes()) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// appendTo writes each field as a message carries it, "Name: value" and
+// CR LF, to out.
+func (h ref Header) appendTo(output mut []byte) {
+	for _, entry := range ref h.fields {
+		output.Extend(h.text[entry.name.from:entry.name.to])
+		output.Extend(fieldSeparator.Bytes())
+		output.Extend(h.text[entry.value.from:entry.value.to])
+		output.Extend(lineEnd.Bytes())
+	}
+}
+
+// moveForward moves the text at s to start at to, which is at or before
+// it, and returns where it is now.
+func (h mut Header) moveForward(location span, to int) span {
+	for i := location.from; i < location.to; i++ {
+		h.text[to+i-location.from] = h.text[i]
+	}
+
+	return span{from: to, to: to + location.to - location.from}
+}
+
+// A Field is a field of a header, its name and its value, lent.
+struct Field {
+	Name  ref string
+	Value ref string
+}
+
+// A span is where a piece of text is in a buffer, from its first byte to
+// the one after its last.
+struct span impl Copy, Clone, Eq {
+	from int
+	to   int
+}
+
+// A field is where a field's name and its value are in a header's text.
+struct field impl Copy, Clone, Eq {
+	name  span
+	value span
+}
+
+// NewHeader returns a header with no field.
+func NewHeader() Header {
+	return Header{text: []byte{}, fields: []field{}}
+}
+
+// CanonicalHeaderKey returns name in the form a header writes it: its
+// first letter and each one after a hyphen upper case, the rest lower,
+// content-type as Content-Type. A name that is no token is returned as it
+// is.
+func CanonicalHeaderKey(name ref string) string {
+	if !isToken(name.Bytes()) {
+		return name.Clone()
+	}
+
+	canonical := []byte{}
+	appendCanonical(mut canonical, name.Bytes())
+	return string(canonical)
+}
+
+// appendCanonical writes name, a token, in its canonical form, to out.
+func appendCanonical(output mut []byte, name ref []byte) {
+	upper := true
+	for _, character := range name {
+		output.Push(if upper { toUpper(character) } else { toLower(character) })
+		upper = character == '-'
+	}
+}
+
+// canonicalInPlace makes the name in text, a token, canonical where it
+// is.
+func canonicalInPlace(text mut []byte) {
+	upper := true
+	for i := 0; i < len(text); i++ {
+		character := text[i]
+		text[i] = if upper { toUpper(character) } else { toLower(character) }
+		upper = character == '-'
+	}
+}
+
+// isToken reports whether s is a token: one character or more, each a
+// letter, a digit or one of RFC 9110's symbols.
+func isToken(text ref []byte) bool {
+	if len(text) == 0 {
+		return false
+	}
+
+	for _, character := range text {
+		if !isTokenByte(character) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isTokenByte reports whether c may be in a token.
+func isTokenByte(character byte) bool {
+	return match {
+		character >= 'a' && character <= 'z' => true,
+		character >= 'A' && character <= 'Z' => true,
+		character >= '0' && character <= '9' => true,
+		character < '!' || character > '~' => false,
+		_ => tokenSymbols.Bytes().Index(character).IsSome(),
+	}
+}
+
+// equalFold reports whether a and b are the same text with ASCII letters
+// compared without case.
+func equalFold(first ref []byte, second ref []byte) bool {
+	if len(first) != len(second) {
+		return false
+	}
+
+	for i := 0; i < len(first); i++ {
+		if first[i] != second[i] && toLower(first[i]) != toLower(second[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// listHas reports whether the list value, elements separated by commas
+// and optional whitespace, holds token, compared without case.
+func listHas(value ref []byte, token ref []byte) bool {
+	start := 0
+	for start <= len(value) {
+		end := match value[start:].Index(',') {
+			Some(at) => start + at,
+			None => len(value),
+		}
+
+		element := trimSpace(value[start:end])
+		if equalFold(element, token) {
+			return true
+		}
+
+		start = end + 1
+	}
+
+	return false
+}
+
+// trimSpace returns s without the spaces and tabs around it.
+func trimSpace(text ref []byte) ref []byte {
+	from := 0
+	to := len(text)
+	for from < to && isSpace(text[from]) {
+		from += 1
+	}
+
+	for to > from && isSpace(text[to-1]) {
+		to -= 1
+	}
+
+	return text[from:to]
+}
+
+// isSpace reports whether c is optional whitespace, a space or a tab.
+func isSpace(character byte) bool {
+	return character == ' ' || character == '\t'
+}
+
+// toLower returns c, an upper-case ASCII letter made lower case.
+func toLower(character byte) byte {
+	return if character >= 'A' && character <= 'Z' { character + ('a' - 'A') } else { character }
+}
+
+// toUpper returns c, a lower-case ASCII letter made upper case.
+func toUpper(character byte) byte {
+	return if character >= 'a' && character <= 'z' { character - ('a' - 'A') } else { character }
+}

@@ -1,0 +1,42 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package httptest
+
+import (
+	"expect"
+
+	"http"
+)
+
+// A handler of the tests: it answers with the request's method, path,
+// field X-Name and body.
+struct echo impl http.Handler {}
+
+func (e ref echo) Serve(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	body := request.Bytes()?
+	name := request.Header().Get("X-Name") ?? ""
+	reply := request.Method() + " " + request.Path() + " " + name + " " + string(body)
+	return Ok(respond.With(http.StatusCreated).Header("X-Echo", "yes").Text(ref reply))
+}
+
+// A request built in memory reaches the handler with its fields and
+// body, and the recorder keeps the response.
+func TestServe() {
+	request := NewRequest("POST", "/items?x=1")
+	request.Header().Set("X-Name", "ada")
+	request.SetBodyText("hello")
+	recorder := Serve(ref echo{}, ref request)
+	expect.Equal(recorder.Code(), http.StatusCreated)
+	expect.Equal(ref recorder.Header().Get("x-echo"), ref Some("yes"))
+	expect.Equal(ref recorder.BodyText(), ref "POST /items ada hello")
+}
+
+// A request the server would refuse is refused with its status.
+func TestServeRefused() {
+	recorder := Serve(ref echo{}, ref NewRequest("GET", "no-slash"))
+	expect.Equal(recorder.Code(), http.StatusBadRequest)
+	expect.Equal(recorder.Header().Len(), 0)
+	expect.Equal(len(recorder.Body()), 0)
+}

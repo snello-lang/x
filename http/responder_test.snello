@@ -1,0 +1,116 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// A handler of the tests that answers each request's path with another
+// kind of response.
+struct kinds impl Handler {}
+
+func (k ref kinds) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	path := request.Path()
+	if *path == "/empty" {
+		return Ok(respond.With(StatusNoContent).Empty())
+	}
+
+	if *path == "/declared" || *path == "/short" || *path == "/long" {
+		length := match {
+			*path == "/declared" => 3,
+			*path == "/short" => 5,
+			_ => 2,
+		}
+
+		body := respond.With(StatusOK).Length(i64(length)).Stream()
+		refused := body.WriteString("abc").IsErr()
+		if refused {
+			return Err(InternalError("refused"))
+		}
+
+		return Ok(body.End())
+	}
+
+	if *path == "/early" {
+		hints := NewHeader()
+		hints.Add("Link", "</style.css>; rel=preload")
+		mutable := respond
+		mutable.Inform(StatusEarlyHints, ref hints)
+		return Ok(mutable.With(StatusOK).Text("late"))
+	}
+
+	if *path == "/redirect" {
+		return Ok(respond.Redirect(StatusFound, "/elsewhere"))
+	}
+
+	if *path == "/flushed" {
+		body := respond.With(StatusOK).Stream()
+		body.WriteString("a").Ok()
+		body.Flush().Ok()
+		body.WriteString("b").Ok()
+		return Ok(body.End())
+	}
+
+	return Ok(respond.With(StatusOK).Header("X-Kind", "text").Text("hi"))
+}
+
+// answer returns the server's answer to a GET of path.
+func answer(port int, path ref string) string {
+	return exchange(port, "GET "+path+" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+}
+
+// Each kind of response is framed as RFC 9112 asks: a whole body with
+// its length, a body of no status that carries one with none, a
+// declared length as declared and the connection closed when the body
+// falls short, an informational response before the final one, a
+// redirect, a flushed body chunked.
+func TestResponseKinds() {
+	server, port := startServer(kinds{}, Settings{})
+	whole := answer(port, "/text")
+	expect.Contains(ref whole, "Content-Length: 2\r\nX-Kind: text\r\n")
+	expect.HasSuffix(ref whole, "\r\n\r\nhi")
+
+	empty := answer(port, "/empty")
+	expect.HasPrefix(ref empty, "HTTP/1.1 204 No Content\r\n")
+	expect.False(empty.Contains("Content-Length"))
+
+	declared := answer(port, "/declared")
+	expect.Contains(ref declared, "Content-Length: 3\r\n")
+	expect.HasSuffix(ref declared, "abc")
+
+	short := exchange(port, "GET /short HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect.Contains(ref short, "Content-Length: 5\r\n")
+	expect.HasSuffix(ref short, "abc")
+
+	long := answer(port, "/long")
+	expect.HasPrefix(ref long, "HTTP/1.1 500 Internal Server Error")
+
+	early := answer(port, "/early")
+	expect.HasPrefix(ref early, "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\n")
+	expect.HasSuffix(ref early, "late")
+
+	redirect := answer(port, "/redirect")
+	expect.HasPrefix(ref redirect, "HTTP/1.1 302 Found\r\n")
+	expect.Contains(ref redirect, "Content-Length: 0\r\nLocation: /elsewhere\r\n")
+
+	flushed := answer(port, "/flushed")
+	expect.Contains(ref flushed, "Transfer-Encoding: chunked\r\n")
+	expect.HasSuffix(ref flushed, "\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n")
+	server.Close()
+}
+
+// Digits are written in decimal and hexadecimal; a piece goes in the
+// middle of a buffer.
+func TestDigitsAndInsert() {
+	output := []byte{}
+	appendDecimal(mut output, 0)
+	output.Push(' ')
+	appendDecimal(mut output, 1234567)
+	output.Push(' ')
+	appendHex(mut output, 255)
+	expect.Equal(ref output.Text(), ref "0 1234567 ff")
+	buffer := []byte("ad")
+	insertAt(mut buffer, 1, "bc".Bytes())
+	expect.Equal(ref buffer.Text(), ref "abcd")
+}

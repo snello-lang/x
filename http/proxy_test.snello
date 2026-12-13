@@ -1,0 +1,42 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "expect"
+
+// NO_PROXY is read as curl reads it: host names and the names under
+// them, a leading dot ignored, addresses, prefixes, ports, and *;
+// loopback never goes through the proxy.
+func TestProxyBypass() {
+	config := parseProxyConfig("proxy.test:3128", " example.com, .internal.test, 10.0.0.0/8, 192.0.2.7, host.test:8080, [::1]:9000 ")
+	cases := [][3]string{
+		{"other.test", "", "proxied"},
+		{"example.com", "", "direct"},
+		{"api.example.com", "", "direct"},
+		{"notexample.com", "", "proxied"},
+		{"a.internal.test", "", "direct"},
+		{"10.1.2.3", "", "direct"},
+		{"11.1.2.3", "", "proxied"},
+		{"192.0.2.7", "", "direct"},
+		{"host.test", "8080", "direct"},
+		{"host.test", "80", "proxied"},
+		{"localhost", "", "direct"},
+		{"127.0.0.1", "", "direct"},
+		{"::1", "", "direct"},
+	}
+
+	for _, example := range ref cases {
+		got := if config.proxyFor(ref example[0], ref example[1]).IsSome() { "proxied" } else { "direct" }
+		if got != example[2] {
+			expect.Failf("%s:%s: got %s, want %s", example[0], example[1], got, example[2])
+		}
+	}
+
+	expect.Equal(ref config.proxy.Expect("a proxy").Host(), ref "proxy.test:3128")
+	everything := parseProxyConfig("http://proxy.test", "*")
+	expect.True(everything.proxyFor("a.test", "").IsNone())
+	none := parseProxyConfig("", "")
+	expect.True(none.proxyFor("a.test", "").IsNone())
+}
