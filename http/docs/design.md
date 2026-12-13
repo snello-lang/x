@@ -93,7 +93,7 @@ return Ok(body.End())
 ```
 
 - **`respond.With(status)`** gives a **`ResponseHead`**; **`Header(name, value)`** adds a field and gives it back; **`Length(n)`** declares the body's length.
-- **`Text`**, **`Bytes`** and **`Empty`** send the whole body and give the `Sent`. **`Stream()`** gives a **`BodyWriter`**, an `io.Writer` with `Flush()`, whose **`End()`** gives the `Sent`.
+- **`Text`**, **`Bytes`**, **`JSON(value)`** and **`Empty`** send the whole body and give the `Sent`; `JSON` writes the value with `encoding/json`, its type `application/json` unless the handler set one, and answers a value JSON cannot hold, a NaN, with a 500 problem, no byte of the response having gone. **`Stream()`** gives a **`BodyWriter`**, an `io.Writer` with `Flush()`, whose **`End()`** gives the `Sent`.
 - **`respond.Inform(status, fields)`** sends an informational response, 103 Early Hints, and leaves the `Responder` for the final one.
 - **`respond.Redirect(status, location)`** and **`respond.Problem(problem)`** answer in one step.
 

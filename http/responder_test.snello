@@ -114,3 +114,52 @@ func TestDigitsAndInsert() {
 	insertAt(mut buffer, 1, "bc".Bytes())
 	expect.Equal(ref buffer.Text(), ref "abcd")
 }
+
+// A value of the JSON tests: a name and a reading, which a NaN makes no
+// JSON can hold.
+struct reading impl Reflect {
+	name  string
+	value f64
+}
+
+// A handler of the JSON tests: each path answers a reading as JSON.
+struct readings impl Handler {}
+
+func (r ref readings) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	path := request.Path()
+	return Ok(match {
+		*path == "/typed" => respond.With(StatusOK).Header("Content-Type", "application/vnd.reading+json").JSON(ref reading{name: "t", value: 1.5}),
+		*path == "/nan" => respond.With(StatusCreated).JSON(ref reading{name: "t", value: 0.0 / 0.0}),
+		*path == "/declared" => respond.With(StatusCreated).Length(40).Header("Content-Length", "40").JSON(ref reading{name: "t", value: 0.0 / 0.0}),
+		_ => respond.With(StatusCreated).JSON(ref reading{name: "t", value: 1.5}),
+	})
+}
+
+// JSON writes the value with its type and length, keeps a type the
+// handler set, and answers a value JSON cannot hold with a 500 problem.
+func TestRespondJSON() {
+	plain := NewMemoryExchange("GET / HTTP/1.1\r\nHost: a\r\n\r\n".Bytes()).Expect("an exchange")
+	plain.Serve(ref readings{})
+	expect.Equal(plain.Status(), StatusCreated)
+	expect.Equal(ref plain.Header().Get("Content-Type"), ref Some("application/json"))
+	expect.Equal(ref string(plain.Body().Clone()), ref "{\"name\":\"t\",\"value\":1.5}")
+
+	typed := NewMemoryExchange("GET /typed HTTP/1.1\r\nHost: a\r\n\r\n".Bytes()).Expect("an exchange")
+	typed.Serve(ref readings{})
+	expect.Equal(ref typed.Header().Get("Content-Type"), ref Some("application/vnd.reading+json"))
+
+	refused := NewMemoryExchange("GET /nan HTTP/1.1\r\nHost: a\r\nAccept: application/json\r\n\r\n".Bytes()).Expect("an exchange")
+	refused.Serve(ref readings{})
+	expect.Equal(refused.Status(), StatusInternalServerError)
+	expect.Equal(ref refused.Header().Get("Content-Type"), ref Some("application/problem+json"))
+	expect.Contains(ref string(refused.Body().Clone()), "cannot be written as JSON")
+
+	declared := NewMemoryExchange("GET /declared HTTP/1.1\r\nHost: a\r\nAccept: application/json\r\n\r\n".Bytes()).Expect("an exchange")
+	declared.Serve(ref readings{})
+	expect.Equal(declared.Status(), StatusInternalServerError)
+	body := string(declared.Body().Clone())
+	expect.Contains(ref body, "cannot be written as JSON")
+	expect.True(declared.Header().Get("Content-Length").IsNone())
+	expect.HasSuffix(ref body, "}\n")
+	expect.True(body.Len() > 40)
+}
