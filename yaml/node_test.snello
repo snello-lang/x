@@ -1,0 +1,53 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import "expect"
+
+// A Node's Get, Index and Len look through its document and aliases.
+func TestNodeLookup() {
+	tree := expect.IsOk(Unmarshal<Node>(commented))
+	server := expect.IsSome(tree.Get("server"))
+	expect.Equal(server.Len(), 6)
+	expect.Equal(expect.IsSome(server.Get("alias")).Kind, AliasNode)
+	expect.Equal(expect.IsSome(server.Get("alias")).resolved().Value, "example.com")
+	expect.Equal(expect.IsSome(expect.IsSome(server.Get("ports")).Index(1)).Value, "443")
+	expect.True(server.Get("absent").IsNone())
+	expect.True(expect.IsSome(server.Get("ports")).Index(2).IsNone())
+	expect.True(expect.IsSome(server.Get("host")).Get("x").IsNone())
+	expect.Equal(expect.IsSome(server.Get("host")).Len(), 0)
+}
+
+// A tree keeps each node's kind, style, tag, anchor and place; an alias
+// holds a copy of the node its anchor names, its text copied, not taken.
+func TestNodeTree() {
+	tree := expect.IsOk(Unmarshal<Node>("- &a [x, 'y']\n- *a\n- !!int \"7\"\n"))
+	expect.Equal(tree.Kind, DocumentNode)
+	items := ref tree.Content[0]
+	expect.Equal(items.Kind, SequenceNode)
+	expect.Equal(items.Style, BlockStyle)
+	first := ref items.Content[0]
+	expect.Equal(first.Anchor, "a")
+	expect.Equal(first.Style, FlowStyle)
+	expect.Equal(first.Content[1].Style, SingleQuotedStyle)
+	alias := ref items.Content[1]
+	expect.Equal(alias.Value, "a")
+	expect.Equal(alias.Content[0].Content[0].Value, "x")
+	expect.Equal(first.Content[0].Value, "x")
+	tagged := ref items.Content[2]
+	expect.Equal(tagged.Tag, integerTag)
+	expect.Equal(tagged.Line, 3)
+	expect.Equal(tagged.Column, 3)
+}
+
+// Comments go to the node after them, or to the node before them on
+// their line, or after a document's last node to the document.
+func TestNodeComments() {
+	tree := expect.IsOk(Unmarshal<Node>("# one\n# two\na: 1 # on a's value\n# last\n"))
+	mapping := ref tree.Content[0]
+	expect.Equal(mapping.HeadComment, "# one\n# two")
+	expect.Equal(mapping.Content[1].LineComment, "# on a's value")
+	expect.Equal(tree.FootComment, "# last")
+}

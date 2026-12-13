@@ -1,0 +1,1297 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"strconv"
+	"unicode/utf8"
+)
+
+// The byte order mark a stream may begin with, in UTF-8.
+const byteOrderMark = "\xef\xbb\xbf"
+
+// The longest a simple key is, in bytes.
+const simpleKeyLength = 1024
+
+// What a token is.
+enum tokenKind impl Copy, Clone, Eq {
+	StreamStartToken
+	StreamEndToken
+	VersionToken
+	TagDirectiveToken
+	DocumentStartToken
+	DocumentEndToken
+	BlockSequenceStartToken
+	BlockMappingStartToken
+	BlockEndToken
+	FlowSequenceStartToken
+	FlowSequenceEndToken
+	FlowMappingStartToken
+	FlowMappingEndToken
+	BlockEntryToken
+	FlowEntryToken
+	KeyToken
+	ValueToken
+	AliasToken
+	AnchorToken
+	TagToken
+	ScalarToken
+}
+
+// A place in a stream: its byte, and its line and column, counted from
+// 0, the column in characters.
+struct mark impl Copy, Clone {
+	at     int
+	line   int
+	column int
+}
+
+// A token the scanner read: its kind, where it starts and ends, and what
+// it holds: a scalar's value and style, an anchor's or an alias's name,
+// a tag's handle and suffix, a tag directive's handle and prefix, a
+// version directive's numbers.
+struct token {
+	kind   tokenKind
+	start  mark
+	end    mark
+	value  string
+	handle string
+	style  Style
+	major  int
+	minor  int
+}
+
+// A place a simple key may start: a key that is a single node on one
+// line, whose : the scanner has not met yet, and whose KEY token it puts
+// back in its place once it does. A key is required where a block
+// mapping's key must be.
+struct simpleKey impl Copy, Clone {
+	possible bool
+	required bool
+	number   int
+	start    mark
+}
+
+// A comment the scanner passed, for the tree's nodes: where it starts,
+// and its text after the #.
+struct comment {
+	start mark
+	text  string
+}
+
+// The scanner reads a stream's characters into tokens, keeping the
+// indentation of the block collections open on a stack, and the simple
+// key that may start at each level of flow collections, its KEY token
+// put in its place in the queue once its : is met.
+struct scanner {
+	text           ref []byte
+	position       mark
+	tokens         []token
+	head           int
+	taken          int
+	started        bool
+	done           bool
+	flowLevel      int
+	indent         int
+	indents        []int
+	allowSimpleKey bool
+	simpleKeys     []simpleKey
+	possibleKeys   []int       // the flow levels whose simple key is possible, innermost last
+	comments       []comment
+	scratch        []byte
+	failure        Error?
+	leading        bool        // no token was read on the line yet
+	firstTab       int         // the column of the line's first tab, -1 for none
+	lineSpaces     int         // the spaces the line begins with
+	mappings       []bool      // whether each flow collection open is a mapping, innermost last
+	afterJSON      bool        // the token read last is a quoted scalar or a flow collection's end
+}
+
+// next takes the next token.
+func (s mut scanner) next() Result<token, Error> {
+	s.ensure()?
+	t := replace(mut s.tokens[s.head], emptyToken())
+	s.head += 1
+	s.taken += 1
+	if s.head == len(s.tokens) {
+		s.tokens.Clear()
+		s.head = 0
+	}
+
+	return Ok(t)
+}
+
+// peek lends the next token, read when it was not.
+func (s mut scanner) peek() Result<ref token, Error> {
+	s.ensure()?
+	return Ok(ref s.tokens[s.head])
+}
+
+// ensure reads tokens until the next one is decided: none is queued, or
+// the next is where a simple key may yet begin, whose KEY token would
+// come before it.
+func (s mut scanner) ensure() Result<(), Error> {
+	if failure := ref s.failure {
+		return Err(failure.Clone())
+	}
+
+	for {
+		more := !s.done && (s.head == len(s.tokens) || s.keyPending()?)
+		if !more {
+			if s.head == len(s.tokens) {
+				return Err(syntaxError(s.position, "the stream ended"))
+			}
+
+			return Ok(())
+		}
+
+		match s.fetch() {
+			Ok(_) => {},
+			Err(e) => {
+				s.failure = Some(e.Clone())
+				return Err(e)
+			},
+		}
+	}
+}
+
+// keyPending reports whether the next token to take is where a simple
+// key may still begin.
+func (s mut scanner) keyPending() Result<bool, Error> {
+	s.staleKeys()?
+	for _, level := range ref s.possibleKeys {
+		if s.simpleKeys[*level].number == s.taken {
+			return Ok(true)
+		}
+	}
+
+	return Ok(false)
+}
+
+// fetch reads the next token, or the tokens a line's indentation ends
+// with, as the character at the reader says.
+func (s mut scanner) fetch() Result<(), Error> {
+	if !s.started {
+		return s.streamStart()
+	}
+
+	s.toNextToken()?
+	s.staleKeys()?
+	s.unwindIndent(s.position.column)
+	c := s.byteAt(0)
+	if s.atEnd(0) {
+		return s.streamEnd()
+	}
+
+	column := s.position.column
+	match {
+		column == 0 && c == percent => return s.directive(),
+		column == 0 && s.atMarker("---") => return s.documentMarker(DocumentStartToken),
+		column == 0 && s.atMarker("...") => return s.documentMarker(DocumentEndToken),
+		c == openBracket => return s.flowStart(FlowSequenceStartToken),
+		c == openBrace => return s.flowStart(FlowMappingStartToken),
+		c == closeBracket => return s.flowEnd(FlowSequenceEndToken),
+		c == closeBrace => return s.flowEnd(FlowMappingEndToken),
+		c == comma => return s.flowEntry(),
+		c == dash && s.blankOrEnd(1) => return s.blockEntry(),
+		c == question && (s.blankOrEnd(1) || s.flowLevel > 0 && isFlowIndicator(s.byteAt(1))) => return s.key(),
+		c == colon && s.valueAhead() => return s.value(),
+		c == star => return s.anchor(AliasToken),
+		c == ampersand => return s.anchor(AnchorToken),
+		c == bang => return s.tag(),
+		c == pipe && s.flowLevel == 0 => return s.blockScalar(true),
+		c == greater && s.flowLevel == 0 => return s.blockScalar(false),
+		c == apostrophe => return s.flowScalar(true),
+		c == quote => return s.flowScalar(false),
+		s.plainAhead() => return s.plain(),
+		_ => return Err(syntaxError(s.position, "a token does not start with "+quoted(c))),
+	}
+}
+
+// streamStart passes a byte order mark and begins the stream.
+func (s mut scanner) streamStart() Result<(), Error> {
+	s.started = true
+	if s.startsWith(byteOrderMark) {
+		s.position.at += len(byteOrderMark)
+	}
+
+	s.indent = -1
+	s.allowSimpleKey = true
+	s.simpleKeys.Push(simpleKey{possible: false, required: false, number: 0, start: s.position})
+	s.push(StreamStartToken, s.position)
+	return Ok(())
+}
+
+// streamEnd closes the block collections open and ends the stream.
+func (s mut scanner) streamEnd() Result<(), Error> {
+	if s.position.column != 0 {
+		s.position.column = 0
+		s.position.line += 1
+	}
+
+	s.unwindIndent(-1)
+	s.removeKey()?
+	s.allowSimpleKey = false
+	s.push(StreamEndToken, s.position)
+	s.done = true
+	return Ok(())
+}
+
+// directive reads a directive, %YAML or %TAG; any other is passed.
+func (s mut scanner) directive() Result<(), Error> {
+	s.unwindIndent(-1)
+	s.removeKey()?
+	s.allowSimpleKey = false
+	start := s.position
+	s.forward(1)
+	name := s.run(isWordChar)
+	match {
+		name == "YAML" => {
+			s.blanks(true)?
+			major := s.number()?
+			if s.byteAt(0) != dot {
+				return Err(syntaxError(s.position, "a %YAML directive's version is a major and a minor number, 1.2"))
+			}
+
+			s.forward(1)
+			minor := s.number()?
+			s.directiveEnd()?
+			t := s.make(VersionToken, start)
+			t.major = major
+			t.minor = minor
+			s.queue(t)
+		},
+		name == "TAG" => {
+			s.blanks(true)?
+			handle := s.tagHandle(true)?
+			s.blanks(true)?
+			prefix := s.tagURI(true, false)?
+			if len(prefix) == 0 {
+				return Err(syntaxError(s.position, "a %TAG directive gives a handle and a prefix"))
+			}
+
+			s.directiveEnd()?
+			t := s.make(TagDirectiveToken, start)
+			t.handle = handle
+			t.value = prefix
+			s.queue(t)
+		},
+		len(name) == 0 => return Err(syntaxError(s.position, "a directive is % and a name")),
+		_ => {
+			for !s.atEnd(0) && !isBreak(s.byteAt(0)) {
+				s.forward(1)
+			}
+		},
+	}
+
+	return Ok(())
+}
+
+// directiveEnd passes what may end a directive's line: white space and
+// a comment, then a line break or the end.
+func (s mut scanner) directiveEnd() Result<(), Error> {
+	for isBlank(s.byteAt(0)) {
+		s.forward(1)
+	}
+
+	if s.byteAt(0) == hash && !isBlank(s.text[s.position.at-1]) {
+		return Err(syntaxError(s.position, "a comment is separated by white space from what is before it"))
+	}
+
+	if s.byteAt(0) == hash {
+		s.comment()
+	}
+
+	if !s.atEnd(0) && !isBreak(s.byteAt(0)) {
+		return Err(syntaxError(s.position, "a directive ends its line"))
+	}
+
+	return Ok(())
+}
+
+// documentMarker reads --- or ..., which starts or ends a document.
+func (s mut scanner) documentMarker(kind tokenKind) Result<(), Error> {
+	s.unwindIndent(-1)
+	s.removeKey()?
+	s.allowSimpleKey = false
+	start := s.position
+	s.forward(3)
+	s.push(kind, start)
+	if kind == DocumentEndToken {
+		for isBlank(s.byteAt(0)) {
+			s.forward(1)
+		}
+
+		if !s.atEnd(0) && !isBreak(s.byteAt(0)) && s.byteAt(0) != hash {
+			return Err(syntaxError(s.position, "a document's end, ..., stands alone on its line, or before a comment"))
+		}
+	}
+
+	return Ok(())
+}
+
+// flowStart reads [ or {, which opens a flow collection.
+func (s mut scanner) flowStart(kind tokenKind) Result<(), Error> {
+	s.saveKey()?
+	s.flowLevel += 1
+	if s.flowLevel > maxDepth {
+		return Err(Error{Kind: Bound, Line: s.position.line + 1, Column: s.position.column + 1, Key: "", detail: "collections nest deeper than " + strconv.Itoa(maxDepth)})
+	}
+
+	s.simpleKeys.Push(simpleKey{possible: false, required: false, number: 0, start: s.position})
+	s.mappings.Push(kind == FlowMappingStartToken)
+	s.allowSimpleKey = true
+	start := s.position
+	s.forward(1)
+	s.push(kind, start)
+	return Ok(())
+}
+
+// flowEnd reads ] or }, which closes a flow collection.
+func (s mut scanner) flowEnd(kind tokenKind) Result<(), Error> {
+	s.removeKey()?
+	if s.flowLevel > 0 {
+		s.flowLevel -= 1
+		s.simpleKeys.Pop()
+		s.mappings.Pop()
+	}
+
+	s.allowSimpleKey = false
+	start := s.position
+	s.forward(1)
+	s.push(kind, start)
+	return Ok(())
+}
+
+// flowEntry reads the , between a flow collection's entries.
+func (s mut scanner) flowEntry() Result<(), Error> {
+	s.allowSimpleKey = true
+	s.removeKey()?
+	start := s.position
+	s.forward(1)
+	s.push(FlowEntryToken, start)
+	return Ok(())
+}
+
+// blockEntry reads the - of a block sequence's entry, opening the
+// sequence at its column when it is the first.
+func (s mut scanner) blockEntry() Result<(), Error> {
+	if s.flowLevel == 0 {
+		if !s.allowSimpleKey {
+			return Err(syntaxError(s.position, "a block sequence's entry stands where none may"))
+		}
+
+		if s.addIndent(s.position.column)? {
+			s.push(BlockSequenceStartToken, s.position)
+		}
+	}
+
+	s.allowSimpleKey = true
+	s.removeKey()?
+	start := s.position
+	s.forward(1)
+	s.push(BlockEntryToken, start)
+	return Ok(())
+}
+
+// key reads the ? of an explicit key, opening a block mapping at its
+// column when it is the first.
+func (s mut scanner) key() Result<(), Error> {
+	if s.flowLevel == 0 {
+		if !s.allowSimpleKey {
+			return Err(syntaxError(s.position, "a mapping's key stands where none may"))
+		}
+
+		if s.addIndent(s.position.column)? {
+			s.push(BlockMappingStartToken, s.position)
+		}
+	}
+
+	s.allowSimpleKey = s.flowLevel == 0
+	s.removeKey()?
+	start := s.position
+	s.forward(1)
+	s.push(KeyToken, start)
+	return Ok(())
+}
+
+// value reads the : of a value, putting the KEY token of a simple key
+// before it in its place, and a block mapping's start before that when
+// the key is its first.
+func (s mut scanner) value() Result<(), Error> {
+	key := s.simpleKeys[s.flowLevel]
+	if key.possible {
+		place := s.head + key.number - s.taken
+		s.tokens.Insert(place, s.make(KeyToken, key.start))
+		if s.flowLevel == 0 && s.addIndent(key.start.column)? {
+			s.tokens.Insert(place, s.make(BlockMappingStartToken, key.start))
+		}
+
+		s.forgetKey()
+		s.allowSimpleKey = false
+	} else {
+		if s.flowLevel == 0 {
+			if !s.allowSimpleKey {
+				return Err(syntaxError(s.position, "a mapping's value stands where none may"))
+			}
+
+			if s.addIndent(s.position.column)? {
+				s.push(BlockMappingStartToken, s.position)
+			}
+		}
+
+		s.allowSimpleKey = s.flowLevel == 0
+	}
+
+	start := s.position
+	s.forward(1)
+	s.push(ValueToken, start)
+	return Ok(())
+}
+
+// anchor reads an anchor, &name, or an alias, *name: its name any
+// characters but white space and the flow indicators.
+func (s mut scanner) anchor(kind tokenKind) Result<(), Error> {
+	s.saveKey()?
+	s.allowSimpleKey = false
+	start := s.position
+	s.forward(1)
+	from := s.position.at
+	for !s.blankOrEnd(0) && !isFlowIndicator(s.byteAt(0)) {
+		s.forward(1)
+	}
+
+	if s.position.at == from {
+		return Err(syntaxError(start, "an anchor or an alias names its node after & or *"))
+	}
+
+	t := s.make(kind, start)
+	t.value = string(s.text[from:s.position.at])
+	s.queue(t)
+	return Ok(())
+}
+
+// tag reads a tag: verbatim, !<uri>, or a handle and a suffix, !suffix,
+// !!suffix or !name!suffix, or the non-specific tag !.
+func (s mut scanner) tag() Result<(), Error> {
+	s.saveKey()?
+	s.allowSimpleKey = false
+	start := s.position
+	handle := ""
+	suffix := ""
+	if s.byteAt(1) == '<' {
+		s.forward(2)
+		suffix = s.tagURI(false, true)?
+		if s.byteAt(0) != greater {
+			return Err(syntaxError(s.position, "a verbatim tag ends with >"))
+		}
+
+		s.forward(1)
+	} else {
+		handle = s.tagHandle(false)?
+		if handle.Len() > 1 && handle.HasSuffix("!") {
+			suffix = s.tagURI(false, false)?
+		} else {
+			suffix = s.tagURI(false, false)?
+			suffix = handle[1:] + suffix
+			handle = "!".Clone()
+			if len(suffix) == 0 {
+				handle = "".Clone()
+				suffix = "!".Clone()
+			}
+		}
+	}
+
+	if !s.blankOrEnd(0) && !(s.flowLevel > 0 && isFlowIndicator(s.byteAt(0))) {
+		return Err(syntaxError(s.position, "a tag is followed by white space"))
+	}
+
+	t := s.make(TagToken, start)
+	t.handle = handle
+	t.value = suffix
+	s.queue(t)
+	return Ok(())
+}
+
+// tagHandle reads a tag's handle: !, !!, or ! a name and !; in a
+// directive it must end with !.
+func (s mut scanner) tagHandle(directive bool) Result<string, Error> {
+	if s.byteAt(0) != bang {
+		return Err(syntaxError(s.position, "a tag's handle begins with !"))
+	}
+
+	from := s.position.at
+	s.forward(1)
+	for isWordChar(s.byteAt(0)) {
+		s.forward(1)
+	}
+
+	if s.byteAt(0) == bang {
+		s.forward(1)
+	} else if directive && s.position.at-from > 1 {
+		return Err(syntaxError(s.position, "a %TAG directive's handle ends with !"))
+	}
+
+	return Ok(string(s.text[from:s.position.at]))
+}
+
+// tagURI reads a tag's suffix or a directive's prefix, its %XX escapes
+// replaced; the flow indicators end it in a flow collection, unless it is
+// verbatim.
+func (s mut scanner) tagURI(directive bool, verbatim bool) Result<string, Error> {
+	s.scratch.Clear()
+	for !s.atEnd(0) {
+		c := s.byteAt(0)
+		if c == percent {
+			if !isHex(s.byteAt(1)) || !isHex(s.byteAt(2)) {
+				return Err(syntaxError(s.position, "a tag's escape is % and two hexadecimal digits"))
+			}
+
+			s.scratch.Push(byte(hexValue(s.byteAt(1))<<4 | hexValue(s.byteAt(2))))
+			s.forward(3)
+			continue
+		}
+
+		if !uriChar(c) || !verbatim && !directive && isFlowIndicator(c) || verbatim && c == greater {
+			break
+		}
+
+		s.scratch.Push(c)
+		s.forward(1)
+	}
+
+	if !utf8.Valid(ref s.scratch) {
+		return Err(syntaxError(s.position, "a tag's escapes make no UTF-8"))
+	}
+
+	return Ok(string(s.scratch))
+}
+
+// blockScalar reads a literal scalar, |, or a folded one, >: its
+// indicators of chomping and indentation, then its lines, each indented
+// as the first is or as the indicator says, a folded one's lines joined
+// by spaces where they are not more indented. A last line the stream
+// ends is read as if a line break ended it.
+func (s mut scanner) blockScalar(literal bool) Result<(), Error> {
+	s.allowSimpleKey = true
+	s.removeKey()?
+	start := s.position
+	s.forward(1)
+	chomping := 0
+	increment := 0
+	for round := 0; round < 2; round++ {
+		c := s.byteAt(0)
+		if (c == plus || c == dash) && chomping == 0 {
+			chomping = if c == plus { 1 } else { -1 }
+			s.forward(1)
+		} else if c >= '1' && c <= '9' && increment == 0 {
+			increment = int(c - '0')
+			s.forward(1)
+		} else if c == '0' {
+			return Err(syntaxError(s.position, "a block scalar's indentation indicator is from 1 to 9"))
+		}
+	}
+
+	if !s.blankOrEnd(0) {
+		return Err(syntaxError(s.position, "a block scalar's header is its indicators, then a comment or the line's end"))
+	}
+
+	s.blanks(false)?
+	if s.byteAt(0) == hash {
+		s.comment()
+	}
+
+	if !s.atEnd(0) && !isBreak(s.byteAt(0)) {
+		return Err(syntaxError(s.position, "a block scalar's header is its indicators, then a comment or the line's end"))
+	}
+
+	if s.atEnd(0) {
+		return s.queueBlockScalar(start, s.position, "", literal)
+	}
+
+	s.lineBreak()
+	parent := s.indent
+	indent := -1
+	if increment > 0 {
+		indent = if parent >= 0 { parent + increment } else { increment - 1 }
+	}
+
+	value := []byte{}
+	trailing := []byte{}
+	end := s.position
+	indent = s.blockBreaks(mut trailing, indent, parent, mut end)?
+	leadingBreak := false
+	leadingBlank := false
+	for s.position.column == indent && !s.atEnd(0) && !(s.position.column == 0 && s.markerAhead()) {
+		trailingBlank := isBlank(s.byteAt(0))
+		if !literal && leadingBreak && !leadingBlank && !trailingBlank {
+			if len(trailing) == 0 {
+				value.Push(space)
+			}
+		} else if leadingBreak {
+			value.Push(newline)
+		}
+
+		value.Extend(ref trailing)
+		trailing.Clear()
+		leadingBlank = isBlank(s.byteAt(0))
+		from := s.position.at
+		for !s.atEnd(0) && !isBreak(s.byteAt(0)) {
+			s.forward(1)
+		}
+
+		value.Extend(ref s.text[from:s.position.at])
+		end = s.position
+		leadingBreak = true
+		if s.atEnd(0) {
+			break
+		}
+
+		s.lineBreak()
+		indent = s.blockBreaks(mut trailing, indent, parent, mut end)?
+	}
+
+	if chomping != -1 && leadingBreak {
+		value.Push(newline)
+	}
+
+	if chomping == 1 {
+		value.Extend(ref trailing)
+	}
+
+	return s.queueBlockScalar(start, end, string(value), literal)
+}
+
+// queueBlockScalar queues a block scalar's token, from its indicator to
+// its last line.
+func (s mut scanner) queueBlockScalar(start mark, end mark, value string, literal bool) Result<(), Error> {
+	t := s.make(ScalarToken, start)
+	t.end = end
+	t.value = value
+	t.style = if literal { LiteralStyle } else { FoldedStyle }
+	s.queue(t)
+	return Ok(())
+}
+
+// blockBreaks passes the empty lines of a block scalar, each a line break
+// in trailing, and returns its indentation: the one given, or for one
+// that has none, -1, the first line's that holds text, at least one more
+// than its parent's, none at a document's top, and no less than an empty
+// line's before it.
+func (s mut scanner) blockBreaks(trailing mut []byte, indent int, parent int, end mut mark) Result<int, Error> {
+	most := 0
+	wanted := indent
+	for {
+		for (wanted < 0 || s.position.column < wanted) && s.byteAt(0) == space {
+			s.forward(1)
+		}
+
+		if s.position.column > most {
+			most = s.position.column
+		}
+
+		if s.byteAt(0) == tab && (wanted >= 0 && s.position.column < wanted || wanted < 0 && s.position.column == 0) {
+			return Err(syntaxError(s.position, "a tab is no indentation of a block scalar"))
+		}
+
+		if s.atEnd(0) && s.position.column > 0 {
+			trailing.Push(newline)
+			*end = s.position
+			break
+		}
+
+		if !isBreak(s.byteAt(0)) {
+			break
+		}
+
+		s.lineBreak()
+		trailing.Push(newline)
+		*end = s.position
+	}
+
+	if wanted < 0 {
+		wanted = max(most, parent+1, 0)
+		if s.atEnd(0) || isBreak(s.byteAt(0)) {
+			return Ok(wanted)
+		}
+
+		if s.position.column < most && !s.atEnd(0) {
+			return Err(syntaxError(s.position, "a block scalar's empty line before its text is indented more than its text"))
+		}
+	}
+
+	return Ok(wanted)
+}
+
+// flowScalar reads a single-quoted scalar, its '' an apostrophe, or a
+// double-quoted one, its escapes replaced and an escaped line break
+// joining its lines; the line breaks of either folded, one a space and
+// more than one each a newline.
+func (s mut scanner) flowScalar(single bool) Result<(), Error> {
+	s.saveKey()?
+	s.allowSimpleKey = false
+	start := s.position
+	mark := if single { apostrophe } else { quote }
+	s.forward(1)
+	value := []byte{}
+	for {
+		if s.position.column == 0 && s.markerAhead() {
+			return Err(syntaxError(s.position, "a quoted scalar holds no document marker at the start of a line"))
+		}
+
+		if s.atEnd(0) {
+			return Err(syntaxError(start, "the stream ends inside a quoted scalar"))
+		}
+
+		for !s.atEnd(0) && !s.blankOrBreak(0) {
+			c := s.byteAt(0)
+			if single && c == apostrophe && s.byteAt(1) == apostrophe {
+				value.Push(apostrophe)
+				s.forward(2)
+				continue
+			}
+
+			if c == mark {
+				break
+			}
+
+			if !single && c == backslash && isBreak(s.byteAt(1)) {
+				s.forward(1)
+				s.lineBreak()
+				for isBlank(s.byteAt(0)) {
+					s.forward(1)
+				}
+
+				continue
+			}
+
+			if !single && c == backslash {
+				s.escape(mut value)?
+				continue
+			}
+
+			value.Push(c)
+			s.forward(1)
+		}
+
+		if s.byteAt(0) == mark {
+			break
+		}
+
+		whitespace := []byte{}
+		breaks := 0
+		for s.blankOrBreak(0) {
+			if isBlank(s.byteAt(0)) {
+				if breaks == 0 {
+					whitespace.Push(s.byteAt(0))
+				}
+
+				s.passBlank()
+			} else {
+				s.lineBreak()
+				breaks += 1
+				whitespace.Clear()
+			}
+		}
+
+		if breaks == 0 {
+			value.Extend(ref whitespace)
+		} else if breaks == 1 {
+			value.Push(space)
+		} else {
+			for i := 1; i < breaks; i++ {
+				value.Push(newline)
+			}
+		}
+
+		if breaks > 0 && s.flowLevel == 0 && s.lineSpaces <= s.indent && !s.atEnd(0) {
+			return Err(syntaxError(s.position, "a quoted scalar's line is indented more than its block"))
+		}
+	}
+
+	s.forward(1)
+	t := s.make(ScalarToken, start)
+	t.value = string(value)
+	t.style = if single { SingleQuotedStyle } else { DoubleQuotedStyle }
+	s.queue(t)
+	return Ok(())
+}
+
+// escape reads the escape at a backslash of a double-quoted scalar into
+// value.
+func (s mut scanner) escape(value mut []byte) Result<(), Error> {
+	at := s.position
+	c := s.byteAt(1)
+	digits := 0
+	match c {
+		'0' => value.Push(0),
+		'a' => value.Push(0x07),
+		'b' => value.Push(0x08),
+		't' | '\t' => value.Push(tab),
+		'n' => value.Push(newline),
+		'v' => value.Push(0x0b),
+		'f' => value.Push(0x0c),
+		'r' => value.Push(carriageReturn),
+		'e' => value.Push(0x1b),
+		' ' => value.Push(space),
+		'"' => value.Push(quote),
+		'/' => value.Push('/'),
+		'\\' => value.Push(backslash),
+		'N' => utf8.AppendRune(value, 0x85),
+		'_' => utf8.AppendRune(value, 0xa0),
+		'L' => utf8.AppendRune(value, 0x2028),
+		'P' => utf8.AppendRune(value, 0x2029),
+		'x' => digits = 2,
+		'u' => digits = 4,
+		'U' => digits = 8,
+		_ => return Err(syntaxError(at, "a double-quoted scalar's escape is none YAML knows: \\"+quoted(c))),
+	}
+
+	s.forward(2)
+	if digits == 0 {
+		return Ok(())
+	}
+
+	code := 0
+	for i := 0; i < digits; i++ {
+		if !isHex(s.byteAt(i)) {
+			return Err(syntaxError(at, "an escape of a character is followed by its hexadecimal digits"))
+		}
+
+		code = code<<4 | hexValue(s.byteAt(i))
+	}
+
+	if code >= 0xd800 && code <= 0xdfff || code > 0x10ffff {
+		return Err(syntaxError(at, "an escape names a Unicode scalar value"))
+	}
+
+	utf8.AppendRune(value, rune(code))
+	s.forward(digits)
+	return Ok(())
+}
+
+// plain reads a plain scalar: its words, and its lines folded as a quoted
+// scalar's are, until a comment, a : and white space, a flow indicator
+// inside a flow collection, a line less indented than its block, or a
+// document marker.
+func (s mut scanner) plain() Result<(), Error> {
+	s.saveKey()?
+	s.allowSimpleKey = false
+	start := s.position
+	end := s.position
+	value := []byte{}
+	indent := s.indent + 1
+	pending := []byte{}
+	breaks := 0
+	for {
+		if s.position.column == 0 && s.markerAhead() {
+			break
+		}
+
+		if s.byteAt(0) == hash {
+			break
+		}
+
+		from := s.position.at
+		for !s.atEnd(0) && !s.blankOrBreak(0) {
+			c := s.byteAt(0)
+			if c == colon && (s.blankOrEnd(1) || s.flowLevel > 0 && isFlowIndicator(s.byteAt(1))) {
+				break
+			}
+
+			if s.flowLevel > 0 && isFlowIndicator(c) {
+				break
+			}
+
+			s.forward(1)
+		}
+
+		if s.position.at == from {
+			break
+		}
+
+		if breaks == 1 {
+			value.Push(space)
+		} else if breaks > 1 {
+			for i := 1; i < breaks; i++ {
+				value.Push(newline)
+			}
+		} else {
+			value.Extend(ref pending)
+		}
+
+		value.Extend(ref s.text[from:s.position.at])
+		end = s.position
+		pending.Clear()
+		breaks = 0
+		if !s.blankOrBreak(0) {
+			break
+		}
+
+		for s.blankOrBreak(0) {
+			if isBlank(s.byteAt(0)) {
+				if breaks == 0 {
+					pending.Push(s.byteAt(0))
+				}
+
+				s.passBlank()
+			} else {
+				s.lineBreak()
+				breaks += 1
+				pending.Clear()
+			}
+		}
+
+		if breaks > 0 {
+			s.allowSimpleKey = true
+		}
+
+		if s.flowLevel == 0 && breaks > 0 && s.position.column < indent {
+			break
+		}
+	}
+
+	t := s.make(ScalarToken, start)
+	t.end = end
+	t.value = string(value)
+	t.style = PlainStyle
+	s.queue(t)
+	return Ok(())
+}
+
+// toNextToken passes white space, comments and line breaks; a line
+// break in a block collection lets a simple key begin.
+func (s mut scanner) toNextToken() Result<(), Error> {
+	for {
+		for isBlank(s.byteAt(0)) {
+			s.passBlank()
+		}
+
+		if s.byteAt(0) == hash {
+			if s.position.column > 0 && !isBlank(s.text[s.position.at-1]) && !isBreak(s.text[s.position.at-1]) {
+				return Err(syntaxError(s.position, "a comment is separated by white space from what is before it"))
+			}
+
+			s.comment()
+		}
+
+		if !s.atEnd(0) && isBreak(s.byteAt(0)) {
+			s.lineBreak()
+			s.leading = true
+			if s.flowLevel == 0 {
+				s.allowSimpleKey = true
+			}
+
+			continue
+		}
+
+		if s.leading && s.flowLevel > 0 && s.indent >= 0 && s.lineSpaces <= s.indent && !s.atEnd(0) {
+			return Err(syntaxError(s.position, "a flow collection's lines are indented with spaces past its block's"))
+		}
+
+		return Ok(())
+	}
+}
+
+// passBlank passes a space or a tab, noting the line's first tab, and
+// the spaces it begins with.
+func (s mut scanner) passBlank() {
+	if s.byteAt(0) == tab && s.firstTab < 0 {
+		s.firstTab = s.position.column
+	}
+
+	if s.byteAt(0) == space && s.firstTab < 0 && s.lineSpaces == s.position.column {
+		s.lineSpaces += 1
+	}
+
+	s.forward(1)
+}
+
+// comment passes a comment, keeping its text for the tree's nodes.
+func (s mut scanner) comment() {
+	start := s.position
+	s.forward(1)
+	from := s.position.at
+	for !s.atEnd(0) && !isBreak(s.byteAt(0)) {
+		s.forward(1)
+	}
+
+	s.comments.Push(comment{start: start, text: string(s.text[from:s.position.at])})
+}
+
+// blanks passes spaces and tabs, at least one when required.
+func (s mut scanner) blanks(required bool) Result<(), Error> {
+	if required && !isBlank(s.byteAt(0)) {
+		return Err(syntaxError(s.position, "white space is wanted here"))
+	}
+
+	for isBlank(s.byteAt(0)) {
+		s.forward(1)
+	}
+
+	return Ok(())
+}
+
+// number reads a decimal number of a %YAML directive's version.
+func (s mut scanner) number() Result<int, Error> {
+	value := 0
+	digits := 0
+	for s.byteAt(0) >= '0' && s.byteAt(0) <= '9' {
+		value = value*10 + int(s.byteAt(0)-'0')
+		digits += 1
+		s.forward(1)
+	}
+
+	if digits == 0 || digits > 9 {
+		return Err(syntaxError(s.position, "a version's number is digits"))
+	}
+
+	return Ok(value)
+}
+
+// run passes the bytes wanted is true of and returns them.
+func (s mut scanner) run(wanted func(byte) bool) string {
+	from := s.position.at
+	for !s.atEnd(0) && wanted(s.byteAt(0)) {
+		s.forward(1)
+	}
+
+	return string(s.text[from:s.position.at])
+}
+
+// addIndent opens a block collection at column when it is more indented
+// than the one open, refusing one nested past maxDepth.
+func (s mut scanner) addIndent(column int) Result<bool, Error> {
+	if s.flowLevel > 0 || s.indent >= column {
+		return Ok(false)
+	}
+
+	if s.firstTab >= 0 && s.firstTab < column {
+		return Err(syntaxError(s.position, "a tab is no indentation in YAML, nor before a block collection on its line"))
+	}
+
+	if len(s.indents) >= maxDepth {
+		return Err(Error{Kind: Bound, Line: s.position.line + 1, Column: column + 1, Key: "", detail: "collections nest deeper than " + strconv.Itoa(maxDepth)})
+	}
+
+	s.indents.Push(s.indent)
+	s.indent = column
+	return Ok(true)
+}
+
+// unwindIndent closes each block collection more indented than column.
+func (s mut scanner) unwindIndent(column int) {
+	if s.flowLevel > 0 {
+		return
+	}
+
+	for s.indent > column {
+		s.push(BlockEndToken, s.position)
+		s.indent = s.indents.Pop() ?? -1
+	}
+}
+
+// saveKey notes that a simple key may begin at the reader.
+func (s mut scanner) saveKey() Result<(), Error> {
+	required := s.flowLevel == 0 && s.indent == s.position.column
+	if s.allowSimpleKey {
+		s.removeKey()?
+		s.simpleKeys[s.flowLevel] = simpleKey{possible: true, required: required, number: s.taken + len(s.tokens) - s.head, start: s.position}
+		s.possibleKeys.Push(s.flowLevel)
+	}
+
+	return Ok(())
+}
+
+// removeKey drops the simple key the flow level holds, refusing one a
+// block mapping requires.
+func (s mut scanner) removeKey() Result<(), Error> {
+	key := s.simpleKeys[s.flowLevel]
+	if key.possible && key.required {
+		return Err(syntaxError(key.start, "a mapping's key here is followed by :"))
+	}
+
+	s.forgetKey()
+	return Ok(())
+}
+
+// forgetKey makes the simple key at the flow level read in no longer
+// possible: it is the innermost of those that are, when it is one.
+func (s mut scanner) forgetKey() {
+	if s.simpleKeys[s.flowLevel].possible {
+		s.simpleKeys[s.flowLevel].possible = false
+		_ = s.possibleKeys.Pop()
+	}
+}
+
+// staleKeys drops the simple keys that can no longer be: on an earlier
+// line, but in a flow mapping, whose keys may span lines, or further back
+// than a simple key's length.
+func (s mut scanner) staleKeys() Result<(), Error> {
+	kept := 0
+	for i := 0; i < len(s.possibleKeys); i++ {
+		level := s.possibleKeys[i]
+		key := s.simpleKeys[level]
+		spansLines := level > 0 && s.mappings[level-1]
+		if key.start.line < s.position.line && !spansLines || key.start.at+simpleKeyLength < s.position.at {
+			if key.required {
+				return Err(syntaxError(key.start, "a mapping's key here is followed by : on its line"))
+			}
+
+			s.simpleKeys[level].possible = false
+			continue
+		}
+
+		s.possibleKeys[kept] = level
+		kept += 1
+	}
+
+	s.possibleKeys.Truncate(kept)
+	return Ok(())
+}
+
+// valueAhead reports whether the : at the reader is a value's: followed
+// by white space or the end, or inside a flow collection, by a flow
+// indicator, or after a key that is JSON-like, quoted or a flow
+// collection, whose value may follow its : at once.
+func (s ref scanner) valueAhead() bool {
+	if s.blankOrEnd(1) {
+		return true
+	}
+
+	if s.flowLevel == 0 {
+		return false
+	}
+
+	return isFlowIndicator(s.byteAt(1)) || s.afterJSON
+}
+
+// plainAhead reports whether a plain scalar starts at the reader: a
+// character that is no indicator, or -, ? or : followed by one that may
+// stand in a plain scalar.
+func (s ref scanner) plainAhead() bool {
+	c := s.byteAt(0)
+	if s.blankOrEnd(0) {
+		return false
+	}
+
+	indicator := c == dash || c == question || c == colon || c == comma || c == openBracket || c == closeBracket || c == openBrace || c == closeBrace || c == hash || c == ampersand || c == star || c == bang || c == pipe || c == greater || c == apostrophe || c == quote || c == percent || c == at || c == backtick
+	if !indicator {
+		return true
+	}
+
+	if c == dash || c == question || c == colon {
+		return !s.blankOrEnd(1) && !(s.flowLevel > 0 && isFlowIndicator(s.byteAt(1)))
+	}
+
+	return false
+}
+
+// atMarker reports whether the reader stands at a document marker, ---
+// or ..., followed by white space or the end.
+func (s ref scanner) atMarker(marker ref string) bool {
+	return s.startsWith(marker) && s.blankOrEnd(3)
+}
+
+// markerAhead reports whether the reader, at a line's start, stands at
+// a document marker.
+func (s ref scanner) markerAhead() bool {
+	return s.atMarker("---") || s.atMarker("...")
+}
+
+// make returns a token of the kind given, from start to the reader.
+func (s ref scanner) make(kind tokenKind, start mark) token {
+	t := emptyToken()
+	t.kind = kind
+	t.start = start
+	t.end = s.position
+	return t
+}
+
+// push queues a token of the kind given, from start to the reader.
+func (s mut scanner) push(kind tokenKind, start mark) {
+	s.queue(s.make(kind, start))
+}
+
+// queue queues a token: the line has one now, and the next : may be a
+// value's at once when it is JSON-like.
+func (s mut scanner) queue(t token) {
+	s.afterJSON = t.kind == ScalarToken && t.style != PlainStyle && t.style != LiteralStyle && t.style != FoldedStyle || t.kind == FlowSequenceEndToken || t.kind == FlowMappingEndToken
+	s.tokens.Push(t)
+	s.leading = false
+}
+
+// forward passes count bytes, counting columns in characters.
+func (s mut scanner) forward(count int) {
+	for i := 0; i < count && s.position.at < len(s.text); i++ {
+		if s.text[s.position.at]&0xc0 != 0x80 {
+			s.position.column += 1
+		}
+
+		s.position.at += 1
+	}
+}
+
+// lineBreak passes a line break, \n, \r\n or \r.
+func (s mut scanner) lineBreak() {
+	if s.byteAt(0) == carriageReturn && s.byteAt(1) == newline {
+		s.position.at += 2
+	} else {
+		s.position.at += 1
+	}
+
+	s.position.line += 1
+	s.position.column = 0
+	s.firstTab = -1
+	s.lineSpaces = 0
+}
+
+// byteAt returns the byte n after the reader, or 0 past the end.
+func (s ref scanner) byteAt(n int) byte {
+	return if s.position.at+n < len(s.text) { s.text[s.position.at+n] } else { 0 }
+}
+
+// atEnd reports whether the byte n after the reader is past the end.
+func (s ref scanner) atEnd(n int) bool {
+	return s.position.at+n >= len(s.text)
+}
+
+// blankOrEnd reports whether the byte n after the reader is white space,
+// a line break, or past the end.
+func (s ref scanner) blankOrEnd(n int) bool {
+	return s.atEnd(n) || isBlank(s.byteAt(n)) || isBreak(s.byteAt(n))
+}
+
+// blankOrBreak reports whether the byte n after the reader is white
+// space or a line break.
+func (s ref scanner) blankOrBreak(n int) bool {
+	return !s.atEnd(n) && (isBlank(s.byteAt(n)) || isBreak(s.byteAt(n)))
+}
+
+// startsWith reports whether the text at the reader starts with word.
+func (s ref scanner) startsWith(word ref string) bool {
+	return s.position.at+len(word) <= len(s.text) && s.text[s.position.at:s.position.at+len(word)].Text() == word
+}
+
+// newScanner returns a scanner of the text given.
+func newScanner(text ref []byte) scanner {
+	return scanner{text: text, position: mark{at: 0, line: 0, column: 0}, tokens: []token{}, head: 0, taken: 0, started: false, done: false, flowLevel: 0, indent: -1, indents: []int{}, allowSimpleKey: true, simpleKeys: []simpleKey{}, possibleKeys: []int{}, comments: []comment{}, scratch: []byte{}, failure: None, leading: true, firstTab: -1, lineSpaces: 0, mappings: []bool{}, afterJSON: false}
+}
+
+// emptyToken returns a token holding nothing, a token's start.
+func emptyToken() token {
+	place := mark{at: 0, line: 0, column: 0}
+	return token{kind: StreamEndToken, start: place, end: place, value: "".Clone(), handle: "".Clone(), style: PlainStyle, major: 0, minor: 0}
+}
+
+// uriChar reports whether c may stand in a tag's URI.
+func uriChar(c byte) bool {
+	return isWordChar(c) || c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '=' || c == '+' || c == '$' || c == ',' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' || c == '[' || c == ']' || c == '#' || c >= 0x80
+}
+
+// quoted returns a byte as a message shows it, between quotes.
+func quoted(c byte) string {
+	return "\"" + string([]byte{c}) + "\""
+}

@@ -1,0 +1,343 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import "strconv"
+
+// The most a node's size counts to, so that the sizes an alias adds up
+// cannot overflow: past every bound the reader holds.
+const mostSize = 1 << 40
+
+// A collection the composer has begun and not ended: its node, its
+// content not yet given it, where its children begin among the nodes
+// pending, how many nodes it holds so far, itself and the copies its
+// aliases make counted, and the height of its tallest child.
+struct openNode {
+	node   Node
+	from   int
+	size   int
+	height int
+}
+
+// An anchor's node, copied once it ends, for each alias that names it,
+// with how many nodes it holds and its height, itself counted; None
+// while it is open, so that an alias within it is refused.
+struct anchored {
+	node   Node?
+	size   int
+	height int
+}
+
+// The composer reads a stream's events into the documents' trees, a
+// document at a time, with no recursion, however deep it nests: the
+// children of the collections open wait in one list, in order, and each
+// collection takes its own once it ends, in content allocated to their
+// number. It gives each node the comments on the lines before it, and
+// the one after it on its line; an alias, a copy of the node its anchor
+// names, the copies counted against the bound on them.
+struct composer {
+	parser     parser
+	comments   int                 // the scanner's comments given out
+	head       []byte              // the comments before the next node, joined
+	ended      bool                // a node has ended, the last pending, whose line a comment after it may share
+	lastEnd    mark
+	headerLine mark                // where the scalar that ended last began, whose header a block scalar's comment may follow
+	finished   bool
+	failure    Error?              // the error the stream ended with, returned again by every later read
+	pending    []Node
+	open       []openNode
+	anchors    map[string]anchored
+	read       int                 // the nodes the document holds
+	copied     int                 // the nodes its aliases copy
+}
+
+// document reads the next document's tree, or None at the stream's end;
+// an error ends the stream, and is returned again by every later read.
+func (c mut composer) document() Result<Node?, Error> {
+	if failure := ref c.failure {
+		return Err(failure.Clone())
+	}
+
+	return match c.compose() {
+		Ok(tree) => Ok(tree),
+		Err(e) => {
+			c.failure = Some(e.Clone())
+			Err(e)
+		},
+	}
+}
+
+// compose reads the next document's tree, or None at the stream's end.
+func (c mut composer) compose() Result<Node?, Error> {
+	if c.finished {
+		return Ok(None)
+	}
+
+	for {
+		e := c.parser.next()?
+		c.attach(e.start)
+		match e.kind {
+			StreamStartEvent => {},
+			StreamEndEvent => {
+				c.finished = true
+				return Ok(None)
+			},
+			DocumentStartEvent => {
+				c.anchors = map[string]anchored{}
+				c.read = 0
+				c.copied = 0
+				c.ended = false
+				c.begin(e, DocumentNode)?
+			},
+			DocumentEndEvent => {
+				c.close(e.start)?
+				c.dropComments()
+				root := c.pending.Pop() ?? return Err(syntaxError(e.start, "a document holds one node"))
+				root.FootComment = c.takeHead()
+				return Ok(Some(root))
+			},
+			AliasEvent => c.alias(e)?,
+			ScalarEvent => {
+				end := e.end
+				start := e.start
+				node := c.made(e, ScalarNode)
+				c.read += 1
+				c.add(node, 1, 1, start)?
+				c.endedAt(end)
+				c.headerLine = start
+			},
+			SequenceStartEvent => c.begin(e, SequenceNode)?,
+			MappingStartEvent => c.begin(e, MappingNode)?,
+			SequenceEndEvent | MappingEndEvent => {
+				c.close(e.start)?
+				c.endedAt(e.end)
+			},
+		}
+	}
+}
+
+// made returns the node of an event, with the comments before it; a
+// document leaves them to its first node.
+func (c mut composer) made(incoming event, kind NodeKind) Node {
+	return Node{
+		Kind: kind,
+		Style: incoming.style,
+		Tag: incoming.tag,
+		Value: incoming.value,
+		Anchor: incoming.anchor,
+		Content: []Node{},
+		HeadComment: if kind == DocumentNode { "" } else { c.takeHead() },
+		LineComment: "",
+		FootComment: "",
+		Line: incoming.start.line + 1,
+		Column: incoming.start.column + 1,
+	}
+}
+
+// begin opens a collection, or the document, refusing one nested past
+// maxDepth; an anchor it has names it from here, an alias within it
+// refused.
+func (c mut composer) begin(incoming event, kind NodeKind) Result<(), Error> {
+	if len(c.open) > maxDepth {
+		return Err(Error{Kind: Bound, Line: incoming.start.line + 1, Column: incoming.start.column + 1, Key: "", detail: "collections nest deeper than " + strconv.Itoa(maxDepth)})
+	}
+
+	c.read += 1
+	if len(incoming.anchor) > 0 {
+		c.anchors.Insert(incoming.anchor.Clone(), anchored{node: None, size: 0, height: 0})
+	}
+
+	node := c.made(incoming, kind)
+	c.open.Push(openNode{node: node, from: len(c.pending), size: 1, height: 0})
+	return Ok(())
+}
+
+// close ends the collection open innermost: it takes its children, in
+// content allocated to their number, and is added to its own parent.
+func (c mut composer) close(at mark) Result<(), Error> {
+	collection := c.open.Pop() ?? return Ok(())
+	count := len(c.pending) - collection.from
+	content := make([]Node, 0, count)
+	for i := 0; i < count; i++ {
+		content.Push(c.pending.Pop() ?? break)
+	}
+
+	content.Reverse()
+	collection.node.Content = content
+	if collection.node.Kind == DocumentNode {
+		c.pending.Push(collection.node)
+		return Ok(())
+	}
+
+	return c.add(collection.node, collection.size, collection.height+1, at)
+}
+
+// add adds a node to the collection open innermost, its size and height
+// counted in that collection's, and its anchor kept for the aliases after
+// it, a copy counted against the bound on them.
+func (c mut composer) add(node Node, size int, height int, at mark) Result<(), Error> {
+	if len(node.Anchor) > 0 && node.Kind != AliasNode {
+		c.copy(size, at)?
+		c.anchors.Insert(node.Anchor.Clone(), anchored{node: Some(copyNode(ref node)), size: size, height: height})
+	}
+
+	c.pending.Push(node)
+	last := len(c.open) - 1
+	if last >= 0 {
+		c.open[last].size = min(c.open[last].size+size, mostSize)
+		c.open[last].height = max(c.open[last].height, height)
+	}
+
+	return Ok(())
+}
+
+// copy counts the nodes a copy makes, refusing the document once its
+// copies pass aliasAllowance and their share of all the nodes read
+// passes the one allowed: highestShare of a thousand for a document of
+// up to fewTotal nodes, lowestShare for one of manyTotal and more, and
+// between them in proportion.
+func (c mut composer) copy(size int, at mark) Result<(), Error> {
+	c.copied = min(c.copied+size, mostSize)
+	total := c.copied + c.read
+	allowed := match {
+		total <= fewTotal => highestShare,
+		total >= manyTotal => lowestShare,
+		_ => highestShare - (total-fewTotal)*(highestShare-lowestShare)/(manyTotal-fewTotal),
+	}
+
+	if c.copied > aliasAllowance && c.copied*1000 > allowed*total {
+		return Err(Error{Kind: Bound, Line: at.line + 1, Column: at.column + 1, Key: "", detail: "the document's anchors and aliases copy " + strconv.Itoa(c.copied) + " nodes, past the bound on them"})
+	}
+
+	return Ok(())
+}
+
+// alias adds an alias: a copy of the node its anchor names, refused when
+// it names none, or one still open, or when the copies pass the bound.
+func (c mut composer) alias(incoming event) Result<(), Error> {
+	start := incoming.start
+	size, height := match c.anchors.Get(ref incoming.value) {
+		Some(target) => match target.node {
+			Some(_) => (target.size, target.height+1),
+			None => return Err(syntaxError(start, "the alias *"+incoming.value+" names a node that holds it")),
+		},
+		None => return Err(syntaxError(start, "the alias *"+incoming.value+" names no anchor before it")),
+	}
+
+	if len(c.open)+height > maxDepth+1 {
+		return Err(Error{Kind: Bound, Line: start.line + 1, Column: start.column + 1, Key: "", detail: "the alias *" + incoming.value + " nests collections deeper than " + strconv.Itoa(maxDepth)})
+	}
+
+	c.copy(size, start)?
+	copy := match c.anchors.Get(ref incoming.value) {
+		Some(target) => match target.node {
+			Some(source) => copyNode(ref source),
+			None => return Err(syntaxError(start, "the alias *"+incoming.value+" names a node that holds it")),
+		},
+		None => return Err(syntaxError(start, "the alias *"+incoming.value+" names no anchor before it")),
+	}
+
+	end := incoming.end
+	node := c.made(incoming, AliasNode)
+	node.Content.Push(copy)
+	c.add(node, size, height, start)?
+	c.endedAt(end)
+	return Ok(())
+}
+
+// endedAt notes that the node pending last has ended, at end.
+func (c mut composer) endedAt(end mark) {
+	c.ended = true
+	c.lastEnd = end
+	c.headerLine = end
+}
+
+// attach gives out the comments the scanner read before a place: one on
+// the line of the node that ended last, after it, or after the header of
+// a block scalar that ended last, is that node's line comment, and the
+// others are joined for the next node to take.
+func (c mut composer) attach(before mark) {
+	for c.comments < len(c.parser.scanner.comments) && c.parser.scanner.comments[c.comments].start.at < before.at {
+		note := ref c.parser.scanner.comments[c.comments]
+		c.comments += 1
+		last := len(c.pending) - 1
+		after := note.start.line == c.lastEnd.line && note.start.at >= c.lastEnd.at
+		onHeader := note.start.line == c.headerLine.line && note.start.at > c.headerLine.at && note.start.at < c.lastEnd.at
+		if c.ended && last >= 0 && (after || onHeader) && len(c.pending[last].LineComment) == 0 {
+			c.pending[last].LineComment = "#" + note.text
+			continue
+		}
+
+		if len(c.head) > 0 {
+			c.head.Push(newline)
+		}
+
+		c.head.Push(hash)
+		c.head.Extend(note.text.Bytes())
+	}
+}
+
+// takeHead returns the comments joined for the next node, and clears
+// them.
+func (c mut composer) takeHead() string {
+	if len(c.head) == 0 {
+		return ""
+	}
+
+	head := string(c.head)
+	c.head.Clear()
+	return head
+}
+
+// dropComments forgets the comments given out, so that a long stream's
+// do not pile up.
+func (c mut composer) dropComments() {
+	if c.comments == len(c.parser.scanner.comments) {
+		c.parser.scanner.comments.Clear()
+		c.comments = 0
+	}
+}
+
+// A node being copied: the node copied, and its next child to copy.
+struct copyFrame {
+	source ref Node
+	next   int
+}
+
+// copyNode returns a copy of a node and all it holds, with no recursion,
+// however deep it nests: the copies of the children of the nodes being
+// copied wait in one list, as the composer's do.
+func copyNode(source ref Node) Node {
+	frames := []copyFrame{copyFrame{source: source, next: 0}}
+	copies := []Node{}
+	for {
+		top := len(frames) - 1
+		from := frames[top].source
+		i := frames[top].next
+		if i < len(from.Content) {
+			frames[top].next += 1
+			frames.Push(copyFrame{source: ref from.Content[i], next: 0})
+			continue
+		}
+
+		frames.Pop()
+		copy := Node{Kind: from.Kind, Style: from.Style, Tag: from.Tag.Clone(), Value: from.Value.Clone(), Anchor: from.Anchor.Clone(), Content: make([]Node, 0, len(from.Content)), HeadComment: from.HeadComment.Clone(), LineComment: from.LineComment.Clone(), FootComment: from.FootComment.Clone(), Line: from.Line, Column: from.Column}
+		for j := 0; j < len(from.Content); j++ {
+			copy.Content.Push(copies.Pop() ?? break)
+		}
+
+		copy.Content.Reverse()
+		if len(frames) == 0 {
+			return copy
+		}
+
+		copies.Push(copy)
+	}
+}
+
+// newComposer returns a composer of the text given.
+func newComposer(text ref []byte) composer {
+	return composer{parser: newParser(text), comments: 0, head: []byte{}, ended: false, lastEnd: mark{at: 0, line: 0, column: 0}, headerLine: mark{at: 0, line: 0, column: 0}, finished: false, failure: None, pending: []Node{}, open: []openNode{}, anchors: map[string]anchored{}, read: 0, copied: 0}
+}

@@ -1,0 +1,80 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"expect"
+	"math"
+)
+
+// A plain scalar and the type the core schema gives it.
+struct typedText {
+	text string
+	kind scalarType
+}
+
+// The core schema's types of plain scalars, YAML 1.1's words strings.
+func TestTypeOfPlain() {
+	cases := []typedText{
+		{text: "", kind: NullType},
+		{text: "~", kind: NullType},
+		{text: "null", kind: NullType},
+		{text: "NULL", kind: NullType},
+		{text: "nUll", kind: StringType},
+		{text: "true", kind: BooleanType},
+		{text: "False", kind: BooleanType},
+		{text: "yes", kind: StringType},
+		{text: "on", kind: StringType},
+		{text: "0", kind: IntegerType},
+		{text: "-12", kind: IntegerType},
+		{text: "+12", kind: IntegerType},
+		{text: "0o17", kind: IntegerType},
+		{text: "0o18", kind: StringType},
+		{text: "0x1F", kind: IntegerType},
+		{text: "0x", kind: StringType},
+		{text: "1_000", kind: StringType},
+		{text: "1.5", kind: FloatType},
+		{text: ".5", kind: FloatType},
+		{text: "5.", kind: FloatType},
+		{text: "1e3", kind: FloatType},
+		{text: "-1.5E-3", kind: FloatType},
+		{text: "1e", kind: StringType},
+		{text: ".", kind: StringType},
+		{text: "-.inf", kind: FloatType},
+		{text: ".NaN", kind: FloatType},
+		{text: "-.nan", kind: StringType},
+		{text: "12:30", kind: StringType},
+	}
+
+	for _, c := range ref cases {
+		expect.Equal(typeOfPlain(ref c.text), c.kind)
+	}
+}
+
+// A tag decides a scalar's type over its text, and a quoted scalar is a
+// string.
+func TestTypeOf() {
+	expect.Equal(typeOf("", DoubleQuotedStyle, "12"), StringType)
+	expect.Equal(typeOf(stringTag, PlainStyle, "12"), StringType)
+	expect.Equal(typeOf(integerTag, DoubleQuotedStyle, "12"), IntegerType)
+	expect.Equal(typeOf("!", PlainStyle, "12"), StringType)
+	expect.Equal(typeOf("!local", PlainStyle, "12"), StringType)
+}
+
+// The values of the core schema's scalars.
+func TestScalarValues() {
+	expect.Equal(expect.IsSome(integerOf("0x1F")), 31)
+	expect.Equal(expect.IsSome(integerOf("0o17")), 15)
+	expect.Equal(expect.IsSome(integerOf("-12")), -12)
+	expect.True(integerOf("99999999999999999999").IsNone())
+	expect.True(integerOf("0xFFFFFFFFFFFFFFFF").IsNone())
+	expect.Equal(expect.IsSome(floatOf(".5")), 0.5)
+	expect.Equal(expect.IsSome(floatOf("5.")), 5.0)
+	expect.Equal(expect.IsSome(floatOf("0x10")), 16.0)
+	expect.True(math.IsInf(expect.IsSome(floatOf("-.Inf")), -1))
+	expect.True(math.IsNaN(expect.IsSome(floatOf(".nan"))))
+	expect.Equal(expect.IsSome(booleanOf("TRUE")), true)
+	expect.True(booleanOf("yes").IsNone())
+}

@@ -1,0 +1,261 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"math"
+	"strconv"
+)
+
+// The tags of the core schema, whole.
+const stringTag = "tag:yaml.org,2002:str"
+const integerTag = "tag:yaml.org,2002:int"
+const floatTag = "tag:yaml.org,2002:float"
+const booleanTag = "tag:yaml.org,2002:bool"
+const nullTag = "tag:yaml.org,2002:null"
+
+// The prefixes of an integer in octal and in hexadecimal.
+const octalPrefix = "0o"
+const hexPrefix = "0x"
+
+// The words of the core schema's null and booleans, and of its floats'
+// infinity and not-a-number, each in its three cases.
+var nullWords = [3]string{"null", "Null", "NULL"}
+var trueWords = [3]string{"true", "True", "TRUE"}
+var falseWords = [3]string{"false", "False", "FALSE"}
+var infinityWords = [3]string{".inf", ".Inf", ".INF"}
+var notANumberWords = [3]string{".nan", ".NaN", ".NAN"}
+
+// The type the core schema gives a scalar.
+enum scalarType impl Copy, Clone, Eq {
+	NullType
+	BooleanType
+	IntegerType
+	FloatType
+	StringType
+}
+
+// typeOf returns a scalar's type: the one its tag names, of the core
+// schema's, or, untagged and plain, the one its text matches; a string
+// for a quoted, literal or folded scalar, one tagged ! and one tagged
+// another way.
+func typeOf(tag ref string, style Style, value ref string) scalarType {
+	return match {
+		len(tag) == 0 => if style == PlainStyle { typeOfPlain(value) } else { StringType },
+		tag == stringTag => StringType,
+		tag == integerTag => IntegerType,
+		tag == floatTag => FloatType,
+		tag == booleanTag => BooleanType,
+		tag == nullTag => NullType,
+		_ => StringType,
+	}
+}
+
+// typeLetter returns a letter for each type, which tells keys of one
+// text and several types apart.
+func typeLetter(kind scalarType) byte {
+	return match kind {
+		NullType => 'n',
+		BooleanType => 'b',
+		IntegerType => 'i',
+		FloatType => 'f',
+		StringType => 's',
+	}
+}
+
+// typeOfPlain returns the type the core schema gives a plain scalar's
+// text: null, a boolean, an integer, a float, or else a string.
+func typeOfPlain(text ref string) scalarType {
+	if len(text) == 0 || text == "~" {
+		return NullType
+	}
+
+	first := text.Bytes()[0]
+	if !(first >= '0' && first <= '9' || first == dash || first == plus || first == dot || first == 'n' || first == 'N' || first == 't' || first == 'T' || first == 'f' || first == 'F') {
+		return StringType
+	}
+
+	return match {
+		isNull(text) => NullType,
+		booleanOf(text).IsSome() => BooleanType,
+		isInteger(text) => IntegerType,
+		isFloat(text) => FloatType,
+		_ => StringType,
+	}
+}
+
+// isNull reports whether text is the core schema's null, written out.
+func isNull(text ref string) bool {
+	for _, word := range ref nullWords {
+		if text == word {
+			return true
+		}
+	}
+
+	return false
+}
+
+// booleanOf returns the boolean text writes, None for text that writes
+// none.
+func booleanOf(text ref string) bool? {
+	for i := 0; i < len(trueWords); i++ {
+		if text == trueWords[i] {
+			return Some(true)
+		}
+
+		if text == falseWords[i] {
+			return Some(false)
+		}
+	}
+
+	return None
+}
+
+// isInteger reports whether text is an integer of the core schema:
+// decimal with a sign or not, 0o octal or 0x hexadecimal.
+func isInteger(text ref string) bool {
+	b := text.Bytes()
+	if len(b) == 0 {
+		return false
+	}
+
+	if text.HasPrefix(octalPrefix) || text.HasPrefix(hexPrefix) {
+		hex := b[1] == 'x'
+		if len(b) == 2 {
+			return false
+		}
+
+		for i := 2; i < len(b); i++ {
+			c := b[i]
+			if !(if hex { isHex(c) } else { c >= '0' && c <= '7' }) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	at := if b[0] == dash || b[0] == plus { 1 } else { 0 }
+	return at < len(b) && digitsTo(b, at) == len(b)
+}
+
+// integerOf returns the integer text writes, which isInteger accepts,
+// or None for one past the range of an int.
+func integerOf(text ref string) int? {
+	b := text.Bytes()
+	if text.HasPrefix(octalPrefix) || text.HasPrefix(hexPrefix) {
+		value := strconv.ParseUint(b[2:].Text(), if b[1] == 'x' { 16 } else { 8 })
+		return match value {
+			Ok(v) => if v > uint(math.MaxInt) { None } else { Some(int(v)) },
+			Err(_) => None,
+		}
+	}
+
+	return strconv.ParseInt(text, 10).Ok()
+}
+
+// unsignedOf returns the integer text writes, which isInteger accepts,
+// as a uint, or None for one past the range of a uint, or below 0.
+func unsignedOf(text ref string) uint? {
+	b := text.Bytes()
+	if text.HasPrefix(octalPrefix) || text.HasPrefix(hexPrefix) {
+		return strconv.ParseUint(b[2:].Text(), if b[1] == 'x' { 16 } else { 8 }).Ok()
+	}
+
+	digits := if len(b) > 0 && b[0] == plus { b[1:] } else { b[0:] }
+	return strconv.ParseUint(digits.Text(), 10).Ok()
+}
+
+// isFloat reports whether text is a float of the core schema: digits
+// with a point or an exponent or both, the infinities and not a
+// number.
+func isFloat(text ref string) bool {
+	b := text.Bytes()
+	if len(b) == 0 {
+		return false
+	}
+
+	at := if b[0] == dash || b[0] == plus { 1 } else { 0 }
+	for _, word := range ref infinityWords {
+		if b[at:].Text() == word {
+			return true
+		}
+	}
+
+	for _, word := range ref notANumberWords {
+		if text == word {
+			return true
+		}
+	}
+
+	whole := digitsTo(b, at)
+	digits := whole - at
+	at = whole
+	if at < len(b) && b[at] == dot {
+		fraction := digitsTo(b, at+1)
+		digits += fraction - at - 1
+		at = fraction
+	}
+
+	if digits == 0 {
+		return false
+	}
+
+	if at < len(b) && (b[at] == 'e' || b[at] == 'E') {
+		at += 1
+		if at < len(b) && (b[at] == dash || b[at] == plus) {
+			at += 1
+		}
+
+		exponent := digitsTo(b, at)
+		if exponent == at {
+			return false
+		}
+
+		at = exponent
+	}
+
+	return at == len(b)
+}
+
+// floatOf returns the float text writes, which isFloat or isInteger
+// accepts.
+func floatOf(text ref string) f64? {
+	b := text.Bytes()
+	if len(b) == 0 {
+		return None
+	}
+
+	at := if b[0] == dash || b[0] == plus { 1 } else { 0 }
+	for _, word := range ref infinityWords {
+		if b[at:].Text() == word {
+			return Some(math.Inf(if b[0] == dash { -1 } else { 1 }))
+		}
+	}
+
+	for _, word := range ref notANumberWords {
+		if text == word {
+			return Some(math.NaN())
+		}
+	}
+
+	if text.HasPrefix(octalPrefix) || text.HasPrefix(hexPrefix) {
+		return match integerOf(text) {
+			Some(i) => Some(f64(i)),
+			None => None,
+		}
+	}
+
+	return strconv.ParseFloat(text).Ok()
+}
+
+// digitsTo returns the index past the decimal digits of b from at.
+func digitsTo(b ref []byte, at int) int {
+	for at < len(b) && b[at] >= '0' && b[at] <= '9' {
+		at += 1
+	}
+
+	return at
+}

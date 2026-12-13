@@ -37,6 +37,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | [`url`](url/)           | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              |
 | [`uuid`](uuid/)         | UUIDs as RFC 9562 defines them: read and written in every form, version 4 random and version 7 ordered by time            |
 | [`xml`](xml/)           | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       |
+| [`yaml`](yaml/)         | YAML 1.2.2: streams read into structs and written from them, or read as trees of nodes that keep their comments           |
 
 The libraries to come are planned in [this repository's issues](https://github.com/snello-lang/x/issues), in the order Snello's [Roadmap](https://github.com/snello-lang/snello/issues/122) gives.
 

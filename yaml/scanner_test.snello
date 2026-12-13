@@ -1,0 +1,66 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"expect"
+	"strings"
+)
+
+// tokenKinds reads a stream's tokens and returns their kinds.
+func tokenKinds(text ref string) Result<[]tokenKind, Error> {
+	s := newScanner(text.Bytes())
+	kinds := []tokenKind{}
+	for {
+		t := s.next()?
+		kinds.Push(t.kind)
+		if t.kind == StreamEndToken {
+			return Ok(kinds)
+		}
+	}
+}
+
+// A simple key's KEY token is put back before it once its : is met.
+func TestSimpleKey() {
+	kinds := expect.IsOk(tokenKinds("a: b"))
+	expect.Equal(len(kinds), 8)
+	expect.Equal(kinds[1], BlockMappingStartToken)
+	expect.Equal(kinds[2], KeyToken)
+	expect.Equal(kinds[3], ScalarToken)
+	expect.Equal(kinds[4], ValueToken)
+	expect.Equal(kinds[6], BlockEndToken)
+}
+
+// A byte order mark is passed over.
+func TestByteOrderMark() {
+	kinds := expect.IsOk(tokenKinds("\xef\xbb\xbfx"))
+	expect.Equal(kinds[1], ScalarToken)
+}
+
+// A simple key is at most simpleKeyLength bytes; a longer one is
+// refused where its : is.
+func TestSimpleKeyLength() {
+	short := (strings.Repeat("k", simpleKeyLength-1) ?? "") + ": v"
+	expect.IsOk(Unmarshal<Node>(short))
+	long := (strings.Repeat("k", simpleKeyLength+1) ?? "") + ": v"
+	expect.IsErr(Unmarshal<Node>(long))
+}
+
+// A block scalar's last line is ended by the stream's end as by a line
+// break, and a tab does not indent one.
+func TestBlockScalarEnds() {
+	values := expect.IsOk(Unmarshal<map[string]string>("x: |\n  a"))
+	expect.Equal(*expect.IsSome(values.Get("x")), "a\n")
+	values = expect.IsOk(Unmarshal<map[string]string>("x: |+\n  a\n  "))
+	expect.Equal(*expect.IsSome(values.Get("x")), "a\n\n")
+	expect.IsErr(Unmarshal<Node>("x: |\n\ta\n"))
+}
+
+// A comment may follow a byte order mark, and flow collections nested
+// deep read each token without walking every level.
+func TestCommentAfterMark() {
+	tree := expect.IsOk(Unmarshal<Node>("\xef\xbb\xbf# a comment\na: 1\n"))
+	expect.Equal(tree.Content[0].HeadComment, "# a comment")
+}

@@ -1,0 +1,34 @@
+Fleet db.internal 5433 3
+title: Fleet
+database:
+  host: db.internal
+  ports:
+    - 5432
+    - 5433
+servers:
+  - name: alpha
+    limits:
+      timeout: 2.5
+      retries: 5
+  - name: beta
+    limits:
+      timeout: 2.5
+      retries: 3
+debug: true
+the host's comment: # the primary
+# The fleet's configuration
+title: Fleet
+defaults: &defaults
+  timeout: 2.5
+  retries: 3
+database:
+  host: db.internal # the primary
+  ports: [5432, 5433]
+servers:
+  - name: alpha
+    limits: *defaults
+  - name: beta
+    limits: *defaults
+yaml: line 2, column 1: a flow sequence's entries are separated by , and closed by ]
+yaml: the key ports: the integer 70000 is past the range of u16
+yaml: line 4, column 32: the document's anchors and aliases copy 10230 nodes, past the bound on them

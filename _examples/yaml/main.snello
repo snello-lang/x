@@ -1,0 +1,102 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command yaml reads a service's configuration into structs, changes it
+// and writes it back, edits it as a tree of nodes that keeps its
+// comments, and shows where a broken document, a wrong value and a
+// document of aliases past the bound are refused.
+package main
+
+import (
+	"fmt"
+
+	"x/yaml"
+)
+
+// A configuration as a service keeps it: comments, an anchor its
+// servers share, a block sequence of servers, a flow sequence of ports.
+const configuration = `# The fleet's configuration
+title: Fleet
+defaults: &defaults
+  timeout: 2.5
+  retries: 3
+database:
+  host: db.internal # the primary
+  ports: [5432, 5433]
+servers:
+  - name: alpha
+    limits: *defaults
+  - name: beta
+    limits: *defaults
+`
+
+struct Limits {
+	Timeout f64 @yaml.Name("timeout")
+	Retries int @yaml.Name("retries")
+}
+
+struct Database {
+	Host  string @yaml.Name("host")
+	Ports []u16  @yaml.Name("ports")
+}
+
+struct Server {
+	Name   string @yaml.Name("name")
+	Limits Limits @yaml.Name("limits")
+}
+
+struct Config {
+	Title    string   @yaml.Name("title")
+	Database Database @yaml.Name("database")
+	Servers  []Server @yaml.Name("servers")
+	Debug    bool?    @yaml.Name("debug")
+}
+
+func main() {
+	config := match yaml.Unmarshal<Config>(configuration) {
+		Ok(config) => config,
+		Err(e) => {
+			fmt.Println(e.Error())
+			return
+		},
+	}
+
+	fmt.Println(config.Title, config.Database.Host, config.Database.Ports[1], config.Servers[1].Limits.Retries)
+	config.Servers[0].Limits.Retries = 5
+	config.Debug = Some(true)
+	match yaml.Marshal(ref config) {
+		Ok(text) => fmt.Printf("%s", text),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	tree := yaml.Unmarshal<yaml.Node>(configuration) ?? return
+	host := tree.Get("database") ?? return
+	fmt.Println("the host's comment:", (host.Get("host") ?? return).LineComment)
+	match yaml.Marshal(ref tree) {
+		Ok(text) => fmt.Printf("%s", text),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	match yaml.Unmarshal<yaml.Node>("servers: [alpha, beta\n") {
+		Ok(_) => fmt.Println("read a sequence never closed"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	match yaml.Unmarshal<Database>("host: h\nports: [70000]\n") {
+		Ok(_) => fmt.Println("read a port past u16"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	laughs := "a: &a [x, x, x, x, x, x, x, x, x, x]\n"
+	previous := "a"
+	for _, name := range ref []string{"b", "c", "d", "e", "f", "g"} {
+		laughs += name + ": &" + name + " [*" + previous + ", *" + previous + ", *" + previous + ", *" + previous + ", *" + previous + ", *" + previous + ", *" + previous + ", *" + previous + ", *" + previous + ", *" + previous + "]\n"
+		previous = name.Clone()
+	}
+
+	match yaml.Unmarshal<yaml.Node>(laughs) {
+		Ok(_) => fmt.Println("expanded a million aliases"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+}

@@ -1,0 +1,122 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+// What a Node is.
+enum NodeKind impl Copy, Clone, Eq {
+	DocumentNode
+	SequenceNode
+	MappingNode
+	ScalarNode
+	AliasNode
+}
+
+// How a node is written: a scalar plain, quoted, literal or folded, a
+// collection in block or in flow style.
+enum Style impl Copy, Clone, Eq {
+	PlainStyle
+	SingleQuotedStyle
+	DoubleQuotedStyle
+	LiteralStyle
+	FoldedStyle
+	BlockStyle
+	FlowStyle
+}
+
+// A Node is a node of a document as it was written: its kind, its style,
+// its tag, whole, "" for none, a scalar's value, its anchor, "" for
+// none, its content, a sequence's items, a mapping's keys and values in
+// turn, a document's one node, and its line and column, counted from 1.
+// An alias's Value is the anchor it names, and its Content one node, a
+// copy of the one that anchor names, so that a node is whole on its own;
+// the copies an alias makes are counted by the bound on them. Its
+// comments are kept, each line of them with its #: those on the lines
+// before it, the one after it on its line, and, for a document's, those
+// after its last node, so that a document edited by its tree and written
+// keeps them.
+struct Node impl Clone {
+	Kind        NodeKind
+	Style       Style
+	Tag         string
+	Value       string
+	Anchor      string
+	Content     []Node
+	HeadComment string
+	LineComment string
+	FootComment string
+	Line        int
+	Column      int
+}
+
+// Get lends the value of a mapping's key whose value is the text given,
+// a document's or an alias's node looked through; None for a key the
+// mapping does not have, and for a node that is no mapping.
+//
+//	port := tree.Get("server")?.Get("port")?.Value
+func (n ref Node) Get(key ref string) ref Node? {
+	m := n.resolved()
+	if m.Kind != MappingNode {
+		return None
+	}
+
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := m.Content[i].resolved()
+		if k.Kind == ScalarNode && k.Value == key {
+			return Some(ref m.Content[i+1])
+		}
+	}
+
+	return None
+}
+
+// Index lends a sequence's item i, a document's or an alias's node
+// looked through; None past its end, and for a node that is no
+// sequence.
+func (n ref Node) Index(i int) ref Node? {
+	s := n.resolved()
+	if s.Kind != SequenceNode || i < 0 || i >= len(s.Content) {
+		return None
+	}
+
+	return Some(ref s.Content[i])
+}
+
+// Len returns how many items a sequence holds, or keys a mapping, a
+// document's or an alias's node looked through; 0 for a scalar.
+func (n ref Node) Len() int {
+	c := n.resolved()
+	return match c.Kind {
+		SequenceNode => len(c.Content),
+		MappingNode => len(c.Content) / 2,
+		_ => 0,
+	}
+}
+
+// resolved lends the node n stands for: a document's node, an alias's
+// copy of its target, n itself for any other.
+func (n ref Node) resolved() ref Node {
+	current := n
+	for (current.Kind == DocumentNode || current.Kind == AliasNode) && len(current.Content) == 1 {
+		current = ref current.Content[0]
+	}
+
+	return current
+}
+
+// resolvedMut lends the node n stands for, to change, as resolved lends
+// it to read.
+func (n mut Node) resolvedMut() mut Node {
+	current := n
+	for (current.Kind == DocumentNode || current.Kind == AliasNode) && len(current.Content) == 1 {
+		current = mut current.Content[0]
+	}
+
+	return current
+}
+
+// emptyNode returns a Node that holds nothing, an empty plain scalar.
+func emptyNode() Node {
+	return Node{Kind: ScalarNode, Style: PlainStyle, Tag: "", Value: "", Anchor: "", Content: []Node{}, HeadComment: "", LineComment: "", FootComment: "", Line: 0, Column: 0}
+}

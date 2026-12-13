@@ -1,0 +1,72 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import "strconv"
+
+// errorPrefix begins every Error's message.
+const errorPrefix = "yaml: "
+
+// A Kind says what was wrong.
+enum Kind impl Copy, Clone, Eq {
+	// Syntax is a stream that is not YAML 1.2.2.
+	Syntax
+	// Bound is a stream that nests deeper than the reader goes, or whose
+	// aliases expand past the bound on them.
+	Bound
+	// Mismatch is a value a struct's field cannot take, a key a field
+	// wants that the document does not give, or a value a type's own
+	// Unmarshaler refused.
+	Mismatch
+	// Unwritable is a value Marshal cannot write: a struct nested too
+	// deep, or a value a type's own Marshaler refused.
+	Unwritable
+}
+
+// An Error says what was wrong and where: for a stream, the line and the
+// column, counted from 1, the column in characters; for a value, the key
+// it stands under, dotted from the document's root. A number that does
+// not apply is 0, a key that does not apply "".
+//
+//	yaml: line 3, column 7: a mapping's value is indented as its key's
+//	yaml: the key server.port: the field wants an integer, and the document gives a string
+struct Error impl Error, Clone {
+	Kind   Kind
+	Line   int
+	Column int
+	Key    string
+	detail string
+}
+
+// Error returns the message: where, then what.
+func (e ref Error) Error() string {
+	return match {
+		e.Line > 0 => errorPrefix + "line " + strconv.Itoa(e.Line) + ", column " + strconv.Itoa(e.Column) + ": " + e.detail,
+		len(e.Key) > 0 => errorPrefix + "the key " + e.Key + ": " + e.detail,
+		_ => errorPrefix + e.detail,
+	}
+}
+
+// Error.New returns the error a type's MarshalYAML or UnmarshalYAML
+// gives for a value it cannot write or read, its message the text
+// given; Marshal or Unmarshal adds the key.
+func Error.New(message string) Error {
+	return Error{Kind: Mismatch, Line: 0, Column: 0, Key: "", detail: message}
+}
+
+// Detail returns what was wrong, without where.
+func (e ref Error) Detail() ref string {
+	return ref e.detail
+}
+
+// syntaxError returns the Error of a stream that is not YAML, at a mark.
+func syntaxError(at mark, detail string) Error {
+	return Error{Kind: Syntax, Line: at.line + 1, Column: at.column + 1, Key: "", detail: detail}
+}
+
+// valueError returns the Error of a value under key, of the kind given.
+func valueError(kind Kind, key ref string, detail string) Error {
+	return Error{Kind: kind, Line: 0, Column: 0, Key: key.Clone(), detail: detail}
+}
