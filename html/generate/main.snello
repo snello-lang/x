@@ -1,0 +1,249 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command generate writes table.snello from testdata/entities.json, the
+// HTML Standard's table of named character references: every name
+// without its &, sorted by byte, and the text each stands for, in step;
+// a table of slots that finds a name by its hash; and the lengths that
+// bound a search. Run it in html/:
+//
+//	snello run ./generate
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"unicode/utf8"
+)
+
+// What it reads and what it writes, from html/.
+const sourceFile = "testdata/entities.json"
+const targetFile = "table.snello"
+
+// How many names, values and slots a line of the table holds.
+const perLine = 6
+const slotsPerLine = 16
+
+// The slots are the least power of two at least slotsPerName times the
+// names, so that they are never full: 8,192 for 2,231 names, 1.2 names
+// compared a lookup, 11 at most.
+const slotsPerName = 3
+
+// FNV-1a's 32-bit offset basis and prime, as html's lookup hashes.
+const fnvOffset u32 = 2166136261
+const fnvPrime u32 = 16777619
+
+// The table's text before its names.
+const header = "// Code written by generate from testdata/entities.json; do not edit.\n//\n// The names and their text are the HTML Standard's named character\n// references, (c) WHATWG (Apple, Google, Mozilla, Microsoft), from\n// https://html.spec.whatwg.org/entities.json, converted into this table,\n// under the Creative Commons Attribution 4.0 International License,\n// https://creativecommons.org/licenses/by/4.0/.\n\npackage html\n\n// The most letters and digits a name has, and the most a name without\n// its ; has: no name is longer, and only those without ; match a prefix\n// of a run of letters and digits.\n"
+
+// The highest code point a \u escape writes; past it, \U.
+const lastBasic rune = 0xFFFF
+
+// The printable ASCII characters a literal holds as they are.
+const firstPrintable rune = 0x20
+const pastPrintable rune = 0x7F
+
+// The digits of a hexadecimal number.
+const hexDigits = "0123456789abcdef"
+
+// An entry is a name without its & and the text it stands for.
+struct entry {
+	name  string
+	value string
+}
+
+func main() {
+	entries := match read() {
+		Some(read) => read,
+		None => {
+			fmt.Println("generate: cannot read", sourceFile)
+			os.Exit(1)
+			return
+		},
+	}
+
+	if len(entries) == 0 {
+		fmt.Println("generate:", sourceFile, "names no reference")
+		os.Exit(1)
+	}
+
+	entries.SortBy(func(a ref entry, b ref entry) bool { return a.name < b.name })
+	output := []byte{}
+	writeTable(mut output, ref entries)
+	if os.WriteFile(targetFile, ref output, 0o644).IsErr() {
+		fmt.Println("generate: cannot write", targetFile)
+		os.Exit(1)
+	}
+
+	fmt.Println(len(entries), "names written to", targetFile)
+}
+
+// read returns the entries of the HTML Standard's table, None when it
+// cannot be read.
+func read() ([]entry)? {
+	text := string(os.ReadFile(sourceFile).Ok()?)
+	document := json.Parse(ref text).Ok()?
+	members := document.Members(document.Root())
+	entries := []entry{}
+	for {
+		member := members.Next() ?? break
+		characters := document.Get(member.Value, "characters")?
+		entries.Push(entry{name: member.Key.TrimPrefix("&").Clone(), value: document.String(characters)?})
+	}
+
+	return Some(entries)
+}
+
+// writeTable writes the table of entries, sorted, to output.
+func writeTable(output mut []byte, entries ref []entry) {
+	longest := 0
+	longestPlain := 0
+	shortest := entries[0].name.TrimSuffix(";").Len()
+	for _, each := range entries {
+		letters := each.name.TrimSuffix(";").Len()
+		longest = max(longest, letters)
+		shortest = min(shortest, letters)
+		if !each.name.HasSuffix(";") {
+			longestPlain = max(longestPlain, each.name.Len())
+		}
+	}
+
+	output.Extend(header.Bytes())
+	line(output, "const longestName = ", longest)
+	line(output, "const longestWithoutSemicolon = ", longestPlain)
+	output.Extend("\n// The least letters a name has.\n".Bytes())
+	line(output, "const shortestName = ", shortest)
+	output.Extend("\n// A name's slot in entitySlots is its FNV-1a hash, 32 bits, masked by\n// slotMask, and the next while the slot holds another name.\n".Bytes())
+	line(output, "const slotMask u32 = ", slotCount(len(entries))-1)
+	line(output, "const fnvOffset u32 = ", int(fnvOffset))
+	line(output, "const fnvPrime u32 = ", int(fnvPrime))
+	output.Extend("\n// entityNames are the names of the named character references without\n// their &, sorted by byte, with their ; where they have one; entityValues\n// the text each stands for, in step.\n".Bytes())
+
+	names := []string{}
+	values := []string{}
+	for _, each := range entries {
+		names.Push(literal(ref each.name))
+		values.Push(literal(ref each.value))
+	}
+
+	list(output, "var entityNames = []string{\n", ref names, perLine)
+	output.Extend("\n".Bytes())
+	list(output, "var entityValues = []string{\n", ref values, perLine)
+	output.Extend("\n// entitySlots finds a name by its hash: each slot holds the index of a\n// name in entityNames plus one, 0 where it holds none.\n".Bytes())
+	slots := []string{}
+	for _, slot := range slotsOf(entries) {
+		slots.Push(strconv.Itoa(slot))
+	}
+
+	list(output, "var entitySlots = []u16{\n", ref slots, slotsPerLine)
+}
+
+// line writes declaration and value, and the line's end.
+func line(output mut []byte, declaration ref string, value int) {
+	output.Extend(declaration.Bytes())
+	output.Extend(strconv.Itoa(value).Bytes())
+	output.Push('\n')
+}
+
+// list writes opening, then items, perRow a line, each with a comma, and
+// the closing brace.
+func list(output mut []byte, opening ref string, items ref []string, perRow int) {
+	output.Extend(opening.Bytes())
+	for start := 0; start < len(items); start += perRow {
+		output.Push('\t')
+		for i := start; i < min(start+perRow, len(items)); i++ {
+			if i > start {
+				output.Push(' ')
+			}
+
+			output.Extend(items[i].Bytes())
+			output.Push(',')
+		}
+
+		output.Push('\n')
+	}
+
+	output.Extend("}\n".Bytes())
+}
+
+// slotCount returns how many slots names names take: the least power of
+// two at least slotsPerName times them.
+func slotCount(names int) int {
+	size := 1
+	for size < names*slotsPerName {
+		size *= 2
+	}
+
+	return size
+}
+
+// slotsOf returns the slots: each name's index plus one at its hash's
+// slot or the first free one after it, 0 where no name is.
+func slotsOf(entries ref []entry) []int {
+	size := slotCount(len(entries))
+	slots := []int{}
+	for i := 0; i < size; i++ {
+		slots.Push(0)
+	}
+
+	for index, each := range entries {
+		at := int(hash(each.name.Bytes()) & u32(size-1))
+		for slots[at] != 0 {
+			at = (at + 1) & (size - 1)
+		}
+
+		slots[at] = index + 1
+	}
+
+	return slots
+}
+
+// hash returns name's FNV-1a hash, 32 bits, as html's lookup computes it.
+func hash(name ref []byte) u32 {
+	var value u32 = fnvOffset
+	for _, b := range name {
+		value = (value ^ u32(b)) * fnvPrime
+	}
+
+	return value
+}
+
+// literal returns text as a Snello string literal: printable ASCII as it
+// is, " and \ escaped, every other character by its code point.
+func literal(text ref string) string {
+	output := []byte("\"")
+	bytes := text.Bytes()
+	at := 0
+	for at < len(bytes) {
+		character, size := utf8.DecodeRune(bytes[at:])
+		at += size
+		match {
+			character == '"' || character == '\\' => {
+				output.Push('\\')
+				output.Push(byte(character))
+			},
+			character >= firstPrintable && character < pastPrintable => output.Push(byte(character)),
+			character <= lastBasic => {
+				output.Extend("\\u".Bytes())
+				hexadecimal(mut output, int(character), 4)
+			},
+			_ => {
+				output.Extend("\\U".Bytes())
+				hexadecimal(mut output, int(character), 8)
+			},
+		}
+	}
+
+	output.Push('"')
+	return string(output)
+}
+
+// hexadecimal writes value in digits hexadecimal digits, lower case.
+func hexadecimal(output mut []byte, value int, digits int) {
+	for shift := (digits - 1) * 4; shift >= 0; shift -= 4 {
+		output.Push(hexDigits.Bytes()[(value>>shift)&0xF])
+	}
+}

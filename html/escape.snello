@@ -1,0 +1,335 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package html escapes text for HTML and unescapes the character
+// references in it, as the HTML Standard defines them:
+//
+//	html.EscapeString("<a href=\"x\">") // "&lt;a href=&#34;x&#34;&gt;"
+//	html.UnescapeString("caf&eacute; &amp; cr&#232;me") // "café & crème"
+package html
+
+import "unicode/utf8"
+
+// The highest code point, and the value a numeric reference's digits
+// stop at once they pass it, so that a long run of them cannot overflow.
+const highestCodePoint = 0x10FFFF
+const pastHighest = 0x110000
+
+// The code point a numeric reference stands for when its value names
+// none: 0, a surrogate, or past the highest.
+const replacementCharacter rune = 0xFFFD
+
+// The surrogates, which name no character.
+const firstSurrogate = 0xD800
+const lastSurrogate = 0xDFFF
+
+// The five characters EscapeString writes as references, each a bit of
+// specialBytes by its value, all of them below 64, so that one shift
+// tells whether a byte is one; the greatest of them is >.
+const specialBytes u64 = (u64(1) << 34) | (u64(1) << 38) | (u64(1) << 39) | (u64(1) << 60) | (u64(1) << 62)
+const greatestSpecial byte = '>'
+
+// The five characters EscapeString writes as references, which it looks
+// for one at a time, each search the system library's over many bytes
+// at once.
+const specialCharacters = "&<>\"'"
+
+// The values a numeric reference takes from Windows-1252, as the HTML
+// Standard's numeric character reference end state decodes them: from
+// firstWindows to lastWindows, windowsCharacters gives each value's
+// character, or the value itself where Windows-1252 gives none.
+const firstWindows = 0x80
+const lastWindows = 0x9F
+
+// EscapeString returns s with the five characters that are special
+// somewhere in HTML written as character references: & as &amp;, < as
+// &lt;, > as &gt;, " as &#34; and ' as &#39;, so that the result is safe
+// in text and in an attribute value quoted either way.
+//
+//	html.EscapeString("Tom & \"Jerry\"") // "Tom &amp; &#34;Jerry&#34;"
+func EscapeString(s ref string) string {
+	text := s.Bytes()
+	if !hasSpecial(text) {
+		return s.Clone()
+	}
+
+	output := make([]byte, 0, escapedLength(text))
+	AppendEscape(mut output, s)
+	return string(output)
+}
+
+// AppendEscape appends s to output escaped as EscapeString escapes it,
+// for a program that writes into a buffer it keeps.
+func AppendEscape(output mut []byte, s ref string) {
+	text := s.Bytes()
+	written := 0
+	for i := 0; i < len(text); i++ {
+		if !isSpecial(text[i]) {
+			continue
+		}
+
+		reference := escapeOf(text[i]) ?? continue
+		output.Extend(text[written:i])
+		output.Extend(reference.Bytes())
+		written = i + 1
+	}
+
+	output.Extend(text[written:])
+}
+
+// UnescapeString returns s with every character reference decoded as
+// the HTML Standard's tokenizer decodes one in text: a named reference,
+// with its ; or, for the legacy names, without it, the longest name the
+// text starts with; and a numeric reference, decimal or hexadecimal, its
+// value read by the Standard's numeric character reference end state.
+// What is no reference stays as it is.
+//
+//	html.UnescapeString("&lt;b&gt; &#x263A; &copy 2026") // "<b> ☺ © 2026"
+func UnescapeString(s ref string) string {
+	text := s.Bytes()
+	if text.Index('&').IsNone() {
+		return s.Clone()
+	}
+
+	output := make([]byte, 0, len(text))
+	AppendUnescape(mut output, s)
+	return string(output)
+}
+
+// AppendUnescape appends s to output unescaped as UnescapeString
+// unescapes it, for a program that writes into a buffer it keeps.
+func AppendUnescape(output mut []byte, s ref string) {
+	text := s.Bytes()
+	at := 0
+	for at < len(text) {
+		ampersand := text[at:].Index('&') ?? break
+		output.Extend(text[at : at+ampersand])
+		at = appendReference(output, text, at+ampersand)
+	}
+
+	output.Extend(text[at:])
+}
+
+// isSpecial reports whether b is one of the five characters EscapeString
+// writes as references.
+func isSpecial(b byte) bool {
+	return b <= greatestSpecial && (specialBytes>>u64(b))&1 != 0
+}
+
+// hasSpecial reports whether text holds any of the five characters
+// EscapeString writes as references.
+func hasSpecial(text ref []byte) bool {
+	for i := 0; i < specialCharacters.Len(); i++ {
+		if text.Index(specialCharacters.Bytes()[i]).IsSome() {
+			return true
+		}
+	}
+
+	return false
+}
+
+// escapedLength returns how long text is escaped: its length and, for
+// each special character in it, how much longer its reference is.
+func escapedLength(text ref []byte) int {
+	length := len(text)
+	for i := 0; i < specialCharacters.Len(); i++ {
+		special := specialCharacters.Bytes()[i : i+1]
+		length += text.Count(special) * escapeGrowth(special[0])
+	}
+
+	return length
+}
+
+// escapeOf returns the character reference EscapeString writes for b,
+// or None for a byte written as it is.
+func escapeOf(b byte) string? {
+	return match b {
+		'&' => Some("&amp;"),
+		'<' => Some("&lt;"),
+		'>' => Some("&gt;"),
+		'"' => Some("&#34;"),
+		'\'' => Some("&#39;"),
+		_ => None,
+	}
+}
+
+// escapeGrowth returns how many bytes longer b is escaped than as it is.
+func escapeGrowth(b byte) int {
+	return match escapeOf(b) {
+		Some(reference) => reference.Len() - 1,
+		None => 0,
+	}
+}
+
+// appendReference decodes the character reference the & at text[at]
+// starts, appends it to output and returns where the text after it
+// starts; an & that starts none is appended as it is.
+func appendReference(output mut []byte, text ref []byte, at int) int {
+	next := at + 1
+	if next < len(text) && text[next] == '#' {
+		return appendNumeric(output, text, at)
+	}
+
+	return appendNamed(output, text, at)
+}
+
+// appendNumeric decodes the numeric reference the &# at text[at] starts:
+// x or X and hexadecimal digits, or decimal digits, and its ; when it
+// has one. With no digit, the & is appended as it is.
+func appendNumeric(output mut []byte, text ref []byte, at int) int {
+	start := at + 2
+	hexadecimal := start < len(text) && (text[start] == 'x' || text[start] == 'X')
+	if hexadecimal {
+		start += 1
+	}
+
+	end := start
+	value := 0
+	for end < len(text) {
+		digit := digitValue(text[end], hexadecimal) ?? break
+		value = min(value*(if hexadecimal { 16 } else { 10 })+digit, pastHighest)
+		end += 1
+	}
+
+	if end == start {
+		output.Push('&')
+		return at + 1
+	}
+
+	if end < len(text) && text[end] == ';' {
+		end += 1
+	}
+
+	utf8.AppendRune(output, numericCharacter(value))
+	return end
+}
+
+// appendNamed decodes the named reference the & at text[at] starts: the
+// longest name of the table the text after it starts with, the run of
+// letters and digits with the ; after it, then without it, then its
+// prefixes, which only the names without ; can be. With none, the & is
+// appended as it is.
+func appendNamed(output mut []byte, text ref []byte, at int) int {
+	start := at + 1
+	end := start
+	for end < len(text) && isNameByte(text[end]) {
+		end += 1
+	}
+
+	run := end - start
+	if run >= shortestName && run <= longestName && end < len(text) && text[end] == ';' {
+		if index := lookup(text[start : end+1]) {
+			output.Extend(entityValues[index].Bytes())
+			return end + 1
+		}
+	}
+
+	for length := min(run, longestWithoutSemicolon); length >= shortestName; length-- {
+		if index := lookup(text[start : start+length]) {
+			output.Extend(entityValues[index].Bytes())
+			return start + length
+		}
+	}
+
+	output.Push('&')
+	return at + 1
+}
+
+// lookup returns where name is among entityNames, or None for a name
+// not there: from the slot of its hash on, the first slot whose name is
+// it, until an empty one.
+func lookup(name ref []byte) int? {
+	at := hashName(name) & slotMask
+	for {
+		slot := entitySlots[int(at)]
+		if slot == 0 {
+			return None
+		}
+
+		index := int(slot) - 1
+		if entityNames[index].Bytes().Equal(name) {
+			return Some(index)
+		}
+
+		at = (at + 1) & slotMask
+	}
+}
+
+// hashName returns name's FNV-1a hash, 32 bits, as generate places
+// the names by it.
+func hashName(name ref []byte) u32 {
+	var hash u32 = fnvOffset
+	for i := 0; i < len(name); i++ {
+		hash = (hash ^ u32(name[i])) * fnvPrime
+	}
+
+	return hash
+}
+
+// numericCharacter returns the character a numeric reference of value
+// stands for, by the HTML Standard's numeric character reference end
+// state: U+FFFD for 0, a surrogate or a value past the highest code
+// point; Windows-1252's character for a value from 0x80 to 0x9F that it
+// gives one; the value itself for every other.
+func numericCharacter(value int) rune {
+	return match {
+		value == 0 || value > highestCodePoint => replacementCharacter,
+		value >= firstSurrogate && value <= lastSurrogate => replacementCharacter,
+		value >= firstWindows && value <= lastWindows => windowsCharacter(value),
+		_ => rune(value),
+	}
+}
+
+// windowsCharacter returns the character Windows-1252 gives value, from
+// 0x80 to 0x9F, or value itself where it gives none: 0x81, 0x8D, 0x8F,
+// 0x90 and 0x9D.
+func windowsCharacter(value int) rune {
+	return match value {
+		0x80 => 0x20AC,
+		0x82 => 0x201A,
+		0x83 => 0x0192,
+		0x84 => 0x201E,
+		0x85 => 0x2026,
+		0x86 => 0x2020,
+		0x87 => 0x2021,
+		0x88 => 0x02C6,
+		0x89 => 0x2030,
+		0x8A => 0x0160,
+		0x8B => 0x2039,
+		0x8C => 0x0152,
+		0x8E => 0x017D,
+		0x91 => 0x2018,
+		0x92 => 0x2019,
+		0x93 => 0x201C,
+		0x94 => 0x201D,
+		0x95 => 0x2022,
+		0x96 => 0x2013,
+		0x97 => 0x2014,
+		0x98 => 0x02DC,
+		0x99 => 0x2122,
+		0x9A => 0x0161,
+		0x9B => 0x203A,
+		0x9C => 0x0153,
+		0x9E => 0x017E,
+		0x9F => 0x0178,
+		_ => rune(value),
+	}
+}
+
+// digitValue returns the value of b as a digit, hexadecimal or decimal,
+// or None for a byte that is no digit.
+func digitValue(b byte, hexadecimal bool) int? {
+	return match {
+		b >= '0' && b <= '9' => Some(int(b - '0')),
+		hexadecimal && b >= 'a' && b <= 'f' => Some(int(b-'a') + 10),
+		hexadecimal && b >= 'A' && b <= 'F' => Some(int(b-'A') + 10),
+		_ => None,
+	}
+}
+
+// isNameByte reports whether b may be in a reference's name: an ASCII
+// letter or digit.
+func isNameByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}

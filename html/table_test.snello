@@ -1,0 +1,51 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package html
+
+import (
+	"encoding/json"
+	"expect"
+	"os"
+)
+
+// The HTML Standard's table of named character references, which the
+// table is written from.
+const entitiesFile = "testdata/entities.json"
+
+// Every entry of the HTML Standard's table decodes to its characters:
+// alone, between letters, and, for a legacy name without ;, followed by
+// a letter, which the longest match leaves after it.
+func TestEveryEntity() {
+	text := string(os.ReadFile(entitiesFile).Expect("the table"))
+	document := json.Parse(ref text).Expect("the table's JSON")
+	members := document.Members(document.Root())
+	count := 0
+	for {
+		member := members.Next() ?? break
+		characters := document.Get(member.Value, "characters").Expect("its characters")
+		wanted := document.String(characters).Expect("a string")
+		name := member.Key.Clone()
+		expect.Equal(ref UnescapeString(ref name), ref wanted)
+		expect.Equal(ref UnescapeString(ref ("a" + name + "b")), ref ("a" + wanted + "b"))
+		if !name.HasSuffix(";") {
+			expect.Equal(ref UnescapeString(ref (name + "z")), ref (wanted + "z"))
+		}
+
+		count += 1
+	}
+
+	expect.Equal(count, len(entityNames))
+}
+
+// The table's values are in step with its names, and every name is
+// found at its own place by its hash.
+func TestTableSlots() {
+	expect.Equal(len(entityValues), len(entityNames))
+	for i := 0; i < len(entityNames); i++ {
+		expect.Equal(ref lookup(entityNames[i].Bytes()), ref Some(i))
+	}
+
+	expect.True(lookup("nosuch;".Bytes()).IsNone())
+}

@@ -1,0 +1,150 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package html
+
+import "expect"
+
+// A case of the tests: the text given and the text expected of it.
+struct example {
+	given  string
+	wanted string
+}
+
+// expectEach checks each example against what convert makes of it.
+func expectEach(examples ref []example, convert func(s ref string) string) {
+	for _, each := range examples {
+		got := convert(ref each.given)
+		if got != each.wanted {
+			expect.Failf("%q: got %q, want %q", each.given, got, each.wanted)
+		}
+	}
+}
+
+// Each of the five special characters is written as its reference, and
+// every other byte as it is, UTF-8 included.
+func TestEscapeString() {
+	expectEach(ref []example{
+		{given: "", wanted: ""},
+		{given: "plain text, café", wanted: "plain text, café"},
+		{given: "&", wanted: "&amp;"},
+		{given: "<", wanted: "&lt;"},
+		{given: ">", wanted: "&gt;"},
+		{given: "\"", wanted: "&#34;"},
+		{given: "'", wanted: "&#39;"},
+		{given: "<a href=\"x\" title='y'>Tom & Jerry</a>", wanted: "&lt;a href=&#34;x&#34; title=&#39;y&#39;&gt;Tom &amp; Jerry&lt;/a&gt;"},
+		{given: "&amp;", wanted: "&amp;amp;"},
+	}, EscapeString)
+}
+
+// The length EscapeString sizes its result by is the escaped text's own,
+// so that it allocates once; and it finds a special character wherever
+// it is, or none.
+func TestEscapedLength() {
+	for _, text := range []string{"", "plain", "&", "a<b>c", "\"'\"'", "<a href=\"x\">Tom & Jerry's</a>"} {
+		expect.Equal(escapedLength(text.Bytes()), EscapeString(text).Len())
+		expect.Equal(hasSpecial(text.Bytes()), escapedLength(text.Bytes()) != text.Len())
+	}
+}
+
+// AppendEscape appends to what the buffer holds, and writes what
+// EscapeString returns.
+func TestAppendEscape() {
+	output := []byte("kept ")
+	AppendEscape(mut output, "a<b")
+	AppendEscape(mut output, " & c")
+	expect.Equal(ref string(output), ref "kept a&lt;b &amp; c")
+}
+
+// Named references: with their ;, the legacy ones without it, the
+// longest name the text starts with, two code points, and names the
+// table does not hold, which stay as they are.
+func TestUnescapeNamed() {
+	expectEach(ref []example{
+		{given: "no reference", wanted: "no reference"},
+		{given: "&amp;", wanted: "&"},
+		{given: "&lt;b&gt;", wanted: "<b>"},
+		{given: "caf&eacute;", wanted: "café"},
+		{given: "&amp &copy 2026", wanted: "& © 2026"},
+		{given: "&AMP;&AMP", wanted: "&&"},
+		{given: "I'm &notit; I tell you", wanted: "I'm ¬it; I tell you"},
+		{given: "I'm &notin; I tell you", wanted: "I'm ∉ I tell you"},
+		{given: "&ampx", wanted: "&x"},
+		{given: "&amplt;", wanted: "&lt;"},
+		{given: "&NotEqualTilde;", wanted: "≂̸"},
+		{given: "&rarr;&larr;", wanted: "→←"},
+		{given: "&nosuch;", wanted: "&nosuch;"},
+		{given: "&hellip", wanted: "&hellip"},
+		{given: "&;", wanted: "&;"},
+		{given: "& and &", wanted: "& and &"},
+		{given: "&", wanted: "&"},
+		{given: "&&lt;", wanted: "&<"},
+		{given: "&amp;lt;", wanted: "&lt;"},
+	}, UnescapeString)
+}
+
+// Numeric references, decimal and hexadecimal, with and without their
+// ;, and the values the HTML Standard's numeric character reference end
+// state replaces.
+func TestUnescapeNumeric() {
+	expectEach(ref []example{
+		{given: "&#233;", wanted: "é"},
+		{given: "&#x263A;", wanted: "☺"},
+		{given: "&#X263a;", wanted: "☺"},
+		{given: "&#233 and", wanted: "é and"},
+		{given: "&#x41x", wanted: "Ax"},
+		{given: "&#1", wanted: "\u0001"},
+		{given: "&#128512;", wanted: "😀"},
+		{given: "&#0;", wanted: "�"},
+		{given: "&#xD800;", wanted: "�"},
+		{given: "&#x110000;", wanted: "�"},
+		{given: "&#99999999999999999999999999999999;", wanted: "�"},
+		{given: "&#128;", wanted: "€"},
+		{given: "&#x99;", wanted: "™"},
+		{given: "&#x81;", wanted: "\u0081"},
+		{given: "&#x9F;", wanted: "Ÿ"},
+		{given: "&#13;", wanted: "\r"},
+		{given: "&#x8D;", wanted: "\u008D"},
+		{given: "&#x00000000000000000000000041;", wanted: "A"},
+		{given: "&#xFFFFFFFFFFFFFFFFFFFFFFFFFFFF;", wanted: "\uFFFD"},
+		{given: "&#;", wanted: "&#;"},
+		{given: "&#x;", wanted: "&#x;"},
+		{given: "&#xg;", wanted: "&#xg;"},
+		{given: "&#", wanted: "&#"},
+		{given: "&#x", wanted: "&#x"},
+	}, UnescapeString)
+}
+
+// AppendUnescape appends to what the buffer holds.
+func TestAppendUnescape() {
+	output := []byte("kept ")
+	AppendUnescape(mut output, "a&lt;b")
+	AppendUnescape(mut output, " &amp c")
+	expect.Equal(ref string(output), ref "kept a<b & c")
+}
+
+// Every string of the special characters, a letter and a space, up to
+// four long, comes back from EscapeString as it was through
+// UnescapeString.
+func TestRoundTrip() {
+	alphabet := "&<>\"'a "
+	strings := []string{""}
+	for length := 0; length < 4; length++ {
+		longer := []string{}
+		for _, text := range ref strings {
+			for i := 0; i < alphabet.Len(); i++ {
+				longer.Push(text.Clone() + alphabet[i:i+1])
+			}
+		}
+
+		for _, text := range ref longer {
+			back := UnescapeString(ref EscapeString(text))
+			if back != *text {
+				expect.Failf("%q: came back as %q", text, back)
+			}
+		}
+
+		strings = longer
+	}
+}
