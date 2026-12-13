@@ -1,0 +1,881 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import (
+	"math"
+	"strconv"
+	"time"
+	"unicode/utf8"
+)
+
+// decimal is the base integers are written in; shortest asks strconv for
+// the shortest text that reads back as the same float.
+const decimal = 10
+const shortest = -1
+
+// The most years a date of TOML has, written in four digits.
+const lastYear = 9999
+
+// The farthest an offset of TOML is from UTC, 23:59, in seconds.
+const farthestOffset = 23*3600 + 59*60
+
+// Where a value of a table is written.
+enum placement impl Copy, Clone, Eq {
+	// Inline is a key's value, key = value.
+	Inline
+	// Section is a table of its own, [name].
+	Section
+	// Sections is an array of tables, [[name]] for each.
+	Sections
+	// Nowhere is a None, which is written as no key.
+	Nowhere
+}
+
+// The writer of a document: the text written, the depth of the table or
+// array being written into, counted as the reader counts it, the root
+// table at 0 and each value one more than what holds it, and the key
+// being written.
+struct writer {
+	out   []byte
+	depth int
+	where []byte // the key being written, dotted from the root, for an error
+}
+
+// check refuses a value nested past maxDepth, which the reader would
+// refuse, and which a type that holds itself would write without end.
+func (w ref writer) check() Result<(), Error> {
+	if w.depth+1 > maxDepth {
+		return Err(valueError(Unwritable, w.where.Text(), "tables and arrays nest deeper than "+strconv.Itoa(maxDepth)))
+	}
+
+	return Ok(())
+}
+
+// enter begins a table or an array, one level deeper, refusing one past
+// maxDepth.
+func (w mut writer) enter() Result<(), Error> {
+	w.check()?
+	w.depth += 1
+	return Ok(())
+}
+
+// childPath returns the header of a table under path, refusing a key
+// that is not UTF-8.
+func (w ref writer) childPath(path ref string, key ref string) Result<string, Error> {
+	return match child(path, key) {
+		Ok(header) => Ok(header),
+		Err(e) => Err(valueError(Unwritable, w.where.Text(), e.detail.Clone())),
+	}
+}
+
+// leave ends the table or array entered last.
+func (w mut writer) leave() {
+	w.depth -= 1
+}
+
+// push adds a key to the key being written, and returns where it begins,
+// for the writer to drop it after.
+func (w mut writer) push(key ref string) int {
+	mark := len(w.where)
+	if mark > 0 {
+		w.where.Push(dot)
+	}
+
+	w.where.Extend(key.Bytes())
+	return mark
+}
+
+// header writes a table's header, [path], or an array of tables', [[path]],
+// on a line of its own after a blank one.
+func (w mut writer) header(path ref string, tables bool) {
+	if len(w.out) > 0 {
+		w.out.Push(newline)
+	}
+
+	w.out.Push(openBracket)
+	if tables {
+		w.out.Push(openBracket)
+	}
+
+	w.out.Extend(path.Bytes())
+	w.out.Push(closeBracket)
+	if tables {
+		w.out.Push(closeBracket)
+	}
+
+	w.out.Push(newline)
+}
+
+// key writes a key, bare when it is letters, digits, _ and -, and
+// quoted otherwise.
+func (w mut writer) key(key ref string) Result<(), Error> {
+	if isBareKey(key) {
+		w.out.Extend(key.Bytes())
+		return Ok(())
+	}
+
+	return w.text(key)
+}
+
+// text writes a basic string: its quotes, backslashes and control
+// characters escaped; text that is not UTF-8, which no document holds,
+// is refused.
+func (w mut writer) text(text ref string) Result<(), Error> {
+	if !utf8.Valid(text.Bytes()) {
+		return Err(valueError(Unwritable, w.where.Text(), "a string of TOML is UTF-8"))
+	}
+
+	w.out.Push(quote)
+	for _, c := range text.Bytes() {
+		match {
+			*c == quote => w.out.Extend("\\\"".Bytes()),
+			*c == backslash => w.out.Extend("\\\\".Bytes()),
+			*c == newline => w.out.Extend("\\n".Bytes()),
+			*c == tab => w.out.Extend("\\t".Bytes()),
+			*c == carriageReturn => w.out.Extend("\\r".Bytes()),
+			isControl(*c) => {
+				w.out.Extend("\\u00".Bytes())
+				w.out.Push(hexDigit(int(*c) >> 4))
+				w.out.Push(hexDigit(int(*c) & 0xf))
+			},
+			_ => w.out.Push(*c),
+		}
+	}
+
+	w.out.Push(quote)
+	return Ok(())
+}
+
+// float writes a float so that it reads back as a float: inf, -inf and
+// nan as TOML writes them, a whole one with .0, an f32 in the fewest
+// digits that read back as that f32.
+func (w mut writer) float(f f64, single bool) {
+	if math.IsNaN(f) {
+		w.out.Extend(notANumberWord.Bytes())
+		return
+	}
+
+	if math.IsInf(f, 0) {
+		if f < 0 {
+			w.out.Push(minus)
+		}
+
+		w.out.Extend(infinityWord.Bytes())
+		return
+	}
+
+	from := len(w.out)
+	match single {
+		true => strconv.AppendFloat32(mut w.out, f32(f), shortest),
+		false => strconv.AppendFloat(mut w.out, f, shortest),
+	}
+
+	written := w.out[from:]
+	if written.IndexAny(".eE".Bytes()).IsNone() {
+		w.out.Extend(".0".Bytes())
+	}
+}
+
+// date writes a date, YYYY-MM-DD, refusing a year TOML's four digits do
+// not hold.
+func (w mut writer) date(date time.PlainDate) Result<(), Error> {
+	if date.Year() < 0 || date.Year() > lastYear {
+		return Err(valueError(Unwritable, w.where.Text(), "a date of TOML has a year from 0000 to 9999"))
+	}
+
+	w.digits(date.Year(), 4)
+	w.out.Push(minus)
+	w.digits(date.Month().Number(), 2)
+	w.out.Push(minus)
+	w.digits(date.Day(), 2)
+	return Ok(())
+}
+
+// clock writes a time of day, HH:MM:SS, and its fraction when it has
+// one, without the zeros it ends with.
+func (w mut writer) clock(clock time.PlainTime) {
+	w.digits(clock.Hour(), 2)
+	w.out.Push(colon)
+	w.digits(clock.Minute(), 2)
+	w.out.Push(colon)
+	w.digits(clock.Second(), 2)
+	nanosecond := clock.Nanosecond()
+	if nanosecond == 0 {
+		return
+	}
+
+	w.out.Push(dot)
+	digits := fractionDigits
+	for nanosecond%10 == 0 {
+		nanosecond /= 10
+		digits -= 1
+	}
+
+	w.digits(nanosecond, digits)
+}
+
+// offsetDateTime writes an instant at an offset, in seconds east of UTC:
+// its date and time there, then Z for UTC or the offset, +HH:MM; an
+// offset of no whole minutes, or past 23:59, which TOML cannot write, is
+// refused.
+func (w mut writer) offsetDateTime(at time.Time, offset int) Result<(), Error> {
+	if offset%secondsPerMinute != 0 || offset > farthestOffset || offset < -farthestOffset {
+		return Err(valueError(Unwritable, w.where.Text(), "an offset of TOML is whole minutes, from -23:59 to +23:59"))
+	}
+
+	local := at.Add(time.Duration(offset) * time.Second)
+	w.date(local.Date())?
+	w.out.Push('T')
+	w.clock(local.Clock())
+	if offset == 0 {
+		w.out.Push('Z')
+		return Ok(())
+	}
+
+	minutes := if offset < 0 { -offset / secondsPerMinute } else { offset / secondsPerMinute }
+	w.out.Push(if offset < 0 { minus } else { plus })
+	w.digits(minutes/60, 2)
+	w.out.Push(colon)
+	w.digits(minutes%60, 2)
+	return Ok(())
+}
+
+// digits writes n in decimal, zeros before it to width.
+func (w mut writer) digits(n int, width int) {
+	from := len(w.out)
+	_ = strconv.AppendInt(mut w.out, n, decimal)
+	for len(w.out)-from < width {
+		w.out.Insert(from, '0')
+	}
+}
+
+// An array or a table the writer is writing as a key's value: the value,
+// its next item, and where the key being written began before its
+// item's key was added.
+struct inlineWriting {
+	value ref Value
+	next  int
+	mark  int
+}
+
+// A table the writer is writing as a section: its fields, its header's
+// path, its next field, the next table of an array of tables that field
+// holds, where the key being written began, and whether its level was
+// entered, which the root's is not.
+struct sectionWriting {
+	fields  ref []Field
+	path    string
+	next    int
+	item    int
+	mark    int
+	entered bool
+}
+
+// writeSection writes the keys of a table under path, whose header is
+// written and whose level is counted: those that hold values first, key
+// = value, then each table, [path.key], then each array of tables,
+// [[path.key]], as TOML requires a table's keys before its sub-tables.
+func writeSection<T>(w mut writer, value ref T, path ref string) Result<(), Error> {
+	match T {
+		Marshaler => return Err(valueError(Unwritable, w.where.Text(), "a type that writes its own value is written as a key's value")),
+		time.Time | time.PlainDateTime | time.PlainDate | time.PlainTime => return Err(valueError(Unwritable, w.where.Text(), "a date or a time is written as a key's value")),
+		struct => {
+			sameNames<T>(w)?
+			for f := range fields(T) {
+				if attr(f, Skip).IsNone() && placementOf<f.type>(ref value.[f]) == Inline {
+					mark := w.push(keyOf(ref attr(f, Name), f.name))
+					w.key(keyOf(ref attr(f, Name), f.name))?
+					w.out.Extend(" = ".Bytes())
+					writeInline<f.type>(w, ref value.[f])?
+					w.out.Push(newline)
+					w.where.Truncate(mark)
+				}
+			}
+
+			for f := range fields(T) {
+				if attr(f, Skip).IsNone() {
+					mark := w.push(keyOf(ref attr(f, Name), f.name))
+					match placementOf<f.type>(ref value.[f]) {
+						Section => {
+							header := w.childPath(path, keyOf(ref attr(f, Name), f.name))?
+							writeTableOf<f.type>(w, ref value.[f], ref header)?
+						},
+						Sections => {
+							header := w.childPath(path, keyOf(ref attr(f, Name), f.name))?
+							writeTablesOf<f.type>(w, ref value.[f], ref header)?
+						},
+						_ => {},
+					}
+
+					w.where.Truncate(mark)
+				}
+			}
+		},
+		map[K]E => match K {
+			string => {
+				keys := sortedKeys(value)
+				for _, key := range ref keys {
+					entry := value.Get(key) ?? continue
+					if placementOf<E>(entry) == Inline {
+						mark := w.push(key)
+						w.key(key)?
+						w.out.Extend(" = ".Bytes())
+						writeInline<E>(w, entry)?
+						w.out.Push(newline)
+						w.where.Truncate(mark)
+					}
+				}
+
+				for _, key := range ref keys {
+					entry := value.Get(key) ?? continue
+					mark := w.push(key)
+					match placementOf<E>(entry) {
+						Section => {
+							header := w.childPath(path, key)?
+							writeTableOf<E>(w, entry, ref header)?
+						},
+						Sections => {
+							header := w.childPath(path, key)?
+							writeTablesOf<E>(w, entry, ref header)?
+						},
+						_ => {},
+					}
+
+					w.where.Truncate(mark)
+				}
+			},
+			_ => return Err(valueError(Unwritable, w.where.Text(), "a map is written as a table when its keys are strings")),
+		},
+		Value => writeTable(w, value, path)?,
+		_ => return Err(valueError(Unwritable, w.where.Text(), "a value is written as a table when it is a struct, a map[string]V or a table")),
+	}
+
+	return Ok(())
+}
+
+// writeTableOf writes a value as a table of its own, [path], an option
+// as its value, or nothing for None.
+func writeTableOf<V>(w mut writer, value ref V, path ref string) Result<(), Error> {
+	return match V {
+		E? => match value {
+			Some(inner) => writeTableOf<E>(w, inner, path),
+			None => Ok(()),
+		},
+		_ => {
+			w.enter()?
+			w.header(path, false)
+			writeSection<V>(w, value, path)?
+			w.leave()
+			Ok(())
+		},
+	}
+}
+
+// writeTablesOf writes each item of a value as a table of an array of
+// tables, [[path]], an option as its value, or nothing for None; the
+// array is a level, and each table one more.
+func writeTablesOf<V>(w mut writer, value ref V, path ref string) Result<(), Error> {
+	match V {
+		E? => match value {
+			Some(inner) => return writeTablesOf<E>(w, inner, path),
+			None => {},
+		},
+		[]E => {
+			w.enter()?
+			for _, item := range value {
+				w.enter()?
+				w.header(path, true)
+				writeSection<E>(w, item, path)?
+				w.leave()
+			}
+
+			w.leave()
+		},
+		Value => match value {
+			Array(items) => {
+				w.enter()?
+				for _, item := range items {
+					w.enter()?
+					w.header(path, true)
+					writeTable(w, item, path)?
+					w.leave()
+				}
+
+				w.leave()
+			},
+			_ => {},
+		},
+		_ => {},
+	}
+
+	return Ok(())
+}
+
+// writeInline writes a value as a key's value: a scalar as TOML writes
+// it, an array between [ and ], a struct, a map or a table as an inline
+// table between { and }.
+func writeInline<V>(w mut writer, value ref V) Result<(), Error> {
+	match V {
+		Marshaler => {
+			made := match value.MarshalTOML() {
+				Ok(v) => v,
+				Err(e) => return Err(valueError(Unwritable, w.where.Text(), e.detail.Clone())),
+			}
+
+			writeValue(w, ref made)?
+		},
+		Value => writeValue(w, value)?,
+		E? => match value {
+			Some(inner) => writeInline<E>(w, inner)?,
+			None => return Err(valueError(Unwritable, w.where.Text(), "an array holds no None, which TOML has no value for")),
+		},
+		[]E => {
+			w.enter()?
+			w.out.Push(openBracket)
+			for i, item := range value {
+				if i > 0 {
+					w.out.Extend(", ".Bytes())
+				}
+
+				writeInline<E>(w, item)?
+			}
+
+			w.out.Push(closeBracket)
+			w.leave()
+		},
+		time.Time | time.PlainDateTime | time.PlainDate | time.PlainTime => writeScalar<V>(w, value)?,
+		struct => {
+			sameNames<V>(w)?
+			w.enter()?
+			w.out.Push(openBrace)
+			written := 0
+			for f := range fields(V) {
+				if attr(f, Skip).IsNone() && placementOf<f.type>(ref value.[f]) != Nowhere {
+					w.out.Extend((if written > 0 { ", " } else { " " }).Bytes())
+					mark := w.push(keyOf(ref attr(f, Name), f.name))
+					w.key(keyOf(ref attr(f, Name), f.name))?
+					w.out.Extend(" = ".Bytes())
+					writeInline<f.type>(w, ref value.[f])?
+					w.where.Truncate(mark)
+					written += 1
+				}
+			}
+
+			w.out.Extend((if written > 0 { " }" } else { "}" }).Bytes())
+			w.leave()
+		},
+		map[K]E => match K {
+			string => {
+				w.enter()?
+				w.out.Push(openBrace)
+				written := 0
+				for _, key := range ref sortedKeys(value) {
+					entry := value.Get(key) ?? continue
+					if placementOf<E>(entry) != Nowhere {
+						w.out.Extend((if written > 0 { ", " } else { " " }).Bytes())
+						mark := w.push(key)
+						w.key(key)?
+						w.out.Extend(" = ".Bytes())
+						writeInline<E>(w, entry)?
+						w.where.Truncate(mark)
+						written += 1
+					}
+				}
+
+				w.out.Extend((if written > 0 { " }" } else { "}" }).Bytes())
+				w.leave()
+			},
+			_ => refuse("toml writes a map whose keys are strings"),
+		},
+		_ => writeScalar<V>(w, value)?,
+	}
+
+	return Ok(())
+}
+
+// writeScalar writes a value that holds no other as TOML writes it.
+func writeScalar<V>(w mut writer, value ref V) Result<(), Error> {
+	w.check()?
+	match V {
+		string => w.text(value)?,
+		bool => w.out.Extend((if *value { trueWord } else { falseWord }).Bytes()),
+		i8 | i16 | i32 | i64 | int => _ = strconv.AppendInt(mut w.out, int(*value), decimal),
+		u8 | u16 | u32 => _ = strconv.AppendInt(mut w.out, int(*value), decimal),
+		u64 | uint => {
+			if uint(*value) > uint(math.MaxInt) {
+				return Err(valueError(Unwritable, w.where.Text(), "an integer of TOML is a 64-bit one, at most 9223372036854775807"))
+			}
+
+			_ = strconv.AppendInt(mut w.out, int(*value), decimal)
+		},
+		f32 => w.float(f64(*value), true),
+		f64 => w.float(*value, false),
+		time.Time => w.offsetDateTime(*value, 0)?,
+		time.PlainDateTime => {
+			w.date(value.Date())?
+			w.out.Push('T')
+			w.clock(value.Clock())
+		},
+		time.PlainDate => w.date(*value)?,
+		time.PlainTime => w.clock(*value),
+		_ => refuse("toml writes a string, a bool, a number, a time of package time, a toml.Value, a struct, a slice, a map[string]V, an option of one, or a type that implements toml.Marshaler"),
+	}
+
+	return Ok(())
+}
+
+// writeValue writes a Value as a key's value, a table as an inline
+// table, with no recursion, however deep it nests: the arrays and tables
+// being written wait on a stack.
+func writeValue(w mut writer, value ref Value) Result<(), Error> {
+	stack := []inlineWriting{}
+	openValue(w, mut stack, value)?
+	for len(stack) > 0 {
+		top := len(stack) - 1
+		current := stack[top].value
+		i := stack[top].next
+		w.where.Truncate(stack[top].mark)
+		match current {
+			Array(items) => {
+				if i == len(items) {
+					w.out.Push(closeBracket)
+					stack.Pop()
+					w.leave()
+					continue
+				}
+
+				stack[top].next += 1
+				if i > 0 {
+					w.out.Extend(", ".Bytes())
+				}
+
+				openValue(w, mut stack, ref items[i])?
+			},
+			Table(fields) => {
+				if i == len(fields) {
+					w.out.Extend((if len(fields) > 0 { " }" } else { "}" }).Bytes())
+					stack.Pop()
+					w.leave()
+					continue
+				}
+
+				stack[top].next += 1
+				w.out.Extend((if i > 0 { ", " } else { " " }).Bytes())
+				w.push(ref fields[i].Key)
+				w.key(ref fields[i].Key)?
+				w.out.Extend(" = ".Bytes())
+				openValue(w, mut stack, ref fields[i].Value)?
+			},
+			_ => _ = stack.Pop(),
+		}
+	}
+
+	return Ok(())
+}
+
+// openValue writes a Value that holds no other, or begins an array or a
+// table on the stack, a table whose key is given twice refused.
+func openValue(w mut writer, stack mut []inlineWriting, keep value ref Value) Result<(), Error> {
+	match value {
+		Array(_) => {
+			w.enter()?
+			w.out.Push(openBracket)
+		},
+		Table(fields) => {
+			repeated(w, fields)?
+			w.enter()?
+			w.out.Push(openBrace)
+		},
+		String(text) => {
+			w.check()?
+			return w.text(text)
+		},
+		Integer(n) => {
+			w.check()?
+			_ = strconv.AppendInt(mut w.out, n, decimal)
+			return Ok(())
+		},
+		Float(f) => {
+			w.check()?
+			w.float(f, false)
+			return Ok(())
+		},
+		Boolean(b) => {
+			w.check()?
+			w.out.Extend((if b { trueWord } else { falseWord }).Bytes())
+			return Ok(())
+		},
+		OffsetDateTime(at, offset) => {
+			w.check()?
+			return w.offsetDateTime(at, offset)
+		},
+		LocalDateTime(dt) => {
+			w.check()?
+			w.date(dt.Date())?
+			w.out.Push('T')
+			w.clock(dt.Clock())
+			return Ok(())
+		},
+		LocalDate(date) => {
+			w.check()?
+			return w.date(date)
+		},
+		LocalTime(clock) => {
+			w.check()?
+			w.clock(clock)
+			return Ok(())
+		},
+	}
+
+	stack.Push(inlineWriting{value: value, next: 0, mark: len(w.where)})
+	return Ok(())
+}
+
+// writeTable writes a table Value's keys under path, whose header is
+// written and whose level is counted, as writeSection writes a struct's,
+// with no recursion, however deep its tables nest: the tables being
+// written wait on a stack.
+func writeTable(w mut writer, table ref Value, path ref string) Result<(), Error> {
+	fields := match table {
+		Table(fields) => fields,
+		_ => return Err(valueError(Unwritable, w.where.Text(), "a document is a table")),
+	}
+
+	stack := []sectionWriting{}
+	beginSection(w, mut stack, fields, path.Clone(), false)?
+	for len(stack) > 0 {
+		top := len(stack) - 1
+		current := stack[top].fields
+		i := stack[top].next
+		w.where.Truncate(stack[top].mark)
+		if i == len(current) {
+			if stack[top].entered {
+				w.leave()
+			}
+
+			stack.Pop()
+			continue
+		}
+
+		field := ref current[i]
+		match valuePlacement(ref field.Value) {
+			Section => {
+				stack[top].next += 1
+				w.push(ref field.Key)
+				inner := match field.Value {
+					Table(inner) => inner,
+					_ => continue,
+				}
+
+				path := w.childPath(ref stack[top].path, ref field.Key)?
+				w.enter()?
+				w.header(ref path, false)
+				beginSection(w, mut stack, inner, path, true)?
+			},
+			Sections => {
+				items := match field.Value {
+					Array(items) => items,
+					_ => continue,
+				}
+
+				j := stack[top].item
+				if j == len(items) {
+					stack[top].item = 0
+					stack[top].next += 1
+					w.leave()
+					continue
+				}
+
+				if j == 0 {
+					w.enter()?
+				}
+
+				stack[top].item += 1
+				w.push(ref field.Key)
+				inner := match items[j] {
+					Table(inner) => inner,
+					_ => continue,
+				}
+
+				path := w.childPath(ref stack[top].path, ref field.Key)?
+				w.enter()?
+				w.header(ref path, true)
+				beginSection(w, mut stack, inner, path, true)?
+			},
+			_ => stack[top].next += 1,
+		}
+	}
+
+	return Ok(())
+}
+
+// beginSection writes a table's keys that hold values, key = value, and
+// puts it on the stack for its sub-tables; a table whose key is given
+// twice is refused.
+func beginSection(w mut writer, stack mut []sectionWriting, keep fields ref []Field, path string, entered bool) Result<(), Error> {
+	repeated(w, fields)?
+	mark := len(w.where)
+	for _, field := range fields {
+		if valuePlacement(ref field.Value) == Inline {
+			w.push(ref field.Key)
+			w.key(ref field.Key)?
+			w.out.Extend(" = ".Bytes())
+			writeValue(w, ref field.Value)?
+			w.out.Push(newline)
+			w.where.Truncate(mark)
+		}
+	}
+
+	stack.Push(sectionWriting{fields: fields, path: path, next: 0, item: 0, mark: mark, entered: entered})
+	return Ok(())
+}
+
+// sameNames refuses a struct two of whose fields are written under one
+// key, which no table holds twice.
+func sameNames<T>(w ref writer) Result<(), Error> {
+	match T {
+		struct => {
+			i := 0
+			for f := range fields(T) {
+				j := 0
+				for g := range fields(T) {
+					if j < i && attr(f, Skip).IsNone() && attr(g, Skip).IsNone() && keyOf(ref attr(f, Name), f.name) == keyOf(ref attr(g, Name), g.name) {
+						return Err(valueError(Unwritable, w.where.Text(), "two fields of the struct are written under the key "+keyOf(ref attr(f, Name), f.name)))
+					}
+
+					j += 1
+				}
+
+				i += 1
+			}
+		},
+		_ => {},
+	}
+
+	return Ok(())
+}
+
+// repeated refuses a table that gives a key twice, which no document
+// holds: a scan among a few keys, a map of them among many.
+func repeated(w ref writer, fields ref []Field) Result<(), Error> {
+	if len(fields) <= many {
+		for i := 0; i < len(fields); i++ {
+			for j := 0; j < i; j++ {
+				if fields[i].Key == fields[j].Key {
+					return Err(valueError(Unwritable, w.where.Text(), "the table gives the key "+fields[i].Key+" twice"))
+				}
+			}
+		}
+
+		return Ok(())
+	}
+
+	keys := map[string]bool{}
+	for _, field := range fields {
+		size := len(keys)
+		keys.Insert(field.Key.Clone(), true)
+		if len(keys) == size {
+			return Err(valueError(Unwritable, w.where.Text(), "the table gives the key "+field.Key+" twice"))
+		}
+	}
+
+	return Ok(())
+}
+
+// placementOf says where a value of type V is written in its table.
+func placementOf<V>(value ref V) placement {
+	return match V {
+		E? => match value {
+			Some(inner) => placementOf<E>(inner),
+			None => Nowhere,
+		},
+		Marshaler => Inline,
+		Value => valuePlacement(value),
+		time.Time | time.PlainDateTime | time.PlainDate | time.PlainTime => Inline,
+		struct => Section,
+		map[K]E => Section,
+		[]E => match E {
+			Marshaler => Inline,
+			time.Time | time.PlainDateTime | time.PlainDate | time.PlainTime => Inline,
+			struct => if len(value) > 0 { Sections } else { Inline },
+			map[K2]E2 => if len(value) > 0 { Sections } else { Inline },
+			_ => Inline,
+		},
+		_ => Inline,
+	}
+}
+
+// valuePlacement says where a Value is written in its table: a table as
+// one of its own, an array of tables, none empty, as an array of tables,
+// anything else as a key's value.
+func valuePlacement(value ref Value) placement {
+	return match value {
+		Table(_) => Section,
+		Array(items) => {
+			if len(items) == 0 {
+				return Inline
+			}
+
+			for _, item := range items {
+				match item {
+					Table(_) => {},
+					_ => return Inline,
+				}
+			}
+
+			Sections
+		},
+		_ => Inline,
+	}
+}
+
+// child returns the header of a table under path: its key, written as a
+// key is, after path and a dot.
+func child(path ref string, key ref string) Result<string, Error> {
+	if len(path) == 0 {
+		return keyText(key)
+	}
+
+	return Ok(path + "." + keyText(key)?)
+}
+
+// keyText returns a key as TOML writes it: bare when it is letters,
+// digits, _ and -, and quoted otherwise.
+func keyText(key ref string) Result<string, Error> {
+	w := writer{out: []byte{}, depth: 0, where: []byte{}}
+	w.key(key)?
+	return Ok(string(w.out))
+}
+
+// isBareKey reports whether a key is written bare: letters, digits, _
+// and -, one at least.
+func isBareKey(key ref string) bool {
+	for _, c := range key.Bytes() {
+		if !isBare(*c) {
+			return false
+		}
+	}
+
+	return len(key) > 0
+}
+
+// sortedKeys returns a map's keys in order, so that a map is written the
+// same each time.
+func sortedKeys<E>(entries ref map[string]E) []string {
+	keys := []string{}
+	for key, _ := range entries {
+		keys.Push(key.Clone())
+	}
+
+	keys.Sort()
+	return keys
+}
+
+// hexDigit returns the hexadecimal digit of a value below 16, upper
+// case.
+func hexDigit(value int) byte {
+	return if value < 10 { byte('0' + value) } else { byte('A' + value - 10) }
+}

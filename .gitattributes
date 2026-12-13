@@ -5,8 +5,11 @@
 * text=auto eol=lf
 
 # The forms the mime packages are tested on are bytes as clients sent
-# them, their CR LF line breaks included, which no checkout may change.
+# them, their CR LF line breaks included, which no checkout may change;
+# so are the cases of toml-test, some of which test CR LF and a carriage
+# return alone.
 mime/testdata/** -text
+toml/testdata/** -text
 
 # Until GitHub's Linguist knows Snello, GitHub highlights its files
 # with the grammars of languages it knows: source with the one that

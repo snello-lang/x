@@ -1,0 +1,139 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import (
+	"expect"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// A struct two of whose fields are written under one key.
+struct Twice {
+	A int @Name("k")
+	B int @Name("k")
+}
+
+// A struct of one f32.
+struct Fraction { X f32 }
+
+// A struct whose fields are many readings, one a slice of a type that
+// writes its own value.
+struct Readings {
+	Temps []Celsius @Name("temps")
+}
+
+// written returns what a writer wrote.
+func written(w ref writer) string {
+	return string(w.out)
+}
+
+// Floats read back as floats; times as RFC 3339 writes them, their
+// fraction without its trailing zeros; keys bare or quoted.
+func TestWriterParts() {
+	w := writer{out: []byte{}, depth: 0, where: []byte{}}
+	w.float(3.0, false)
+	w.out.Push(' ')
+	w.float(math.Inf(-1), false)
+	w.out.Push(' ')
+	w.float(math.NaN(), false)
+	w.out.Push(' ')
+	w.float(1.5e-7, false)
+	expect.Equal(written(ref w), "3.0 -inf nan 1.5e-07")
+
+	w = writer{out: []byte{}, depth: 0, where: []byte{}}
+	w.clock(time.PlainTime.Of(7, 5, 3, 120000000) ?? return)
+	w.out.Push(' ')
+	expect.IsOk(w.offsetDateTime(time.Unix(0, 0), -5400))
+	expect.Equal(written(ref w), "07:05:03.12 1969-12-31T22:30:00-01:30")
+
+	expect.Equal(expect.IsOk(keyText("plain_key-1")), "plain_key-1")
+	expect.Equal(expect.IsOk(keyText("a.b")), "\"a.b\"")
+	expect.Equal(expect.IsOk(keyText("")), "\"\"")
+	expect.Equal(expect.IsOk(child("a", "b c")), "a.\"b c\"")
+}
+
+// What TOML cannot write is refused: a year past four digits, a None in
+// an array, an integer past an i64, a root that is no table, and values
+// nested past maxDepth.
+func TestWriterRefusals() {
+	w := writer{out: []byte{}, depth: 0, where: []byte{}}
+	expect.IsErr(w.date(time.PlainDate.Of(10000, time.January, 1) ?? return))
+	expect.Equal(expect.IsErr(Marshal(ref Integer(1))).Kind, Unwritable)
+	expect.Equal(expect.IsOk(Marshal(ref Table([]Field{Field{Key: "a", Value: Array([]Value{})}}))), "a = []\n")
+	nested := Array([]Value{})
+	for i := 0; i < maxDepth+1; i++ {
+		nested = Array([]Value{nested})
+	}
+
+	expect.Equal(expect.IsErr(Marshal(ref Table([]Field{Field{Key: "deep", Value: nested}}))).Kind, Unwritable)
+}
+
+// What reads back differently, or not at all, is refused: a key given
+// twice, an offset of no whole minutes or past 23:59, text that is not
+// UTF-8; an f32 is written in its fewest digits, and a slice of a type
+// that writes its own value as an array of those values.
+func TestWriterFaithful() {
+	twice := Table([]Field{Field{Key: "a", Value: Integer(1)}, Field{Key: "a", Value: Integer(2)}})
+	expect.Equal(expect.IsErr(Marshal(ref twice)).Kind, Unwritable)
+	sections := Table([]Field{Field{Key: "a", Value: Table([]Field{})}, Field{Key: "a", Value: Table([]Field{})}})
+	expect.IsErr(Marshal(ref sections))
+	many := []Field{}
+	for i := 0; i < 20; i++ {
+		many.Push(Field{Key: "k" + strconv.Itoa(i), Value: Integer(i)})
+	}
+
+	many.Push(Field{Key: "k3", Value: Integer(0)})
+	expect.IsErr(Marshal(ref Table(many)))
+	for _, offset := range ref []int{30, -1, 24 * 3600, 100 * 3600} {
+		at := Table([]Field{Field{Key: "at", Value: OffsetDateTime(time.Unix(0, 0), *offset)}})
+		expect.IsErr(Marshal(ref at))
+	}
+
+	bad := Table([]Field{Field{Key: "a", Value: String(string([]byte{0xc3}))}})
+	expect.IsErr(Marshal(ref bad))
+	expect.Equal(expect.IsOk(Marshal(ref Fraction{X: 0.1})), "X = 0.1\n")
+	expect.IsErr(Unmarshal<Fraction>("X = 1e39\n"))
+	for _, largest := range ref []f32{math.MaxFloat32, -math.MaxFloat32} {
+		expect.Equal(expect.IsOk(Unmarshal<Fraction>(expect.IsOk(Marshal(ref Fraction{X: *largest})))).X, *largest)
+	}
+
+	expect.IsErr(Marshal(ref Twice{A: 1, B: 2}))
+	header := Table([]Field{Field{Key: string([]byte{'a', 0xff}), Value: Table([]Field{Field{Key: "x", Value: Integer(1)}})}})
+	expect.IsErr(Marshal(ref header))
+	readings := Readings{Temps: []Celsius{Celsius{degrees: 1.5}, Celsius{degrees: 2.5}}}
+	text := expect.IsOk(Marshal(ref readings))
+	expect.Equal(text, "temps = [1.5, 2.5]\n")
+	expect.Equal(expect.IsOk(Unmarshal<Readings>(text)).Temps[1].degrees, 2.5)
+}
+
+// The writer refuses what the reader refuses, nested too deep, and
+// writes what it reads: arrays of tables nested, each array and table a
+// level; and arrays nested in a key's value.
+func TestWriterDepthAgrees() {
+	refused := false
+	value := Table([]Field{Field{Key: "x", Value: Integer(1)}})
+	for k := 0; k < maxDepth; k++ {
+		value = Table([]Field{Field{Key: "a", Value: Array([]Value{value})}})
+		match Marshal(ref value) {
+			Ok(text) => _ = expect.IsOk(Unmarshal<Value>(text)),
+			Err(_) => {
+				refused = true
+				break
+			},
+		}
+	}
+
+	expect.True(refused)
+	for k := maxDepth - 3; k <= maxDepth+1; k++ {
+		text := "a = " + (strings.Repeat("[", k) ?? "") + "1" + (strings.Repeat("]", k) ?? "") + "\n"
+		match Unmarshal<Value>(text) {
+			Ok(tree) => _ = expect.IsOk(Marshal(ref tree)),
+			Err(_) => {},
+		}
+	}
+}

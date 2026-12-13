@@ -33,6 +33,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | [`log`](log/)           | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      |
 | [`mime`](mime/)         | Media types, types by extension, multipart forms, quoted-printable and encoded words                                      |
 | [`regexp`](regexp/)     | Regular expressions in time linear in the text, RE2's syntax                                                              |
+| [`toml`](toml/)         | TOML 1.0.0, the whole of it: documents read into structs and written from them, and read as a tree of values              |
 | [`url`](url/)           | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              |
 | [`uuid`](uuid/)         | UUIDs as RFC 9562 defines them: read and written in every form, version 4 random and version 7 ordered by time            |
 | [`xml`](xml/)           | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       |

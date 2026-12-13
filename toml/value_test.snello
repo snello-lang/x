@@ -1,0 +1,29 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import "expect"
+
+// A Value's keys, items and scalars, None for what it is not; Set adds a
+// key last, or gives a key it has a new value.
+func TestValueAccessors() {
+	tree := expect.IsOk(Unmarshal<Value>("a = 1\nb = [true, \"s\", 2.5]\n[c]\nd = \"e\"\n"))
+	expect.Equal(tree.Len(), 3)
+	expect.Equal((tree.Get("a") ?? return).Int() ?? 0, 1)
+	b := tree.Get("b") ?? return
+	expect.Equal(b.Len(), 3)
+	expect.Equal((b.Index(0) ?? return).Bool() ?? false, true)
+	expect.Equal((b.Index(1) ?? return).Text() ?? "", "s")
+	expect.Equal((b.Index(2) ?? return).Float() ?? 0.0, 2.5)
+	expect.IsNone(b.Index(3))
+	expect.IsNone(b.Get("x"))
+	expect.IsNone((tree.Get("a") ?? return).Text())
+	expect.IsNone(tree.Index(0))
+	expect.True(tree.Set("a".Clone(), Integer(2)))
+	expect.True(tree.Set("z".Clone(), Boolean(false)))
+	expect.Equal((tree.Get("a") ?? return).Int() ?? 0, 2)
+	expect.Equal(tree.Len(), 4)
+	expect.False(Integer(1).Set("a".Clone(), Integer(2)))
+}

@@ -1,0 +1,1217 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import (
+	"math"
+	"strconv"
+	"time"
+	"unicode/utf8"
+)
+
+// The words TOML writes values with.
+const trueWord = "true"
+const falseWord = "false"
+const infinityWord = "inf"
+const notANumberWord = "nan"
+
+// The openers of a multi-line string, and the most quotes that may end
+// one: the three of its closer and two of its text.
+const multilineBasic = "\"\"\""
+const multilineLiteral = "'''"
+const mostClosingQuotes = 5
+
+// The digits of a date, YYYY-MM-DD, and of a time, HH:MM:SS, and the
+// most digits of a fraction of a second kept, nanoseconds.
+const dateLength = 10
+const clockLength = 8
+const fractionDigits = 9
+const secondsPerHour = 3600
+const secondsPerMinute = 60
+
+// The prefixes of an integer in another base than ten.
+const hexPrefix = "0x"
+const octalPrefix = "0o"
+const binaryPrefix = "0b"
+
+// The bytes of a document for each node and for each byte of a key, as
+// documents in use run, which the nodes and the keys are made room for
+// at once, so that they are not grown and copied as they are read; at
+// most mostReserved nodes and keys' bytes, past which they grow as a
+// slice does, so that a long document of few nodes, comments say, is not
+// given room for many.
+const bytesPerNode = 12
+const bytesPerKey = 4
+const mostReserved = 1 << 16
+
+// months are the months of the year, January first, as a date's number
+// names them.
+var months = [12]time.Month{time.January, time.February, time.March, time.April, time.May, time.June, time.July, time.August, time.September, time.October, time.November, time.December}
+
+// What a node of a document is.
+enum nodeKind impl Copy, Clone, Eq {
+	ScalarNode
+	ArrayNode
+	TableNode
+}
+
+// How a table or an array came to be, which decides what may define it
+// again or add to it, as TOML 1.0's rules of tables say.
+enum origin impl Copy, Clone, Eq {
+	// Implicit is a table a longer header made, [a.b] making a, which a
+	// header of its own may define once.
+	Implicit
+	// Header is a table its header defined, [a], or an element of an
+	// array of tables.
+	Header
+	// Dotted is a table dotted keys defined, a.b = 1 defining a: more
+	// dotted keys add to it, and headers define tables under it, but no
+	// header defines it.
+	Dotted
+	// Whole is an inline table, a static array or a value: nothing is
+	// added to it.
+	Whole
+	// Tables is an array of tables, [[a]], to which each header of its
+	// name adds a table.
+	Tables
+}
+
+// The bytes of a part of a text, from and to.
+struct span impl Copy, Clone {
+	from int
+	to   int
+}
+
+// A node of a document: a table, an array or a value, its key in its
+// parent table, empty for an array's element, its children linked from
+// it, how many and how deep, the map of their keys once they are many,
+// whether a struct's field read it, and a value's Value, in the
+// document's values, -1 for a table or an array.
+struct node {
+	kind   nodeKind
+	origin origin
+	key    span
+	parent int
+	first  int
+	last   int
+	next   int
+	count  int
+	depth  int
+	index  int
+	taken  bool
+	value  int
+}
+
+// A frame of the walk that builds a Value from a node: the node, and
+// whether its children were walked, so that it is built from their
+// values next.
+struct frame impl Copy, Clone {
+	node     int
+	expanded bool
+}
+
+// A document as the reader reads it: its text, lent, and the nodes it
+// holds, the root table first, each node after its parent; the values of
+// its scalar nodes; the keys' text, back to back; the maps of the tables
+// of many keys; and while it is read, the arrays and inline tables open,
+// innermost last, the parts of the key being read, the text of the
+// string being read, and the children of the nodes a tree is being
+// built from; and while a struct is read from it, the key being read, dotted
+// from the root, for an error.
+struct document {
+	text    ref []byte
+	at      int
+	nodes   []node
+	values  []Value
+	keys    []byte
+	indexes []map[string]int
+	open    []int
+	parts   []span
+	path    []byte
+	scratch []byte
+	order   []int
+	where   []byte
+}
+
+// parse reads the whole document into its nodes, or refuses it.
+func (d mut document) parse() Result<(), Error> {
+	if !utf8.Valid(d.text) {
+		return Err(d.fail(d.firstInvalid(), "the document is not UTF-8"))
+	}
+
+	d.nodes.Push(node{kind: TableNode, origin: Header, key: span{from: 0, to: 0}, parent: -1, first: -1, last: -1, next: -1, count: 0, depth: 0, index: -1, taken: false, value: -1})
+	table := 0
+	for {
+		d.skipBlank()?
+		if d.at == len(d.text) {
+			return Ok(())
+		}
+
+		if d.text[d.at] == openBracket {
+			table = d.header()?
+		} else {
+			target := d.define(table)?
+			d.value(target)?
+			d.endOfLine()?
+		}
+	}
+}
+
+// header reads a table's header, [a.b], or an array of tables', [[a]],
+// and returns the table the keys after it go into: the table it defines,
+// or the array's table it adds.
+func (d mut document) header() Result<int, Error> {
+	at := d.at
+	tables := d.at+1 < len(d.text) && d.text[d.at+1] == openBracket
+	d.at += if tables { 2 } else { 1 }
+	d.key()?
+	d.skipSpaces()
+	if tables {
+		if !d.startsWith("]]") {
+			return Err(d.fail(d.at, "an array of tables' header ends with ]]"))
+		}
+
+		d.at += 2
+	} else {
+		if d.at == len(d.text) || d.text[d.at] != closeBracket {
+			return Err(d.fail(d.at, "a table's header ends with ]"))
+		}
+
+		d.at += 1
+	}
+
+	d.endOfLine()?
+	t := 0
+	last := len(d.parts) - 1
+	for i := 0; i < last; i++ {
+		c := d.child(t, d.parts[i])
+		if c < 0 {
+			t = d.add(t, TableNode, Implicit, Some(d.parts[i]), at)?
+			continue
+		}
+
+		n := ref d.nodes[c]
+		match {
+			n.kind == TableNode && n.origin != Whole => t = c,
+			n.kind == ArrayNode && n.origin == Tables => t = n.last,
+			_ => return Err(d.fail(at, "the key "+d.dotted(i)+" is "+describe(n)+", and no table")),
+		}
+	}
+
+	c := d.child(t, d.parts[last])
+	if tables {
+		if c < 0 {
+			array := d.add(t, ArrayNode, Tables, Some(d.parts[last]), at)?
+			return d.add(array, TableNode, Header, None, at)
+		}
+
+		if d.nodes[c].kind == ArrayNode && d.nodes[c].origin == Tables {
+			return d.add(c, TableNode, Header, None, at)
+		}
+
+		return Err(d.fail(at, "the key "+d.dotted(last)+" is "+describe(ref d.nodes[c])+", and no array of tables"))
+	}
+
+	if c < 0 {
+		return d.add(t, TableNode, Header, Some(d.parts[last]), at)
+	}
+
+	if d.nodes[c].kind == TableNode && d.nodes[c].origin == Implicit {
+		d.nodes[c].origin = Header
+		return Ok(c)
+	}
+
+	return Err(d.fail(at, "the table "+d.dotted(last)+" is defined already: it is "+describe(ref d.nodes[c])))
+}
+
+// define reads a key and its =, in the table given, making the tables
+// its dotted parts name, and returns the node its value goes into.
+func (d mut document) define(table int) Result<int, Error> {
+	at := d.at
+	d.key()?
+	d.skipSpaces()
+	if d.at == len(d.text) || d.text[d.at] != equals {
+		return Err(d.fail(d.at, "a key is followed by = and its value"))
+	}
+
+	d.at += 1
+	d.skipSpaces()
+	t := table
+	last := len(d.parts) - 1
+	for i := 0; i < last; i++ {
+		c := d.child(t, d.parts[i])
+		if c < 0 {
+			t = d.add(t, TableNode, Dotted, Some(d.parts[i]), at)?
+			continue
+		}
+
+		if d.nodes[c].kind != TableNode || d.nodes[c].origin != Dotted {
+			return Err(d.fail(at, "the key "+d.dotted(i)+" is "+describe(ref d.nodes[c])+", which dotted keys add nothing to"))
+		}
+
+		t = c
+	}
+
+	if d.child(t, d.parts[last]) >= 0 {
+		return Err(d.fail(at, "the key "+d.dotted(last)+" is defined twice"))
+	}
+
+	return d.add(t, ScalarNode, Whole, Some(d.parts[last]), at)
+}
+
+// value reads the value of node target, and the arrays and inline
+// tables in it, on a stack of those open and not by recursion: each
+// value read, the array or the inline table open last takes the next,
+// or closes.
+func (d mut document) value(target int) Result<(), Error> {
+	base := len(d.open)
+	n := target
+	for {
+		if d.at == len(d.text) {
+			return Err(d.fail(d.at, "a key's value is missing"))
+		}
+
+		match d.text[d.at] {
+			'[' => {
+				d.nodes[n].kind = ArrayNode
+				d.at += 1
+				d.open.Push(n)
+				d.skipBlank()?
+				if d.at < len(d.text) && d.text[d.at] == closeBracket {
+					d.at += 1
+					d.open.Pop()
+				} else {
+					n = d.add(n, ScalarNode, Whole, None, d.at)?
+					continue
+				}
+			},
+			'{' => {
+				d.nodes[n].kind = TableNode
+				d.at += 1
+				d.open.Push(n)
+				d.skipSpaces()
+				if d.at < len(d.text) && d.text[d.at] == closeBrace {
+					d.at += 1
+					d.open.Pop()
+				} else {
+					n = d.define(n)?
+					continue
+				}
+			},
+			_ => d.scalar(n)?,
+		}
+
+		for {
+			if len(d.open) == base {
+				return Ok(())
+			}
+
+			top := d.open[len(d.open)-1]
+			if d.nodes[top].kind == ArrayNode {
+				d.skipBlank()?
+				if d.at < len(d.text) && d.text[d.at] == comma {
+					d.at += 1
+					d.skipBlank()?
+					if d.at < len(d.text) && d.text[d.at] == closeBracket {
+						d.at += 1
+						d.open.Pop()
+						continue
+					}
+
+					n = d.add(top, ScalarNode, Whole, None, d.at)?
+					break
+				}
+
+				if d.at < len(d.text) && d.text[d.at] == closeBracket {
+					d.at += 1
+					d.open.Pop()
+					continue
+				}
+
+				return Err(d.fail(d.at, "an array's values are separated by commas and closed with ]"))
+			}
+
+			d.skipSpaces()
+			if d.at < len(d.text) && d.text[d.at] == comma {
+				d.at += 1
+				d.skipSpaces()
+				n = d.define(top)?
+				break
+			}
+
+			if d.at < len(d.text) && d.text[d.at] == closeBrace {
+				d.at += 1
+				d.open.Pop()
+				continue
+			}
+
+			return Err(d.fail(d.at, "an inline table's keys are separated by commas on one line and closed with }"))
+		}
+	}
+}
+
+// scalar reads a value that is no array and no table into the node given: a
+// string, a boolean, a number, a date or a time, which ends where a
+// value may end.
+func (d mut document) scalar(node int) Result<(), Error> {
+	at := d.at
+	c := d.text[d.at]
+	value := match {
+		c == quote => {
+			multiline := d.startsWith(multilineBasic)
+			d.basicString(multiline)?
+			String(string(d.scratch))
+		},
+		c == apostrophe => {
+			multiline := d.startsWith(multilineLiteral)
+			d.literalString(multiline)?
+			String(string(d.scratch))
+		},
+		d.startsWith(trueWord) => {
+			d.at += len(trueWord)
+			Boolean(true)
+		},
+		d.startsWith(falseWord) => {
+			d.at += len(falseWord)
+			Boolean(false)
+		},
+		isDigit(c) && d.datetimeAhead() => d.datetime()?,
+		isDigit(c) || c == plus || c == minus || c == 'i' || c == 'n' => d.number()?,
+		_ => return Err(d.fail(at, "a value is a string, a number, a boolean, a date or a time, an array or an inline table")),
+	}
+
+	if d.at < len(d.text) {
+		e := d.text[d.at]
+		if !(e == space || e == tab || e == newline || e == carriageReturn || e == hash || e == comma || e == closeBracket || e == closeBrace) {
+			return Err(d.fail(d.at, "a value ends before "+quoted(e)))
+		}
+	}
+
+	d.nodes[node].value = len(d.values)
+	d.values.Push(value)
+	return Ok(())
+}
+
+// key reads a key, its parts separated by dots, each bare or quoted,
+// into the document's parts and path.
+func (d mut document) key() Result<(), Error> {
+	d.parts.Clear()
+	d.path.Clear()
+	for {
+		d.skipSpaces()
+		from := len(d.path)
+		if d.at == len(d.text) {
+			return Err(d.fail(d.at, "a key is bare, letters, digits, _ and -, or quoted"))
+		}
+
+		c := d.text[d.at]
+		match {
+			c == quote => {
+				d.basicString(false)?
+				d.path.Extend(ref d.scratch)
+			},
+			c == apostrophe => {
+				d.literalString(false)?
+				d.path.Extend(ref d.scratch)
+			},
+			isBare(c) => {
+				run := d.at
+				for d.at < len(d.text) && isBare(d.text[d.at]) {
+					d.at += 1
+				}
+
+				d.path.Extend(ref d.text[run:d.at])
+			},
+			_ => return Err(d.fail(d.at, "a key is bare, letters, digits, _ and -, or quoted")),
+		}
+
+		d.parts.Push(span{from: from, to: len(d.path)})
+		d.skipSpaces()
+		if d.at == len(d.text) || d.text[d.at] != dot {
+			return Ok(())
+		}
+
+		d.at += 1
+	}
+}
+
+// basicString reads a basic string at its quote, one-line or
+// multi-line, into the scratch: its escapes replaced, in a multi-line
+// one the newline after its opener dropped, a backslash ending a line
+// joining it to the next text, and a line break written as a newline.
+func (d mut document) basicString(multiline bool) Result<(), Error> {
+	d.scratch.Clear()
+	d.at += if multiline { len(multilineBasic) } else { 1 }
+	if multiline {
+		d.skipNewline()
+	}
+
+	for {
+		if d.at == len(d.text) {
+			return Err(d.fail(d.at, "the text ends inside a string"))
+		}
+
+		c := d.text[d.at]
+		match {
+			c == quote => {
+				if !multiline {
+					d.at += 1
+					return Ok(())
+				}
+
+				if d.closing(quote)? {
+					return Ok(())
+				}
+			},
+			c == backslash => d.escape(multiline)?,
+			c == newline || c == carriageReturn => {
+				if !multiline {
+					return Err(d.fail(d.at, "a string ends on its line: a line break in it is \\n, or the string a multi-line one"))
+				}
+
+				d.lineBreak()?
+				d.scratch.Push(newline)
+			},
+			isControl(c) => return Err(d.fail(d.at, "a control character stands in a string as an escape")),
+			_ => {
+				d.scratch.Push(c)
+				d.at += 1
+			},
+		}
+	}
+}
+
+// literalString reads a literal string at its apostrophe, one-line or
+// multi-line, into the scratch: its text as it is, in a multi-line one
+// the newline after its opener dropped and a line break written as a
+// newline.
+func (d mut document) literalString(multiline bool) Result<(), Error> {
+	d.scratch.Clear()
+	d.at += if multiline { len(multilineLiteral) } else { 1 }
+	if multiline {
+		d.skipNewline()
+	}
+
+	for {
+		if d.at == len(d.text) {
+			return Err(d.fail(d.at, "the text ends inside a string"))
+		}
+
+		c := d.text[d.at]
+		match {
+			c == apostrophe => {
+				if !multiline {
+					d.at += 1
+					return Ok(())
+				}
+
+				if d.closing(apostrophe)? {
+					return Ok(())
+				}
+			},
+			c == newline || c == carriageReturn => {
+				if !multiline {
+					return Err(d.fail(d.at, "a literal string ends on its line, or is a multi-line one"))
+				}
+
+				d.lineBreak()?
+				d.scratch.Push(newline)
+			},
+			isControl(c) => return Err(d.fail(d.at, "a literal string holds no control character but a tab")),
+			_ => {
+				d.scratch.Push(c)
+				d.at += 1
+			},
+		}
+	}
+}
+
+// closing reads the run of quotes at the reader in a multi-line string,
+// and reports whether it closes it: three close it, after the one or two
+// more its text ends with; fewer are its text.
+func (d mut document) closing(mark byte) Result<bool, Error> {
+	run := d.at
+	for d.at < len(d.text) && d.text[d.at] == mark {
+		d.at += 1
+	}
+
+	count := d.at - run
+	if count < 3 {
+		for i := 0; i < count; i++ {
+			d.scratch.Push(mark)
+		}
+
+		return Ok(false)
+	}
+
+	if count > mostClosingQuotes {
+		return Err(d.fail(run, "a multi-line string holds no three quotes in a row, and ends with at most two before its closer"))
+	}
+
+	for i := 0; i < count-3; i++ {
+		d.scratch.Push(mark)
+	}
+
+	return Ok(true)
+}
+
+// escape reads the escape at a backslash in a basic string into the
+// scratch, or in a multi-line one a backslash that ends its line, which
+// drops the white space and the line breaks after it.
+func (d mut document) escape(multiline bool) Result<(), Error> {
+	at := d.at
+	if d.at+1 == len(d.text) {
+		return Err(d.fail(d.at, "the text ends inside a string"))
+	}
+
+	c := d.text[d.at+1]
+	if multiline && (c == space || c == tab || c == newline || c == carriageReturn) {
+		d.at += 1
+		for d.at < len(d.text) && (d.text[d.at] == space || d.text[d.at] == tab) {
+			d.at += 1
+		}
+
+		if d.at == len(d.text) || d.text[d.at] != newline && d.text[d.at] != carriageReturn {
+			return Err(d.fail(at, "a backslash ends a line, or begins an escape"))
+		}
+
+		for d.at < len(d.text) {
+			b := d.text[d.at]
+			if b == space || b == tab {
+				d.at += 1
+			} else if b == newline || b == carriageReturn {
+				d.lineBreak()?
+			} else {
+				break
+			}
+		}
+
+		return Ok(())
+	}
+
+	d.at += 2
+	match c {
+		'b' => d.scratch.Push(0x08),
+		't' => d.scratch.Push(tab),
+		'n' => d.scratch.Push(newline),
+		'f' => d.scratch.Push(0x0c),
+		'r' => d.scratch.Push(carriageReturn),
+		'"' => d.scratch.Push(quote),
+		'\\' => d.scratch.Push(backslash),
+		'u' => d.unicodeEscape(at, 4)?,
+		'U' => d.unicodeEscape(at, 8)?,
+		_ => return Err(d.fail(at, "an escape is \\b, \\t, \\n, \\f, \\r, \\\", \\\\, \\uXXXX or \\UXXXXXXXX")),
+	}
+
+	return Ok(())
+}
+
+// unicodeEscape reads the hexadecimal digits of \u or \U, a Unicode
+// scalar value, into the scratch.
+func (d mut document) unicodeEscape(at int, digits int) Result<(), Error> {
+	if d.at+digits > len(d.text) {
+		return Err(d.fail(at, "\\u is followed by four hexadecimal digits, \\U by eight"))
+	}
+
+	value := 0
+	for i := 0; i < digits; i++ {
+		digit := hexValue(d.text[d.at+i])
+		if digit < 0 {
+			return Err(d.fail(at, "\\u is followed by four hexadecimal digits, \\U by eight"))
+		}
+
+		value = value*16 + digit
+	}
+
+	if value > 0x10ffff || value >= 0xd800 && value <= 0xdfff {
+		return Err(d.fail(at, "an escape names a Unicode scalar value, no surrogate and none past U+10FFFF"))
+	}
+
+	d.at += digits
+	utf8.AppendRune(mut d.scratch, rune(value))
+	return Ok(())
+}
+
+// number reads an integer, decimal or in base 16, 8 or 2, or a float,
+// infinities and not-a-number among them.
+func (d mut document) number() Result<Value, Error> {
+	at := d.at
+	for d.at < len(d.text) && (isBare(d.text[d.at]) || d.text[d.at] == plus || d.text[d.at] == dot) {
+		d.at += 1
+	}
+
+	token := d.text[at:d.at]
+	unsigned := if len(token) > 0 && (token[0] == plus || token[0] == minus) { ref token[1:] } else { token }
+	match {
+		unsigned.Text() == infinityWord => return Ok(Float(if token[0] == minus { math.Inf(-1) } else { math.Inf(1) })),
+		unsigned.Text() == notANumberWord => return Ok(Float(math.NaN())),
+		token.HasPrefix(hexPrefix.Bytes()) => return Ok(Integer(d.based(at, ref token[2:], 16)?)),
+		token.HasPrefix(octalPrefix.Bytes()) => return Ok(Integer(d.based(at, ref token[2:], 8)?)),
+		token.HasPrefix(binaryPrefix.Bytes()) => return Ok(Integer(d.based(at, ref token[2:], 2)?)),
+		_ => {},
+	}
+
+	fraction := unsigned.Index(ref dot)
+	exponent := unsigned.IndexAny("eE".Bytes())
+	whole := match {
+		fraction.IsSome() => fraction ?? 0,
+		exponent.IsSome() => exponent ?? 0,
+		_ => len(unsigned),
+	}
+
+	if !digitsWithUnderscores(ref unsigned[:whole], 10) {
+		return Err(d.fail(at, "a number's digits are separated by single underscores, between digits"))
+	}
+
+	if whole > 1 && unsigned[0] == '0' {
+		return Err(d.fail(at, "a number has no leading zero"))
+	}
+
+	digits := []byte{}
+	for _, b := range token {
+		if *b != underscore {
+			digits.Push(*b)
+		}
+	}
+
+	if fraction.IsNone() && exponent.IsNone() {
+		return match strconv.ParseInt(digits.Text(), 10) {
+			Ok(n) => Ok(Integer(n)),
+			Err(_) => Err(d.fail(at, "an integer is a 64-bit one, from -9223372036854775808 to 9223372036854775807")),
+		}
+	}
+
+	end := exponent ?? len(unsigned)
+	if f := fraction {
+		if !digitsWithUnderscores(ref unsigned[f+1:end], 10) {
+			return Err(d.fail(at, "a float's fraction is digits after its point"))
+		}
+	}
+
+	if e := exponent {
+		rest := unsigned[e+1:]
+		if len(rest) > 0 && (rest[0] == plus || rest[0] == minus) {
+			rest = rest[1:]
+		}
+
+		if !digitsWithUnderscores(rest, 10) {
+			return Err(d.fail(at, "a float's exponent is digits after e, with a sign or none"))
+		}
+	}
+
+	return match strconv.ParseFloat(digits.Text()) {
+		Ok(f) => Ok(Float(f)),
+		Err(_) => Err(d.fail(at, "a float is one an f64 holds")),
+	}
+}
+
+// based reads the digits of an integer in base 16, 8 or 2 after its
+// prefix: no sign, single underscores between digits, and a value an
+// i64 holds.
+func (d ref document) based(at int, digits ref []byte, base int) Result<int, Error> {
+	if !digitsWithUnderscores(digits, base) {
+		return Err(d.fail(at, "an integer's digits in base "+strconv.Itoa(base)+" are separated by single underscores, between digits"))
+	}
+
+	value := 0
+	for _, b := range digits {
+		if *b == underscore {
+			continue
+		}
+
+		if value > (math.MaxInt-digitValue(*b, base))/base {
+			return Err(d.fail(at, "an integer is a 64-bit one, at most 9223372036854775807"))
+		}
+
+		value = value*base + digitValue(*b, base)
+	}
+
+	return Ok(value)
+}
+
+// datetimeAhead reports whether the digits at the reader begin a date,
+// four and a hyphen, or a time, two and a colon.
+func (d ref document) datetimeAhead() bool {
+	t := d.text
+	p := d.at
+	return p+4 < len(t) && isDigit(t[p+1]) && isDigit(t[p+2]) && isDigit(t[p+3]) && t[p+4] == minus || p+2 < len(t) && isDigit(t[p+1]) && t[p+2] == colon
+}
+
+// datetime reads an offset date-time, a local date-time, a local date
+// or a local time, as RFC 3339 writes them, with a space or a T between
+// the date and the time; a fraction of a second past nanoseconds is
+// truncated.
+func (d mut document) datetime() Result<Value, Error> {
+	at := d.at
+	if d.text[d.at+2] == colon {
+		return Ok(LocalTime(d.clock(at)?))
+	}
+
+	if d.at+dateLength > len(d.text) || !d.digitsAt(d.at, 4) || !d.digitsAt(d.at+5, 2) || d.text[d.at+7] != minus || !d.digitsAt(d.at+8, 2) {
+		return Err(d.fail(at, "a date is YYYY-MM-DD"))
+	}
+
+	year := d.numberAt(d.at, 4)
+	month := d.numberAt(d.at+5, 2)
+	day := d.numberAt(d.at+8, 2)
+	d.at += dateLength
+	if month < 1 || month > 12 {
+		return Err(d.fail(at, "a date's month is from 01 to 12"))
+	}
+
+	date := time.PlainDate.Of(year, months[month-1], day) ?? return Err(d.fail(at, "the date names no day of its month"))
+	var separator byte = if d.at < len(d.text) { d.text[d.at] } else { 0 }
+	timed := separator == 'T' || separator == 't' || separator == space && d.at+1 < len(d.text) && isDigit(d.text[d.at+1])
+	if !timed {
+		return Ok(LocalDate(date))
+	}
+
+	d.at += 1
+	clock := d.clock(at)?
+	if d.at < len(d.text) && (d.text[d.at] == 'Z' || d.text[d.at] == 'z') {
+		d.at += 1
+		return Ok(OffsetDateTime(d.instant(date, clock, 0), 0))
+	}
+
+	if d.at < len(d.text) && (d.text[d.at] == plus || d.text[d.at] == minus) {
+		sign := if d.text[d.at] == minus { -1 } else { 1 }
+		if d.at+6 > len(d.text) || !d.digitsAt(d.at+1, 2) || d.text[d.at+3] != colon || !d.digitsAt(d.at+4, 2) {
+			return Err(d.fail(at, "an offset is Z, or +HH:MM or -HH:MM"))
+		}
+
+		hours := d.numberAt(d.at+1, 2)
+		minutes := d.numberAt(d.at+4, 2)
+		if hours > 23 || minutes > 59 {
+			return Err(d.fail(at, "an offset's hours are from 00 to 23, its minutes from 00 to 59"))
+		}
+
+		d.at += 6
+		offset := sign * (hours*secondsPerHour + minutes*secondsPerMinute)
+		return Ok(OffsetDateTime(d.instant(date, clock, offset), offset))
+	}
+
+	return Ok(LocalDateTime(date.At(clock)))
+}
+
+// clock reads a time of day, HH:MM:SS and a fraction or none.
+func (d mut document) clock(at int) Result<time.PlainTime, Error> {
+	if d.at+clockLength > len(d.text) || !d.digitsAt(d.at, 2) || d.text[d.at+2] != colon || !d.digitsAt(d.at+3, 2) || d.text[d.at+5] != colon || !d.digitsAt(d.at+6, 2) {
+		return Err(d.fail(at, "a time is HH:MM:SS, its seconds written"))
+	}
+
+	hour := d.numberAt(d.at, 2)
+	minute := d.numberAt(d.at+3, 2)
+	second := d.numberAt(d.at+6, 2)
+	d.at += clockLength
+	nanosecond := 0
+	if d.at < len(d.text) && d.text[d.at] == dot {
+		d.at += 1
+		digits := 0
+		for d.at < len(d.text) && isDigit(d.text[d.at]) {
+			if digits < fractionDigits {
+				nanosecond = nanosecond*10 + int(d.text[d.at]-'0')
+			}
+
+			digits += 1
+			d.at += 1
+		}
+
+		if digits == 0 {
+			return Err(d.fail(at, "a fraction of a second is digits after its point"))
+		}
+
+		for i := digits; i < fractionDigits; i++ {
+			nanosecond *= 10
+		}
+	}
+
+	return match time.PlainTime.Of(hour, minute, second, nanosecond) {
+		Some(clock) => Ok(clock),
+		None => Err(d.fail(at, "a time's hours are from 00 to 23, its minutes and seconds from 00 to 59")),
+	}
+}
+
+// instant returns the instant a date and a time of day are at the offset
+// given, in seconds east of UTC.
+func (d ref document) instant(date time.PlainDate, clock time.PlainTime, offset int) time.Time {
+	utc := time.Date(date.Year(), date.Month(), date.Day(), clock.Hour(), clock.Minute(), clock.Second(), clock.Nanosecond()) ?? time.Unix(0, 0)
+	return utc.Add(time.Duration(-offset) * time.Second)
+}
+
+// digitsAt reports whether the text holds count digits at at.
+func (d ref document) digitsAt(at int, count int) bool {
+	if at+count > len(d.text) {
+		return false
+	}
+
+	for i := at; i < at+count; i++ {
+		if !isDigit(d.text[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// numberAt returns the decimal number of the count digits at at.
+func (d ref document) numberAt(at int, count int) int {
+	value := 0
+	for i := at; i < at+count; i++ {
+		value = value*10 + int(d.text[i]-'0')
+	}
+
+	return value
+}
+
+// valueAt builds the Value of node n and everything under it, taking
+// each value out of its node: a walk with a stack of frames, not
+// recursion, each table and array built from its children's values once
+// they are built, in the order the document gives them.
+func (d mut document) valueAt(n int) Value {
+	frames := []frame{frame{node: n, expanded: false}}
+	built := []Value{}
+	for {
+		f := frames.Pop() ?? break
+		kind := d.nodes[f.node].kind
+		if kind == ScalarNode {
+			built.Push(replace(mut d.values[d.nodes[f.node].value], Boolean(false)))
+			continue
+		}
+
+		if !f.expanded {
+			frames.Push(frame{node: f.node, expanded: true})
+			mark := len(d.order)
+			c := d.nodes[f.node].first
+			for c >= 0 {
+				d.order.Push(c)
+				c = d.nodes[c].next
+			}
+
+			for i := len(d.order) - 1; i >= mark; i-- {
+				frames.Push(frame{node: d.order[i], expanded: false})
+			}
+
+			d.order.Truncate(mark)
+			continue
+		}
+
+		count := d.nodes[f.node].count
+		if kind == ArrayNode {
+			items := make([]Value, 0, count)
+			for i := 0; i < count; i++ {
+				items.Push(built.Pop() ?? Boolean(false))
+			}
+
+			items.Reverse()
+			built.Push(Array(items))
+			continue
+		}
+
+		mark := len(d.order)
+		c := d.nodes[f.node].first
+		for c >= 0 {
+			d.order.Push(c)
+			c = d.nodes[c].next
+		}
+
+		fields := make([]Field, 0, count)
+		for i := len(d.order) - 1; i >= mark; i-- {
+			k := d.nodes[d.order[i]].key
+			fields.Push(Field{Key: string(d.keys[k.from:k.to]), Value: built.Pop() ?? Boolean(false)})
+		}
+
+		d.order.Truncate(mark)
+		fields.Reverse()
+		built.Push(Table(fields))
+	}
+
+	return built.Pop() ?? Boolean(false)
+}
+
+// add adds a node under parent, of the kind and origin given, its key
+// the part of the key read, or none for an array's element, and returns
+// its index; tables and arrays nested past maxDepth are refused.
+func (d mut document) add(parent int, kind nodeKind, made origin, key span?, at int) Result<int, Error> {
+	depth := d.nodes[parent].depth + 1
+	if depth > maxDepth {
+		return Err(d.fail(at, "tables and arrays nest deeper than "+strconv.Itoa(maxDepth)))
+	}
+
+	keySpan := span{from: len(d.keys), to: len(d.keys)}
+	if part := key {
+		d.keys.Extend(ref d.path[part.from:part.to])
+		keySpan.to = len(d.keys)
+	}
+
+	index := len(d.nodes)
+	d.nodes.Push(node{kind: kind, origin: made, key: keySpan, parent: parent, first: -1, last: -1, next: -1, count: 0, depth: depth, index: -1, taken: false, value: -1})
+	if d.nodes[parent].last < 0 {
+		d.nodes[parent].first = index
+	} else {
+		d.nodes[d.nodes[parent].last].next = index
+	}
+
+	d.nodes[parent].last = index
+	d.nodes[parent].count += 1
+	if key.IsSome() {
+		d.indexChild(parent, index)
+	}
+
+	return Ok(index)
+}
+
+// indexChild keeps the map of a table's keys once it has many: made
+// with every key when it first has more than many, added to after.
+func (d mut document) indexChild(parent int, child int) {
+	if d.nodes[parent].count <= many {
+		return
+	}
+
+	if d.nodes[parent].index < 0 {
+		d.nodes[parent].index = len(d.indexes)
+		keys := map[string]int{}
+		c := d.nodes[parent].first
+		for c >= 0 {
+			k := d.nodes[c].key
+			keys.Insert(d.keys[k.from:k.to].Text().Clone(), c)
+			c = d.nodes[c].next
+		}
+
+		d.indexes.Push(keys)
+		return
+	}
+
+	k := d.nodes[child].key
+	d.indexes[d.nodes[parent].index].Insert(d.keys[k.from:k.to].Text().Clone(), child)
+}
+
+// child returns the child of table t whose key is the part of the key
+// read, or -1: by looking at each while the table has few, through its
+// map once it has many.
+func (d ref document) child(t int, part span) int {
+	return d.childNamed(t, ref d.path[part.from:part.to])
+}
+
+// childNamed returns the child of the table given whose key is name, or -1.
+func (d ref document) childNamed(table int, name ref []byte) int {
+	n := ref d.nodes[table]
+	if n.index >= 0 {
+		return match d.indexes[n.index].Get(name.Text()) {
+			Some(c) => *c,
+			None => -1,
+		}
+	}
+
+	c := n.first
+	for c >= 0 {
+		k := d.nodes[c].key
+		if d.keys[k.from:k.to].Equal(name) {
+			return c
+		}
+
+		c = d.nodes[c].next
+	}
+
+	return -1
+}
+
+// dotted returns the parts of the key read up to part last, dotted, as
+// a message names them.
+func (d ref document) dotted(last int) string {
+	text := ""
+	for i := 0; i <= last; i++ {
+		if i > 0 {
+			text += "."
+		}
+
+		text += d.path[d.parts[i].from:d.parts[i].to].Text().Clone()
+	}
+
+	return text
+}
+
+// skipSpaces passes spaces and tabs.
+func (d mut document) skipSpaces() {
+	for d.at < len(d.text) && (d.text[d.at] == space || d.text[d.at] == tab) {
+		d.at += 1
+	}
+}
+
+// skipBlank passes white space, line breaks and comments between the
+// lines of the document.
+func (d mut document) skipBlank() Result<(), Error> {
+	for d.at < len(d.text) {
+		c := d.text[d.at]
+		match {
+			c == space || c == tab => d.at += 1,
+			c == newline || c == carriageReturn => d.lineBreak()?,
+			c == hash => d.comment()?,
+			_ => return Ok(()),
+		}
+	}
+
+	return Ok(())
+}
+
+// skipNewline passes the line break right after a multi-line string's
+// opener, which is not its text.
+func (d mut document) skipNewline() {
+	if d.at < len(d.text) && d.text[d.at] == newline {
+		d.at += 1
+	} else if d.at+1 < len(d.text) && d.text[d.at] == carriageReturn && d.text[d.at+1] == newline {
+		d.at += 2
+	}
+}
+
+// lineBreak passes a line break, \n or \r\n; a carriage return alone is
+// refused.
+func (d mut document) lineBreak() Result<(), Error> {
+	if d.text[d.at] == newline {
+		d.at += 1
+		return Ok(())
+	}
+
+	if d.at+1 < len(d.text) && d.text[d.at+1] == newline {
+		d.at += 2
+		return Ok(())
+	}
+
+	return Err(d.fail(d.at, "a line ends with \\n or \\r\\n, and a carriage return stands nowhere else"))
+}
+
+// comment passes a comment, from its # to the end of its line, which
+// holds no control character but a tab.
+func (d mut document) comment() Result<(), Error> {
+	for d.at < len(d.text) {
+		c := d.text[d.at]
+		if c == newline || c == carriageReturn && d.at+1 < len(d.text) && d.text[d.at+1] == newline {
+			return Ok(())
+		}
+
+		if isControl(c) {
+			return Err(d.fail(d.at, "a comment holds no control character but a tab"))
+		}
+
+		d.at += 1
+	}
+
+	return Ok(())
+}
+
+// endOfLine passes what may end a line after a key's value or a header:
+// white space and a comment, then a line break or the end of the text.
+func (d mut document) endOfLine() Result<(), Error> {
+	d.skipSpaces()
+	if d.at < len(d.text) && d.text[d.at] == hash {
+		d.comment()?
+	}
+
+	if d.at == len(d.text) {
+		return Ok(())
+	}
+
+	c := d.text[d.at]
+	if c != newline && c != carriageReturn {
+		return Err(d.fail(d.at, "a line holds one key and its value, or one header: "+quoted(c)+" comes after it"))
+	}
+
+	return d.lineBreak()
+}
+
+// startsWith reports whether the text at the reader starts with word.
+func (d ref document) startsWith(word ref string) bool {
+	return d.at+len(word) <= len(d.text) && d.text[d.at:d.at+len(word)].Text() == word
+}
+
+// firstInvalid returns where the first byte that is no UTF-8 stands.
+func (d ref document) firstInvalid() int {
+	at := 0
+	for at < len(d.text) {
+		r, n := utf8.DecodeRune(ref d.text[at:])
+		if r == utf8.RuneError && n <= 1 {
+			return at
+		}
+
+		at += n
+	}
+
+	return at
+}
+
+// fail returns the Error of a document that is not TOML, placed at the
+// byte at: its line and its column, in characters.
+func (d ref document) fail(at int, detail string) Error {
+	before := d.text[:min(at, len(d.text))]
+	line := 1 + before.Count("\n".Bytes())
+	start := match before.FindLast("\n".Bytes()) {
+		Some(last) => last + 1,
+		None => 0,
+	}
+
+	return Error{Kind: Syntax, Line: line, Column: 1 + utf8.RuneCount(ref before[start:]), Key: "", detail: detail}
+}
+
+// newDocument returns a document of the text given, read by parse.
+func newDocument(text ref []byte) document {
+	return document{text: text, at: 0, nodes: make([]node, 0, min(len(text)/bytesPerNode, mostReserved)+1), values: []Value{}, keys: make([]byte, 0, min(len(text)/bytesPerKey, mostReserved)+1), indexes: []map[string]int{}, open: []int{}, parts: []span{}, path: []byte{}, scratch: []byte{}, order: []int{}, where: []byte{}}
+}
+
+// describe says what a node is, for a message.
+func describe(entry ref node) string {
+	return match {
+		entry.kind == ScalarNode => "a value",
+		entry.kind == ArrayNode && entry.origin == Tables => "an array of tables",
+		entry.kind == ArrayNode => "an array",
+		entry.origin == Whole => "an inline table",
+		entry.origin == Dotted => "a table its dotted keys define",
+		_ => "a table",
+	}
+}
+
+// digitsWithUnderscores reports whether text is digits of base, one at
+// least, single underscores between them.
+func digitsWithUnderscores(text ref []byte, base int) bool {
+	if len(text) == 0 {
+		return false
+	}
+
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c == underscore {
+			if i == 0 || i == len(text)-1 || text[i-1] == underscore {
+				return false
+			}
+
+			continue
+		}
+
+		if digitValue(c, base) < 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+// digitValue returns c's value as a digit of base, or -1.
+func digitValue(c byte, base int) int {
+	value := hexValue(c)
+	return if value < base { value } else { -1 }
+}
+
+// hexValue returns c's value as a hexadecimal digit, or -1; any case.
+func hexValue(c byte) int {
+	return match {
+		c >= '0' && c <= '9' => int(c - '0'),
+		c >= 'a' && c <= 'f' => int(c-'a') + 10,
+		c >= 'A' && c <= 'F' => int(c-'A') + 10,
+		_ => -1,
+	}
+}
+
+// quoted returns a byte as a message shows it, between quotes.
+func quoted(c byte) string {
+	return strconv.Quote(string([]byte{c}))
+}

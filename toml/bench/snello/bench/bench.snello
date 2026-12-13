@@ -1,0 +1,7 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package bench measures x/toml on the rows its README lists;
+// toml/bench/go measures Go's BurntSushi/toml on the same document.
+package bench
