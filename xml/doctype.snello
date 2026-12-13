@@ -1,0 +1,744 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import "unicode/utf8"
+
+// The keywords of a document type declaration.
+const doctypeOpen = "<!DOCTYPE"
+const elementOpen = "<!ELEMENT"
+const attributeListOpen = "<!ATTLIST"
+const entityOpen = "<!ENTITY"
+const notationOpen = "<!NOTATION"
+const commentOpen = "<!--"
+const instructionOpen = "<?"
+const sectionOpen = "<!["
+const systemKeyword = "SYSTEM"
+const publicKeyword = "PUBLIC"
+const notationDataKeyword = "NDATA"
+const emptyKeyword = "EMPTY"
+const anyKeyword = "ANY"
+const textKeyword = "#PCDATA"
+const requiredKeyword = "#REQUIRED"
+const impliedKeyword = "#IMPLIED"
+const fixedKeyword = "#FIXED"
+const cdataKeyword = "CDATA"
+const notationKeyword = "NOTATION"
+
+// tokenizedTypes are the types of an attribute whose value is a name
+// or names, or a name token or tokens.
+var tokenizedTypes = []string{"ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NMTOKEN", "NMTOKENS"}
+
+// What a step through the internal subset met.
+enum declared {
+	// Declared is a declaration, a comment, a processing instruction or
+	// white space passed, and the byte after it.
+	Declared(next int)
+	// Parameter is a parameter entity whose text is read next, as
+	// declarations, and the byte after the reference to it.
+	Parameter(entity int, next int)
+	// Closed is the ] that ends the internal subset, and the byte after
+	// it.
+	Closed(next int)
+}
+
+// An entity the internal subset declared.
+struct entity {
+	name     string
+	text     []byte // its replacement text, for an internal entity
+	external bool   // declared with an external identifier: never read
+	unparsed bool   // declared with NDATA, an entity of another format
+	plain    bool   // its text holds no <, & or ]: character data as it stands
+}
+
+// An attribute an attribute list declared: its name, whether its type
+// is CDATA, and its default value, normalized, when it has one.
+struct attributeDefault {
+	name  string
+	cdata bool
+	value string?
+}
+
+// The attributes an element's attribute lists declared, as a start tag
+// reads them: those with a default value, which a tag that does not give
+// them is given, the names of those whose type is other than CDATA,
+// whose values a tag gives are collapsed, and the name of each, so that
+// the first declaration of a name is the one that holds. An attribute of
+// CDATA with no default changes no tag, and a tag reads no more of the
+// list than what it gives and what it is given.
+struct attributeList {
+	defaulted []attributeDefault
+	collapsed map[string]bool
+	declared  map[string]bool
+}
+
+// declares reports whether the list declares the attribute name, found
+// in the set of the names it declares, so that a list of many is read
+// in time linear in them.
+func (l ref attributeList) declares(name ref string) bool {
+	return l.declared.Contains(name)
+}
+
+// add adds an attribute to the list, the first of its name.
+func (l mut attributeList) add(attribute attributeDefault) {
+	l.declared.Insert(attribute.name.Clone(), true)
+	if !attribute.cdata {
+		l.collapsed.Insert(attribute.name.Clone(), true)
+	}
+
+	if attribute.value.IsSome() {
+		l.defaulted.Push(attribute)
+	}
+}
+
+// A parameter entity's text read as declarations, and how far.
+struct unit {
+	text   []byte
+	at     int
+	entity int
+}
+
+// The document type declaration as the Decoder read it: whether there
+// is one, whether it names an external subset, the standalone
+// declaration, and what its internal subset declared, until a
+// parameter entity it did not read, after which a document that is not
+// standalone has its entity and attribute list declarations passed
+// over, as section 5.1 says.
+struct doctype {
+	declared       bool
+	external       bool
+	standalone     bool
+	referenced     bool            // the internal subset refers to a parameter entity
+	skipped        bool            // ... one it did not read
+	general        []entity
+	generalIndex   map[string]int
+	parameters     []entity
+	parameterIndex map[string]int
+	lists          []attributeList
+	listIndex      map[string]int
+}
+
+// mustDeclare reports whether an entity referred to must be declared:
+// in a document without an external subset whose internal subset
+// refers to no parameter entity, or a standalone one, by the constraint
+// Entity Declared.
+func (dtd ref doctype) mustDeclare() bool {
+	return dtd.standalone || !dtd.external && !dtd.referenced
+}
+
+// processing reports whether entity and attribute list declarations are
+// read: until a parameter entity is not read, or always in a
+// standalone document.
+func (dtd ref doctype) processing() bool {
+	return !dtd.skipped || dtd.standalone
+}
+
+// parse reads the document type declaration text[from:to], from
+// <!DOCTYPE to its >: its name, its external identifier, which it does
+// not read, and its internal subset.
+func (dtd mut doctype) parse(text ref []byte, from int, to int, spend mut budget) Result<(), fault> {
+	limit := to - 1
+	if text[limit] != greaterThan {
+		return Err(syntax(to, "the text ends inside the document type declaration"))
+	}
+
+	dtd.declared = true
+	p := from + len(doctypeOpen)
+	if p == limit || !isSpace(text[p]) {
+		return Err(syntax(p, "white space comes after <!DOCTYPE"))
+	}
+
+	p = skipSpace(text, p, limit)
+	end := nameEnd(text, p, limit)
+	if end == p {
+		return Err(syntax(p, "the document type declaration names the root element"))
+	}
+
+	q := skipSpace(text, end, limit)
+	if q > end && (startsWith(text, q, limit, systemKeyword) || startsWith(text, q, limit, publicKeyword)) {
+		q = skipSpace(text, externalId(text, q, limit, false)?, limit)
+		dtd.external = true
+	}
+
+	if q < limit && text[q] == openBracket {
+		q = skipSpace(text, dtd.subset(text, q+1, limit, spend)?, limit)
+	}
+
+	if q != limit {
+		return Err(unexpected(text, q, "the document type declaration ends with >"))
+	}
+
+	return Ok(())
+}
+
+// subset reads the internal subset from from, its declarations and the
+// texts of the parameter entities it refers to between them, each on a
+// stack of the texts being read, and returns the byte after its ].
+func (dtd mut doctype) subset(text ref []byte, from int, limit int, spend mut budget) Result<int, fault> {
+	units := []unit{}
+	p := from
+	reference := from
+	for {
+		var step declared = Declared(0)
+		if len(units) == 0 {
+			step = dtd.declaration(text, p, limit, true, spend)?
+		} else {
+			top := len(units) - 1
+			if units[top].at >= len(units[top].text) {
+				units.Pop()
+				continue
+			}
+
+			step = match dtd.declaration(ref units[top].text, units[top].at, len(units[top].text), false, spend) {
+				Ok(s) => s,
+				Err(f) => return Err(fault{kind: f.kind, at: reference, detail: f.detail}),
+			}
+		}
+
+		match step {
+			Declared(next) => match len(units) {
+				0 => p = next,
+				_ => units[len(units)-1].at = next,
+			},
+			Parameter(entity, next) => {
+				if len(units) == 0 {
+					reference = skipSpace(text, p, limit)
+					p = next
+				} else {
+					units[len(units)-1].at = next
+				}
+
+				for _, u := range ref units {
+					if u.entity == entity {
+						return Err(syntax(reference, "the parameter entity %"+dtd.parameters[entity].name+"; refers to itself"))
+					}
+				}
+
+				spend.spend(len(dtd.parameters[entity].text), reference)?
+				units.Push(unit{text: dtd.parameters[entity].text.Clone(), at: 0, entity: entity})
+			},
+			Closed(next) => return Ok(next),
+		}
+	}
+}
+
+// declaration reads what stands at at in the internal subset, the
+// document's or a parameter entity's text: white space, a markup
+// declaration, a comment, a processing instruction, a reference to a
+// parameter entity, or the subset's ].
+func (dtd mut doctype) declaration(text ref []byte, at int, limit int, document bool, spend mut budget) Result<declared, fault> {
+	p := skipSpace(text, at, limit)
+	if p == limit {
+		if document {
+			return Err(syntax(p, "the internal subset ends with ]"))
+		}
+
+		return Ok(Declared(p))
+	}
+
+	c := text[p]
+	return match {
+		c == closeBracket => match document {
+			true => Ok(Closed(p + 1)),
+			false => Err(syntax(p, "a parameter entity's text holds whole declarations")),
+		},
+		c == percent => dtd.parameterReference(text, p, limit),
+		startsWith(text, p, limit, commentOpen) => Ok(Declared(commentEnd(text, p, limit)?)),
+		startsWith(text, p, limit, instructionOpen) => {
+			_, _, _, next := instructionEnd(text, p, limit)?
+			Ok(Declared(next))
+		},
+		startsWith(text, p, limit, elementOpen) => Ok(Declared(elementDeclaration(text, p, limit)?)),
+		startsWith(text, p, limit, attributeListOpen) => Ok(Declared(dtd.attributeListDeclaration(text, p, limit, spend)?)),
+		startsWith(text, p, limit, entityOpen) => Ok(Declared(dtd.entityDeclaration(text, p, limit)?)),
+		startsWith(text, p, limit, notationOpen) => Ok(Declared(notationDeclaration(text, p, limit)?)),
+		startsWith(text, p, limit, sectionOpen) => Err(syntax(p, "a conditional section stands only in the external subset")),
+		_ => Err(unexpected(text, p, "the internal subset holds markup declarations, comments, processing instructions and parameter entity references")),
+	}
+}
+
+// parameterReference reads the reference to a parameter entity at at,
+// between declarations: one declared and internal is read next; one
+// external, or not declared in a document that need not declare it, is
+// not read, and the declarations after it are passed over.
+func (dtd mut doctype) parameterReference(text ref []byte, at int, limit int) Result<declared, fault> {
+	from := at + 1
+	end := nameEnd(text, from, limit)
+	if end == from || end == limit || text[end] != semicolon {
+		return Err(syntax(at, "a % begins a parameter entity reference, a name between % and ;"))
+	}
+
+	dtd.referenced = true
+	name := text[from:end].Text()
+	match dtd.parameterIndex.Get(name) {
+		Some(index) => {
+			if dtd.parameters[*index].external {
+				dtd.skipped = true
+				return Ok(Declared(end + 1))
+			}
+
+			return Ok(Parameter(*index, end+1))
+		},
+		None => {
+			if dtd.standalone {
+				return Err(syntax(at, "the parameter entity %"+name+"; is not declared"))
+			}
+
+			dtd.skipped = true
+			return Ok(Declared(end + 1))
+		},
+	}
+}
+
+// attributeListDeclaration reads the attribute list declaration at at
+// and returns the byte after it, recording each attribute's type and
+// default value, the first declaration of an attribute the one that
+// holds.
+func (dtd mut doctype) attributeListDeclaration(text ref []byte, at int, limit int, spend mut budget) Result<int, fault> {
+	p := spaceAfter(text, at+len(attributeListOpen), limit, "<!ATTLIST")?
+	end := nameEnd(text, p, limit)
+	if end == p {
+		return Err(unexpected(text, p, "an attribute list declaration names its element"))
+	}
+
+	element := text[p:end].Text()
+	recording := dtd.processing()
+	list := match dtd.listIndex.Get(element) {
+		Some(index) => *index,
+		None => -1,
+	}
+
+	if recording && list < 0 {
+		list = len(dtd.lists)
+		dtd.listIndex.Insert(element.Clone(), list)
+		dtd.lists.Push(attributeList{defaulted: []attributeDefault{}, collapsed: map[string]bool{}, declared: map[string]bool{}})
+	}
+
+	p = end
+	for {
+		q := skipSpace(text, p, limit)
+		if q < limit && text[q] == greaterThan {
+			return Ok(q + 1)
+		}
+
+		if q == p {
+			return Err(unexpected(text, q, "white space comes before each attribute's definition"))
+		}
+
+		nameStop := nameEnd(text, q, limit)
+		if nameStop == q {
+			return Err(unexpected(text, q, "an attribute's definition begins with its name"))
+		}
+
+		name := text[q:nameStop].Text()
+		p = spaceAfter(text, nameStop, limit, "an attribute's name")?
+		cdata, typeEnd := attributeType(text, p, limit)?
+		p = spaceAfter(text, typeEnd, limit, "an attribute's type")?
+		var value string? = None
+		if startsWith(text, p, limit, requiredKeyword) && nameEnd(text, p+1, limit) == p+len(requiredKeyword) {
+			p += len(requiredKeyword)
+		} else if startsWith(text, p, limit, impliedKeyword) && nameEnd(text, p+1, limit) == p+len(impliedKeyword) {
+			p += len(impliedKeyword)
+		} else {
+			if startsWith(text, p, limit, fixedKeyword) && nameEnd(text, p+1, limit) == p+len(fixedKeyword) {
+				p = spaceAfter(text, p+len(fixedKeyword), limit, "#FIXED")?
+			}
+
+			close := literalEnd(text, p, limit)?
+			normalized := []byte{}
+			frames := []frame{}
+			attributeValue(mut normalized, text, p+1, close-1, dtd, mut frames, ref []entityInput{}, spend)?
+			stop := len(normalized)
+			if !cdata {
+				stop = collapse(mut normalized, 0, stop)
+			}
+
+			value = Some(string(normalized[:stop]))
+			p = close
+		}
+
+		if recording && !dtd.lists[list].declares(name) {
+			dtd.lists[list].add(attributeDefault{name: name.Clone(), cdata: cdata, value: value})
+		}
+	}
+}
+
+// entityDeclaration reads the entity declaration at at and returns the
+// byte after it, recording the entity, the first declaration of a name
+// the one that holds.
+func (dtd mut doctype) entityDeclaration(text ref []byte, at int, limit int) Result<int, fault> {
+	p := spaceAfter(text, at+len(entityOpen), limit, "<!ENTITY")?
+	parameter := false
+	if p < limit && text[p] == percent {
+		parameter = true
+		p = spaceAfter(text, p+1, limit, "the % of a parameter entity's declaration")?
+	}
+
+	end := nameEnd(text, p, limit)
+	if end == p {
+		return Err(unexpected(text, p, "an entity declaration names its entity"))
+	}
+
+	name := text[p:end].Text()
+	if text[p:end].Find(":".Bytes()).IsSome() {
+		return Err(fault{kind: Namespace, at: p, detail: "an entity's name cannot hold a colon"})
+	}
+
+	p = spaceAfter(text, end, limit, "an entity's name")?
+	declaration := entity{name: name.Clone(), text: []byte{}, external: false, unparsed: false, plain: false}
+	if p < limit && (text[p] == quote || text[p] == apostrophe) {
+		value, next := entityValue(text, p, limit)?
+		declaration.plain = value.IndexAny("<&]".Bytes()).IsNone()
+		declaration.text = value
+		p = next
+	} else {
+		p = externalId(text, p, limit, false)?
+		declaration.external = true
+		q := skipSpace(text, p, limit)
+		if q > p && startsWith(text, q, limit, notationDataKeyword) {
+			if parameter {
+				return Err(syntax(q, "a parameter entity is never unparsed: NDATA is for a general entity"))
+			}
+
+			q = spaceAfter(text, q+len(notationDataKeyword), limit, "NDATA")?
+			stop := nameEnd(text, q, limit)
+			if stop == q {
+				return Err(unexpected(text, q, "NDATA names a notation"))
+			}
+
+			declaration.unparsed = true
+			p = stop
+		}
+	}
+
+	p = skipSpace(text, p, limit)
+	if p == limit || text[p] != greaterThan {
+		return Err(unexpected(text, p, "an entity declaration ends with >"))
+	}
+
+	if !dtd.processing() || !parameter && predefined(name.Bytes()).IsSome() {
+		return Ok(p + 1)
+	}
+
+	if parameter {
+		if !dtd.parameterIndex.Contains(name) {
+			dtd.parameterIndex.Insert(name.Clone(), len(dtd.parameters))
+			dtd.parameters.Push(declaration)
+		}
+	} else if !dtd.generalIndex.Contains(name) {
+		dtd.generalIndex.Insert(name.Clone(), len(dtd.general))
+		dtd.general.Push(declaration)
+	}
+
+	return Ok(p + 1)
+}
+
+// elementDeclaration checks the element type declaration at at and
+// returns the byte after it: its content is EMPTY, ANY, mixed or a
+// model of elements, which a stack of open groups reads, not
+// recursion.
+func elementDeclaration(text ref []byte, at int, limit int) Result<int, fault> {
+	p := spaceAfter(text, at+len(elementOpen), limit, "<!ELEMENT")?
+	end := nameEnd(text, p, limit)
+	if end == p {
+		return Err(unexpected(text, p, "an element type declaration names its element"))
+	}
+
+	p = spaceAfter(text, end, limit, "an element type's name")?
+	word := nameEnd(text, p, limit)
+	if word > p {
+		if text[p:word].Text() != emptyKeyword && text[p:word].Text() != anyKeyword {
+			return Err(syntax(p, "an element's content is EMPTY, ANY or a model between ( and )"))
+		}
+
+		p = word
+	} else if p < limit && text[p] == '(' {
+		p = contentModel(text, p, limit)?
+	} else {
+		return Err(unexpected(text, p, "an element's content is EMPTY, ANY or a model between ( and )"))
+	}
+
+	p = skipSpace(text, p, limit)
+	if p == limit || text[p] != greaterThan {
+		return Err(unexpected(text, p, "an element type declaration ends with >"))
+	}
+
+	return Ok(p + 1)
+}
+
+// contentModel checks the model of content at its ( at at, mixed
+// content or children, and returns the byte after it.
+func contentModel(text ref []byte, at int, limit int) Result<int, fault> {
+	p := skipSpace(text, at+1, limit)
+	if startsWith(text, p, limit, textKeyword) {
+		p = skipSpace(text, p+len(textKeyword), limit)
+		names := 0
+		for p < limit && text[p] == '|' {
+			p = skipSpace(text, p+1, limit)
+			end := nameEnd(text, p, limit)
+			if end == p {
+				return Err(unexpected(text, p, "an element's name comes after | in mixed content"))
+			}
+
+			names += 1
+			p = skipSpace(text, end, limit)
+		}
+
+		if p == limit || text[p] != ')' {
+			return Err(unexpected(text, p, "mixed content ends with )"))
+		}
+
+		p += 1
+		if p < limit && text[p] == '*' {
+			return Ok(p + 1)
+		}
+
+		if names > 0 {
+			return Err(syntax(p, "mixed content that names elements ends with )*"))
+		}
+
+		return Ok(p)
+	}
+
+	separators := []byte{0} // the separator of each open group, 0 until its first
+	expectParticle := true
+	for {
+		p = skipSpace(text, p, limit)
+		if p == limit {
+			return Err(syntax(p, "the text ends inside a content model"))
+		}
+
+		c := text[p]
+		if expectParticle {
+			if c == '(' {
+				separators.Push(0)
+				p += 1
+				continue
+			}
+
+			end := nameEnd(text, p, limit)
+			if end == p {
+				return Err(unexpected(text, p, "a content model names elements and groups between ( and )"))
+			}
+
+			p = occurrence(text, end, limit)
+			expectParticle = false
+			continue
+		}
+
+		top := len(separators) - 1
+		match {
+			c == ')' => {
+				separators.Pop()
+				p = occurrence(text, p+1, limit)
+				if len(separators) == 0 {
+					return Ok(p)
+				}
+			},
+			c == '|' || c == ',' => {
+				if separators[top] != 0 && separators[top] != c {
+					return Err(syntax(p, "a group of a content model is a choice, with |, or a sequence, with ,, not both"))
+				}
+
+				separators[top] = c
+				p += 1
+				expectParticle = true
+			},
+			_ => return Err(unexpected(text, p, "a content model separates its particles with | or ,")),
+		}
+	}
+}
+
+// occurrence passes the ?, * or + after a particle, if there is one.
+func occurrence(text ref []byte, at int, limit int) int {
+	if at < limit && (text[at] == '?' || text[at] == '*' || text[at] == '+') {
+		return at + 1
+	}
+
+	return at
+}
+
+// attributeType reads an attribute's type at at, and returns whether it
+// is CDATA and the byte after it.
+func attributeType(text ref []byte, at int, limit int) Result<(bool, int), fault> {
+	if at < limit && text[at] == '(' {
+		return Ok((false, enumeration(text, at, limit, true)?))
+	}
+
+	end := nameEnd(text, at, limit)
+	word := text[at:end].Text()
+	return match {
+		word == cdataKeyword => Ok((true, end)),
+		tokenizedTypes.Contains(word) => Ok((false, end)),
+		word == notationKeyword => {
+			p := spaceAfter(text, end, limit, "NOTATION")?
+			if p == limit || text[p] != '(' {
+				return Err(unexpected(text, p, "NOTATION lists its notations between ( and )"))
+			}
+
+			Ok((false, enumeration(text, p, limit, false)?))
+		},
+		_ => Err(unexpected(text, at, "an attribute's type is CDATA, ID, IDREF, IDREFS, ENTITY, ENTITIES, NMTOKEN, NMTOKENS, NOTATION or a list between ( and )")),
+	}
+}
+
+// enumeration reads a list of name tokens, or of names, between ( and
+// ) at at, separated by |, and returns the byte after it.
+func enumeration(text ref []byte, at int, limit int, tokens bool) Result<int, fault> {
+	p := at
+	for {
+		p = skipSpace(text, p+1, limit)
+		end := if tokens { tokenEnd(text, p, limit) } else { nameEnd(text, p, limit) }
+		if end == p {
+			return Err(unexpected(text, p, "a list of values names each between ( and ), separated by |"))
+		}
+
+		p = skipSpace(text, end, limit)
+		if p < limit && text[p] == ')' {
+			return Ok(p + 1)
+		}
+
+		if p == limit || text[p] != '|' {
+			return Err(unexpected(text, p, "a list of values separates them with |"))
+		}
+	}
+}
+
+// notationDeclaration checks the notation declaration at at and returns
+// the byte after it.
+func notationDeclaration(text ref []byte, at int, limit int) Result<int, fault> {
+	p := spaceAfter(text, at+len(notationOpen), limit, "<!NOTATION")?
+	end := nameEnd(text, p, limit)
+	if end == p {
+		return Err(unexpected(text, p, "a notation declaration names its notation"))
+	}
+
+	if text[p:end].Find(":".Bytes()).IsSome() {
+		return Err(fault{kind: Namespace, at: p, detail: "a notation's name cannot hold a colon"})
+	}
+
+	p = spaceAfter(text, end, limit, "a notation's name")?
+	p = skipSpace(text, externalId(text, p, limit, true)?, limit)
+	if p == limit || text[p] != greaterThan {
+		return Err(unexpected(text, p, "a notation declaration ends with >"))
+	}
+
+	return Ok(p + 1)
+}
+
+// externalId reads the external identifier at at, SYSTEM and a system
+// literal, or PUBLIC, a public identifier and a system literal, and
+// returns the byte after it; a notation's may be PUBLIC and its
+// identifier alone.
+func externalId(text ref []byte, at int, limit int, publicAlone bool) Result<int, fault> {
+	if startsWith(text, at, limit, systemKeyword) {
+		p := spaceAfter(text, at+len(systemKeyword), limit, "SYSTEM")?
+		return literalEnd(text, p, limit)
+	}
+
+	if !startsWith(text, at, limit, publicKeyword) {
+		return Err(unexpected(text, at, "an external identifier begins with SYSTEM or PUBLIC"))
+	}
+
+	p := spaceAfter(text, at+len(publicKeyword), limit, "PUBLIC")?
+	close := literalEnd(text, p, limit)?
+	for i := p + 1; i < close-1; i++ {
+		c := text[i]
+		if c >= asciiLimit || asciiClasses[c]&classPublicId == 0 {
+			return Err(syntax(i, "a public identifier holds letters, digits, white space and -'()+,./:=?;!*#@$_%"))
+		}
+	}
+
+	q := skipSpace(text, close, limit)
+	if publicAlone && (q == limit || text[q] != quote && text[q] != apostrophe) {
+		return Ok(close)
+	}
+
+	if q == close {
+		return Err(unexpected(text, q, "white space comes between a public identifier and its system literal"))
+	}
+
+	return literalEnd(text, q, limit)
+}
+
+// literalEnd returns the byte after the literal at at, its text between
+// two quotes or two apostrophes.
+func literalEnd(text ref []byte, at int, limit int) Result<int, fault> {
+	if at == limit || text[at] != quote && text[at] != apostrophe {
+		return Err(unexpected(text, at, "a literal stands between quotes"))
+	}
+
+	closing := text[at]
+	for p := at + 1; p < limit; p++ {
+		if text[p] == closing {
+			return Ok(p + 1)
+		}
+	}
+
+	return Err(syntax(limit, "the text ends inside a literal"))
+}
+
+// entityValue reads the entity's value at at and returns its
+// replacement text and the byte after it: a character reference is
+// replaced by its character, an entity reference kept as it is, to be
+// replaced where the entity is used, and a parameter entity reference
+// refused, since the internal subset holds none inside a declaration.
+func entityValue(text ref []byte, at int, limit int) Result<([]byte, int), fault> {
+	closing := text[at]
+	value := []byte{}
+	p := at + 1
+	for p < limit {
+		c := text[p]
+		if c == closing {
+			return Ok((value, p+1))
+		}
+
+		match {
+			c == percent => return Err(syntax(p, "the internal subset holds no parameter entity reference inside a declaration")),
+			c == ampersand => match readReference(text, p, limit)? {
+				Character(r, next) => {
+					utf8.AppendRune(mut value, r)
+					p = next
+				},
+				Named(_, _, next) => {
+					value.Extend(ref text[p:next])
+					p = next
+				},
+			},
+			_ => {
+				value.Push(c)
+				p += 1
+			},
+		}
+	}
+
+	return Err(syntax(limit, "the text ends inside an entity's value"))
+}
+
+// spaceAfter returns where the white space at at, after what, ends, and
+// refuses none there.
+func spaceAfter(text ref []byte, at int, limit int, what string) Result<int, fault> {
+	if at == limit || !isSpace(text[at]) {
+		return Err(unexpected(text, at, "white space comes after "+what))
+	}
+
+	return Ok(skipSpace(text, at, limit))
+}
+
+// unexpected returns the fault of what stands at at, which is not
+// wanted, said as a parameter entity reference where the internal
+// subset holds none.
+func unexpected(text ref []byte, at int, wanted string) fault {
+	if at < len(text) && text[at] == percent {
+		return syntax(at, "the internal subset holds no parameter entity reference inside a declaration")
+	}
+
+	return syntax(at, wanted)
+}
+
+// newDoctype returns the declarations of a document without any.
+func newDoctype() doctype {
+	return doctype{declared: false, external: false, standalone: false, referenced: false, skipped: false, general: []entity{}, generalIndex: map[string]int{}, parameters: []entity{}, parameterIndex: map[string]int{}, lists: []attributeList{}, listIndex: map[string]int{}}
+}

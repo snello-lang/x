@@ -33,6 +33,7 @@ make generate # each package's generate program, which writes its table.snello
 make bench    # every package's benchmark rows in Snello and in Go, COUNT runs each; BENCHED picks packages
 make bench-http                      # x/http, fasthttp and net/http under wrk
 make bench-silesia SILESIA=DIRECTORY # x/compress and Go on the Silesia corpus, a download
+make xml-suite                       # the W3C XML Conformance Test Suite, a download, which make test then runs
 make release-prepare VERSION=X.Y.Z   # a release's changelog, for its pull request
 make release-dry-run                 # what the release workflow does on a tag, publishing nothing
 ```
@@ -51,6 +52,7 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | `regexp/` | Regular expressions in linear time: `docs/design.md` its design, `README.md` its use and measurements, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
 | `url/` | URLs as RFC 3986 defines them, and query strings: `docs/design.md` its design, `README.md` its use and measurements, `bench/` Snello's rows and their Go twins |
 | `uuid/` | UUIDs as RFC 9562 defines them: `docs/design.md` its design, `README.md` its use and measurements, `bench/` Snello's rows and their Go twins, Google's `uuid` |
+| `xml/` | XML 1.0 and its namespaces, read and written: `docs/design.md` its design, `README.md` its use, its conformance and its measurements, `bench/` Snello's rows and their Go twins, Go's `encoding/xml`; the W3C XML Conformance Test Suite its tests read is not kept here: `make xml-suite` fetches it, its archive checked by its SHA-256 |
 | `_examples/` | A program for each package, a module of its own that uses the packages as a program does, each with the output it must print in `expected.txt`; `make examples` runs them against this checkout, and `_release/verify.sh` against a release fetched by version |
 | `Makefile` | The commands above, over every package |
 | `.gitattributes` | LF line endings everywhere, the bytes of `mime/testdata` kept as they are, GitHub's highlighting of Snello, and `export-ignore` on all a program fetching `x` does not need to build: a release holds `snello.mod`, `LICENSE` and the packages' Snello files, and nothing else, no README, design note, script, `testdata` directory, benchmark or example |

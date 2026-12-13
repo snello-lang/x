@@ -1,0 +1,55 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"expect"
+	"strings"
+)
+
+// A token lends its kind, its name with its namespace and prefix, its
+// attributes in order, the defaults after those written, an attribute
+// by its name, and its text.
+func TestTokenParts() {
+	source := strings.NewReader("<!DOCTYPE p:a [<!ATTLIST p:a d CDATA 'x'>]><p:a xmlns:p='urn:p' p:b='1' c='2'>text<!--c--><?t i?></p:a>".Clone())
+	d := NewDecoder(mut source)
+
+	directive := expect.IsOk(d.Token()) ?? return
+	expect.Equal(directive.Kind(), Directive)
+	expect.Equal(directive.Text(), "DOCTYPE p:a [<!ATTLIST p:a d CDATA 'x'>]")
+
+	start := expect.IsOk(d.Token()) ?? return
+	expect.Equal(start.Kind(), StartElement)
+	name := start.Name()
+	expect.Equal(name.Space, "urn:p")
+	expect.Equal(name.Prefix, "p")
+	expect.Equal(name.Local, "a")
+	written := []string{}
+	for attr := range start.Attrs() {
+		written.Push(attr.Name.Space + "|" + attr.Name.Prefix + "|" + attr.Name.Local + "=" + attr.Value)
+	}
+
+	expect.EqualSlice(ref written, ref []string{"http://www.w3.org/2000/xmlns/|xmlns|p=urn:p", "urn:p|p|b=1", "||c=2", "||d=x"})
+	expect.Equal(start.Attr("urn:p", "b") ?? "", "1")
+	expect.Equal(start.Attr("", "d") ?? "", "x")
+	expect.IsNone(start.Attr("", "b"))
+	expect.Equal(start.Text(), "")
+
+	text := expect.IsOk(d.Token()) ?? return
+	expect.Equal(text.Kind(), CharData)
+	expect.Equal(text.Text(), "text")
+	comment := expect.IsOk(d.Token()) ?? return
+	expect.Equal(comment.Kind(), Comment)
+	expect.Equal(comment.Text(), "c")
+	instruction := expect.IsOk(d.Token()) ?? return
+	expect.Equal(instruction.Kind(), ProcInst)
+	expect.Equal(instruction.Name().Local, "t")
+	expect.Equal(instruction.Text(), "i")
+	end := expect.IsOk(d.Token()) ?? return
+	expect.Equal(end.Kind(), EndElement)
+	expect.Equal(end.Name().Space, "urn:p")
+	expect.Equal(end.Name().Local, "a")
+	expect.IsNone(expect.IsOk(d.Token()))
+}

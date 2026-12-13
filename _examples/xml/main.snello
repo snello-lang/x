@@ -1,0 +1,91 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command xml reads a feed of books in a namespace, lists their titles
+// as tokens, reads each book into a struct, writes the cheap ones back
+// indented, and shows where a broken document and the billion laughs
+// are refused.
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"x/xml"
+)
+
+// A catalogue in a default namespace, an entity its internal subset
+// declares, a CDATA section and a reference to a character.
+const catalogue = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+	"<!DOCTYPE catalog [<!ENTITY pub \"Penguin &#38;#38; Co\">]>\n" +
+	"<catalog xmlns=\"urn:example:books\">\n" +
+	"  <book id=\"b1\" price=\"9.99\"><title>Middlemarch</title><publisher>&pub;</publisher></book>\n" +
+	"  <book id=\"b2\" price=\"24.50\"><title><![CDATA[Gödel, Escher, Bach]]></title><publisher>Basic</publisher></book>\n" +
+	"  <book id=\"b3\" price=\"7.25\"><title>Ficciones &#x2014; Borges</title></book>\n" +
+	"</catalog>\n"
+
+// A book of the catalogue.
+struct Book @xml.Element("book") @xml.Space("urn:example:books") {
+	ID        string  @xml.Attribute("id")
+	Price     f64     @xml.Attribute("price")
+	Title     string  @xml.Element("title")
+	Publisher string? @xml.Element("publisher")
+}
+
+func main() {
+	input := strings.NewReader(catalogue)
+	d := xml.NewDecoder(mut input)
+	books := []Book{}
+	for {
+		read := d.Token() ?? return
+		token := read ?? break
+		if token.Kind() == xml.StartElement && token.Name().Local == "book" {
+			fmt.Println("book", token.Attr("", "id") ?? "", "in", token.Name().Space)
+			match d.DecodeElement<Book>() {
+				Ok(book) => books.Push(book),
+				Err(e) => {
+					fmt.Println(e.Error())
+					return
+				},
+			}
+		}
+	}
+
+	var out strings.Builder
+	{
+		e := xml.NewEncoder(mut out)
+		e.Indent = "  "
+		e.StartElement(xml.Name{Space: "urn:example:books", Local: "cheap"}, ref []xml.Attr{}) ?? return
+		for _, book := range ref books {
+			if book.Price < 10.0 {
+				e.Encode(book) ?? return
+			}
+		}
+
+		e.EndElement(xml.Name{Space: "urn:example:books", Local: "cheap"}) ?? return
+		e.Flush() ?? return
+	}
+
+	fmt.Println(out.String())
+
+	match xml.Unmarshal<Book>("<book xmlns=\"urn:example:books\" id=\"b4\" price=\"1\"><title>Kim</book>") {
+		Ok(_) => fmt.Println("read a broken document"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	laughs := "<!DOCTYPE a [<!ENTITY l0 \"ha\">"
+	for i := 1; i <= 9; i++ {
+		laughs += "<!ENTITY l" + fmt.Sprint(i) + " \""
+		for j := 0; j < 10; j++ {
+			laughs += "&l" + fmt.Sprint(i-1) + ";"
+		}
+
+		laughs += "\">"
+	}
+
+	match xml.Unmarshal<Book>(laughs + "]><a>&l9;</a>") {
+		Ok(_) => fmt.Println("expanded the laughs"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+}

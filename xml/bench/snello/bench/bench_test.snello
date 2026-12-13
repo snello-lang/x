@@ -1,0 +1,192 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"io"
+	"strconv"
+	"testing"
+
+	"x/xml"
+)
+
+// people is how many person elements the document holds.
+const people = 10_000
+
+// A reader of bytes a benchmark keeps, lent, so that no run copies them.
+struct lent impl io.Reader {
+	data ref []byte
+	at   int
+}
+
+func (l mut lent) Read(buf mut []byte) Result<int, io.Error> {
+	n := buf.Copy(l.data[l.at:])
+	l.at += n
+	return Ok(n)
+}
+
+// A reader of bytes a benchmark keeps that gives chunk bytes a call at
+// most, as a socket does.
+struct trickled impl io.Reader {
+	data  ref []byte
+	at    int
+	chunk int
+}
+
+func (t mut trickled) Read(buf mut []byte) Result<int, io.Error> {
+	window := mut buf[:min(len(buf), t.chunk)]
+	n := window.Copy(t.data[t.at:])
+	t.at += n
+	return Ok(n)
+}
+
+// A person of the document.
+struct Person @xml.Element("person") {
+	ID     int    @xml.Attribute("id")
+	Active bool   @xml.Attribute("active")
+	Name   string @xml.Element("name")
+	Email  string @xml.Element("email")
+	City   string @xml.Element("city")
+	Note   string @xml.Element("note")
+}
+
+// persons returns the people of the document as values, the ones
+// Encode writes.
+func persons() []Person {
+	all := []Person{}
+	for i := 0; i < people; i++ {
+		all.Push(Person{
+			ID: i, Active: i%2 == 0, Name: "Name " + strconv.Itoa(i), Email: "user" + strconv.Itoa(i) + "@example.com",
+			City: match i % 4 { 0 => "London & Kent".Clone(), 1 => "Lagos".Clone(), 2 => "Paris".Clone(), _ => "Tokyo".Clone() },
+			Note: match i % 5 { 0 => "said \u201chi\u201d".Clone(), _ => "plain note".Clone() },
+		})
+	}
+
+	return all
+}
+
+// document returns the document the rows read: a root in a default
+// namespace holding person elements, each with attributes, child
+// elements of text, a reference to a predefined entity in one of four
+// and a character reference in one of five, as xml/bench/go writes it.
+func document() []byte {
+	out := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<people xmlns=\"urn:example:people\">\n".Bytes().Clone()
+	for i := 0; i < people; i++ {
+		out.Extend("  <person id=\"".Bytes())
+		_ = strconv.AppendInt(mut out, i, 10)
+		out.Extend("\" active=\"".Bytes())
+		out.Extend(match i % 2 { 0 => "true", _ => "false" }.Bytes())
+		out.Extend("\">\n    <name>Name ".Bytes())
+		_ = strconv.AppendInt(mut out, i, 10)
+		out.Extend("</name>\n    <email>user".Bytes())
+		_ = strconv.AppendInt(mut out, i, 10)
+		out.Extend("@example.com</email>\n    <city>".Bytes())
+		out.Extend(match i % 4 { 0 => "London &amp; Kent", 1 => "Lagos", 2 => "Paris", _ => "Tokyo" }.Bytes())
+		out.Extend("</city>\n    <note>".Bytes())
+		out.Extend(match i % 5 { 0 => "said &#x201C;hi&#x201D;", _ => "plain note" }.Bytes())
+		out.Extend("</note>\n  </person>\n".Bytes())
+	}
+
+	out.Extend("</people>\n".Bytes())
+	return out
+}
+
+func BenchmarkSize() {
+	data := document()
+	print("bytes ", len(data), "\n")
+	for testing.Loop() {
+	}
+}
+
+// BenchmarkToken reads every token, as a program walking a document
+// does, and reads each element's local name.
+func BenchmarkToken() {
+	data := document()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := lent{data: ref data, at: 0}
+		d := xml.NewDecoder(mut source)
+		total := 0
+		for {
+			token := d.Token() ?? break ?? break
+			total += len(token.Name().Local)
+		}
+
+		_ = total
+	}
+}
+
+// BenchmarkTokenSmallReads reads every token from an input that gives
+// 1,500 bytes a read, as a socket does.
+func BenchmarkTokenSmallReads() {
+	data := document()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := trickled{data: ref data, at: 0, chunk: 1500}
+		d := xml.NewDecoder(mut source)
+		total := 0
+		for {
+			token := d.Token() ?? break ?? break
+			total += len(token.Name().Local)
+		}
+
+		_ = total
+	}
+}
+
+// BenchmarkDecode reads every person into a struct, as its tag is met.
+func BenchmarkDecode() {
+	data := document()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := lent{data: ref data, at: 0}
+		d := xml.NewDecoder(mut source)
+		total := 0
+		for {
+			token := d.Token() ?? break ?? break
+			if token.Kind() == xml.StartElement && token.Name().Local == "person" {
+				person := d.DecodeElement<Person>() ?? break
+				total += person.ID
+			}
+		}
+
+		_ = total
+	}
+}
+
+// BenchmarkEncode writes every person from a struct, inside a root.
+func BenchmarkEncode() {
+	all := persons()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		var sink io.Discard
+		e := xml.NewEncoder(mut sink)
+		_ = e.StartElement(xml.Name{Space: "urn:example:people", Local: "people"}, ref []xml.Attr{})
+		for _, person := range ref all {
+			_ = e.Encode(person)
+		}
+
+		_ = e.EndElement(xml.Name{Space: "urn:example:people", Local: "people"})
+		_ = e.Flush()
+	}
+}
+
+// BenchmarkCopy reads every token and writes it, a document copied.
+func BenchmarkCopy() {
+	data := document()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		source := lent{data: ref data, at: 0}
+		d := xml.NewDecoder(mut source)
+		var sink io.Discard
+		e := xml.NewEncoder(mut sink)
+		for {
+			token := d.Token() ?? break ?? break
+			_ = e.EncodeToken(token)
+		}
+
+		_ = e.Flush()
+	}
+}

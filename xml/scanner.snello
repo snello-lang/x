@@ -1,0 +1,1081 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import "unicode/utf8"
+
+// The openers of markup, and the closers the scan for a token's end
+// looks for.
+const endTagOpen = "</"
+const sectionStart = "<![CDATA["
+const commentClose = "-->"
+const instructionClose = "?>"
+const sectionClose = "]]>"
+const xmlnsName = "xmlns"
+const xmlnsPrefix = "xmlns:"
+const xmlName = "xml"
+
+// manyAttributes is how many attributes a tag has before the reader
+// finds one given twice through a set of their names, not by comparing
+// each with every other, and how many namespaces are in scope before it
+// finds a prefix's through a map, not by looking at each, so that a tag
+// of many attributes, or a document of many namespaces, is read in time
+// linear in them; nameSeparator stands between a namespace and a local
+// name in the set's keys, a character no name holds.
+const manyAttributes = 16
+const nameSeparator = "\x00"
+
+// The pseudo-attributes of the XML declaration.
+const versionName = "version"
+const encodingName = "encoding"
+const standaloneName = "standalone"
+
+// The part of the document a token stands in.
+enum part impl Copy, Clone, Eq {
+	// Prolog is before the root element.
+	Prolog
+	// Root is inside it.
+	Root
+	// Epilog is after it.
+	Epilog
+}
+
+// What markup a token is, as its first bytes say.
+enum markup impl Copy, Clone, Eq {
+	InText
+	InStartTag
+	InEndTag
+	InComment
+	InInstruction
+	InSection
+	InDoctype
+	InUnknown
+}
+
+// Where the scan for a token's end stands, kept across reads, so that a
+// token the end of the buffer cuts is scanned on from the byte it
+// stopped at: its markup, how far it went, from the token's first byte,
+// and in a tag or a document type declaration, the quote of a literal
+// it is in, whether it is in the internal subset, and the comment or
+// processing instruction it is in there.
+struct seek impl Copy, Clone {
+	kind   markup
+	known  bool
+	at     int
+	quote  byte
+	subset bool
+	inner  markup
+}
+
+// An open element: its name as written, in the scanner's names, the
+// namespaces in scope before it declared its own, and the entities
+// being read when it started, which must be the same when it ends.
+struct element impl Copy, Clone {
+	name     span
+	bindings int
+	inputs   int
+}
+
+// An entity whose text is read as content, as input of its own: the
+// entity, how far, the elements open when it was entered, and the
+// byte of the document its outermost reference stands at, where a fault
+// inside it is placed.
+struct entityInput impl Copy, Clone {
+	entity    int
+	at        int
+	elements  int
+	reference int
+}
+
+// The scanner finds each token's end and parses it into the token it
+// holds, from the document's text or an entity's, keeping the open
+// elements, the namespaces declared, the entities being read and the
+// part of the document it is in.
+struct scanner {
+	token      Token
+	ready      bool           // the last step parsed a token
+	part       part
+	first      bool           // nothing was read: an XML declaration may come
+	typed      bool           // a document type declaration was read
+	names      []byte         // the names of the open elements, as written, back to back
+	elements   []element
+	scope      scope          // the namespaces in scope
+	inputs     []entityInput
+	entering   int?           // an entity whose text is read next, as input of its own
+	enteredAt  int            // where the reference to it stands
+	closing    bool           // the start tag parsed is an empty element's, whose end comes next
+	cut        bool           // the token found runs to the end of the text, which ended inside it
+	seek       seek
+	frames     []frame
+	encoding   string?        // what the XML declaration names
+	standalone bool
+	unread     bool           // a reference to an entity not read was passed over
+	seen       map[string]int // the names of a tag's many attributes, each with its index
+}
+
+// findEnd scans for the end of the token at from, in text up to limit,
+// going on from where it stopped, and returns the byte after the
+// token, or None when the text ends first and more may come; once it
+// may not, the token runs to the end, and its parse refuses it.
+func (s mut scanner) findEnd(text ref []byte, from int, limit int, ended bool) int? {
+	if !s.seek.known {
+		if from == limit {
+			return None
+		}
+
+		kind := classify(text, from, limit, ended) ?? return None
+		s.seek = unknownSeek()
+		s.seek.kind = kind
+		s.seek.known = true
+		s.seek.at = match kind {
+			InText => 0,
+			InStartTag => 1,
+			InComment => len(commentOpen),
+			InSection | InDoctype => len(sectionStart),
+			_ => 2,
+		}
+	}
+
+	p := from + s.seek.at
+	var found int? = match s.seek.kind {
+		InText => match text[p:limit].Index(ref lessThan) {
+			Some(at) => Some(p + at),
+			None => {
+				s.seek.at = limit - from
+				None
+			},
+		},
+		InComment => s.findCloser(text, from, p, limit, commentClose),
+		InInstruction => s.findCloser(text, from, p, limit, instructionClose),
+		InSection => s.findCloser(text, from, p, limit, sectionClose),
+		InDoctype => s.findDoctypeEnd(text, from, p, limit, ended),
+		_ => s.findTagEnd(text, from, p, limit),
+	}
+
+	s.cut = found.IsNone()
+	if found.IsSome() {
+		s.seek.known = false
+		return found
+	}
+
+	if ended {
+		s.seek.known = false
+		return Some(limit)
+	}
+
+	return None
+}
+
+// step parses the token text[from:to], whose end findEnd found, and
+// returns the byte after what it took; ready says whether that was a
+// token, and entering whether an entity's text is read next.
+func (s mut scanner) step(text ref []byte, from int, to int, dtd ref doctype, spend mut budget) Result<int, fault> {
+	s.ready = false
+	first := s.first
+	s.first = false
+	return match s.seek.kind {
+		InText => s.characters(text, from, to, dtd, spend),
+		InStartTag => s.startTag(text, from, to, dtd, spend),
+		InEndTag => s.endTag(text, from, to),
+		InComment => s.comment(text, from, to),
+		InInstruction => s.instruction(text, from, to, first),
+		InSection => s.section(text, from, to),
+		InDoctype => Err(syntax(from, "a document has one document type declaration, before its root element")),
+		InUnknown => Err(syntax(from, "<! begins a comment, a CDATA section or the document type declaration")),
+	}
+}
+
+// doctype makes the token of the document type declaration
+// text[from:to], which the doctype reads: one, before the root element.
+func (s mut scanner) doctype(text ref []byte, from int, to int) Result<(), fault> {
+	if s.part != Prolog || s.typed {
+		return Err(syntax(from, "a document has one document type declaration, before its root element"))
+	}
+
+	if s.cut {
+		return Err(syntax(to, "the text ends inside the document type declaration"))
+	}
+
+	s.first = false
+	s.typed = true
+	s.begin(Directive)
+	s.token.data = s.copy(text, from+2, max(from+2, to-1))
+	s.ready = true
+	return Ok(())
+}
+
+// closeEmpty makes the token the end of the empty element whose start
+// was the last token, and closes it.
+func (s mut scanner) closeEmpty() {
+	s.token.kind = EndElement
+	s.token.attrs.Clear()
+	s.closing = false
+	s.pop()
+}
+
+// leaving checks the entity being read, whose text ended: every element
+// started in it ended in it.
+func (s ref scanner) leaving(dtd ref doctype) Result<(), fault> {
+	input := s.inputs[len(s.inputs)-1]
+	if len(s.elements) != input.elements {
+		return Err(syntax(input.reference, "an element that starts in the entity &"+dtd.general[input.entity].name+"; ends in it"))
+	}
+
+	return Ok(())
+}
+
+// finish checks the end of the document: it had a root element, and
+// every element is closed.
+func (s ref scanner) finish(at int) Result<(), fault> {
+	if s.part == Prolog {
+		return Err(syntax(at, "the document has no root element"))
+	}
+
+	if len(s.elements) > 0 {
+		top := s.elements[len(s.elements)-1]
+		return Err(syntax(at, "the document ends before the element <"+s.names[top.name.from:top.name.to].Text()+"> is closed"))
+	}
+
+	return Ok(())
+}
+
+// findCloser scans for closer, the end of a comment, a processing
+// instruction or a CDATA section, from p, and keeps where to go on.
+func (s mut scanner) findCloser(text ref []byte, from int, p int, limit int, closer ref string) int? {
+	match text[p:limit].Find(closer.Bytes()) {
+		Some(at) => return Some(p + at + len(closer)),
+		None => {
+			s.seek.at = max(s.seek.at, limit-from-len(closer)+1)
+			return None
+		},
+	}
+}
+
+// findTagEnd scans for the > that ends a tag from p, passing the >
+// inside a literal.
+func (s mut scanner) findTagEnd(text ref []byte, from int, p int, limit int) int? {
+	quoted := s.seek.quote
+	for i := p; i < limit; i++ {
+		c := text[i]
+		if quoted != 0 {
+			if c == quoted {
+				quoted = 0
+			}
+		} else if c == quote || c == apostrophe {
+			quoted = c
+		} else if c == greaterThan {
+			return Some(i + 1)
+		}
+	}
+
+	s.seek.quote = quoted
+	s.seek.at = limit - from
+	return None
+}
+
+// findDoctypeEnd scans for the > that ends the document type
+// declaration from p, passing the > of a literal, and in the internal
+// subset those of its comments and processing instructions.
+func (s mut scanner) findDoctypeEnd(text ref []byte, from int, p int, limit int, ended bool) int? {
+	i := p
+	for i < limit {
+		c := text[i]
+		match {
+			s.seek.inner == InComment || s.seek.inner == InInstruction => {
+				closer := if s.seek.inner == InComment { commentClose } else { instructionClose }
+				match text[i:limit].Find(closer.Bytes()) {
+					Some(at) => {
+						i += at + len(closer)
+						s.seek.inner = InText
+					},
+					None => {
+						i = max(i, limit-len(closer)+1)
+						break
+					},
+				}
+
+				continue
+			},
+			s.seek.quote != 0 => {
+				if c == s.seek.quote {
+					s.seek.quote = 0
+				}
+			},
+			c == quote || c == apostrophe => s.seek.quote = c,
+			s.seek.subset && c == closeBracket => s.seek.subset = false,
+			s.seek.subset && c == lessThan => {
+				if i+len(commentOpen) > limit && !ended {
+					break
+				}
+
+				if startsWith(text, i, limit, commentOpen) {
+					s.seek.inner = InComment
+					i += len(commentOpen)
+					continue
+				}
+
+				if startsWith(text, i, limit, instructionOpen) {
+					s.seek.inner = InInstruction
+					i += len(instructionOpen)
+					continue
+				}
+			},
+			!s.seek.subset && c == openBracket => s.seek.subset = true,
+			!s.seek.subset && c == greaterThan => return Some(i + 1),
+			_ => {},
+		}
+
+		i += 1
+	}
+
+	s.seek.at = i - from
+	return None
+}
+
+// characters parses the character data text[from:to]: its references
+// replaced, an entity whose text is character data in place, any other
+// read next as input of its own, which ends the token at the
+// reference. Outside the root element, character data is white space.
+func (s mut scanner) characters(text ref []byte, from int, to int, dtd ref doctype, spend mut budget) Result<int, fault> {
+	s.begin(CharData)
+	if s.part != Root {
+		for i := from; i < to; i++ {
+			if !isSpace(text[i]) {
+				return Err(syntax(i, if text[i] == ampersand { "a reference stands inside the root element" } else { "text stands inside the root element" }))
+			}
+		}
+
+		s.token.data = s.copy(text, from, to)
+		s.ready = to > from
+		return Ok(to)
+	}
+
+	p := from
+	for p < to {
+		run := p
+		for run < to && text[run] != ampersand && text[run] != closeBracket {
+			run += 1
+		}
+
+		s.token.text.Extend(ref text[p:run])
+		p = run
+		if p == to {
+			break
+		}
+
+		if text[p] == closeBracket {
+			if p+2 < to && text[p+1] == closeBracket && text[p+2] == greaterThan {
+				return Err(syntax(p, "character data cannot hold ]]>"))
+			}
+
+			s.token.text.Push(closeBracket)
+			p += 1
+			continue
+		}
+
+		match readReference(text, p, to)? {
+			Character(r, next) => {
+				utf8.AppendRune(mut s.token.text, r)
+				p = next
+			},
+			Named(nameFrom, nameTo, next) => {
+				name := text[nameFrom:nameTo]
+				if c := predefined(name) {
+					s.token.text.Push(c)
+					p = next
+					continue
+				}
+
+				index := match dtd.generalIndex.Get(name.Text()) {
+					Some(i) => *i,
+					None => {
+						if dtd.mustDeclare() {
+							return Err(syntax(p, "the entity &"+name.Text()+"; is not declared"))
+						}
+
+						s.unread = true
+						p = next
+						continue
+					},
+				}
+
+				e := ref dtd.general[index]
+				if e.unparsed {
+					return Err(syntax(p, "content cannot refer to the unparsed entity &"+name.Text()+";"))
+				}
+
+				if e.external {
+					s.unread = true
+					p = next
+					continue
+				}
+
+				for _, input := range ref s.inputs {
+					if input.entity == index {
+						return Err(syntax(p, "the entity &"+name.Text()+"; refers to itself"))
+					}
+				}
+
+				spend.spend(len(e.text), p)?
+				if e.plain {
+					s.token.text.Extend(ref e.text)
+					p = next
+					continue
+				}
+
+				s.entering = Some(index)
+				s.enteredAt = p
+				p = next
+				break
+			},
+		}
+	}
+
+	s.token.data = span{from: 0, to: len(s.token.text)}
+	s.ready = len(s.token.text) > 0
+	return Ok(p)
+}
+
+// startTag parses the start tag text[from:to]: its name, its
+// attributes, normalized, each once, then those its attribute lists
+// give a default for, and its namespaces, and opens the element.
+func (s mut scanner) startTag(text ref []byte, from int, to int, dtd ref doctype, spend mut budget) Result<int, fault> {
+	limit := to - 1
+	if to-from < 2 || text[limit] != greaterThan {
+		return Err(syntax(to, "the text ends inside a tag"))
+	}
+
+	if s.part == Epilog {
+		return Err(syntax(from, "a document has one root element"))
+	}
+
+	s.begin(StartElement)
+	nameFrom := from + 1
+	nameTo := nameEnd(text, nameFrom, limit)
+	if nameTo == nameFrom {
+		return Err(syntax(nameFrom, "a tag begins with its element's name"))
+	}
+
+	written := s.copy(text, nameFrom, nameTo)
+	p := nameTo
+	empty := false
+	for {
+		q := skipSpace(text, p, limit)
+		if q == limit {
+			break
+		}
+
+		if text[q] == slash {
+			if q+1 != limit {
+				return Err(syntax(q, "/ ends an empty element's tag, before its >"))
+			}
+
+			empty = true
+			break
+		}
+
+		if q == p {
+			return Err(syntax(q, "white space comes before each attribute"))
+		}
+
+		stop := nameEnd(text, q, limit)
+		if stop == q {
+			return Err(syntax(q, "an attribute begins with its name"))
+		}
+
+		r := skipSpace(text, stop, limit)
+		if r == limit || text[r] != equals {
+			return Err(syntax(r, "= comes after an attribute's name"))
+		}
+
+		r = skipSpace(text, r+1, limit)
+		if r == limit || text[r] != quote && text[r] != apostrophe {
+			return Err(syntax(r, "an attribute's value stands between quotes"))
+		}
+
+		close := text[r+1 : limit].Index(ref text[r]) ?? return Err(syntax(limit, "an attribute's value ends with its quote"))
+		attrName := s.copy(text, q, stop)
+		if s.given(attrName) {
+			return Err(syntax(q, "the attribute "+text[q:stop].Text()+" is given twice"))
+		}
+
+		valueFrom := len(s.token.text)
+		attributeValue(mut s.token.text, text, r+1, r+1+close, dtd, mut s.frames, ref s.inputs, spend)?
+		s.token.attrs.Push(attribute{written: attrName, space: noSpan(), prefix: noSpan(), local: attrName, value: span{from: valueFrom, to: len(s.token.text)}})
+		p = r + 2 + close
+	}
+
+	s.defaults(written, dtd, spend, from)?
+	bindingsBefore := s.scope.count()
+	match s.namespaces(written) {
+		Ok(_) => {},
+		Err(detail) => return Err(fault{kind: Namespace, at: from, detail: detail}),
+	}
+
+	nameStart := len(s.names)
+	s.names.Extend(ref s.token.text[written.from:written.to])
+	s.elements.Push(element{name: span{from: nameStart, to: len(s.names)}, bindings: bindingsBefore, inputs: len(s.inputs)})
+	s.part = Root
+	s.closing = empty
+	s.ready = true
+	return Ok(to)
+}
+
+// endTag parses the end tag text[from:to], which closes the element
+// open last, in the entity it started in.
+func (s mut scanner) endTag(text ref []byte, from int, to int) Result<int, fault> {
+	limit := to - 1
+	if to-from < 3 || text[limit] != greaterThan {
+		return Err(syntax(to, "the text ends inside an end tag"))
+	}
+
+	p := from + len(endTagOpen)
+	stop := nameEnd(text, p, limit)
+	if stop == p {
+		return Err(syntax(p, "an end tag names its element"))
+	}
+
+	if skipSpace(text, stop, limit) != limit {
+		return Err(syntax(stop, "an end tag holds its element's name alone"))
+	}
+
+	if len(s.elements) == 0 {
+		return Err(syntax(from, "the end tag </"+text[p:stop].Text()+"> closes no element"))
+	}
+
+	top := s.elements[len(s.elements)-1]
+	if !s.names[top.name.from:top.name.to].Equal(ref text[p:stop]) {
+		return Err(syntax(from, "the element <"+s.names[top.name.from:top.name.to].Text()+"> is closed by </"+text[p:stop].Text()+">"))
+	}
+
+	if top.inputs != len(s.inputs) {
+		return Err(syntax(from, "the end tag </"+text[p:stop].Text()+"> stands in an entity, and its element starts outside it"))
+	}
+
+	s.begin(EndElement)
+	written := s.copy(text, p, stop)
+	match s.resolveElement(written) {
+		Ok(_) => {},
+		Err(detail) => return Err(fault{kind: Namespace, at: from, detail: detail}),
+	}
+
+	s.pop()
+	s.ready = true
+	return Ok(to)
+}
+
+// comment parses the comment text[from:to].
+func (s mut scanner) comment(text ref []byte, from int, to int) Result<int, fault> {
+	end := commentEnd(text, from, to)?
+	s.begin(Comment)
+	s.token.data = s.copy(text, from+len(commentOpen), end-len(commentClose))
+	s.ready = true
+	return Ok(end)
+}
+
+// instruction parses the processing instruction text[from:to], the XML
+// declaration when it comes first in the document.
+func (s mut scanner) instruction(text ref []byte, from int, to int, first bool) Result<int, fault> {
+	targetEnd := nameEnd(text, from+len(instructionOpen), to)
+	if first && text[from+len(instructionOpen):targetEnd].Text() == xmlName {
+		return s.declaration(text, from, to)
+	}
+
+	target, inside, end, next := instructionEnd(text, from, to)?
+	s.begin(ProcInst)
+	s.token.local = s.copy(text, from+len(instructionOpen), target)
+	s.token.data = s.copy(text, inside, end)
+	s.ready = true
+	return Ok(next)
+}
+
+// declaration parses the XML declaration text[from:to]: its version,
+// 1. and digits, then its encoding's name and its standalone
+// declaration, if it has them, in that order.
+func (s mut scanner) declaration(text ref []byte, from int, to int) Result<int, fault> {
+	limit := to - len(instructionClose)
+	if to-from < len(declarationStart)+len(instructionClose) || !startsWith(text, limit, to, instructionClose) {
+		return Err(syntax(to, "the text ends inside the XML declaration"))
+	}
+
+	p := from + len(declarationStart)
+	q := skipSpace(text, p, limit)
+	if q == p || !startsWith(text, q, limit, versionName) {
+		return Err(syntax(q, "the XML declaration gives the version first"))
+	}
+
+	versionFrom, versionTo, next := pseudoAttribute(text, q+len(versionName), limit)?
+	version := text[versionFrom:versionTo]
+	if len(version) < 3 || !version.HasPrefix("1.".Bytes()) || !allDigits(ref version[2:]) {
+		return Err(syntax(versionFrom, "the version of XML is 1. and digits"))
+	}
+
+	p = next
+	q = skipSpace(text, p, limit)
+	if q > p && startsWith(text, q, limit, encodingName) {
+		nameFrom, nameTo, after := pseudoAttribute(text, q+len(encodingName), limit)?
+		if !encodingNameValid(ref text[nameFrom:nameTo]) {
+			return Err(syntax(nameFrom, "an encoding's name is a letter, then letters, digits, ., _ and -"))
+		}
+
+		s.encoding = Some(string(text[nameFrom:nameTo]))
+		p = after
+		q = skipSpace(text, p, limit)
+	}
+
+	if q > p && startsWith(text, q, limit, standaloneName) {
+		valueFrom, valueTo, after := pseudoAttribute(text, q+len(standaloneName), limit)?
+		value := text[valueFrom:valueTo].Text()
+		if value != "yes" && value != "no" {
+			return Err(syntax(valueFrom, "standalone is yes or no"))
+		}
+
+		s.standalone = value == "yes"
+		p = after
+		q = skipSpace(text, p, limit)
+	}
+
+	if q != limit {
+		return Err(syntax(q, "the XML declaration holds version, encoding and standalone, in that order"))
+	}
+
+	s.begin(ProcInst)
+	s.token.local = s.copy(text, from+len(instructionOpen), from+len(declarationStart))
+	s.token.data = s.copy(text, skipSpace(text, from+len(declarationStart), limit), limit)
+	s.ready = true
+	return Ok(to)
+}
+
+// section parses the CDATA section text[from:to], character data inside
+// the root element.
+func (s mut scanner) section(text ref []byte, from int, to int) Result<int, fault> {
+	if to-from < len(sectionStart)+len(sectionClose) || !startsWith(text, to-len(sectionClose), to, sectionClose) {
+		return Err(syntax(to, "the text ends inside a CDATA section"))
+	}
+
+	if s.part != Root {
+		return Err(syntax(from, "a CDATA section stands inside the root element"))
+	}
+
+	s.begin(CharData)
+	s.token.data = s.copy(text, from+len(sectionStart), to-len(sectionClose))
+	s.ready = true
+	return Ok(to)
+}
+
+// defaults adds to the start tag's attributes those the attribute lists
+// of its element give a default value for and it does not give, each
+// counted as expanded, as an entity's text is, and normalizes further
+// those it gives that are declared as other than CDATA: it reads the
+// attributes it gives and the declarations with a default, and no
+// other.
+func (s mut scanner) defaults(written span, dtd ref doctype, spend mut budget, at int) Result<(), fault> {
+	if len(dtd.lists) == 0 {
+		return Ok(())
+	}
+
+	list := match dtd.listIndex.Get(s.token.text[written.from:written.to].Text()) {
+		Some(index) => *index,
+		None => return Ok(()),
+	}
+
+	declarations := ref dtd.lists[list]
+	given := len(s.token.attrs)
+	if len(declarations.collapsed) > 0 {
+		for i := 0; i < given; i++ {
+			a := s.token.attrs[i]
+			if declarations.collapsed.Contains(s.token.text[a.written.from:a.written.to].Text()) {
+				s.token.attrs[i].value.to = collapse(mut s.token.text, a.value.from, a.value.to)
+			}
+		}
+	}
+
+	for _, declared := range ref declarations.defaulted {
+		if s.indexOf(ref declared.name, given) >= 0 {
+			continue
+		}
+
+		if value := ref declared.value {
+			spend.spend(len(declared.name)+len(value), at)?
+			name := s.copyText(declared.name)
+			s.token.attrs.Push(attribute{written: name, space: noSpan(), prefix: noSpan(), local: name, value: s.copyText(value)})
+		}
+	}
+
+	return Ok(())
+}
+
+// indexOf returns the index of the attribute among the first given of
+// the tag being read that is written name, or -1: by looking at each
+// while they are few, and through the set of their names once they are
+// many.
+func (s ref scanner) indexOf(name ref string, given int) int {
+	if given > manyAttributes {
+		return match s.seen.Get(name) {
+			Some(index) => *index,
+			None => -1,
+		}
+	}
+
+	for i := 0; i < given; i++ {
+		a := s.token.attrs[i]
+		if s.token.text[a.written.from:a.written.to].Text() == name {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// namespaces binds the namespaces the start tag declares, refusing a
+// binding Namespaces in XML 1.0 does not allow, and resolves its
+// element's name and its attributes' to their namespaces, no two
+// attributes with one name in one namespace.
+func (s mut scanner) namespaces(written span) Result<(), string> {
+	s.declareNamespaces()?
+	s.resolveElement(written)?
+	for i := 0; i < len(s.token.attrs); i++ {
+		a := s.token.attrs[i]
+		if a.space.to > 0 {
+			continue // a declaration
+		}
+
+		colon := s.colonOf(a.written)?
+		if colon < 0 {
+			continue
+		}
+
+		prefix := span{from: a.written.from, to: colon}
+		s.token.attrs[i].prefix = prefix
+		s.token.attrs[i].local = span{from: colon + 1, to: a.written.to}
+		s.token.attrs[i].space = s.resolve(prefix)?
+	}
+
+	return s.uniqueNames()
+}
+
+// declareNamespaces binds the namespaces the start tag's attributes
+// declare, refusing a binding Namespaces in XML 1.0 does not allow, and
+// puts each declaring attribute in the namespace of declarations.
+func (s mut scanner) declareNamespaces() Result<(), string> {
+	declarations := noSpan()
+	for i := 0; i < len(s.token.attrs); i++ {
+		a := s.token.attrs[i]
+		name := s.token.text[a.written.from:a.written.to]
+		value := s.token.text[a.value.from:a.value.to]
+		var prefix span? = None
+		if name.Text() == xmlnsName {
+			prefix = Some(span{from: a.written.from, to: a.written.from})
+		} else if name.HasPrefix(xmlnsPrefix.Bytes()) {
+			prefix = Some(span{from: a.written.from + len(xmlnsPrefix), to: a.written.to})
+		}
+
+		declared := prefix ?? continue
+		s.colonOf(a.written)?
+		bound := s.token.text[declared.from:declared.to].Text()
+		uri := value.Text()
+		match {
+			bound == xmlnsName => return Err("the prefix xmlns is bound by the specification and is never declared"),
+			bound == xmlName && uri != xmlNamespace => return Err("the prefix xml is bound to " + xmlNamespace + " alone"),
+			bound != xmlName && uri == xmlNamespace => return Err(xmlNamespace + " is bound to the prefix xml alone"),
+			uri == xmlnsNamespace => return Err(xmlnsNamespace + " is bound to the prefix xmlns alone, and never declared"),
+			len(bound) > 0 && len(uri) == 0 => return Err("the prefix " + bound + " cannot be undeclared: Namespaces in XML 1.0 lets the default namespace alone be"),
+			bound.Contains(":") => return Err("a prefix holds no colon"),
+			_ => {},
+		}
+
+		s.scope.bind(ref s.token.text[declared.from:declared.to], ref s.token.text[a.value.from:a.value.to])
+		if declarations.to == 0 {
+			declarations = s.copyText(xmlnsNamespace)
+		}
+
+		s.token.attrs[i].space = declarations
+		if declared.from == declared.to {
+			s.token.attrs[i].local = a.written
+		} else {
+			s.token.attrs[i].prefix = span{from: a.written.from, to: a.written.from + len(xmlnsName)}
+			s.token.attrs[i].local = declared
+		}
+	}
+
+	return Ok(())
+}
+
+// uniqueNames refuses two attributes of the start tag with one local
+// name in one namespace: compared with each other while they are few,
+// and through a set of their names once they are many.
+func (s mut scanner) uniqueNames() Result<(), string> {
+	if len(s.token.attrs) <= manyAttributes {
+		for i := 0; i < len(s.token.attrs); i++ {
+			for j := 0; j < i; j++ {
+				a := s.token.attrs[i]
+				b := s.token.attrs[j]
+				if a.space.to > a.space.from && s.textOf(a.space) == s.textOf(b.space) && s.textOf(a.local) == s.textOf(b.local) {
+					return Err("the attributes " + s.textOf(b.written) + " and " + s.textOf(a.written) + " have one name in one namespace")
+				}
+			}
+		}
+
+		return Ok(())
+	}
+
+	s.seen = map[string]int{}
+	for i := 0; i < len(s.token.attrs); i++ {
+		a := s.token.attrs[i]
+		if a.space.to > a.space.from {
+			key := s.textOf(a.space) + nameSeparator + s.textOf(a.local)
+			if s.seen.Contains(ref key) {
+				return Err("the attribute " + s.textOf(a.written) + " has the name of another in one namespace")
+			}
+
+			s.seen.Insert(key, i)
+		}
+	}
+
+	return Ok(())
+}
+
+// resolveElement resolves the element's name written to its namespace
+// and its local part, into the token's.
+func (s mut scanner) resolveElement(written span) Result<(), string> {
+	colon := s.colonOf(written)?
+	if colon < 0 {
+		s.token.local = written
+		s.token.space = s.resolve(span{from: written.from, to: written.from})?
+		return Ok(())
+	}
+
+	prefix := span{from: written.from, to: colon}
+	if s.textOf(prefix) == xmlnsName {
+		return Err("an element's prefix is never xmlns")
+	}
+
+	s.token.prefix = prefix
+	s.token.local = span{from: colon + 1, to: written.to}
+	s.token.space = s.resolve(prefix)?
+	return Ok(())
+}
+
+// resolve returns the namespace a prefix of the token's text is bound
+// to, copied into the token's text: the innermost binding of it, found
+// by looking at each while they are few and through the map of them
+// once they are many, xml's by the specification, and for no prefix the
+// default namespace, none unless one is declared.
+func (s mut scanner) resolve(prefix span) Result<span, string> {
+	if s.textOf(prefix) == xmlName {
+		return Ok(s.copyText(xmlNamespace))
+	}
+
+	found := s.scope.find(ref s.token.text[prefix.from:prefix.to])
+	if found >= 0 {
+		from := len(s.token.text)
+		s.token.text.Extend(s.scope.uri(found))
+		return Ok(span{from: from, to: len(s.token.text)})
+	}
+
+	if prefix.from == prefix.to {
+		return Ok(noSpan())
+	}
+
+	return Err("the prefix " + s.textOf(prefix) + " is not declared")
+}
+
+// colonOf returns where the colon of a name of the token's text is, -1
+// for none, and refuses a name with two, or one first or last.
+func (s ref scanner) colonOf(name span) Result<int, string> {
+	at := -1
+	for i := name.from; i < name.to; i++ {
+		if s.token.text[i] == colon {
+			if at >= 0 || i == name.from || i == name.to-1 {
+				return Err("the name " + s.textOf(name) + " holds one colon at most, between its prefix and its local part")
+			}
+
+			at = i
+		}
+	}
+
+	if at < 0 {
+		return Ok(-1)
+	}
+
+	first, _ := utf8.DecodeRune(ref s.token.text[at+1 : name.to])
+	if !isNameStart(first) {
+		return Err("the local part of " + s.textOf(name) + " begins as a name does")
+	}
+
+	return Ok(at)
+}
+
+// given reports whether an attribute the tag being read has already has
+// the name written at name: compared with each while they are few, and
+// through a set of their names, each with its index, once they are
+// many.
+func (s mut scanner) given(name span) bool {
+	count := len(s.token.attrs)
+	if count < manyAttributes {
+		for _, a := range ref s.token.attrs {
+			if s.token.text[a.written.from:a.written.to].Equal(ref s.token.text[name.from:name.to]) {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	if count == manyAttributes {
+		s.seen = map[string]int{}
+		for i, a := range ref s.token.attrs {
+			s.seen.Insert(s.token.text[a.written.from:a.written.to].Text().Clone(), i)
+		}
+	}
+
+	written := s.textOf(name)
+	if s.seen.Contains(written) {
+		return true
+	}
+
+	s.seen.Insert(written.Clone(), count)
+	return false
+}
+
+// pop closes the element open last, dropping its namespaces.
+func (s mut scanner) pop() {
+	top := s.elements.Pop() ?? return
+	s.names.Truncate(top.name.from)
+	s.scope.truncate(top.bindings)
+	if len(s.elements) == 0 {
+		s.part = Epilog
+	}
+}
+
+// begin starts a token of the kind given, with nothing in it.
+func (s mut scanner) begin(kind TokenKind) {
+	s.token.kind = kind
+	s.token.text.Clear()
+	s.token.attrs.Clear()
+	s.token.space = noSpan()
+	s.token.prefix = noSpan()
+	s.token.local = noSpan()
+	s.token.data = noSpan()
+}
+
+// copy adds text[from:to] to the token's text and returns where it is.
+func (s mut scanner) copy(text ref []byte, from int, to int) span {
+	start := len(s.token.text)
+	s.token.text.Extend(ref text[from:to])
+	return span{from: start, to: len(s.token.text)}
+}
+
+// copyText adds a string to the token's text and returns where it is.
+func (s mut scanner) copyText(text ref string) span {
+	start := len(s.token.text)
+	s.token.text.Extend(text.Bytes())
+	return span{from: start, to: len(s.token.text)}
+}
+
+// textOf lends a span of the token's text.
+func (s ref scanner) textOf(of span) ref string {
+	return s.token.text[of.from:of.to].Text()
+}
+
+// classify returns the markup the bytes at from begin, or None when
+// the text ends before they say and more may come.
+func classify(text ref []byte, from int, limit int, ended bool) markup? {
+	if text[from] != lessThan {
+		return Some(InText)
+	}
+
+	if from+1 == limit {
+		return if ended { Some(InStartTag) } else { None }
+	}
+
+	second := text[from+1]
+	return match {
+		second == slash => Some(InEndTag),
+		second == question => Some(InInstruction),
+		second == exclamation => {
+			if startsWith(text, from, limit, commentOpen) {
+				return Some(InComment)
+			}
+
+			if startsWith(text, from, limit, sectionStart) {
+				return Some(InSection)
+			}
+
+			if startsWith(text, from, limit, doctypeOpen) {
+				return Some(InDoctype)
+			}
+
+			if !ended && limit-from < len(sectionStart) {
+				return None
+			}
+
+			Some(InUnknown)
+		},
+		_ => Some(InStartTag),
+	}
+}
+
+// pseudoAttribute reads = and a quoted value at at, in the XML
+// declaration, and returns where the value starts and ends and the byte
+// after it.
+func pseudoAttribute(text ref []byte, at int, limit int) Result<(int, int, int), fault> {
+	p := skipSpace(text, at, limit)
+	if p == limit || text[p] != equals {
+		return Err(syntax(p, "= comes after the name of a part of the XML declaration"))
+	}
+
+	p = skipSpace(text, p+1, limit)
+	if p == limit || text[p] != quote && text[p] != apostrophe {
+		return Err(syntax(p, "a value of the XML declaration stands between quotes"))
+	}
+
+	closing := text[p]
+	for q := p + 1; q < limit; q++ {
+		if text[q] == closing {
+			return Ok((p+1, q, q+1))
+		}
+	}
+
+	return Err(syntax(limit, "a value of the XML declaration ends with its quote"))
+}
+
+// allDigits reports whether text is one digit or more.
+func allDigits(text ref []byte) bool {
+	for _, c := range text {
+		if *c < '0' || *c > '9' {
+			return false
+		}
+	}
+
+	return len(text) > 0
+}
+
+// encodingNameValid reports whether name is an encoding's name, the
+// production EncName.
+func encodingNameValid(name ref []byte) bool {
+	if len(name) == 0 || !(name[0] >= 'a' && name[0] <= 'z' || name[0] >= 'A' && name[0] <= 'Z') {
+		return false
+	}
+
+	for _, c := range name {
+		if !(*c >= 'a' && *c <= 'z' || *c >= 'A' && *c <= 'Z' || *c >= '0' && *c <= '9' || *c == '.' || *c == '_' || *c == hyphen) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// newScanner returns a scanner at the start of a document.
+func newScanner() scanner {
+	token := Token{kind: CharData, text: []byte{}, space: noSpan(), prefix: noSpan(), local: noSpan(), data: noSpan(), attrs: []attribute{}}
+	return scanner{token: token, ready: false, part: Prolog, first: true, typed: false, names: []byte{}, elements: []element{}, scope: newScope(), inputs: []entityInput{}, entering: None, enteredAt: 0, closing: false, cut: false, seek: unknownSeek(), frames: []frame{}, encoding: None, standalone: false, unread: false, seen: map[string]int{}}
+}
+
+// unknownSeek returns the scan of a token not begun.
+func unknownSeek() seek {
+	return seek{kind: InText, known: false, at: 0, quote: 0, subset: false, inner: InText}
+}

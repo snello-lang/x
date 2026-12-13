@@ -1,0 +1,30 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"expect"
+	"io"
+)
+
+// Each kind says what it is, then where, then what.
+func TestErrorMessages() {
+	expect.Equal(Error{Kind: Syntax, Line: 3, Column: 7, Cause: None, detail: "a"}.Error(), "xml: syntax error on line 3, column 7: a")
+	expect.Equal(Error{Kind: Namespace, Line: 1, Column: 2, Cause: None, detail: "b"}.Error(), "xml: namespace error on line 1, column 2: b")
+	expect.Equal(Error{Kind: Encoding, Line: 1, Column: 1, Cause: None, detail: "c"}.Error(), "xml: encoding error on line 1, column 1: c")
+	expect.Equal(Error{Kind: Expansion, Line: 2, Column: 5, Cause: None, detail: "d"}.Error(), "xml: entity expansion on line 2, column 5: d")
+	expect.Equal(Error{Kind: Unwritable, Line: 0, Column: 0, Cause: None, detail: "e"}.Error(), "xml: cannot write the token: e")
+	expect.Equal(Error{Kind: Input, Line: 0, Column: 0, Cause: Some(io.NewError("read", "f", "gone", io.Other)), detail: ""}.Error(), "xml: "+io.NewError("read", "f", "gone", io.Other).Error())
+	expect.Equal(Error{Kind: Output, Line: 0, Column: 0, Cause: None, detail: ""}.Error(), "xml: input or output failed")
+}
+
+// The error a Marshaler or an Unmarshaler gives is a Value error, its
+// message the text given.
+func TestErrorNew() {
+	e := Error.New("not a temperature")
+	expect.Equal(e.Kind, Value)
+	expect.Equal(e.Detail(), "not a temperature")
+	expect.Equal(e.Error(), "xml: not a temperature")
+}

@@ -1,0 +1,122 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+// A namespace declared: its prefix, empty for the default namespace,
+// and its name, each in its scope's text, and the binding of the
+// prefix it hides, -1 for none.
+struct binding impl Copy, Clone {
+	prefix   span
+	uri      span
+	previous int
+}
+
+// The namespaces in scope, as the Decoder and the Encoder keep them:
+// each binding of a prefix to a namespace, the innermost last, their
+// prefixes and names back to back in one text, and the innermost
+// binding of each prefix in a map. A prefix is found by looking at each
+// binding from the innermost while they are few, which is the faster,
+// and through the map once they are many, so that a document of many
+// namespaces is read and written in time linear in them.
+struct scope {
+	text     []byte
+	bindings []binding
+	bound    map[string]int
+}
+
+// count returns how many bindings are in scope.
+func (s ref scope) count() int {
+	return len(s.bindings)
+}
+
+// bind binds prefix to uri until the bindings are truncated below it,
+// hiding the prefix's binding before it.
+func (s mut scope) bind(prefix ref []byte, uri ref []byte) {
+	prefixFrom := len(s.text)
+	s.text.Extend(prefix)
+	uriFrom := len(s.text)
+	s.text.Extend(uri)
+	index := len(s.bindings)
+	name := s.text[prefixFrom:uriFrom].Text()
+	previous := -1
+	match s.bound.GetMut(name) {
+		Some(innermost) => {
+			previous = *innermost
+			*innermost = index
+		},
+		None => s.bound.Insert(name.Clone(), index),
+	}
+
+	s.bindings.Push(binding{prefix: span{from: prefixFrom, to: uriFrom}, uri: span{from: uriFrom, to: len(s.text)}, previous: previous})
+}
+
+// find returns the index of the innermost binding of prefix, or -1 when
+// it is not bound.
+func (s ref scope) find(prefix ref []byte) int {
+	if len(s.bindings) > manyAttributes {
+		return match s.bound.Get(prefix.Text()) {
+			Some(index) => *index,
+			None => -1,
+		}
+	}
+
+	for i := len(s.bindings) - 1; i >= 0; i-- {
+		if s.prefix(i).Equal(prefix) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// prefix lends the prefix binding i binds.
+func (s ref scope) prefix(i int) ref []byte {
+	b := s.bindings[i]
+	return s.text[b.prefix.from:b.prefix.to]
+}
+
+// uri lends the namespace binding i binds its prefix to.
+func (s ref scope) uri(i int) ref []byte {
+	b := s.bindings[i]
+	return s.text[b.uri.from:b.uri.to]
+}
+
+// boundSince reports whether a binding from the one at from on binds
+// prefix: whether the element being read or written declares it.
+func (s ref scope) boundSince(from int, prefix ref []byte) bool {
+	for i := from; i < len(s.bindings); i++ {
+		if s.prefix(i).Equal(prefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// truncate drops the bindings from the one at count on, the innermost
+// first, each prefix's hidden binding back in scope.
+func (s mut scope) truncate(count int) {
+	if count >= len(s.bindings) {
+		return
+	}
+
+	for i := len(s.bindings) - 1; i >= count; i-- {
+		b := s.bindings[i]
+		name := s.text[b.prefix.from:b.prefix.to].Text()
+		if b.previous < 0 {
+			_ = s.bound.Remove(name)
+		} else if innermost := s.bound.GetMut(name) {
+			*innermost = b.previous
+		}
+	}
+
+	s.text.Truncate(s.bindings[count].prefix.from)
+	s.bindings.Truncate(count)
+}
+
+// newScope returns a scope with no namespace bound.
+func newScope() scope {
+	return scope{text: []byte{}, bindings: []binding{}, bound: map[string]int{}}
+}

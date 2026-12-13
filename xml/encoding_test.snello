@@ -1,0 +1,179 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"expect"
+	"strconv"
+	"strings"
+)
+
+const personText = "<person id=\"7\" Active=\"true\"><name>Ada</name><phone>1</phone><phone> 2 </phone><home zip=\"N1\"><street>Main</street></home><fever>39C</fever><unknown a=\"b\"/></person>"
+
+// A temperature that reads and writes its own text, with a unit.
+struct Celsius impl Marshaler, Unmarshaler {
+	degrees int
+}
+
+func (c ref Celsius) MarshalXML() Result<string, Error> {
+	if c.degrees < -273 {
+		return Err(Error.New("below absolute zero"))
+	}
+
+	return Ok(strconv.Itoa(c.degrees) + "C")
+}
+
+func Celsius.UnmarshalXML(text ref string) Result<Celsius, Error> {
+	digits := text.CutSuffix("C") ?? return Err(Error.New("a temperature ends with C"))
+	return match strconv.Atoi(digits) {
+		Ok(n) => Ok(Celsius{degrees: n}),
+		Err(_) => Err(Error.New("a temperature is a whole number of degrees")),
+	}
+}
+
+// A struct whose attribute's Marshaler refuses a temperature below
+// absolute zero.
+struct Hot @Element("hot") {
+	degrees Celsius @Attribute("degrees")
+}
+
+// A node holding its children, nested as deep as a value makes it.
+struct Node @Element("node") {
+	Kids []Node @Element("node")
+}
+
+struct Address {
+	Street string @Element("street")
+	Zip    string @Attribute("zip")
+}
+
+struct Person @Element("person") {
+	ID     int           @Attribute("id")
+	Active bool          @Attribute("")
+	Name   string        @Element("name")
+	Nick   string?       @Element("nick")
+	Phones []string      @Element("phone")
+	Home   Address       @Element("home")
+	Work   Address?      @Element("work")
+	Fever  Celsius       @Element("fever")
+	Age    int      = 30
+	Note   string        @Skip
+}
+
+struct Paragraph @Element("p") {
+	Lang string @Attribute("lang") @Space("http://www.w3.org/XML/1998/namespace")
+	Body string @Text
+}
+
+struct Entry @Element("entry") @Space("http://www.w3.org/2005/Atom") {
+	Title  string @Element("title")
+	Rating int    @Element("rating") @Space("urn:ratings")
+	Note   string @Element("note") @Space("")
+}
+
+// A document read into a struct: attributes, elements, a slice of
+// them, a nested struct, an option absent, a type reading its own text,
+// a default, a skipped field, and what no field takes passed over.
+func TestUnmarshal() {
+	p := expect.IsOk(Unmarshal<Person>(personText))
+	expect.Equal(p.ID, 7)
+	expect.True(p.Active)
+	expect.Equal(p.Name, "Ada")
+	expect.IsNone(p.Nick)
+	expect.EqualSlice(ref p.Phones, ref []string{"1", " 2 "})
+	expect.Equal(p.Home.Street, "Main")
+	expect.Equal(p.Home.Zip, "N1")
+	expect.True(p.Work.IsNone())
+	expect.Equal(p.Fever.degrees, 39)
+	expect.Equal(p.Age, 30)
+	expect.Equal(p.Note, "")
+}
+
+// A struct written and read back is the same, its element named by its
+// type, None written as nothing.
+func TestMarshal() {
+	p := expect.IsOk(Unmarshal<Person>(personText))
+	text := expect.IsOk(Marshal(ref p))
+	expect.Equal(text, "<person id=\"7\" Active=\"true\"><name>Ada</name><phone>1</phone><phone> 2 </phone><home zip=\"N1\"><street>Main</street></home><fever>39C</fever><Age>30</Age></person>")
+	back := expect.IsOk(Unmarshal<Person>(text))
+	expect.Equal(back.Name, p.Name)
+	expect.EqualSlice(ref back.Phones, ref p.Phones)
+	expect.Equal(back.Fever.degrees, 39)
+}
+
+// Character data and an attribute in the xml namespace.
+func TestTextAndSpace() {
+	p := expect.IsOk(Unmarshal<Paragraph>("<p xml:lang=\"en\">Hello <b>bold</b> world</p>"))
+	expect.Equal(p.Lang, "en")
+	expect.Equal(p.Body, "Hello  world")
+	expect.Equal(expect.IsOk(Marshal(ref p)), "<p xml:lang=\"en\">Hello  world</p>")
+}
+
+// What a field's type cannot read, or a field nothing is given for that
+// has no value of its own, is refused, and so is a document that is not
+// well formed after its root.
+func TestUnmarshalRefusals() {
+	expect.Equal(expect.IsErr(Unmarshal<Person>("<person id=\"x\" Active=\"true\"><name>A</name><home zip=\"1\"><street/></home><fever>1C</fever></person>")).Kind, Value)
+	expect.Contains(expect.IsErr(Unmarshal<Person>("<person Active=\"true\"><home zip=\"1\"><street/></home><fever>1C</fever></person>")).Error(), "no attribute id")
+	expect.Contains(expect.IsErr(Unmarshal<Person>("<person id=\"1\" Active=\"true\"><fever>1C</fever></person>")).Error(), "no element home")
+	expect.Contains(expect.IsErr(Unmarshal<Person>("<person id=\"1\" Active=\"true\"><name>A</name><home zip=\"1\"><street/></home><fever>hot</fever></person>")).Error(), "a temperature ends with C")
+	expect.Equal(expect.IsErr(Unmarshal<Paragraph>("<p xml:lang=\"en\">a</p><p/>")).Kind, Syntax)
+}
+
+// Records read one at a time, each as its tag is met.
+func TestDecodeElement() {
+	source := strings.NewReader("<list><p xml:lang=\"a\">1</p><skip/><p xml:lang=\"b\">2</p></list>".Clone())
+	d := NewDecoder(mut source)
+	bodies := []string{}
+	for {
+		token := expect.IsOk(d.Token()) ?? break
+		if token.Kind() == StartElement && token.Name().Local == "p" {
+			p := expect.IsOk(d.DecodeElement<Paragraph>())
+			bodies.Push(p.Lang + p.Body)
+		}
+	}
+
+	expect.EqualSlice(ref bodies, ref []string{"a1", "b2"})
+}
+
+// A field's element is written in its struct's element's namespace,
+// in the one xml.Space gives it, or in none for "", and read back by
+// its local name.
+func TestFieldNamespaces() {
+	entry := Entry{Title: "Hello".Clone(), Rating: 5, Note: "n".Clone()}
+	text := expect.IsOk(Marshal(ref entry))
+	expect.Equal(text, "<entry xmlns=\"http://www.w3.org/2005/Atom\"><title>Hello</title><rating xmlns=\"urn:ratings\">5</rating><note xmlns=\"\">n</note></entry>")
+	back := expect.IsOk(Unmarshal<Entry>(text))
+	expect.Equal(back.Title, "Hello")
+	expect.Equal(back.Rating, 5)
+	expect.Equal(back.Note, "n")
+}
+
+// Structs nested deeper than maxDepth are written as no element, and
+// read from none: a type that holds itself cannot run the stack out.
+func TestNestingLimit() {
+	deep := Node{Kids: []Node{}}
+	for i := 0; i < maxDepth+1; i++ {
+		deep = Node{Kids: []Node{deep}}
+	}
+
+	expect.Equal(expect.IsErr(Marshal(ref deep)).Kind, Unwritable)
+	shallow := Node{Kids: []Node{Node{Kids: []Node{}}}}
+	expect.Equal(expect.IsOk(Marshal(ref shallow)), "<node><node/></node>")
+
+	nested := ""
+	for i := 0; i < maxDepth+1; i++ {
+		nested += "<node>"
+	}
+
+	for i := 0; i < maxDepth+1; i++ {
+		nested += "</node>"
+	}
+
+	source := strings.NewReader(nested + "")
+	d := NewDecoder(mut source)
+	first := expect.IsErr(d.Decode<Node>())
+	expect.Equal(expect.IsErr(d.Decode<Node>()).Error(), first.Error())
+}

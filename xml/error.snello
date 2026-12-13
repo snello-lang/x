@@ -1,0 +1,99 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"io"
+	"strconv"
+)
+
+// errorPrefix begins every Error's message.
+const errorPrefix = "xml: "
+
+// A Kind says what was wrong with the document read or the value
+// written.
+enum Kind impl Copy, Clone, Eq {
+	// Syntax is a document that is not well formed: it breaks a
+	// production or a well-formedness constraint of XML 1.0.
+	Syntax
+	// Namespace is a document that is well formed and breaks a
+	// constraint of Namespaces in XML 1.0.
+	Namespace
+	// Encoding is an encoding the Decoder does not read, or bytes that
+	// are no text in the document's encoding.
+	Encoding
+	// Expansion is a document whose entities expand past the limits
+	// the Decoder's MaxExpansion and ExpansionFactor set.
+	Expansion
+	// Input is a failure of the reader under a Decoder, held in Cause.
+	Input
+	// Output is a failure of the writer under an Encoder, held in Cause.
+	Output
+	// Unwritable is a token an Encoder cannot write: an end that matches
+	// no start, a name that is no name, text that a comment or a
+	// processing instruction cannot hold.
+	Unwritable
+	// Value is an element or an attribute a struct field's type does not
+	// read, or a value its own Marshaler or Unmarshaler refused.
+	Value
+}
+
+// An Error says what was wrong and where: the line and the column of
+// the character at fault, counted from 1, the column in characters. A
+// fault inside an entity's text is placed at the reference to it.
+// A failure of the input or the output is in Cause. A number that does
+// not apply is 0.
+//
+//	xml: syntax error on line 3, column 7: element <b> closed by </c>
+struct Error impl Error, Clone {
+	Kind   Kind
+	Line   int
+	Column int
+	Cause  io.Error?
+	detail string
+}
+
+// Error returns the message: what kind, where, then what.
+func (e ref Error) Error() string {
+	return match e.Kind {
+		Syntax => errorPrefix + "syntax error" + e.place() + e.detail,
+		Namespace => errorPrefix + "namespace error" + e.place() + e.detail,
+		Encoding => errorPrefix + "encoding error" + e.place() + e.detail,
+		Expansion => errorPrefix + "entity expansion" + e.place() + e.detail,
+		Input | Output => errorPrefix + e.causeText(),
+		Unwritable => errorPrefix + "cannot write the token: " + e.detail,
+		Value => errorPrefix + e.detail,
+	}
+}
+
+// Error.New returns the error a type's MarshalXML or UnmarshalXML gives
+// for a value it cannot write or text it cannot read, its message the
+// text given.
+func Error.New(message string) Error {
+	return Error{Kind: Value, Line: 0, Column: 0, Cause: None, detail: message}
+}
+
+// Detail returns what was wrong, without the kind and the place.
+func (e ref Error) Detail() ref string {
+	return ref e.detail
+}
+
+// place returns where the error was met, or a colon alone when there
+// is no place.
+func (e ref Error) place() string {
+	if e.Line == 0 {
+		return ": "
+	}
+
+	return " on line " + strconv.Itoa(e.Line) + ", column " + strconv.Itoa(e.Column) + ": "
+}
+
+// causeText returns the message of the failure under the error.
+func (e ref Error) causeText() string {
+	return match e.Cause {
+		Some(cause) => cause.Error(),
+		None => "input or output failed",
+	}
+}

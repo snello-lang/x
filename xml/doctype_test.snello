@@ -1,0 +1,50 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+// The internal subset's declarations: an entity's first declaration
+// the one that holds, a parameter entity read between declarations,
+// attribute defaults supplied and values declared other than CDATA
+// collapsed, a comment and a processing instruction among them.
+func TestInternalSubset() {
+	readCases(ref []readCase{
+		{name: "first declaration holds", input: "<!DOCTYPE a [<!ENTITY e 'one'><!ENTITY e 'two'>]><a>&e;</a>", want: "<!DOCTYPE a [<!ENTITY e 'one'><!ENTITY e 'two'>]><a>one</a>", failure: None, line: 0, column: 0},
+		{name: "parameter entity", input: "<!DOCTYPE a [<!ENTITY % d '<!ENTITY e \"from &#38;#37;\">'>%d;]><a>&e;</a>", want: "<!DOCTYPE a [<!ENTITY % d '<!ENTITY e \"from &#38;#37;\">'>%d;]><a>from %</a>", failure: None, line: 0, column: 0},
+		{name: "defaults", input: "<!DOCTYPE a [<!ATTLIST a b CDATA 'x  y' c NMTOKENS ' p  q ' d ID #IMPLIED>]><a c=' r  s '/>", want: "<!DOCTYPE a [<!ATTLIST a b CDATA 'x  y' c NMTOKENS ' p  q ' d ID #IMPLIED>]><a c=\"r s\" b=\"x  y\"></a>", failure: None, line: 0, column: 0},
+		{name: "first attribute declaration holds", input: "<!DOCTYPE a [<!ATTLIST a b CDATA 'x'><!ATTLIST a b CDATA 'y'>]><a/>", want: "<!DOCTYPE a [<!ATTLIST a b CDATA 'x'><!ATTLIST a b CDATA 'y'>]><a b=\"x\"></a>", failure: None, line: 0, column: 0},
+		{name: "comments and instructions", input: "<!DOCTYPE a [<!-- ] > --><?pi ]>?><!ELEMENT a (#PCDATA|b)*><!NOTATION n PUBLIC 'p'>]><a/>", want: "<!DOCTYPE a [<!-- ] > --><?pi ]>?><!ELEMENT a (#PCDATA|b)*><!NOTATION n PUBLIC 'p'>]><a></a>", failure: None, line: 0, column: 0},
+		{name: "content models", input: "<!DOCTYPE a [<!ELEMENT a ((b|c)+,d?,(e,f)*)><!ELEMENT b EMPTY><!ELEMENT c ANY>]><a/>", want: "<!DOCTYPE a [<!ELEMENT a ((b|c)+,d?,(e,f)*)><!ELEMENT b EMPTY><!ELEMENT c ANY>]><a></a>", failure: None, line: 0, column: 0},
+		{name: "external subset", input: "<!DOCTYPE a SYSTEM 'a.dtd'><a>&undeclared;</a>", want: "<!DOCTYPE a SYSTEM 'a.dtd'><a></a>", failure: None, line: 0, column: 0},
+	})
+}
+
+// After a parameter entity it does not read, a document that is not
+// standalone has its entity and attribute list declarations passed
+// over; a standalone one reads them.
+func TestUnreadParameterEntity() {
+	readCases(ref []readCase{
+		{name: "passed over", input: "<!DOCTYPE a [<!ENTITY % p SYSTEM 'p.dtd'>%p;<!ATTLIST a b CDATA 'x'>]><a/>", want: "<!DOCTYPE a [<!ENTITY % p SYSTEM 'p.dtd'>%p;<!ATTLIST a b CDATA 'x'>]><a></a>", failure: None, line: 0, column: 0},
+		{name: "standalone", input: "<?xml version='1.0' standalone='yes'?><!DOCTYPE a [<!ENTITY % p SYSTEM 'p.dtd'>%p;<!ATTLIST a b CDATA 'x'>]><a/>", want: "<?xml version='1.0' standalone='yes'?><!DOCTYPE a [<!ENTITY % p SYSTEM 'p.dtd'>%p;<!ATTLIST a b CDATA 'x'>]><a b=\"x\"></a>", failure: None, line: 0, column: 0},
+	})
+}
+
+// Declarations the internal subset may not hold, each refused where it
+// stands.
+func TestSubsetRefusals() {
+	readCases(ref []readCase{
+		{name: "reference inside a declaration", input: "<!DOCTYPE a [<!ENTITY % p 'x'>\n<!ENTITY e '%p;'>]><a/>", want: "", failure: Some(Syntax), line: 2, column: 13},
+		{name: "conditional section", input: "<!DOCTYPE a [\n<![INCLUDE[]]>]><a/>", want: "", failure: Some(Syntax), line: 2, column: 1},
+		{name: "parameter entity refers to itself", input: "<!DOCTYPE a [<!ENTITY % p '&#37;q;'><!ENTITY % q '&#37;p;'>\n%p;]><a/>", want: "", failure: Some(Syntax), line: 2, column: 1},
+		{name: "mixed separators", input: "<!DOCTYPE a [<!ELEMENT a (b|c,d)>]><a/>", want: "", failure: Some(Syntax), line: 1, column: 30},
+		{name: "mixed content without star", input: "<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>", want: "", failure: Some(Syntax), line: 1, column: 37},
+		{name: "no space before default", input: "<!DOCTYPE a [<!ATTLIST a b CDATA#IMPLIED>]><a/>", want: "", failure: Some(Syntax), line: 1, column: 33},
+		{name: "public identifier", input: "<!DOCTYPE a PUBLIC 'a{b' 'c'><a/>", want: "", failure: Some(Syntax), line: 1, column: 22},
+		{name: "colon in an entity's name", input: "<!DOCTYPE a [<!ENTITY a:b 'x'>]><a/>", want: "", failure: Some(Namespace), line: 1, column: 23},
+		{name: "unclosed subset", input: "<!DOCTYPE a [<!ELEMENT a ANY>", want: "", failure: Some(Syntax), line: 1, column: 30},
+		{name: "two declarations", input: "<!DOCTYPE a><!DOCTYPE a><a/>", want: "", failure: Some(Syntax), line: 1, column: 13},
+		{name: "after the root", input: "<a/><!DOCTYPE a>", want: "", failure: Some(Syntax), line: 1, column: 5},
+		{name: "declaration cut by a parameter entity", input: "<!DOCTYPE r [<!ENTITY % p \"<!ENTITY \">\n%p; ]><r/>", want: "", failure: Some(Syntax), line: 2, column: 1},
+	})
+}
