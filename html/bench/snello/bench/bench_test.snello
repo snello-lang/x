@@ -1,0 +1,81 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"strings"
+	"testing"
+
+	"x/html"
+)
+
+// A paragraph of a page as a program writes it: text with quotes, an
+// ampersand and a tag's brackets in it, which escaping writes as
+// references.
+const markup = "<p class=\"note\">Tom & Jerry's \"chase\" isn't <em>over</em>; 3 < 4 > 2.</p>\n"
+
+// The same paragraph with nothing to escape.
+const prose = "The quick brown fox jumps over the lazy dog, and the dog sleeps on.\n"
+
+// Escaped text as a page holds it: named references with and without
+// their ;, decimal and hexadecimal ones, and plain words between them.
+const escaped = "caf&eacute; &amp; cr&#232;me &lt;b&gt; &copy 2026 &#x263A; &rarr; done\n"
+
+// repeated returns line sixteen times over, about a kilobyte.
+func repeated(line ref string) string {
+	return strings.Repeat(line, 16).Expect("a page")
+}
+
+func BenchmarkEscapeMarkup() {
+	page := repeated(markup)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = html.EscapeString(ref page)
+	}
+}
+
+func BenchmarkEscapeProse() {
+	page := repeated(prose)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = html.EscapeString(ref page)
+	}
+}
+
+func BenchmarkUnescapeReferences() {
+	page := repeated(escaped)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = html.UnescapeString(ref page)
+	}
+}
+
+func BenchmarkUnescapeProse() {
+	page := repeated(prose)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = html.UnescapeString(ref page)
+	}
+}
+
+func BenchmarkAppendEscapeMarkup() {
+	page := repeated(markup)
+	output := []byte{}
+	testing.ReportAllocs()
+	for testing.Loop() {
+		output.Clear()
+		html.AppendEscape(mut output, ref page)
+	}
+}
+
+func BenchmarkAppendUnescapeReferences() {
+	page := repeated(escaped)
+	output := []byte{}
+	testing.ReportAllocs()
+	for testing.Loop() {
+		output.Clear()
+		html.AppendUnescape(mut output, ref page)
+	}
+}

@@ -1,0 +1,95 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command http serves a small API with x/http's router on a port of its
+// own, through x/http/httptest, and calls it with x/http's client: a
+// route's parameter, JSON both ways, a problem for what is not found,
+// and a cookie the server sets kept by x/http/cookiejar and sent back.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"x/http"
+	"x/http/cookiejar"
+	"x/http/httptest"
+)
+
+// An item of the API, as JSON writes it.
+struct Item impl Reflect {
+	name  string
+	count int
+}
+
+func main() {
+	if run().IsNone() {
+		fmt.Println("a step failed")
+		os.Exit(1)
+	}
+}
+
+// run serves the API and calls it; None when a step fails.
+func run() ()? {
+	server := httptest.NewServer(api()).Ok()?
+	base := server.URL()
+	client := http.NewClientWithJar(http.ClientSettings{}, cookiejar.New(cookiejar.PublicSuffixes()))
+
+	greeting := client.Get(ref (base + "/hello/ada")).Send().Ok()?
+	fmt.Println(greeting.StatusCode(), greeting.Text().Ok()?)
+
+	created := client.Post(ref (base + "/items")).JSON(ref Item{name: "lamp", count: 3}).Send().Ok()?
+	fmt.Println(created.StatusCode(), created.Header().Get("Content-Type") ?? "no type")
+	item := created.JSON<Item>().Ok()?
+	fmt.Println("created", item.name, item.count)
+
+	missing := client.Get(ref (base + "/items/9")).Send().Ok()?
+	problem := missing.ErrorForStatus().Err()?
+	fmt.Println(problem.Status, problem.Title, problem.Detail)
+
+	client.Get(ref (base + "/login")).Send().Ok()?.Text().Ok()?
+	whoami := client.Get(ref (base + "/whoami")).Send().Ok()?
+	fmt.Println(whoami.Text().Ok()?)
+	return Some(())
+}
+
+// api returns the API's routes.
+func api() http.Router {
+	router := http.NewRouter()
+	router.Get("/hello/{name}", http.Func(hello)).Ok()
+	router.Post("/items", http.Func(create)).Ok()
+	router.Get("/items/{id}", http.Func(find)).Ok()
+	router.Get("/login", http.Func(login)).Ok()
+	router.Get("/whoami", http.Func(whoami)).Ok()
+	return router
+}
+
+// hello greets the name in the path.
+func hello(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	name := request.Param("name") ?? "you"
+	return Ok(respond.With(http.StatusOK).Text(ref ("hello, " + name)))
+}
+
+// create answers an item sent as JSON with the item, created.
+func create(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	item := request.JSON<Item>()?
+	return Ok(respond.With(http.StatusCreated).JSON(ref item))
+}
+
+// find knows no item: every one is a problem, not found.
+func find(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	return Err(http.NotFound(ref ("no item " + (request.Param("id") ?? ""))))
+}
+
+// login sets the session's cookie.
+func login(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	cookie := http.Cookie{Name: "session", Value: "s42", Path: "/", Expires: None}
+	return Ok(respond.With(http.StatusOK).Cookie(ref cookie).Text("signed in"))
+}
+
+// whoami answers with the session the cookie names.
+func whoami(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	session := request.Cookie("session") ?? return Err(http.Unauthorized("no session"))
+	return Ok(respond.With(http.StatusOK).Text(ref ("session " + session)))
+}

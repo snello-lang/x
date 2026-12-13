@@ -27,11 +27,14 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | Package                 | Description                                                                                                               |
 |-------------------------|---------------------------------------------------------------------------------------------------------------------------|
 | [`compress`](compress/) | DEFLATE, gzip and zlib: streaming readers and writers at every level                                                      |
+| [`csv`](csv/)           | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            |
+| [`html`](html/)         | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      |
 | [`http`](http/)         | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` |
 | [`log`](log/)           | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      |
 | [`mime`](mime/)         | Media types, types by extension, multipart forms, quoted-printable and encoded words                                      |
 | [`regexp`](regexp/)     | Regular expressions in time linear in the text, RE2's syntax                                                              |
 | [`url`](url/)           | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              |
+| [`uuid`](uuid/)         | UUIDs as RFC 9562 defines them: read and written in every form, version 4 random and version 7 ordered by time            |
 
 The libraries to come are planned in [this repository's issues](https://github.com/snello-lang/x/issues), in the order Snello's [Roadmap](https://github.com/snello-lang/snello/issues/122) gives.
 

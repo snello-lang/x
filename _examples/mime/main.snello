@@ -1,0 +1,56 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command mime reads media types as a server reads Content-Type and
+// Content-Disposition, finds types by extension, and writes a form with
+// a file in it as a browser sends one, then reads the form back.
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+
+	"x/mime"
+	"x/mime/multipart"
+)
+
+func main() {
+	if run().IsNone() {
+		fmt.Println("a step failed")
+		os.Exit(1)
+	}
+}
+
+// run reads the media types and writes and reads the form; None when a
+// step fails.
+func run() ()? {
+	content := mime.ParseMediaType("text/html; charset=UTF-8").Ok()?
+	fmt.Println("type", content.Type(), "charset", content.Param("charset") ?? "none")
+	disposition := mime.ParseMediaType("attachment; filename*=utf-8''caf%C3%A9.txt").Ok()?
+	fmt.Println("file", disposition.Param("filename") ?? "none")
+	for _, extension := range []string{".html", ".json", ".png", ".unknown"} {
+		fmt.Println(extension, mime.TypeByExtension(extension) ?? "no type")
+	}
+
+	body := bytes.NewBuffer([]byte{})
+	var boundary string = ""
+	{
+		writer := multipart.NewWriter(mut body).Ok()?
+		writer.WriteField("title", "Snello & x").Ok()?
+		writer.CreateFormFile("upload", "notes.txt").Ok()?
+		writer.Write("first line\nsecond line\n".Bytes()).Ok()?
+		boundary = writer.Boundary().Clone()
+		writer.Close().Ok()?
+	}
+
+	reader := multipart.NewReader(mut body, ref boundary)
+	form := reader.ReadForm(1 << 20).Ok()?
+	fmt.Println("title", form.Value.Get("title") ?? "none")
+	for _, file := range form.Files("upload") {
+		fmt.Println("upload", file.Filename, file.Size, "bytes")
+	}
+
+	return Some(())
+}

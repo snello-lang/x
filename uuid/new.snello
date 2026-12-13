@@ -1,0 +1,114 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import (
+	"crypto/rand"
+	"io"
+	"sync"
+	"time"
+)
+
+// The version bits of the two versions this package makes, in place in
+// the first word, and the mask that clears the place.
+const versionPlace u64 = 0xf000
+const version4 u64 = 0x4000
+const version7 u64 = 0x7000
+
+// variantBits are RFC 4122's variant, 10, in place at the top of the
+// second word, and variantClear the mask that keeps the 62 bits under
+// it.
+const variantBits u64 = 0x8000_0000_0000_0000
+const variantClear u64 = 0x3fff_ffff_ffff_ffff
+
+// A version 7 UUID's stamp is its 48 bits of milliseconds then 12 bits
+// of the millisecond's fraction: fractionBits the bits of the fraction,
+// and nanosecondsPerMillisecond what one millisecond holds.
+const fractionBits u64 = 12
+const nanosecondsPerMillisecond int = 1_000_000
+
+// lastStamp is the stamp of the version 7 UUID this program made last,
+// zero before the first: each new one takes a stamp above it, so that
+// the UUIDs a program makes order as it made them, even within one
+// tick of the clock or when the clock steps back.
+var lastStamp = sync.NewAtomic(u64(0))
+
+// NewRandom returns a version 4 UUID: 122 bits from crypto/rand, the
+// system's secure generator, and the version and variant bits. The bits
+// are read as two words, since a system's generator serves a read of up
+// to eight bytes the fastest: on macOS two take a third of the time of
+// one read of sixteen, and on Linux about the time of one; a RandPool
+// makes them from bits read ahead. Two of them are the same with a
+// chance no program meets. It returns the system's failure to give
+// random bits, which a system that has started does not have.
+//
+//	token := uuid.NewRandom()?
+func NewRandom() Result<UUID, io.Error> {
+	high := rand.Uint64()?
+	low := rand.Uint64()?
+	return Ok(version4Of(high, low))
+}
+
+// NewV7 returns a version 7 UUID: the milliseconds since the start of
+// 1970 in UTC in its first 48 bits, so that UUIDs made later order
+// after, as the keys of a database's index are best kept; the next 12
+// bits the fraction of the millisecond, the finer time RFC 9562's
+// section 6.2 lets a maker put there; and 62 bits from crypto/rand, or
+// from a RandPool's bits read ahead with its NewV7.
+//
+// The UUIDs a program makes order as it made them, in every task: each
+// takes a stamp, the 60 bits of time, above the one made before it, one
+// above when the clock has not moved on since, or has stepped back. A
+// program making more than 4,096 in a millisecond runs its stamps ahead
+// of the clock until it makes fewer, as the RFC allows.
+//
+// It returns the system's failure to give random bits, as NewRandom
+// does.
+//
+//	id := uuid.NewV7()?
+func NewV7() Result<UUID, io.Error> {
+	return Ok(version7Of(rand.Uint64()?))
+}
+
+// version4Of returns the version 4 UUID of 128 random bits, high and
+// low, six of them replaced by the version and the variant.
+func version4Of(high u64, low u64) UUID {
+	return UUID{high: high&^versionPlace | version4, low: low&variantClear | variantBits}
+}
+
+// version7Of returns a version 7 UUID of 62 of the bits of random and
+// the next stamp, which it takes, so that the UUID orders after every
+// one the program made before it.
+func version7Of(random u64) UUID {
+	stamp := nextStamp(clockStamp(time.Now()))
+	return UUID{high: stamp>>fractionBits<<millisecondShift | version7 | stamp&twelveBits, low: random&variantClear | variantBits}
+}
+
+// clockStamp returns the stamp of the moment now: its milliseconds since
+// the start of 1970, none before it, then the fraction of its
+// millisecond in 4,096ths.
+func clockStamp(now time.Time) u64 {
+	milliseconds := now.UnixMilli()
+	if milliseconds < 0 {
+		return 0
+	}
+
+	fraction := u64(now.Nanosecond()%nanosecondsPerMillisecond) << fractionBits / u64(nanosecondsPerMillisecond)
+	return u64(milliseconds)<<fractionBits | fraction
+}
+
+// nextStamp returns the stamp a new version 7 UUID takes: clock, the
+// clock's, when it is above the last one taken, and one above the last
+// otherwise; and records it as the last, by a compare and swap, so that
+// two tasks taking a stamp at once take two.
+func nextStamp(clock u64) u64 {
+	for {
+		last := lastStamp.Load()
+		next := max(clock, last+1)
+		if lastStamp.CompareAndSwap(ref last, next) {
+			return next
+		}
+	}
+}

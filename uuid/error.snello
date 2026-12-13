@@ -1,0 +1,51 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import "strconv"
+
+// errorPrefix begins every Error's message.
+const errorPrefix = "uuid: "
+
+// A Kind says what was wrong with the text or the bytes a function
+// refused.
+enum Kind impl Copy, Clone, Eq {
+	// InvalidLength is text of a length no form of a UUID has, or bytes
+	// other than 16.
+	InvalidLength
+	// InvalidCharacter is a byte where a form holds another: no digit
+	// where a digit goes, no hyphen where one goes, no brace or no
+	// urn:uuid: where the form has one.
+	InvalidCharacter
+}
+
+// An Error is text or bytes refused: what was wrong, the offset of the
+// byte that was, and that byte. For InvalidLength, Offset is the length
+// that was given and Byte is 0. It holds no copy of the text, so making
+// one allocates nothing.
+//
+//	uuid: invalid character 0x67 at offset 7
+struct Error impl Error, Copy, Clone, Eq {
+	Kind   Kind
+	Offset int
+	Byte   byte
+}
+
+// Error returns the message: what was wrong, and where.
+func (e ref Error) Error() string {
+	return match e.Kind {
+		InvalidLength => errorPrefix + e.reason(),
+		InvalidCharacter => errorPrefix + e.reason() + " at offset " + strconv.Itoa(e.Offset),
+	}
+}
+
+// reason returns what was wrong, without where, for a message that says
+// where in words of its own, as a JSON error does.
+func (e ref Error) reason() string {
+	return match e.Kind {
+		InvalidLength => "invalid length " + strconv.Itoa(e.Offset),
+		InvalidCharacter => "invalid character 0x" + pairs[2*int(e.Byte):2*int(e.Byte)+2],
+	}
+}

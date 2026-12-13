@@ -1,0 +1,4 @@
+&lt;script&gt;alert(&#34;hi&#34;)&lt;/script&gt; &amp; Tom&#39;s
+escaped and unescaped: the same
+café & crème © 2026 ☺ → done
+<p>3 &lt; 4 &amp; 4 &gt; 3</p>

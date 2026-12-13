@@ -1,0 +1,19 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import "expect"
+
+// The message says what was wrong, the byte in hexadecimal, and where.
+func TestErrorMessage() {
+	length := expect.IsErr(Parse("f81d4fae"))
+	expect.EqualText(ref length.Error(), ref "uuid: invalid length 8")
+
+	character := expect.IsErr(Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bfé"[:36]))
+	expect.EqualText(ref character.Error(), ref "uuid: invalid character 0xc3 at offset 35")
+
+	brace := expect.IsErr(Parse("{f81d4fae-7dec-11d0-a765-00a0c91e6bf6)"))
+	expect.EqualText(ref brace.Error(), ref "uuid: invalid character 0x29 at offset 37")
+}

@@ -93,7 +93,7 @@ return Ok(body.End())
 ```
 
 - **`respond.With(status)`** gives a **`ResponseHead`**; **`Header(name, value)`** adds a field and gives it back; **`Length(n)`** declares the body's length.
-- **`Text`**, **`Bytes`** and **`Empty`** send the whole body and give the `Sent`. **`Stream()`** gives a **`BodyWriter`**, an `io.Writer` with `Flush()`, whose **`End()`** gives the `Sent`.
+- **`Text`**, **`Bytes`**, **`JSON(value)`** and **`Empty`** send the whole body and give the `Sent`; `JSON` writes the value with `encoding/json`, its type `application/json` unless the handler set one, and answers a value JSON cannot hold, a NaN, with a 500 problem, no byte of the response having gone. **`Stream()`** gives a **`BodyWriter`**, an `io.Writer` with `Flush()`, whose **`End()`** gives the `Sent`.
 - **`respond.Inform(status, fields)`** sends an informational response, 103 Early Hints, and leaves the `Responder` for the final one.
 - **`respond.Redirect(status, location)`** and **`respond.Problem(problem)`** answer in one step.
 
@@ -179,7 +179,7 @@ created := http.Post("http://api.test/items")
 
 ### `x/http/cookiejar`
 
-**`New(suffixes)`** returns a `Jar` that implements the client's `CookieJar`, given a `PublicSuffixList`, a trait with one method, `PublicSuffix(domain)`. It keeps cookies by domain and path and enforces RFC 6265's rules: domain matching, path matching, expiry, `Secure`, host-only cookies, and refusing a cookie set for a public suffix. **`PublicSuffixes()`** is publicsuffix.org's list, its ICANN and private sections, pinned beside the package as `public_suffix_list.dat` with its licence notice (MPL 2.0) and turned by `generate.py` into `table.snello`; it is read at its first use, decided by the list's algorithm, and shared by every jar made with it. A program may pass a `PublicSuffixList` of its own. Domains are compared in ASCII, through punycode.
+**`New(suffixes)`** returns a `Jar` that implements the client's `CookieJar`, given a `PublicSuffixList`, a trait with one method, `PublicSuffix(domain)`. It keeps cookies by domain and path and enforces RFC 6265's rules: domain matching, path matching, expiry, `Secure`, host-only cookies, and refusing a cookie set for a public suffix. **`PublicSuffixes()`** is publicsuffix.org's list, its ICANN and private sections, pinned beside the package as `public_suffix_list.dat` with its licence notice (MPL 2.0) and turned by `generate/`, a Snello program, into `table.snello`; it is read at its first use, decided by the list's algorithm, and shared by every jar made with it. A program may pass a `PublicSuffixList` of its own. Domains are compared in ASCII, through punycode.
 
 ## Parsing and errors
 
@@ -227,4 +227,4 @@ The design rests on these:
 - **Connections:** keep-alive, pipelining, chunked bodies both ways, `100-continue`, each limit and each timeout. A shutdown under load finishes the requests under way and refuses new ones.
 - **`ServeDir`** is driven by `curl` in the tests: ranges, conditions, types, a directory, a `..`.
 - **The client** against a server of the tests' own: pooling, redirects, timeouts, cancellation, the proxy, gzip, cookies through the jar. `httptest` is used throughout.
-- **Measured** on one machine, with the machine, its system, the compilers and the load generator named: `bench/` holds the harness, the same server in `x/http`, fasthttp and net/http, each with the same timeouts, loaded by wrk over kept connections with a GET and with a POST of 1 KiB, and `make bench-http` runs it. It gives each server's requests per second, its latency at the 50th and 99th percentile and its peak memory; the README holds the table, a row behind fasthttp first. A connection for each request, the client's own rate and the allocations of a request are not measured.
+- **Measured** on one machine, with the machine, its system, the compilers and the load generator named: `bench/` holds the harness, `bench/snello/measure`, a Snello program, and the same server in `x/http`, fasthttp and net/http, each with the same timeouts, loaded by wrk over kept connections with a GET and with a POST of 1 KiB, and `make bench-http` runs it. It gives each server's requests per second, its latency at the 50th and 99th percentile and its peak memory; the README holds the table, a row behind fasthttp first. A connection for each request, the client's own rate and the allocations of a request are not measured.

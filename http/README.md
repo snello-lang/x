@@ -46,6 +46,8 @@ A handler reads the request through borrows of the connection's buffer: `Method(
 ```go
 return Ok(respond.With(http.StatusCreated).Header("Location", ref location).Text("created"))
 
+return Ok(respond.With(http.StatusOK).JSON(ref item)) // application/json; a value JSON cannot hold is a 500 problem
+
 body := respond.With(http.StatusOK).Header("Content-Type", "application/x-ndjson").Stream()
 for _, row := range ref rows {
 	body.Write(ref row.Line()).Ok()

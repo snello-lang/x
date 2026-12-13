@@ -1,0 +1,8 @@
+type text/html charset UTF-8
+file café.txt
+.html text/html; charset=utf-8
+.json application/json
+.png image/png
+.unknown no type
+title Snello & x
+upload notes.txt 23 bytes

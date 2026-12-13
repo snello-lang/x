@@ -1,0 +1,6 @@
+name,country,population,capital
+Abuja,Nigeria,1235880,true
+"Washington, D.C.",United States,678972,true
+read a
+csv: parse error on line 2, column 5: extraneous or missing " in quoted field
+read f

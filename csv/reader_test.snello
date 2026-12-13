@@ -1,0 +1,388 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"expect"
+	"io"
+	"strings"
+)
+
+// A reader that gives one byte a call, so that every record is cut by
+// the end of the buffer and parsed again once more is read.
+struct trickle impl io.Reader {
+	text []byte
+	at   int
+}
+
+func (t mut trickle) Read(buf mut []byte) Result<int, io.Error> {
+	if t.at == len(t.text) || len(buf) == 0 {
+		return Ok(0)
+	}
+
+	buf[0] = t.text[t.at]
+	t.at += 1
+	return Ok(1)
+}
+
+// The options of a case, as a Reader's fields.
+struct readOptions {
+	comma   byte
+	comment byte?
+	fields  int
+	lazy    bool
+	trim    bool
+}
+
+// A case: its input and options, and the records it reads as, or the
+// error it is refused with and where.
+struct readCase {
+	name    string
+	input   string
+	options readOptions
+	want    [][]string
+	failure Kind?
+	line    int
+	column  int
+}
+
+// plain is the default options.
+func plain() readOptions {
+	return readOptions{comma: ',', comment: None, fields: 0, lazy: false, trim: false}
+}
+
+// configure sets a Reader's options from chosen.
+func configure<R: io.Reader>(r mut Reader<R>, chosen ref readOptions) {
+	r.Comma = chosen.comma
+	r.Comment = chosen.comment
+	r.FieldsPerRecord = chosen.fields
+	r.LazyQuotes = chosen.lazy
+	r.TrimLeadingSpace = chosen.trim
+}
+
+// readWhole reads every record of a case, whole and a byte at a time,
+// and checks both against what it wants.
+func readWhole(c ref readCase) {
+	whole := strings.NewReader(c.input.Clone())
+	r := NewReader(mut whole)
+	configure(mut r, ref c.options)
+	expectRead(c, r.ReadAll(), "whole")
+
+	slow := trickle{text: c.input.Bytes().Clone(), at: 0}
+	t := NewReader(mut slow)
+	configure(mut t, ref c.options)
+	expectRead(c, t.ReadAll(), "a byte at a time")
+}
+
+// expectRead checks what ReadAll gave for a case, read as how says.
+func expectRead(c ref readCase, got Result<[][]string, Error>, how string) {
+	match got {
+		Ok(records) => {
+			if c.failure.IsSome() {
+				expect.Failf("%s (%s): read %v, want an error", c.name, how, records)
+				return
+			}
+
+			if len(records) != len(c.want) {
+				expect.Failf("%s (%s): %d records %v, want %d %v", c.name, how, len(records), records, len(c.want), c.want)
+				return
+			}
+
+			for i, record := range records {
+				expect.EqualSlice(record, ref c.want[i])
+			}
+		},
+		Err(e) => {
+			match c.failure {
+				Some(kind) => {
+					if e.Kind != kind || e.Line != c.line || e.Column != c.column {
+						expect.Failf("%s (%s): got %q, line %d, column %d; want line %d, column %d", c.name, how, e.Error(), e.Line, e.Column, c.line, c.column)
+					}
+				},
+				None => expect.Failf("%s (%s): unexpected %q", c.name, how, e.Error()),
+			}
+		},
+	}
+}
+
+// RFC 4180's examples, its section 2, read back exactly: records ended
+// by \r\n, the last with or without one, spaces kept, quoted fields
+// holding a comma, a line break and a doubled quote.
+func TestRFC4180() {
+	for _, c := range []readCase{
+		{name: "records", input: "aaa,bbb,ccc\r\nzzz,yyy,xxx\r\n", options: plain(), want: [][]string{{"aaa", "bbb", "ccc"}, {"zzz", "yyy", "xxx"}}, failure: None, line: 0, column: 0},
+		{name: "last without a break", input: "aaa,bbb,ccc\r\nzzz,yyy,xxx", options: plain(), want: [][]string{{"aaa", "bbb", "ccc"}, {"zzz", "yyy", "xxx"}}, failure: None, line: 0, column: 0},
+		{name: "header", input: "field_name,field_name,field_name\r\naaa,bbb,ccc\r\n", options: plain(), want: [][]string{{"field_name", "field_name", "field_name"}, {"aaa", "bbb", "ccc"}}, failure: None, line: 0, column: 0},
+		{name: "spaces are text", input: "aaa, bbb ,ccc", options: plain(), want: [][]string{{"aaa", " bbb ", "ccc"}}, failure: None, line: 0, column: 0},
+		{name: "quoted", input: "\"aaa\",\"bbb\",\"ccc\"\r\nzzz,yyy,xxx", options: plain(), want: [][]string{{"aaa", "bbb", "ccc"}, {"zzz", "yyy", "xxx"}}, failure: None, line: 0, column: 0},
+		{name: "line break and comma quoted", input: "\"aaa\",\"b\r\nbb\",\"c,cc\"\r\nzzz,yyy,xxx", options: plain(), want: [][]string{{"aaa", "b\r\nbb", "c,cc"}, {"zzz", "yyy", "xxx"}}, failure: None, line: 0, column: 0},
+		{name: "doubled quote", input: "\"aaa\",\"b\"\"bb\",\"ccc\"", options: plain(), want: [][]string{{"aaa", "b\"bb", "ccc"}}, failure: None, line: 0, column: 0},
+	} {
+		readWhole(ref c)
+	}
+}
+
+// Files as spreadsheets and databases write them: a byte order mark,
+// \n and \r\n alike, empty fields and lines, a carriage return alone in
+// a field, a semicolon between fields.
+func TestSpreadsheetFiles() {
+	for _, c := range []readCase{
+		{name: "byte order mark", input: "\xef\xbb\xbfname,city\nAda,London\n", options: plain(), want: [][]string{{"name", "city"}, {"Ada", "London"}}, failure: None, line: 0, column: 0},
+		{name: "\\n and \\r\\n", input: "a,b\nc,d\r\ne,f", options: plain(), want: [][]string{{"a", "b"}, {"c", "d"}, {"e", "f"}}, failure: None, line: 0, column: 0},
+		{name: "empty fields", input: ",a,,\n,,,\n", options: plain(), want: [][]string{{"", "a", "", ""}, {"", "", "", ""}}, failure: None, line: 0, column: 0},
+		{name: "empty quoted", input: "\"\",\"\"\n", options: plain(), want: [][]string{{"", ""}}, failure: None, line: 0, column: 0},
+		{name: "empty lines", input: "\n\na\r\n\r\nb\n\n", options: plain(), want: [][]string{{"a"}, {"b"}}, failure: None, line: 0, column: 0},
+		{name: "carriage return alone", input: "a\rb,c\n", options: plain(), want: [][]string{{"a\rb", "c"}}, failure: None, line: 0, column: 0},
+		{name: "semicolons", input: "name;price\n\"Brot, dunkel\";2,50\n", options: readOptions{comma: ';', comment: None, fields: 0, lazy: false, trim: false}, want: [][]string{{"name", "price"}, {"Brot, dunkel", "2,50"}}, failure: None, line: 0, column: 0},
+		{name: "tabs", input: "a\tb\n\"c\td\"\te\n", options: readOptions{comma: '\t', comment: None, fields: 0, lazy: false, trim: false}, want: [][]string{{"a", "b"}, {"c\td", "e"}}, failure: None, line: 0, column: 0},
+		{name: "utf-8", input: "café,naïve\n日本,語\n", options: plain(), want: [][]string{{"café", "naïve"}, {"日本", "語"}}, failure: None, line: 0, column: 0},
+		{name: "nothing", input: "", options: plain(), want: [][]string{}, failure: None, line: 0, column: 0},
+		{name: "a quote at the end of the input", input: "\"a\"", options: plain(), want: [][]string{{"a"}}, failure: None, line: 0, column: 0},
+		{name: "a separator at the end of the input", input: "a,", options: plain(), want: [][]string{{"a", ""}}, failure: None, line: 0, column: 0},
+	} {
+		readWhole(ref c)
+	}
+}
+
+// Each option, and what it changes.
+func TestOptions() {
+	for _, c := range []readCase{
+		{name: "comment", input: "#note\na,b\n# another, with a \"quote\nc,d", options: readOptions{comma: ',', comment: Some(byte('#')), fields: 0, lazy: false, trim: false}, want: [][]string{{"a", "b"}, {"c", "d"}}, failure: None, line: 0, column: 0},
+		{name: "comment only at a line's start", input: "a,#b\n", options: readOptions{comma: ',', comment: Some(byte('#')), fields: 0, lazy: false, trim: false}, want: [][]string{{"a", "#b"}}, failure: None, line: 0, column: 0},
+		{name: "trim", input: "  a,\t b,  \"c, d\"\n", options: readOptions{comma: ',', comment: None, fields: 0, lazy: false, trim: true}, want: [][]string{{"a", "b", "c, d"}}, failure: None, line: 0, column: 0},
+		{name: "fields free", input: "a,b\nc\nd,e,f\n", options: readOptions{comma: ',', comment: None, fields: -1, lazy: false, trim: false}, want: [][]string{{"a", "b"}, {"c"}, {"d", "e", "f"}}, failure: None, line: 0, column: 0},
+		{name: "fields fixed", input: "a,b,c\n", options: readOptions{comma: ',', comment: None, fields: 2, lazy: false, trim: false}, want: [][]string{}, failure: Some(FieldCount), line: 1, column: 1},
+		{name: "fields as the first", input: "a,b\nc,d\ne\n", options: plain(), want: [][]string{}, failure: Some(FieldCount), line: 3, column: 1},
+		{name: "lazy bare quote", input: "a \"b\" c,d\n", options: readOptions{comma: ',', comment: None, fields: 0, lazy: true, trim: false}, want: [][]string{{"a \"b\" c", "d"}}, failure: None, line: 0, column: 0},
+		{name: "lazy quote inside", input: "\"a \"b\" c\",d\n", options: readOptions{comma: ',', comment: None, fields: 0, lazy: true, trim: false}, want: [][]string{{"a \"b\" c", "d"}}, failure: None, line: 0, column: 0},
+		{name: "lazy unclosed", input: "\"abc", options: readOptions{comma: ',', comment: None, fields: 0, lazy: true, trim: false}, want: [][]string{{"abc"}}, failure: None, line: 0, column: 0},
+	} {
+		readWhole(ref c)
+	}
+}
+
+// Text that breaks the format is refused at the byte at fault: its line
+// and its column, counted from 1 in bytes.
+func TestRefused() {
+	for _, c := range []readCase{
+		{name: "bare quote", input: "a,b \"c\" d\n", options: plain(), want: [][]string{}, failure: Some(BareQuote), line: 1, column: 5},
+		{name: "bare quote on line 2", input: "a,b\nc\"d,e\n", options: plain(), want: [][]string{}, failure: Some(BareQuote), line: 2, column: 2},
+		{name: "text after a closing quote", input: "\"a\"b,c\n", options: plain(), want: [][]string{}, failure: Some(Quote), line: 1, column: 3},
+		{name: "unclosed", input: "a,\"bc\n", options: plain(), want: [][]string{}, failure: Some(Quote), line: 2, column: 1},
+		{name: "after lines in quotes", input: "x,\"a\nb\nc\"d\n", options: plain(), want: [][]string{}, failure: Some(Quote), line: 3, column: 2},
+	} {
+		readWhole(ref c)
+	}
+}
+
+// A refused record names the line it starts on when the fault is on a
+// later one, and the next Read reads the record after it.
+func TestRefusedThenGoesOn() {
+	input := strings.NewReader("a,b\n\"c\nd\"e,f\ng,h\n")
+	r := NewReader(mut input)
+	first := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(first.Field(0)), ref "a")
+
+	e := expect.IsErr(r.Read())
+	expect.Equal(ref e.Kind, ref Quote)
+	expect.Equal(ref e.StartLine, ref 2)
+	expect.Equal(ref e.Line, ref 3)
+	expect.Equal(ref e.Record, ref 2)
+	expect.EqualText(ref e.Error(), ref "csv: record on line 2; parse error on line 3, column 2: extraneous or missing \" in quoted field")
+
+	after := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(after.Field(0)), ref "g")
+	expect.Equal(ref after.Line(), ref 4)
+	expect.Equal(ref after.Number(), ref 3)
+	expect.IsNone(expect.IsOk(r.Read()))
+}
+
+// A lent record gives its fields by index, as strings and as a copy,
+// and its line and number.
+func TestRecord() {
+	input := strings.NewReader("one,\"two, three\",\n")
+	r := NewReader(mut input)
+	record := expect.IsSome(expect.IsOk(r.Read()))
+	expect.Equal(ref record.Len(), ref 3)
+	expect.EqualText(ref expect.IsSome(record.Field(1)), ref "two, three")
+	expect.EqualText(ref expect.IsSome(record.Field(2)), ref "")
+	expect.IsNone(record.Field(3))
+	expect.IsNone(record.Field(-1))
+	expect.EqualSlice(ref record.Strings(), ref []string{"one", "two, three", ""})
+	expect.Equal(ref record.Line(), ref 1)
+}
+
+// A record longer than the buffer is read whole, without growing it.
+func TestLongRecord() {
+	long := strings.Repeat("x", 3*bufferSize).Expect("a long field")
+	input := strings.NewReader("a," + long + ",\"" + long + "\"\nb\n")
+	r := NewReader(mut input)
+	r.FieldsPerRecord = -1
+	record := expect.IsSome(expect.IsOk(r.Read()))
+	expect.Equal(ref record.Len(), ref 3)
+	expect.Equal(ref len(expect.IsSome(record.Field(1))), ref (3 * bufferSize))
+	expect.Equal(ref len(expect.IsSome(record.Field(2))), ref (3 * bufferSize))
+	next := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(next.Field(0)), ref "b")
+	expect.Equal(ref len(r.buffer), ref bufferSize) // what a record parsed is in its text, so the buffer never grew
+}
+
+// A Comma or a Comment that cannot be one is refused at the first read.
+func TestInvalidDelimiter() {
+	for _, chosen := range []readOptions{
+		readOptions{comma: '"', comment: None, fields: 0, lazy: false, trim: false},
+		readOptions{comma: '\n', comment: None, fields: 0, lazy: false, trim: false},
+		readOptions{comma: 0xc3, comment: None, fields: 0, lazy: false, trim: false},
+		readOptions{comma: ',', comment: Some(byte(',')), fields: 0, lazy: false, trim: false},
+		readOptions{comma: ',', comment: Some(byte('\r')), fields: 0, lazy: false, trim: false},
+	} {
+		input := strings.NewReader("a,b\n")
+		r := NewReader(mut input)
+		configure(mut r, ref chosen)
+		e := expect.IsErr(r.Read())
+		expect.Equal(ref e.Kind, ref InvalidDelimiter)
+	}
+}
+
+// A reader that fails.
+struct failing impl io.Reader {}
+
+func (f mut failing) Read(buf mut []byte) Result<int, io.Error> {
+	return Err(io.NewError("read", "", "disk gone", io.Other))
+}
+
+// The failure of the reader under a Reader is an Input Error holding
+// it.
+func TestInputFails() {
+	source := failing{}
+	r := NewReader(mut source)
+	e := expect.IsErr(r.Read())
+	expect.Equal(ref e.Kind, ref Input)
+	expect.True(e.Cause.IsSome())
+	expect.True(e.Error().Contains("disk gone"))
+}
+
+// A record refused goes on to the record after it, a byte at a time as
+// whole: the rest of its line is passed across reads.
+func TestRefusedThenGoesOnByteByByte() {
+	slow := trickle{text: "a,b\n\"c\nd\"e,f\ng,h\n".Bytes().Clone(), at: 0}
+	r := NewReader(mut slow)
+	first := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(first.Field(0)), ref "a")
+	e := expect.IsErr(r.Read())
+	expect.Equal(ref e.Line, ref 3)
+	after := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(after.Field(0)), ref "g")
+	expect.Equal(ref after.Line(), ref 4)
+}
+
+// Only the three bytes of the mark are passed; two of them are text.
+func TestPartialByteOrderMark() {
+	c := readCase{name: "two bytes of the mark", input: "\xef\xbbX,y\n", options: plain(), want: [][]string{{"\xef\xbbX", "y"}}, failure: None, line: 0, column: 0}
+	readWhole(ref c)
+}
+
+// A carriage return ending the input ends the record, after text or a
+// closing quote, and alone it is no record.
+func TestReturnAtTheEnd() {
+	for _, c := range []readCase{
+		{name: "after text", input: "a,b\r", options: plain(), want: [][]string{{"a", "b"}}, failure: None, line: 0, column: 0},
+		{name: "after a quote", input: "\"abc\"\r", options: plain(), want: [][]string{{"abc"}}, failure: None, line: 0, column: 0},
+		{name: "alone", input: "\r", options: plain(), want: [][]string{}, failure: None, line: 0, column: 0},
+	} {
+		readWhole(ref c)
+	}
+}
+
+// A comment longer than the buffer is passed without growing it.
+func TestLongComment() {
+	comment := strings.Repeat("x", 3*bufferSize).Expect("a long comment")
+	slow := trickle{text: ("#" + comment + "\na,b\n").Bytes().Clone(), at: 0}
+	r := NewReader(mut slow)
+	r.Comment = Some(byte('#'))
+	record := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(record.Field(1)), ref "b")
+	expect.Equal(ref record.Line(), ref 2)
+	expect.Equal(ref len(r.buffer), ref bufferSize)
+}
+
+// The first read takes Comma: a change after it changes nothing.
+func TestCommaTakenAtTheFirstRead() {
+	input := strings.NewReader("a;b\nc;d\n")
+	r := NewReader(mut input)
+	r.Comma = ';'
+	_ = expect.IsSome(expect.IsOk(r.Read()))
+	r.Comma = ','
+	second := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(second.Field(1)), ref "d")
+}
+
+// A Comma that cannot be one is refused on every read, not passed as an
+// empty input after the first.
+func TestInvalidDelimiterEveryRead() {
+	input := strings.NewReader("a,b\n")
+	r := NewReader(mut input)
+	r.Comma = '"'
+	expect.Equal(ref expect.IsErr(r.Read()).Kind, ref InvalidDelimiter)
+	expect.Equal(ref expect.IsErr(r.Read()).Kind, ref InvalidDelimiter)
+	r.Comma = ','
+	record := expect.IsSome(expect.IsOk(r.Read()))
+	expect.EqualText(ref expect.IsSome(record.Field(1)), ref "b")
+}
+
+// A reader that gives chunk bytes a call at most, as a socket does.
+struct chunked impl io.Reader {
+	text  []byte
+	at    int
+	chunk int
+}
+
+func (c mut chunked) Read(buf mut []byte) Result<int, io.Error> {
+	window := mut buf[:min(len(buf), c.chunk)]
+	n := window.Copy(c.text[c.at:])
+	c.at += n
+	return Ok(n)
+}
+
+// A field far longer than each read is read whole, quoted or not, each
+// byte looked at once.
+func TestLongFieldInSmallReads() {
+	long := strings.Repeat("y", 1_000_000).Expect("a long field")
+	for _, text := range []string{"a," + long + "\nb,c\n", "a,\"" + long + "\"\nb,c\n"} {
+		source := chunked{text: text.Bytes().Clone(), at: 0, chunk: 1500}
+		r := NewReader(mut source)
+		record := expect.IsSome(expect.IsOk(r.Read()))
+		expect.Equal(ref len(expect.IsSome(record.Field(1))), ref 1_000_000)
+		next := expect.IsSome(expect.IsOk(r.Read()))
+		expect.EqualText(ref expect.IsSome(next.Field(1)), ref "c")
+	}
+}
+
+// The failure of the reader under it names the record it was reading.
+func TestInputFailsAtARecord() {
+	source := failingAfter{text: "a,b\nc,".Bytes().Clone(), at: 0}
+	r := NewReader(mut source)
+	_ = expect.IsSome(expect.IsOk(r.Read()))
+	e := expect.IsErr(r.Read())
+	expect.Equal(ref e.Kind, ref Input)
+	expect.Equal(ref e.Record, ref 2)
+	expect.Equal(ref e.StartLine, ref 2)
+}
+
+// A reader that gives its text, then fails.
+struct failingAfter impl io.Reader {
+	text []byte
+	at   int
+}
+
+func (f mut failingAfter) Read(buf mut []byte) Result<int, io.Error> {
+	if f.at == len(f.text) {
+		return Err(io.NewError("read", "", "connection reset", io.Other))
+	}
+
+	n := buf.Copy(f.text[f.at:])
+	f.at += n
+	return Ok(n)
+}

@@ -7,9 +7,13 @@
 # it, the way a program outside this repository does: the grep of
 # regexp/examples/grep, in a module of its own, runs snello add x URL
 # VERSION, which fetches x at the tag vVERSION and records it in
-# snello.lock, then is built and run, and what it prints is checked. It
-# prints the lock's line for x, its commit and the hash of its files,
-# for the release's notes.
+# snello.lock, then is built and run, and what it prints is checked.
+# Then it holds the release to what a build needs, snello.mod, LICENSE
+# and the packages' Snello files, nothing else in the module cache's
+# copy; and builds and runs every program of _examples against it, each
+# printing what it prints against this checkout. It prints the lock's
+# line for x, its commit and the hash of its files, for the release's
+# notes.
 #
 # Without URL it proves the files the release would hold: the files of
 # this checkout that git tracks or would track, in a repository of its
@@ -23,6 +27,7 @@
 set -eu
 
 SNELLO=${SNELLO:-snello}
+root=$(git rev-parse --show-toplevel)
 fail() {
     echo "_release/verify.sh: $*" >&2
     exit 1
@@ -64,4 +69,29 @@ wanted=$(grep -E '[0-9]{4}-[0-9]{2}-[0-9]{2}' notes.txt)
 grep -q "^require x $url $version\$" snello.mod || fail "snello.mod does not require x $url $version"
 lock=$(grep " $version " snello.lock) || fail "snello.lock has no line for x $version"
 echo "_release/verify.sh: the grep requires x $version from $url, builds and runs"
+
+# What the release holds is what a build reads: snello.mod, LICENSE and
+# the packages' Snello files, and no benchmark or example of their own.
+tree=$(find "$SNELLO_MODCACHE" -type d -name tree | head -n 1)
+[ -n "$tree" ] || fail "the module cache holds no copy of x"
+extra=$(cd "$tree" && find . -type f ! -name '*.snello' ! -path ./snello.mod ! -path ./LICENSE)
+[ -z "$extra" ] || fail "the release holds files a build does not read: $extra"
+modules=$(cd "$tree" && find . -type f \( -path '*/bench/*' -o -path '*/examples/*' -o -path './_examples/*' -o -path '*/generate/*' -o -path '*/testdata/*' \))
+[ -z "$modules" ] || fail "the release holds benchmarks, examples, generators or test data: $modules"
+held=$(cd "$tree" && find . -type f | wc -l | tr -d ' ')
+echo "_release/verify.sh: the release holds snello.mod, LICENSE and the packages' Snello files alone, $held files"
+
+# Every program of _examples, built against the release as against this
+# checkout, prints what its expected.txt holds.
+cp -R "$root/_examples" "$work/examples"
+cd "$work/examples"
+grep -v '^require x ' snello.mod > snello.mod.release
+mv snello.mod.release snello.mod
+"$SNELLO" add x "$url" "$version" >/dev/null || fail "the examples cannot require x $url $version"
+for dir in */; do
+    name=${dir%/}
+    printed=$("$SNELLO" run "./$name" 2>&1) || fail "_examples/$name does not build or run against x $version: $printed"
+    [ "$printed" = "$(cat "$name/expected.txt")" ] || fail "_examples/$name printed, against x $version: $printed"
+done
+echo "_release/verify.sh: every program of _examples builds and runs against x $version"
 echo "$lock"

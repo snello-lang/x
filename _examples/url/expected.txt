@@ -1,0 +1,8 @@
+scheme https host example.com port 8443 path /docs/guide/intro.html
+lang en fragment start
+setup.html -> https://ada@example.com:8443/docs/guide/setup.html
+../api/ -> https://ada@example.com:8443/docs/api/
+/search?q=a+b -> https://ada@example.com:8443/search?q=a+b
+//cdn.example.com/app.js -> https://cdn.example.com/app.js
+#top -> https://ada@example.com:8443/docs/guide/intro.html?lang=en#top
+page=2&q=caf%C3%A9+%26+cr%C3%A8me

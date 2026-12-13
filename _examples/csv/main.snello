@@ -1,0 +1,61 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command csv reads a table of cities as a spreadsheet saves it, keeps
+// the capitals, writes them back with a header, and shows where a
+// broken line is refused.
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"x/csv"
+)
+
+// A table as a spreadsheet saves it: a byte order mark, \r\n line
+// ends, a field holding the separator and one holding a quote.
+const table = "\xef\xbb\xbfname,country,population,capital\r\n" +
+	"Lagos,Nigeria,15388000,false\r\n" +
+	"Abuja,Nigeria,1235880,true\r\n" +
+	"\"Washington, D.C.\",United States,678972,true\r\n" +
+	"\"Rio \"\"Cidade Maravilhosa\"\"\",Brazil,6211423,false\r\n"
+
+// A row of the table.
+struct City {
+	Name       string @csv.Name("name")
+	Country    string @csv.Name("country")
+	Population int    @csv.Name("population")
+	Capital    bool   @csv.Name("capital")
+}
+
+func main() {
+	input := strings.NewReader(table)
+	r := csv.NewReader(mut input)
+	var out strings.Builder
+	{
+		w := csv.NewWriter(mut out)
+		for {
+			decoded := r.Decode<City>() ?? return
+			city := decoded ?? break
+			if city.Capital {
+				w.Encode(ref city) ?? return
+			}
+		}
+
+		w.Flush() ?? return
+	}
+
+	fmt.Printf("%s", out.String())
+
+	lines := strings.NewReader("a,b\nc,\"d\"e\nf,g\n")
+	lent := csv.NewReader(mut lines)
+	for {
+		match lent.Read() {
+			Ok(Some(record)) => fmt.Println("read", record.Field(0) ?? ""),
+			Ok(None) => break,
+			Err(e) => fmt.Println(e.Error()),
+		}
+	}
+}

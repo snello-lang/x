@@ -1,0 +1,107 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"io"
+	"strconv"
+)
+
+// errorPrefix begins every Error's message.
+const errorPrefix = "csv: "
+
+// A Kind says what was wrong with the text read or the value written.
+enum Kind impl Copy, Clone, Eq {
+	// BareQuote is a quote in a field not between quotes.
+	BareQuote
+	// Quote is a quote in a quoted field that is neither doubled nor
+	// its end, or a quoted field the input ends in.
+	Quote
+	// FieldCount is a record with another count of fields than the
+	// Reader's FieldsPerRecord.
+	FieldCount
+	// InvalidDelimiter is a Comma or a Comment that cannot be one: a
+	// quote, a line break or a byte past ASCII, or a Comment that is the
+	// Comma.
+	InvalidDelimiter
+	// Input is a failure of the reader under a Reader, held in Cause.
+	Input
+	// Output is a failure of the writer under a Writer, held in Cause.
+	Output
+	// Header is a header Decode cannot read a struct by: a column given
+	// twice, or a field it names no column for and that has no value of
+	// its own to take.
+	Header
+	// Value is a field's text its struct field's type does not read, or
+	// a value its own Marshaler or Unmarshaler refused.
+	Value
+}
+
+// An Error says what was wrong and where: the record's number, counted
+// from 1 with the header, the line it starts on, and the line and the
+// column, counted from 1 in bytes, of the byte at fault. A field of a
+// struct names its column in Field; a failure of the input or the
+// output is in Cause. A number that does not apply is 0.
+//
+//	csv: parse error on line 3, column 7: bare " in non-quoted field
+struct Error impl Error, Clone {
+	Kind      Kind
+	Record    int
+	StartLine int
+	Line      int
+	Column    int
+	Field     string
+	Cause     io.Error?
+	detail    string
+}
+
+// Error returns the message: where, then what.
+func (e ref Error) Error() string {
+	return match e.Kind {
+		BareQuote => errorPrefix + e.place() + "bare \" in non-quoted field",
+		Quote => errorPrefix + e.place() + "extraneous or missing \" in quoted field",
+		FieldCount => errorPrefix + "record on line " + strconv.Itoa(e.StartLine) + ": wrong number of fields",
+		InvalidDelimiter => errorPrefix + "invalid field or comment delimiter",
+		Input | Output => errorPrefix + e.causeText(),
+		Header => errorPrefix + "header: " + e.detail,
+		Value => errorPrefix + e.valuePlace() + e.detail,
+	}
+}
+
+// Error.New returns the error a type's MarshalCSV or UnmarshalCSV gives
+// for a value it cannot write or text it cannot read, its message the
+// text given; the Reader or the Writer adds where.
+func Error.New(message string) Error {
+	return Error{Kind: Value, Record: 0, StartLine: 0, Line: 0, Column: 0, Field: "", Cause: None, detail: message}
+}
+
+// place returns where a parse error was met, the record's first line
+// too when the error is on another, as a quoted field spanning lines
+// puts it.
+func (e ref Error) place() string {
+	at := "parse error on line " + strconv.Itoa(e.Line) + ", column " + strconv.Itoa(e.Column) + ": "
+	return match {
+		e.StartLine != e.Line => "record on line " + strconv.Itoa(e.StartLine) + "; " + at,
+		_ => at,
+	}
+}
+
+// valuePlace returns where a value's error was met: the record and the
+// field a Reader read it from, or the field a Writer wrote it from.
+func (e ref Error) valuePlace() string {
+	return match {
+		e.StartLine > 0 => "record on line " + strconv.Itoa(e.StartLine) + ", field " + e.Field + ": ",
+		len(e.Field) > 0 => "field " + e.Field + ": ",
+		_ => "",
+	}
+}
+
+// causeText returns the message of the failure under the error.
+func (e ref Error) causeText() string {
+	return match e.Cause {
+		Some(cause) => cause.Error(),
+		None => "input or output failed",
+	}
+}

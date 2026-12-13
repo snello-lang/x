@@ -1,0 +1,37 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import "expect"
+
+// A separator is an ASCII byte that is no quote and no line break.
+func TestValidDelimiter() {
+	for _, each := range []byte{',', ';', '\t', '|', ' ', '#'} {
+		expect.True(validDelimiter(each))
+	}
+
+	for _, each := range []byte{'"', '\n', '\r', 0x80, 0xc3, 0xff} {
+		expect.False(validDelimiter(each))
+	}
+}
+
+// The stops table marks the separator, a quote and the line breaks,
+// and nothing else.
+func TestStopTable() {
+	stops := stopTable(';')
+	marked := 0
+	for i := 0; i < 256; i++ {
+		if stops[i] {
+			marked += 1
+		}
+	}
+
+	expect.Equal(ref marked, ref 4)
+	expect.True(stops[';'])
+	expect.True(stops['"'])
+	expect.True(stops['\n'])
+	expect.True(stops['\r'])
+	expect.False(stops[','])
+}

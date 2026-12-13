@@ -1,0 +1,31 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command html writes a comment a user sent into a page, escaped so
+// that it shows as text, and reads text back out of a page's markup.
+package main
+
+import (
+	"fmt"
+
+	"x/html"
+)
+
+// What a user sent, which a page must show and never run.
+const comment = "<script>alert(\"hi\")</script> & Tom's"
+
+// Text as a page holds it, with named and numeric references.
+const markup = "caf&eacute; &amp; cr&#232;me &copy 2026 &#x263A; &rarr; done"
+
+func main() {
+	escaped := html.EscapeString(ref comment)
+	fmt.Println(escaped)
+	fmt.Println(if html.UnescapeString(ref escaped) == comment { "escaped and unescaped: the same" } else { "escaped and unescaped: changed" })
+	fmt.Println(html.UnescapeString(ref markup))
+
+	page := []byte("<p>")
+	html.AppendEscape(mut page, "3 < 4 & 4 > 3")
+	page.Extend("</p>".Bytes())
+	fmt.Println(string(page))
+}

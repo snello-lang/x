@@ -1,0 +1,209 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"expect"
+	"strconv"
+	"strings"
+)
+
+// A code written as C- and its number, which reads and writes itself.
+struct Code impl Marshaler, Unmarshaler, Eq { number int }
+
+func (c ref Code) MarshalCSV() Result<string, Error> {
+	if c.number < 0 {
+		return Err(Error.New("a code is not negative"))
+	}
+
+	return Ok("C-" + strconv.Itoa(c.number))
+}
+
+func Code.UnmarshalCSV(text ref string) Result<Code, Error> {
+	digits := text.CutPrefix("C-") ?? return Err(Error.New("a code starts with C-"))
+	n := strconv.Atoi(digits) ?? return Err(Error.New("a code's number is digits"))
+	return Ok(Code{number: n})
+}
+
+// A row of a table of cities.
+struct City {
+	Name       string              @Name("name")
+	Population int                 @Name("population")
+	Area       f64                 @Name("area")
+	Capital    bool                @Name("capital")
+	Mayor      string?             @Name("mayor")
+	Code       Code                @Name("code")
+	Rank       u8                  @Name("rank")
+	Note       string              @Skip
+	Country    string  = "Nigeria" @Name("country")
+}
+
+// decodeAll reads every record of text into a City.
+func decodeAll(text string) Result<[]City, Error> {
+	input := strings.NewReader(text)
+	r := NewReader(mut input)
+	cities := []City{}
+	for {
+		city := r.Decode<City>()? ?? break
+		cities.Push(city)
+	}
+
+	return Ok(cities)
+}
+
+// Each column is matched to its field by name, in any order, a column
+// no field takes passed over; a field with no column takes its default.
+func TestDecode() {
+	text := "code,name,extra,population,area,capital,mayor,rank\n" +
+		"C-1,Lagos,x,15388000,1171.28,false,,1\n" +
+		"C-2,Abuja,y,1235880,1769,true,\"Wike, N.\",2\n"
+	cities := expect.IsOk(decodeAll(text))
+	expect.Equal(ref len(cities), ref 2)
+
+	lagos := ref cities[0]
+	expect.EqualText(ref lagos.Name, ref "Lagos")
+	expect.Equal(ref lagos.Population, ref 15388000)
+	expect.Equal(ref lagos.Area, ref 1171.28)
+	expect.False(lagos.Capital)
+	expect.True(lagos.Mayor.IsNone())
+	expect.Equal(ref lagos.Code, ref Code{number: 1})
+	expect.Equal(ref lagos.Rank, ref u8(1))
+	expect.EqualText(ref lagos.Note, ref "")
+	expect.EqualText(ref lagos.Country, ref "Nigeria")
+
+	abuja := ref cities[1]
+	expect.EqualText(ref (abuja.Mayor ?? ""), ref "Wike, N.")
+	expect.True(abuja.Capital)
+}
+
+// A struct is written as a header and a record, read back the same.
+func TestEncodeRoundTrip() {
+	cities := []City{
+		City{Name: "Lagos, Island".Clone(), Population: 15388000, Area: 1171.28, Capital: false, Mayor: None, Code: Code{number: 1}, Rank: 1, Note: "kept out".Clone(), Country: "Nigeria".Clone()},
+		City{Name: "Abuja".Clone(), Population: 1235880, Area: 1769.0, Capital: true, Mayor: Some("Wike \"N\"".Clone()), Code: Code{number: 2}, Rank: 2, Note: "".Clone(), Country: "Nigeria".Clone()},
+	}
+
+	var out strings.Builder
+	{
+		w := NewWriter(mut out)
+		for _, city := range ref cities {
+			expect.IsOk(w.Encode(city))
+		}
+
+		expect.IsOk(w.Flush())
+	}
+
+	text := out.String()
+	expect.EqualText(ref text, ref "name,population,area,capital,mayor,code,rank,country\n\"Lagos, Island\",15388000,1171.28,false,,C-1,1,Nigeria\nAbuja,1235880,1769,true,\"Wike \"\"N\"\"\",C-2,2,Nigeria\n")
+
+	back := expect.IsOk(decodeAll(text))
+	expect.Equal(ref len(back), ref 2)
+	expect.EqualText(ref back[0].Name, ref "Lagos, Island")
+	expect.EqualText(ref (ref back[1].Mayor ?? ""), ref "Wike \"N\"")
+	expect.EqualText(ref back[0].Note, ref "")
+}
+
+// A header that gives a column twice, or lacks one for a field with no
+// value of its own, is refused before any record is read.
+func TestHeaderRefused() {
+	twice := expect.IsErr(decodeAll("name,population,name,area,capital,code,rank\n"))
+	expect.Equal(ref twice.Kind, ref Header)
+	expect.EqualText(ref twice.Error(), ref "csv: header: column \"name\" given twice")
+
+	missing := expect.IsErr(decodeAll("name,area,capital,code,rank\nLagos,1,true,C-1,1\n"))
+	expect.Equal(ref missing.Kind, ref Header)
+	expect.EqualText(ref missing.Error(), ref "csv: header: no column \"population\" for the field Population, which has no default")
+}
+
+// A field's text its type does not read is refused with its record's
+// line and its column's name, and a type's own refusal says its own
+// words.
+func TestValueRefused() {
+	header := "name,population,area,capital,code,rank\n"
+	for _, each := range []written{
+		{field: header + "Lagos,many,1,true,C-1,1\n", wanted: "csv: record on line 2, field population: "},
+		{field: header + "Lagos,1,1,maybe,C-1,1\n", wanted: "csv: record on line 2, field capital: "},
+		{field: header + "Lagos,1,1,true,C-1,300\n", wanted: "csv: record on line 2, field rank: value 300 out of range"},
+		{field: header + "Lagos,1,1,true,D-1,1\n", wanted: "csv: record on line 2, field code: a code starts with C-"},
+		{field: header + "Lagos,1,wide,true,C-1,1\n", wanted: "csv: record on line 2, field area: "},
+	} {
+		e := expect.IsErr(decodeAll(each.field.Clone()))
+		expect.Equal(ref e.Kind, ref Value)
+		if !e.Error().HasPrefix(ref each.wanted) {
+			expect.Failf("%q: got %q, want it to start %q", each.field, e.Error(), each.wanted)
+		}
+	}
+}
+
+// A value its own Marshaler refuses is an Error naming its column, and
+// leaves nothing of its record, nor of the header it came with, so that
+// the next record is written whole.
+func TestEncodeRefused() {
+	var out strings.Builder
+	{
+		w := NewWriter(mut out)
+		w.Comma = ';'
+		bad := City{Name: "Zed".Clone(), Population: 0, Area: 0.0, Capital: false, Mayor: None, Code: Code{number: -1}, Rank: 0, Note: "".Clone(), Country: "".Clone()}
+		e := expect.IsErr(w.Encode(ref bad))
+		expect.Equal(ref e.Kind, ref Value)
+		expect.EqualText(ref e.Field, ref "code")
+		expect.EqualText(ref e.Error(), ref "csv: field code: a code is not negative")
+
+		good := City{Name: "Amy".Clone(), Population: 3, Area: 1.5, Capital: true, Mayor: None, Code: Code{number: 2}, Rank: 1, Note: "".Clone(), Country: "NG".Clone()}
+		expect.IsOk(w.Encode(ref good))
+		expect.IsOk(w.Flush())
+	}
+
+	expect.EqualText(ref out.String(), ref "name;population;area;capital;mayor;code;rank;country\nAmy;3;1.5;true;;C-2;1;NG\n")
+}
+
+// A struct of one field written empty is written "", which reads back.
+struct Single {
+	Value string @Name("value")
+}
+
+func TestEncodeOneEmptyField() {
+	var out strings.Builder
+	{
+		w := NewWriter(mut out)
+		expect.IsOk(w.Encode(ref Single{Value: "".Clone()}))
+		expect.IsOk(w.Flush())
+	}
+
+	expect.EqualText(ref out.String(), ref "value\n\"\"\n")
+}
+
+// A header that is refused is refused again by every Decode after it,
+// never read past.
+func TestDecodeAfterRefusedHeader() {
+	for _, text := range []string{
+		"name,population,name,area,capital,code,rank\nLagos,1,Lagos,1,true,C-1,1\n",
+		"name,area,capital,code,rank\nLagos,1,true,C-1,1\n",
+		"name,\"population\n",
+	} {
+		input := strings.NewReader(text.Clone())
+		r := NewReader(mut input)
+		first := expect.IsErr(r.Decode<City>())
+		again := expect.IsErr(r.Decode<City>())
+		expect.Equal(ref again.Kind, ref first.Kind)
+		expect.EqualText(ref again.Error(), ref first.Error())
+	}
+}
+
+// Only a column a field reads may not be given twice: a header ending
+// in empty columns, as exports write it, is read.
+func TestHeaderRepeatedColumns() {
+	cities := expect.IsOk(decodeAll("name,population,area,capital,code,rank,,\nLagos,1,1.5,true,C-1,1,,\n"))
+	expect.Equal(ref len(cities), ref 1)
+
+	twice := expect.IsErr(decodeAll("name,name,population,area,capital,code,rank\n"))
+	expect.EqualText(ref twice.Error(), ref "csv: header: column \"name\" given twice")
+}
+
+// An input with no header gives no record.
+func TestDecodeNothing() {
+	cities := expect.IsOk(decodeAll(""))
+	expect.Equal(ref len(cities), ref 0)
+}

@@ -1,0 +1,223 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"expect"
+	"io"
+	"strings"
+)
+
+// A field and how a Writer writes it.
+struct written {
+	field  string
+	wanted string
+}
+
+// writeOne returns what a Writer writes of record, with comma as its
+// separator and records ended as crlf says.
+func writeOne(record ref []string, comma byte, crlf bool) string {
+	var out strings.Builder
+	w := NewWriter(mut out)
+	w.Comma = comma
+	w.UseCRLF = crlf
+	expect.IsOk(w.Write(record))
+	expect.IsOk(w.Flush())
+	return out.String()
+}
+
+// A field is written between quotes when it must be, each quote in it
+// doubled, and as it is otherwise.
+func TestQuoting() {
+	for _, each := range []written{
+		{field: "", wanted: "\"\"\n"},
+		{field: "plain", wanted: "plain\n"},
+		{field: "a,b", wanted: "\"a,b\"\n"},
+		{field: "say \"hi\"", wanted: "\"say \"\"hi\"\"\"\n"},
+		{field: "two\nlines", wanted: "\"two\nlines\"\n"},
+		{field: "cr\rhere", wanted: "\"cr\rhere\"\n"},
+		{field: " leading", wanted: "\" leading\"\n"},
+		{field: "\tleading", wanted: "\"\tleading\"\n"},
+		{field: "\u00a0leading", wanted: "\"\u00a0leading\"\n"},
+		{field: "trailing ", wanted: "trailing \n"},
+		{field: "\\.", wanted: "\"\\.\"\n"},
+		{field: "\\.x", wanted: "\\.x\n"},
+		{field: "café", wanted: "café\n"},
+		{field: "\"", wanted: "\"\"\"\"\n"},
+	} {
+		got := writeOne(ref []string{each.field.Clone()}, ',', false)
+		if got != each.wanted {
+			expect.Failf("%q: got %q, want %q", each.field, got, each.wanted)
+		}
+	}
+}
+
+// The separator and the line ending are the Writer's options; a comma
+// is plain text when another byte separates.
+func TestWriterOptions() {
+	record := []string{"a", "b,c", "d;e"}
+	expect.EqualText(ref writeOne(ref record, ',', false), ref "a,\"b,c\",d;e\n")
+	expect.EqualText(ref writeOne(ref record, ';', true), ref "a;b,c;\"d;e\"\r\n")
+	expect.EqualText(ref writeOne(ref []string{}, ',', false), ref "\n")
+}
+
+// WriteAll writes every record and flushes; WriteRecord writes a record
+// a Reader lent as it reads.
+func TestWriteAllAndRecord() {
+	var out strings.Builder
+	w := NewWriter(mut out)
+	expect.IsOk(w.WriteAll(ref [][]string{{"name", "city"}, {"Ada", "London, UK"}}))
+	expect.EqualText(ref out.String(), ref "name,city\nAda,\"London, UK\"\n")
+
+	input := strings.NewReader("x,\"y,z\"\n\"q\"\"r\",s\n")
+	r := NewReader(mut input)
+	var copied strings.Builder
+	c := NewWriter(mut copied)
+	for {
+		record := expect.IsOk(r.Read()) ?? break
+		expect.IsOk(c.WriteRecord(record))
+	}
+
+	expect.IsOk(c.Flush())
+	expect.EqualText(ref copied.String(), ref "x,\"y,z\"\n\"q\"\"r\",s\n")
+}
+
+// A Comma that cannot be one is refused at the first write.
+func TestWriterInvalidComma() {
+	var out strings.Builder
+	w := NewWriter(mut out)
+	w.Comma = '\n'
+	e := expect.IsErr(w.Write(ref []string{"a"}))
+	expect.Equal(ref e.Kind, ref InvalidDelimiter)
+}
+
+// A writer that fails.
+struct refusing impl io.Writer {}
+
+func (f mut refusing) Write(buf ref []byte) Result<int, io.Error> {
+	return Err(io.NewError("write", "", "disk full", io.Other))
+}
+
+// The failure of the writer under a Writer is an Output Error holding
+// it, at Flush.
+func TestOutputFails() {
+	sink := refusing{}
+	w := NewWriter(mut sink)
+	expect.IsOk(w.Write(ref []string{"a"}))
+	e := expect.IsErr(w.Flush())
+	expect.Equal(ref e.Kind, ref Output)
+	expect.True(e.Error().Contains("disk full"))
+}
+
+// Records holding every byte that needs quotes are read back as they
+// were written, whatever the separator and the line ending.
+func TestRoundTrip() {
+	records := [][]string{
+		{"plain", "", "a,b", "q\"q", "two\nlines", "cr\r\nlf"},
+		{" lead", "\\.", "tab\there", "semi;colon", "\"\"", "end"},
+	}
+
+	for _, comma := range []byte{',', ';', '\t'} {
+		for _, crlf := range []bool{false, true} {
+			var out strings.Builder
+			w := NewWriter(mut out)
+			w.Comma = comma
+			w.UseCRLF = crlf
+			expect.IsOk(w.WriteAll(ref records))
+
+			input := strings.NewReader(out.String())
+			r := NewReader(mut input)
+			r.Comma = comma
+			back := expect.IsOk(r.ReadAll())
+			expect.Equal(ref len(back), ref len(records))
+			for i, record := range back {
+				expect.EqualSlice(record, ref records[i])
+			}
+		}
+	}
+}
+
+// A Writer gathers its records and writes them out once it holds a
+// buffer's worth, so that a long run of records reaches the output
+// before Flush, and the rest waits for it.
+func TestWriterFlushesWhenFull() {
+	var out strings.Builder
+	line := strings.Repeat("x", 1000).Expect("a field")
+	{
+		w := NewWriter(mut out)
+		for i := 0; i < 120; i++ {
+			expect.IsOk(w.Write(ref []string{line.Clone()}))
+		}
+	}
+
+	expect.True(out.Len() >= flushAt)
+	expect.True(out.Len() < 120*1001)
+}
+
+// The buffer goes out at the first record that brings it to flushAt
+// bytes, and not before: what reaches the output is that many whole
+// records.
+func TestWriterFlushPoint() {
+	var out strings.Builder
+	line := strings.Repeat("x", 999).Expect("a field")
+	{
+		w := NewWriter(mut out)
+		for i := 0; i < 30; i++ {
+			expect.IsOk(w.Write(ref []string{line.Clone()}))
+		}
+	}
+
+	records := (flushAt + 999) / 1000 // records of 1,000 bytes with their line break
+	expect.Equal(ref out.Len(), ref (records * 1000))
+}
+
+// A writer that takes some bytes, then fails, once.
+struct partial impl io.Writer {
+	taken  []byte
+	failed bool
+}
+
+func (p mut partial) Write(buf ref []byte) Result<int, io.Error> {
+	if p.failed {
+		p.taken.Extend(buf)
+		return Ok(len(buf))
+	}
+
+	p.failed = true
+	p.taken.Extend(buf[:3])
+	return Err(io.NewError("write", "", "interrupted", io.Other).WithWritten(3))
+}
+
+// A Flush tried again after a failure writes the rest, not again what
+// the writer took.
+func TestFlushAfterPartialWrite() {
+	sink := partial{taken: []byte{}, failed: false}
+	{
+		w := NewWriter(mut sink)
+		expect.IsOk(w.Write(ref []string{"abc", "def"}))
+		_ = expect.IsErr(w.Flush())
+		expect.IsOk(w.Flush())
+	}
+
+	expect.EqualText(ref string(sink.taken), ref "abc,def\n")
+}
+
+// A record of one empty field read back from what is written.
+func TestOneEmptyFieldRoundTrip() {
+	var out strings.Builder
+	{
+		w := NewWriter(mut out)
+		expect.IsOk(w.Write(ref []string{"a"}))
+		expect.IsOk(w.Write(ref []string{""}))
+		expect.IsOk(w.Write(ref []string{"b"}))
+		expect.IsOk(w.Flush())
+	}
+
+	input := strings.NewReader(out.String())
+	r := NewReader(mut input)
+	back := expect.IsOk(r.ReadAll())
+	expect.Equal(ref len(back), ref 3)
+	expect.EqualText(ref back[1][0], ref "")
+}

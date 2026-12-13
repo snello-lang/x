@@ -1,0 +1,199 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+// The lengths of the forms Parse reads: 32 digits alone, the text form,
+// the text form between braces, and the URN form.
+const digitsLength = 32
+const bracedLength = textLength + 2
+
+// The braces around the braced form.
+const openBrace byte = '{'
+const closeBrace byte = '}'
+
+// greatestDigit is the greatest value of a digit; digitValues maps a
+// byte that is no digit above it. lowerCase is the bit that makes an
+// ASCII letter lower case.
+const greatestDigit byte = 0x0f
+const lowerCase byte = 0x20
+
+// digitValues maps a byte to the value of the digit it is, upper or
+// lower case, or to 0xff.
+var digitValues = [256]byte{
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+}
+
+// Parse reads a UUID from text in any of the forms it is written in,
+// its hexadecimal digits upper or lower case:
+//
+//	f81d4fae-7dec-11d0-a765-00a0c91e6bf6            the text form, RFC 9562's
+//	urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6   the URN form, urn:uuid: in any case
+//	{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}          between braces, as Windows writes a GUID
+//	f81d4fae7dec11d0a76500a0c91e6bf6                the 32 digits alone
+//
+// Any other text is refused with an Error that says what was wrong and
+// at which byte. Parse allocates nothing.
+func Parse(text ref string) Result<UUID, Error> {
+	return ParseBytes(text.Bytes())
+}
+
+// ParseBytes reads a UUID from text held as bytes, as Parse reads it
+// from a string: the form a program reading a request's or a file's
+// bytes has at hand.
+func ParseBytes(text ref []byte) Result<UUID, Error> {
+	length := len(text)
+	return match {
+		length == textLength => readText(text, 0),
+		length == urnLength => readURN(text),
+		length == bracedLength => readBraced(text),
+		length == digitsLength => readDigits(text),
+		_ => Err(Error{Kind: InvalidLength, Offset: length, Byte: 0}),
+	}
+}
+
+// FromBytes returns the UUID of 16 bytes in the order RFC 9562 lays
+// them out, the form a database or a binary protocol stores, or an
+// InvalidLength Error for any other length.
+func FromBytes(bytes ref []byte) Result<UUID, Error> {
+	if len(bytes) != byteLength {
+		return Err(Error{Kind: InvalidLength, Offset: len(bytes), Byte: 0})
+	}
+
+	high := u64(0)
+	low := u64(0)
+	for i := 0; i < wordBytes; i++ {
+		high = high<<byteBits | u64(bytes[i])
+		low = low<<byteBits | u64(bytes[wordBytes+i])
+	}
+
+	return Ok(UUID{high: high, low: low})
+}
+
+// readText reads the text form at text[start:]. It reads every digit
+// first and checks once, through the values' bits or'ed together, since
+// no digit's value is above greatestDigit; only text that fails is gone
+// over again for the byte at fault.
+func readText(text ref []byte, start int) Result<UUID, Error> {
+	first, firstMarks := readDigitsAt(text, start+firstGroup, longGroupDigits)
+	second, secondMarks := readDigitsAt(text, start+secondGroup, shortGroupDigits)
+	third, thirdMarks := readDigitsAt(text, start+thirdGroup, shortGroupDigits)
+	fourth, fourthMarks := readDigitsAt(text, start+fourthGroup, shortGroupDigits)
+	fifth, fifthMarks := readDigitsAt(text, start+fifthGroup, lastGroupDigits)
+	marks := firstMarks | secondMarks | thirdMarks | fourthMarks | fifthMarks
+	hyphens := text[start+firstHyphen] == hyphen && text[start+secondHyphen] == hyphen &&
+		text[start+thirdHyphen] == hyphen && text[start+fourthHyphen] == hyphen
+	if marks > greatestDigit || !hyphens {
+		return Err(textFault(text, start))
+	}
+
+	return Ok(UUID{high: first<<firstGroupShift | second<<secondGroupShift | third, low: fourth<<fourthGroupShift | fifth})
+}
+
+// readURN reads the URN form: urn:uuid:, its letters in any case, as a
+// URN's scheme and namespace are, then the text form.
+func readURN(text ref []byte) Result<UUID, Error> {
+	prefix := urnPrefix.Bytes()
+	for i, want := range prefix {
+		given := text[i]
+		matched := match *want {
+			':' => given == *want,
+			_ => given|lowerCase == *want,
+		}
+
+		if !matched {
+			return Err(characterError(text, i))
+		}
+	}
+
+	return readText(text, len(prefix))
+}
+
+// readBraced reads the text form between braces, in the order of its
+// bytes, so that a refusal names the first at fault.
+func readBraced(text ref []byte) Result<UUID, Error> {
+	if text[0] != openBrace {
+		return Err(characterError(text, 0))
+	}
+
+	id := readText(text, 1)?
+	if text[bracedLength-1] != closeBrace {
+		return Err(characterError(text, bracedLength-1))
+	}
+
+	return Ok(id)
+}
+
+// readDigits reads the 32 digits with no hyphen between them.
+func readDigits(text ref []byte) Result<UUID, Error> {
+	high, highMarks := readDigitsAt(text, 0, 2*wordBytes)
+	low, lowMarks := readDigitsAt(text, 2*wordBytes, 2*wordBytes)
+	if highMarks|lowMarks > greatestDigit {
+		for i := 0; i < digitsLength-1; i++ {
+			if digitValues[text[i]] > greatestDigit {
+				return Err(characterError(text, i))
+			}
+		}
+
+		return Err(characterError(text, digitsLength-1)) // the one byte left is the one at fault
+	}
+
+	return Ok(UUID{high: high, low: low})
+}
+
+// readDigitsAt returns the number count digits at text[at:] stand for,
+// and the values of the digits or'ed together, which are above
+// greatestDigit when one of them is no digit and the number is then
+// nothing.
+func readDigitsAt(text ref []byte, at int, count int) (u64, byte) {
+	word := u64(0)
+	marks := byte(0)
+	for i := at; i < at+count; i++ {
+		value := digitValues[text[i]]
+		marks |= value
+		word = word<<4 | u64(value)
+	}
+
+	return (word, marks)
+}
+
+// textFault returns the Error of the first byte of the text form at
+// text[start:] the form refuses, a hyphen where a digit goes or the
+// reverse; it is called once the text is known to hold one, so when no
+// byte before the last is at fault, the last is.
+func textFault(text ref []byte, start int) Error {
+	for i := 0; i < textLength-1; i++ {
+		character := text[start+i]
+		atFault := match {
+			i == firstHyphen || i == secondHyphen || i == thirdHyphen || i == fourthHyphen => character != hyphen,
+			_ => digitValues[character] > greatestDigit,
+		}
+
+		if atFault {
+			return characterError(text, start+i)
+		}
+	}
+
+	return characterError(text, start+textLength-1)
+}
+
+// characterError returns the InvalidCharacter Error of text[at].
+func characterError(text ref []byte, at int) Error {
+	return Error{Kind: InvalidCharacter, Offset: at, Byte: text[at]}
+}

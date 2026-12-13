@@ -18,30 +18,30 @@ mime/testdata/** -text
 snello.mod  linguist-language=go.mod
 snello.lock linguist-language=go.sum
 
-# What a release holds for a program that requires it is what a build
-# and a test of its packages read: snello.mod, the Snello files, the
-# tests' testdata, the licences and the READMEs. git archive, which a
-# program's build fetches a release with, leaves out the rest, which is
-# the repository's and not the library's: a package's benchmarks, its
-# design notes and its examples, each a module of its own; the scripts
-# that write a table or a test's data, and the public suffix list
-# table.snello is written from, which holds the list and its licence's
-# notice; and the repository's own files, its images, release scripts,
-# changelogs, workflows, contributors' guides and tools' settings.
+# A release holds what a program that requires it needs to build: the
+# module's file, its Snello files and its licence. git archive, which
+# a program's build fetches a release with, leaves out every other
+# file: every file with an extension but a Snello file, which takes in
+# the READMEs, the design notes, the scripts, the tables a generator
+# reads and the repository's settings; every testdata directory, so a
+# package's tests run in the repository alone; and each package's
+# benchmarks and examples and the repository's _examples, modules of
+# their own, and the programs that write a package's tables, whose
+# Snello files are no part of the library's; and the directories that
+# would be left empty, the design notes', the images' and the release's.
 /*/bench export-ignore
-/*/docs export-ignore
 /*/examples export-ignore
-generate.py export-ignore
-/http/cookiejar/public_suffix_list.dat export-ignore
+/_examples export-ignore
+generate export-ignore
+docs export-ignore
 /_assets export-ignore
 /_release export-ignore
-/.github export-ignore
-/changelogs export-ignore
-/AGENTS.md export-ignore
-/CONTRIBUTING.md export-ignore
-/CHANGELOG.md export-ignore
-/SECURITY.md export-ignore
+testdata export-ignore
 /Makefile export-ignore
-/commitlint.config.mjs export-ignore
-/.gitattributes export-ignore
-/.gitignore export-ignore
+*.* export-ignore
+
+# The files a release always holds: a - before export-ignore takes it off
+# what the line above set it on, so every Snello file and every
+# snello.mod stays in, wherever it is outside the directories above.
+*.snello -export-ignore
+snello.mod -export-ignore

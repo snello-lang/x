@@ -5,6 +5,7 @@
 package http
 
 import (
+	"encoding/json"
 	"io"
 	"net"
 	"sync"
@@ -139,6 +140,31 @@ func (h ResponseHead) Bytes(body ref []byte) Sent {
 	h.state.declared = i64(len(body))
 	h.state.write(body).Ok()
 	return h.state.end()
+}
+
+// JSON sends value written as JSON as the whole body, its Content-Type
+// application/json unless one was set. A value that cannot be written as
+// JSON is answered 500 instead, with a problem, since no byte of the
+// response has gone; a length declared for the JSON is dropped, and the
+// encoder's own message stays in the server.
+//
+//	return Ok(respond.With(http.StatusCreated).JSON(ref item))
+func (h ResponseHead) JSON<T>(value ref T) Sent {
+	return match json.Marshal(value) {
+		Ok(text) => {
+			if !h.state.header.Has(contentTypeField) {
+				h.state.header.Set(contentTypeField, jsonBody)
+			}
+
+			h.Bytes(text.Bytes())
+		},
+		Err(_) => {
+			h.state.status = StatusInternalServerError
+			h.state.declared = noLength
+			h.state.header.Del(contentLengthField)
+			h.Problem(ref InternalError("the response cannot be written as JSON"))
+		},
+	}
 }
 
 // Empty sends the response with no body.

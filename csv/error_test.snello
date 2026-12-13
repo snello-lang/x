@@ -1,0 +1,36 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"expect"
+	"io"
+)
+
+// An Error of the kind given, at a record starting on startLine, the
+// fault at line and column.
+func at(kind Kind, startLine int, line int, column int) Error {
+	return Error{Kind: kind, Record: 1, StartLine: startLine, Line: line, Column: column, Field: "", Cause: None, detail: ""}
+}
+
+// Each kind's message says where, then what.
+func TestErrorMessages() {
+	expect.EqualText(ref at(BareQuote, 3, 3, 7).Error(), ref "csv: parse error on line 3, column 7: bare \" in non-quoted field")
+	expect.EqualText(ref at(Quote, 2, 4, 1).Error(), ref "csv: record on line 2; parse error on line 4, column 1: extraneous or missing \" in quoted field")
+	expect.EqualText(ref at(FieldCount, 5, 5, 1).Error(), ref "csv: record on line 5: wrong number of fields")
+	expect.EqualText(ref at(InvalidDelimiter, 0, 0, 0).Error(), ref "csv: invalid field or comment delimiter")
+
+	header := Error{Kind: Header, Record: 1, StartLine: 1, Line: 1, Column: 0, Field: "", Cause: None, detail: "column \"a\" given twice"}
+	expect.EqualText(ref header.Error(), ref "csv: header: column \"a\" given twice")
+
+	value := Error{Kind: Value, Record: 2, StartLine: 2, Line: 2, Column: 0, Field: "age", Cause: None, detail: "invalid syntax"}
+	expect.EqualText(ref value.Error(), ref "csv: record on line 2, field age: invalid syntax")
+	expect.EqualText(ref Error.New("not a code").Error(), ref "csv: not a code")
+
+	failed := Error{Kind: Input, Record: 1, StartLine: 1, Line: 1, Column: 0, Field: "", Cause: Some(io.NewError("read", "", "disk gone", io.Other)), detail: ""}
+	expect.True(failed.Error().HasPrefix("csv: "))
+	expect.True(failed.Error().Contains("disk gone"))
+	expect.EqualText(ref Error{Kind: Output, Record: 0, StartLine: 0, Line: 0, Column: 0, Field: "", Cause: None, detail: ""}.Error(), ref "csv: input or output failed")
+}

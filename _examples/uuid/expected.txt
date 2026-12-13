@@ -1,0 +1,10 @@
+keys made: 1000 in order: true version: 7
+from a pool, after the last key: true
+token version: 4 variant RFC 4122: true
+f81d4fae-7dec-11d0-a765-00a0c91e6bf6 version 1
+f81d4fae-7dec-11d0-a765-00a0c91e6bf6 version 1
+f81d4fae-7dec-11d0-a765-00a0c91e6bf6 version 1
+uuid: invalid character 0x7a at offset 35
+made at 2022-02-22T19:22:22+00:00
+{"id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398f","name":"first"}
+read back the same: true

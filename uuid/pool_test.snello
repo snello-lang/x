@@ -1,0 +1,127 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import (
+	"expect"
+	"sync"
+)
+
+// A pool's random UUIDs have version 4 and the RFC's variant and are
+// all different, across many refills of the pool.
+func TestRandPoolNewRandom() {
+	pool := NewRandPool()
+	seen := make(map[UUID]bool)
+	for i := 0; i < count; i++ {
+		id := expect.IsOk(pool.NewRandom())
+		expect.Equal(ref id.Version(), ref 4)
+		expect.Equal(ref id.Variant(), ref RFC4122)
+		seen[id] = true
+	}
+
+	expect.Equal(ref len(seen), ref count)
+}
+
+// A pool's version 7 UUIDs order with the package's, the stamp being
+// one for both.
+func TestRandPoolNewV7() {
+	pool := NewRandPool()
+	last := expect.IsOk(NewV7())
+	for i := 0; i < count; i++ {
+		id := match i % 2 {
+			0 => expect.IsOk(pool.NewV7()),
+			_ => expect.IsOk(NewV7()),
+		}
+
+		expect.Equal(ref id.Version(), ref 7)
+		expect.Equal(ref id.Variant(), ref RFC4122)
+		expect.Equal(ref id.Cmp(ref last), ref Greater)
+		last = id
+	}
+}
+
+// Tasks holding a pool each make version 7 UUIDs in order, each with a
+// stamp of its own and random bits of its own.
+func TestRandPoolsFromTasks() {
+	all := sync.NewArc(sync.NewMutex([]UUID{}))
+	wg := sync.NewWaitGroup()
+	for i := 0; i < tasks; i++ {
+		wg.Spawn(func(shared sync.Arc<sync.Mutex<[]UUID>>) {
+			pool := NewRandPool()
+			mine := []UUID{}
+			for k := 0; k < count; k++ {
+				mine.Push(expect.IsOk(pool.NewV7()))
+			}
+
+			for k := 1; k < count; k++ {
+				expect.Equal(ref mine[k].Cmp(ref mine[k-1]), ref Greater)
+			}
+
+			guard := shared.Get().Lock()
+			guard.Get().Extend(ref mine)
+		}, all.Clone())
+	}
+
+	wg.Wait()
+	stamps := make(map[u64]bool)
+	words := make(map[u64]bool)
+	for _, id := range all.Get().Lock().Get() {
+		made := *id
+		stamps[made.high] = true
+		words[made.low] = true
+	}
+
+	expect.Equal(ref len(stamps), ref (tasks * count))
+	expect.Equal(ref len(words), ref (tasks * count))
+}
+
+// A pool's NewRandom takes two words and its NewV7 one, from where the
+// pool is, so that each keeps every random bit it is given.
+func TestRandPoolTakes() {
+	pool := NewRandPool()
+	pool.position = poolSize - 2*wordBytes
+	for i := 0; i < 2*wordBytes; i++ {
+		pool.bytes[pool.position+i] = byte(i + 1)
+	}
+
+	id := expect.IsOk(pool.NewRandom())
+	expect.Equal(ref id, ref version4Of(0x0102030405060708, 0x090a0b0c0d0e0f10))
+	expect.Equal(ref pool.position, ref poolSize)
+
+	pool.position = poolSize - wordBytes
+	for i := 0; i < wordBytes; i++ {
+		pool.bytes[pool.position+i] = byte(0xa0 + i)
+	}
+
+	seventh := expect.IsOk(pool.NewV7())
+	expect.Equal(ref seventh.low, ref (u64(0xa0a1a2a3a4a5a6a7)&variantClear | variantBits))
+	expect.Equal(ref pool.position, ref poolSize)
+}
+
+// A pool hands out its bytes a word at a time, in order, zeroing each
+// as it goes, and reads itself full again once fewer than a word are
+// left; clearing it zeroes every byte.
+func TestRandPoolWords() {
+	pool := NewRandPool()
+	pool.position = poolSize - wordBytes
+	for i := 0; i < wordBytes; i++ {
+		pool.bytes[poolSize-wordBytes+i] = byte(i + 1)
+	}
+
+	expect.Equal(ref expect.IsOk(pool.takeWord()), ref u64(0x0102030405060708))
+	expect.Equal(ref pool.position, ref poolSize)
+	for i := poolSize - wordBytes; i < poolSize; i++ {
+		expect.Equal(ref pool.bytes[i], ref byte(0))
+	}
+
+	_ = expect.IsOk(pool.takeWord())
+	expect.Equal(ref pool.position, ref wordBytes)
+
+	pool.clear()
+	expect.Equal(ref pool.position, ref poolSize)
+	for i := 0; i < poolSize; i++ {
+		expect.Equal(ref pool.bytes[i], ref byte(0))
+	}
+}
