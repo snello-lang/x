@@ -107,6 +107,7 @@ func connectTo(config ref Config, server ref FallbackConfig, kind ref string) Re
 		read: 0,
 		filled: 0,
 		output: newOutgoing(),
+		pipeline: newOutgoing(),
 		encoding: []byte{},
 		scratch: []byte{},
 		arrayText: []byte{},

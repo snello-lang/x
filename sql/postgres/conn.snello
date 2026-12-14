@@ -83,6 +83,7 @@ struct Conn impl sql.Connection, Drop {
 	read          int                       // where the next message begins
 	filled        int                       // where the bytes read end
 	output        outgoing
+	pipeline      outgoing                  // the messages a send writes, kept so its room is reused
 	encoding      []byte                    // a value being encoded
 	scratch       []byte                    // a value's text the driver writes, lent to a read
 	arrayText     []byte                    // an array's text turned into its binary form
@@ -156,7 +157,9 @@ func (c mut Conn) Execute() Result<(), sql.Error> {
 // batch of statements already described is one write and one round
 // trip.
 func (c mut Conn) Send() Result<(), sql.Error> {
-	c.results = replace(mut c.queue, []queued{})
+	var spare = replace(mut c.results, []queued{})
+	spare.Clear()
+	c.results = replace(mut c.queue, spare)
 	c.next = 0
 	c.sentUpTo = 0
 	c.inResult = false
@@ -1461,7 +1464,8 @@ func (c mut Conn) writeAhead(out mut outgoing) {
 // encoded once its parameters' types are known; the segment ends before
 // the next statement not yet described, with one Sync.
 func (c mut Conn) sendSegment() Result<(), sql.Error> {
-	var pipeline = newOutgoing()
+	var pipeline = replace(mut c.pipeline, newOutgoing())
+	pipeline.clear()
 	c.writeAhead(mut pipeline)
 	var first = true
 	for c.sentUpTo < len(c.results) {
@@ -1499,7 +1503,9 @@ func (c mut Conn) sendSegment() Result<(), sql.Error> {
 
 	pipeline.begin(syncMessage)
 	pipeline.end()
-	c.write(ref pipeline.bytes)?
+	outcome := c.write(ref pipeline.bytes)
+	c.pipeline = pipeline
+	outcome?
 	c.syncs += 1
 	return Ok(())
 }
