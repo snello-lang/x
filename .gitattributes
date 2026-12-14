@@ -32,7 +32,7 @@ snello.lock linguist-language=go.sum
 # their own, and the programs that write a package's tables, whose
 # Snello files are no part of the library's; and the directories that
 # would be left empty, the design notes', the images' and the release's.
-/*/bench export-ignore
+bench export-ignore
 /*/examples export-ignore
 /_examples export-ignore
 generate export-ignore
