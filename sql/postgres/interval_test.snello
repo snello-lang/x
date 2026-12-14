@@ -1,0 +1,43 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"time"
+
+	"sql"
+)
+
+// An interval written as ISO 8601 text reads back the same.
+func TestIntervalRoundTrip() {
+	for _, interval := range []Interval{
+		Interval{Months: 14, Days: 3, Microseconds: 3723500000},
+		Interval{Months: 0, Days: 0, Microseconds: 0},
+		Interval{Months: -1, Days: 0, Microseconds: 0},
+		Interval{Months: 0, Days: 2, Microseconds: 0},
+	} {
+		value := expect.IsOk(interval.EncodeSQL())
+		expect.Equal(ref expect.IsOk(Interval.DecodeSQL(value)), ref interval)
+	}
+}
+
+// The standard's intervals read as an Interval, a day-to-second one as
+// time alone, never split into days of 24 hours; text that is no
+// duration is refused.
+func TestIntervalDecode() {
+	expect.Equal(ref expect.IsOk(Interval.DecodeSQL(sql.IntervalYearToMonth(14))), ref Interval{Months: 14, Days: 0, Microseconds: 0})
+	expect.Equal(ref expect.IsOk(Interval.DecodeSQL(sql.IntervalDayToSecond(26*time.Hour))), ref Interval{Months: 0, Days: 0, Microseconds: 93600000000})
+	expect.Equal(ref expect.IsOk(Interval.DecodeSQL(sql.VarChar("P1W"))), ref Interval{Months: 0, Days: 7, Microseconds: 0})
+	_ = expect.IsErr(Interval.DecodeSQL(sql.VarChar("1 day")))
+	_ = expect.IsErr(Interval.DecodeSQL(sql.VarChar("P")))
+	_ = expect.IsErr(Interval.DecodeSQL(sql.BigInt(1)))
+}
+
+// An interval without months is a Duration; one with months is not.
+func TestIntervalDuration() {
+	expect.Equal(ref expect.IsSome(Interval{Months: 0, Days: 1, Microseconds: 1}.Duration()), ref 24*time.Hour+time.Microsecond)
+	expect.IsNone(Interval{Months: 1, Days: 0, Microseconds: 0}.Duration())
+}

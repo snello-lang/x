@@ -1,0 +1,324 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "math/bits"
+
+// The sizes of SHA-256, FIPS 180-4, and of MD5, RFC 1321: a block of 64
+// bytes, and the 8 bytes a message's length in bits is written in at
+// its end.
+const blockSize = 64
+const lengthSize = 8
+
+// The byte that begins SHA-256's padding, and the bytes HMAC, RFC 2104,
+// pads its key with for the inner and the outer hash.
+const paddingStart byte = 0x80
+const innerPad byte = 0x36
+const outerPad byte = 0x5c
+
+// The bits of a byte, and the shifts a word is read and written with, a
+// byte at a time, most significant first.
+const bitsPerByte = 8
+const wordBytes = 4
+
+// The first 32 bits of the fractional parts of the square roots of the
+// first eight primes: SHA-256's initial hash value, FIPS 180-4 section
+// 5.3.3.
+var initialHash = [8]u32{
+	0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+	0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+}
+
+// The first 32 bits of the fractional parts of the cube roots of the
+// first 64 primes: SHA-256's constants, FIPS 180-4 section 4.2.2.
+var roundConstants = [64]u32{
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+
+// MD5's steps in each of its four rounds, and its bits of a word, RFC
+// 1321.
+const md5RoundSteps = 16
+const wordBits u32 = 32
+
+// MD5's initial state, RFC 1321 section 3.3.
+var md5Initial = [4]u32{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476}
+
+// The bits each step of MD5 rotates its sum left by, four for each
+// round, RFC 1321 section 3.4.
+var md5Shifts = [16]u32{7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21}
+
+// MD5's constants: the whole part of 4294967296 times the absolute sine
+// of 1 to 64 radians, RFC 1321 section 3.4.
+var md5Constants = [64]u32{
+	0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+	0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+	0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+	0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+	0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+	0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+	0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+	0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+}
+
+// A sha256 is SHA-256's state over a message written in pieces: the hash
+// so far, the bytes of a block not yet full, and the message's length.
+struct sha256 {
+	hash    [8]u32
+	pending []byte
+	length  u64
+}
+
+// newSHA256 returns the state of an empty message.
+func newSHA256() sha256 {
+	return sha256{hash: initialHash, pending: []byte{}, length: 0}
+}
+
+// write adds data to the message.
+func (s mut sha256) write(data ref []byte) {
+	s.length += u64(len(data))
+	var at = 0
+	if len(s.pending) > 0 {
+		for at < len(data) && len(s.pending) < blockSize {
+			s.pending.Push(data[at])
+			at += 1
+		}
+
+		if len(s.pending) < blockSize {
+			return
+		}
+
+		compress(mut s.hash, ref s.pending, 0)
+		s.pending.Clear()
+	}
+
+	for at+blockSize <= len(data) {
+		compress(mut s.hash, data, at)
+		at += blockSize
+	}
+
+	for at < len(data) {
+		s.pending.Push(data[at])
+		at += 1
+	}
+}
+
+// sum returns the digest of the message written, padded as FIPS 180-4
+// section 5.1.1 pads it.
+func (s mut sha256) sum() []byte {
+	pad(mut s.pending, s.length, false)
+
+	for at := 0; at < len(s.pending); at += blockSize {
+		compress(mut s.hash, ref s.pending, at)
+	}
+
+	digest := []byte{}
+	for i := 0; i < len(s.hash); i++ {
+		appendWord(mut digest, s.hash[i])
+	}
+
+	return digest
+}
+
+// sha256Sum returns the SHA-256 digest of data.
+func sha256Sum(data ref []byte) []byte {
+	var state = newSHA256()
+	state.write(data)
+	return state.sum()
+}
+
+// hmacSHA256 returns HMAC-SHA-256 of message under key, RFC 2104: a key
+// longer than a block is hashed first, then padded with zeros to a
+// block, and the message hashed inside the key and the result outside.
+func hmacSHA256(key ref []byte, message ref []byte) []byte {
+	block := match len(key) > blockSize {
+		true => sha256Sum(key),
+		false => key.Clone(),
+	}
+
+	var inner = newSHA256()
+	var outer = newSHA256()
+	inner.write(ref padKey(ref block, innerPad))
+	inner.write(message)
+	outer.write(ref padKey(ref block, outerPad))
+	outer.write(ref inner.sum())
+	return outer.sum()
+}
+
+// pbkdf2SHA256 returns the first block, 32 bytes, of PBKDF2 with
+// HMAC-SHA-256, RFC 8018 section 5.2: the salt and the block's number
+// one hashed under the password, then iterations times in all, each
+// result exclusive-ored into the key.
+func pbkdf2SHA256(password ref []byte, salt ref []byte, iterations int) []byte {
+	var first = salt.Clone()
+	appendWord(mut first, 1)
+	var round = hmacSHA256(password, ref first)
+	var key = round.Clone()
+	for i := 1; i < iterations; i++ {
+		round = hmacSHA256(password, ref round)
+		for j := 0; j < len(key); j++ {
+			key[j] ^= round[j]
+		}
+	}
+
+	return key
+}
+
+// compress runs SHA-256's compression function, FIPS 180-4 section
+// 6.2.2, over the block of data starting at at.
+func compress(hash mut [8]u32, data ref []byte, at int) {
+	var schedule [64]u32
+	for t := 0; t < 16; t++ {
+		at4 := at + t*wordBytes
+		schedule[t] = u32(data[at4])<<24 | u32(data[at4+1])<<16 | u32(data[at4+2])<<8 | u32(data[at4+3])
+	}
+
+	for t := 16; t < 64; t++ {
+		s0 := bits.RotateLeft32(schedule[t-15], -7) ^ bits.RotateLeft32(schedule[t-15], -18) ^ (schedule[t-15] >> 3)
+		s1 := bits.RotateLeft32(schedule[t-2], -17) ^ bits.RotateLeft32(schedule[t-2], -19) ^ (schedule[t-2] >> 10)
+		schedule[t] = schedule[t-16] + s0 + schedule[t-7] + s1
+	}
+
+	var a = hash[0]
+	var b = hash[1]
+	var c = hash[2]
+	var d = hash[3]
+	var e = hash[4]
+	var f = hash[5]
+	var g = hash[6]
+	var h = hash[7]
+
+	for t := 0; t < 64; t++ {
+		sum1 := bits.RotateLeft32(e, -6) ^ bits.RotateLeft32(e, -11) ^ bits.RotateLeft32(e, -25)
+		choose := (e & f) ^ (^e & g)
+		first := h + sum1 + choose + roundConstants[t] + schedule[t]
+		sum0 := bits.RotateLeft32(a, -2) ^ bits.RotateLeft32(a, -13) ^ bits.RotateLeft32(a, -22)
+		majority := (a & b) ^ (a & c) ^ (b & c)
+		second := sum0 + majority
+		h = g
+		g = f
+		f = e
+		e = d + first
+		d = c
+		c = b
+		b = a
+		a = first + second
+	}
+
+	hash[0] += a
+	hash[1] += b
+	hash[2] += c
+	hash[3] += d
+	hash[4] += e
+	hash[5] += f
+	hash[6] += g
+	hash[7] += h
+}
+
+// pad appends the padding of a message of length bytes to message, the
+// message's last part short of a whole block, making it whole blocks:
+// the byte 0x80, zeros, and the length in bits in 8 bytes, least
+// significant first when littleEndian, as MD5 writes it, else most
+// significant first, as SHA-256 does.
+func pad(message mut []byte, length u64, littleEndian bool) {
+	bitLength := length * u64(bitsPerByte)
+	message.Push(paddingStart)
+	for len(message)%blockSize != blockSize-lengthSize {
+		message.Push(0)
+	}
+
+	for i := 0; i < lengthSize; i++ {
+		shift := if littleEndian { i * bitsPerByte } else { (lengthSize - 1 - i) * bitsPerByte }
+		message.Push(byte(bitLength >> u64(shift)))
+	}
+}
+
+// padKey returns key, at most a block, padded with zeros to a block and
+// each byte exclusive-ored with pad.
+func padKey(key ref []byte, pad byte) []byte {
+	padded := []byte{}
+	for i := 0; i < blockSize; i++ {
+		var b byte = 0
+		if i < len(key) {
+			b = key[i]
+		}
+
+		padded.Push(b ^ pad)
+	}
+
+	return padded
+}
+
+// md5Sum returns the MD5 digest of data, RFC 1321: the message padded
+// as SHA-256 pads it, but its length least significant byte first,
+// each block run through four rounds of sixteen steps, and the state
+// written out least significant byte first.
+func md5Sum(data ref []byte) []byte {
+	var message = data.Clone()
+	pad(mut message, u64(len(data)), true)
+
+	var state = md5Initial
+	for at := 0; at < len(message); at += blockSize {
+		md5Block(mut state, ref message, at)
+	}
+
+	digest := []byte{}
+	for i := 0; i < len(state); i++ {
+		for shift := u32(0); shift < wordBits; shift += u32(bitsPerByte) {
+			digest.Push(byte(state[i] >> shift))
+		}
+	}
+
+	return digest
+}
+
+// md5Block runs MD5's four rounds, RFC 1321 section 3.4, over the block
+// of data starting at at. Each round mixes the state with its own
+// function and takes the block's words in its own order.
+func md5Block(state mut [4]u32, data ref []byte, at int) {
+	var words [16]u32
+	for t := 0; t < len(words); t++ {
+		at4 := at + t*wordBytes
+		words[t] = u32(data[at4]) | u32(data[at4+1])<<8 | u32(data[at4+2])<<16 | u32(data[at4+3])<<24
+	}
+
+	var a = state[0]
+	var b = state[1]
+	var c = state[2]
+	var d = state[3]
+	for step := 0; step < len(md5Constants); step++ {
+		round := step / md5RoundSteps
+		mixed := match round {
+			0 => (b & c) | (^b & d),
+			1 => (d & b) | (^d & c),
+			2 => b ^ c ^ d,
+			_ => c ^ (b | ^d),
+		}
+
+		word := match round {
+			0 => step,
+			1 => (5*step + 1) % md5RoundSteps,
+			2 => (3*step + 5) % md5RoundSteps,
+			_ => (7 * step) % md5RoundSteps,
+		}
+
+		sum := a + mixed + md5Constants[step] + words[word]
+		a = d
+		d = c
+		c = b
+		b = b + bits.RotateLeft32(sum, int(md5Shifts[round*4+step%4]))
+	}
+
+	state[0] += a
+	state[1] += b
+	state[2] += c
+	state[3] += d
+}

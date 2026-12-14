@@ -1,0 +1,53 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"strconv"
+)
+
+// described returns the description of a statement prepared as name.
+func described(name ref string) description {
+	return description{text: "SELECT 1", name: name.Clone(), parameters: []u32{}, columns: []column{}, prepared: true}
+}
+
+// A statement kept is found by its text; one forgotten is not, and its
+// prepared statement is queued to be closed.
+func TestCacheFindAndForget() {
+	var cache = newStatementCache()
+	slot := cache.add("SELECT 1", described("s1"))
+	expect.Equal(ref expect.IsSome(cache.find("SELECT 1")), ref slot)
+	expect.IsNone(cache.find("SELECT 2"))
+	cache.forget(slot)
+	expect.IsNone(cache.find("SELECT 1"))
+	expect.EqualSlice(ref cache.closing, ref []string{"s1"})
+}
+
+// Past its capacity the cache gives up the least recently used entry
+// that no statement in flight uses, and closes its statement.
+func TestCacheEviction() {
+	var cache = newStatementCache()
+	for i := 0; i < cacheCapacity; i++ {
+		text := "SELECT " + strconv.Itoa(i)
+		_ = cache.add(ref text, described(ref ("s" + strconv.Itoa(i))))
+	}
+
+	cache.entries[0].pins = 1
+	_ = cache.find("SELECT 1")
+	_ = cache.add("SELECT new", described("snew"))
+	expect.Len(ref cache.entries, cacheCapacity)
+	expect.EqualSlice(ref cache.closing, ref []string{"s2"})
+	expect.IsSome(cache.find("SELECT 0"))
+	expect.IsSome(cache.find("SELECT new"))
+	expect.IsNone(cache.find("SELECT 2"))
+}
+
+// Each name is new.
+func TestCacheNames() {
+	var cache = newStatementCache()
+	first := cache.newName()
+	expect.True(first != cache.newName())
+}

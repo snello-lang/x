@@ -1,0 +1,147 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"math"
+	"strconv"
+	"time"
+
+	"sql"
+)
+
+// The designators of an ISO 8601 duration, P1Y2M3DT4H5M6.5S.
+const durationStart byte = 'P'
+const timeStart byte = 'T'
+const yearDesignator byte = 'Y'
+const monthDesignator byte = 'M'
+const minuteDesignator byte = 'M'
+const weekDesignator byte = 'W'
+const dayDesignator byte = 'D'
+const hourDesignator byte = 'H'
+const secondDesignator byte = 'S'
+
+// The days of an ISO 8601 week, and the months of a year.
+const daysPerWeek = 7
+const monthsPerYear = 12
+
+// An Interval is PostgreSQL's interval whole, months, days and
+// microseconds kept apart as PostgreSQL keeps them, where the standard's
+// two intervals hold months alone or time alone. It is written and read
+// as its ISO 8601 text, which PostgreSQL takes and the driver writes.
+//
+//	struct Plan { ID i64; Every postgres.Interval }
+struct Interval impl sql.Encode, sql.Decode, Copy, Eq {
+	Months       i32
+	Days         i32
+	Microseconds i64
+}
+
+// EncodeSQL writes the interval as its ISO 8601 text.
+func (i ref Interval) EncodeSQL() Result<sql.Value, sql.Error> {
+	return Ok(sql.VarChar(intervalText(i.Microseconds, i.Days, i.Months)))
+}
+
+// DecodeSQL reads an interval: a standard interval, a day-to-second one
+// as time alone, or the ISO 8601 text the driver gives an interval that
+// holds days, which are not always 24 hours.
+func Interval.DecodeSQL(value sql.Value) Result<Interval, sql.Error> {
+	return match value {
+		sql.IntervalYearToMonth(months) => Ok(Interval{Months: i32(months), Days: 0, Microseconds: 0}),
+		sql.IntervalDayToSecond(d) => Ok(Interval{Months: 0, Days: 0, Microseconds: i64(d) / i64(nanosPerMicro)}),
+		sql.VarChar(text) => match parseDuration(ref text) {
+			Some(interval) => Ok(interval),
+			None => Err(sql.MappingError(ref ("not an ISO 8601 duration: " + text))),
+		},
+		_ => Err(sql.MappingError("an interval is read from an interval or its text")),
+	}
+}
+
+// Duration returns the interval's days and time as a Duration, a day 24
+// hours, or None when it holds months, which have no fixed length.
+func (i ref Interval) Duration() time.Duration? {
+	if i.Months != 0 {
+		return None
+	}
+
+	return Some(durationOf(i64(i.Days), i.Microseconds))
+}
+
+// parseDuration reads an ISO 8601 duration, P1Y2M3DT4H5M6.5S, its parts
+// each optional and in that order, the seconds with a fraction, a whole
+// duration negative when it begins with -.
+func parseDuration(text ref string) Interval? {
+	var at = 0
+	var negative = false
+	if at < len(text) && text[at] == '-' {
+		negative = true
+		at += 1
+	}
+
+	if at >= len(text) || text[at] != durationStart {
+		return None
+	}
+
+	at += 1
+	var interval = Interval{Months: 0, Days: 0, Microseconds: 0}
+	var inTime = false
+	var parts = 0
+	for at < len(text) {
+		if text[at] == timeStart {
+			if inTime {
+				return None
+			}
+
+			inTime = true
+			at += 1
+			continue
+		}
+
+		start := at
+		if text[at] == '-' {
+			at += 1
+		}
+
+		for at < len(text) && (isDigit(text[at]) || text[at] == '.') {
+			at += 1
+		}
+
+		if at == start || at >= len(text) {
+			return None
+		}
+
+		number := text[start:at]
+		designator := text[at]
+		at += 1
+		parts += 1
+		match {
+			!inTime && designator == yearDesignator => interval.Months += i32(strconv.Atoi(number) ?? return None) * i32(monthsPerYear),
+			!inTime && designator == monthDesignator => interval.Months += i32(strconv.Atoi(number) ?? return None),
+			!inTime && designator == weekDesignator => interval.Days += i32(strconv.Atoi(number) ?? return None) * i32(daysPerWeek),
+			!inTime && designator == dayDesignator => interval.Days += i32(strconv.Atoi(number) ?? return None),
+			inTime && designator == hourDesignator => interval.Microseconds += i64(strconv.Atoi(number) ?? return None) * microsPerHour,
+			inTime && designator == minuteDesignator => interval.Microseconds += i64(strconv.Atoi(number) ?? return None) * microsPerMinute,
+			inTime && designator == secondDesignator => {
+				seconds := match strconv.ParseFloat(number) {
+					Ok(f) => f,
+					Err(_) => return None,
+				}
+
+				interval.Microseconds += i64(math.Round(seconds * f64(microsPerSecond)))
+			},
+			_ => return None,
+		}
+	}
+
+	if parts == 0 {
+		return None
+	}
+
+	if negative {
+		interval = Interval{Months: -interval.Months, Days: -interval.Days, Microseconds: -interval.Microseconds}
+	}
+
+	return Some(interval)
+}

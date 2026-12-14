@@ -1,0 +1,283 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sqltest
+
+import (
+	"slices"
+	"strconv"
+	"time"
+
+	"sql"
+)
+
+// The table the suite makes, temporary to its session.
+const suiteTable = "sqltest_conformance"
+
+// A Dialect is what the suite cannot write in the SQL standard alone for
+// a database: the name it gives the standard's BINARY VARYING, which
+// PostgreSQL calls bytea, and of an array of arrays of BIGINT, which
+// PostgreSQL writes as one array type, its arrays having no dimensions
+// in their type.
+struct Dialect {
+	BinaryType    string = "VARBINARY(64)"
+	ArrayOfArrays string = "BIGINT ARRAY ARRAY"
+}
+
+// A suiteRow is a row of the suite's table.
+struct suiteRow {
+	ID   i32
+	Name string
+}
+
+// TestDriver runs every behaviour package sql asks of a driver against
+// a driver and a database it reaches, in standard SQL alone: each
+// predefined type written and read back, NULL, arrays, the rows of a
+// result, several results, transactions and savepoints, and each kind
+// of failure. It returns what failed, each a line, and nothing when the
+// driver conforms; a driver's test checks that it is empty.
+//
+//	failures := sqltest.TestDriver(config, sqltest.Dialect{BinaryType: "BYTEA"})
+func TestDriver<C: sql.Connection>(connector sql.Connector<C>, dialect Dialect) []string {
+	var failures = []string{}
+	db := sql.Open(connector, sql.Settings{MaxConns: 2})
+	if failure := db.Ping().Err() {
+		failures.Push("Ping: " + failure.Error())
+		return failures
+	}
+
+	checkTypes(ref db, ref dialect, mut failures)
+	checkNulls(ref db, ref dialect, mut failures)
+	checkArrays(ref db, ref dialect, mut failures)
+	checkRows(ref db, mut failures)
+	checkTransactions(ref db, mut failures)
+	checkFailures(ref db, mut failures)
+	return failures
+}
+
+// checkTypes writes a value of each predefined type and reads it back.
+func checkTypes<C: sql.Connection>(db ref sql.DB<C>, dialect ref Dialect, failures mut []string) {
+	day := time.PlainDate.Of(2026, time.March, 14) ?? return
+	clock := time.PlainTime.Of(9, 30, 15, 250000000) ?? return
+	moment := time.PlainDateTime.Of(2026, time.March, 14, 9, 30, 15, 250000000) ?? return
+	instant := time.UnixMicro(1773480615250000)
+	period := time.Period{Years: 1, Months: 2, Days: 0}
+	elapsed := 26*time.Hour + 3*time.Second
+	binaryCast := "SELECT CAST(? AS " + dialect.BinaryType + ")"
+
+	roundTrip<bool>(db, "SELECT CAST(? AS BOOLEAN)", true, failures)
+	roundTrip<i16>(db, "SELECT CAST(? AS SMALLINT)", -32768, failures)
+	roundTrip<i32>(db, "SELECT CAST(? AS INTEGER)", 2147483647, failures)
+	roundTrip<i64>(db, "SELECT CAST(? AS BIGINT)", -9223372036854775807, failures)
+	roundTrip<f32>(db, "SELECT CAST(? AS REAL)", 1.5, failures)
+	roundTrip<f64>(db, "SELECT CAST(? AS DOUBLE PRECISION)", 0.1, failures)
+	roundTrip<sql.Decimal>(db, "SELECT CAST(? AS NUMERIC(12,3))", sql.Decimal("-123456789.125"), failures)
+	roundTrip<i64>(db, "SELECT CAST(? AS NUMERIC(19,0))", 9007199254740993, failures)
+	roundTrip<f64>(db, "SELECT CAST(? AS NUMERIC(4,2))", 0.25, failures)
+	roundTrip<string>(db, "SELECT CAST(? AS VARCHAR(50))", "text, 'quoted', and ünïcode", failures)
+	roundTripSlice<byte>(db, ref binaryCast, []byte{0, 1, 2, 255}, failures)
+	roundTrip<time.PlainDate>(db, "SELECT CAST(? AS DATE)", day, failures)
+	roundTrip<time.PlainTime>(db, "SELECT CAST(? AS TIME(6))", clock, failures)
+	roundTrip<time.PlainDateTime>(db, "SELECT CAST(? AS TIMESTAMP(6))", moment, failures)
+	roundTrip<time.Time>(db, "SELECT CAST(? AS TIMESTAMP(6) WITH TIME ZONE)", instant, failures)
+	roundTrip<time.Period>(db, "SELECT CAST(? AS INTERVAL YEAR TO MONTH)", period, failures)
+	roundTrip<time.Duration>(db, "SELECT CAST(? AS INTERVAL DAY TO SECOND(6))", elapsed, failures)
+}
+
+// checkNulls writes NULL of each type and reads it back as None.
+func checkNulls<C: sql.Connection>(db ref sql.DB<C>, dialect ref Dialect, failures mut []string) {
+	for _, named := range []string{"BOOLEAN", "INTEGER", "BIGINT", "DOUBLE PRECISION", "NUMERIC(5,2)", "VARCHAR(5)", "DATE", "TIMESTAMP", dialect.BinaryType.Clone()} {
+		text := "SELECT CAST(? AS " + named + ")"
+		var nothing string? = None
+		match db.Query(ref text).Bind(ref nothing).One<string?>() {
+			Ok(None) => {},
+			Ok(Some(_)) => failures.Push("NULL of " + named + " read back as a value"),
+			Err(e) => failures.Push("NULL of " + named + ": " + e.Error()),
+		}
+	}
+}
+
+// checkArrays writes arrays and reads them back: of integers, of text,
+// with NULL elements, empty, and of two dimensions.
+func checkArrays<C: sql.Connection>(db ref sql.DB<C>, dialect ref Dialect, failures mut []string) {
+	var some i64? = Some(3)
+	var none i64? = None
+	roundTripSlice<i64>(db, "SELECT CAST(? AS BIGINT ARRAY)", []i64{1, -2, 3}, failures)
+	roundTripSlice<string>(db, "SELECT CAST(? AS VARCHAR(10) ARRAY)", []string{"a", "b c", ""}, failures)
+	roundTripSlice<i64?>(db, "SELECT CAST(? AS BIGINT ARRAY)", []i64?{some, none}, failures)
+	roundTripSlice<i64?>(db, "SELECT CAST(? AS BIGINT ARRAY)", []i64?{none, some, none}, failures)
+	roundTripSlice<i64>(db, "SELECT CAST(? AS BIGINT ARRAY)", []i64{}, failures)
+	grid := [][]i64{{1, 2}, {3, 4}}
+	match db.Query(ref ("SELECT CAST(? AS " + dialect.ArrayOfArrays + ")")).Bind(ref grid).One<[][]i64>() {
+		Ok(back) => {
+			if len(back) != 2 || len(back[1]) != 2 || back[1][0] != 3 {
+				failures.Push("an array of two dimensions read back different")
+			}
+		},
+		Err(e) => failures.Push("an array of two dimensions: " + e.Error()),
+	}
+}
+
+// checkRows makes a table on a connection of its own, fills it with a
+// batch, and reads it back every way a result is read.
+func checkRows<C: sql.Connection>(db ref sql.DB<C>, failures mut []string) {
+	var conn = match db.Conn() {
+		Ok(c) => c,
+		Err(e) => {
+			failures.Push("Conn: " + e.Error())
+			return
+		},
+	}
+
+	if !run(conn.Exec("CREATE LOCAL TEMPORARY TABLE "+suiteTable+" (ID INTEGER PRIMARY KEY, NAME VARCHAR(20) NOT NULL)").Run(), "CREATE TABLE", failures) {
+		return
+	}
+
+	for i := 1; i <= 5; i++ {
+		id := i
+		name := "row " + strconv.Itoa(i)
+		_ = run(conn.Exec("INSERT INTO "+suiteTable+" (ID, NAME) VALUES (?, ?)").Bind(ref id).Bind(ref name).Run(), "INSERT", failures)
+	}
+
+	match conn.Query("SELECT ID, NAME FROM " + suiteTable + " ORDER BY ID").All<suiteRow>() {
+		Ok(rows) => {
+			if len(rows) != 5 || rows[4].Name != "row 5" {
+				failures.Push("All read the wrong rows")
+			}
+		},
+		Err(e) => failures.Push("All: " + e.Error()),
+	}
+
+	var count = 0
+	match conn.Query("SELECT ID, NAME FROM " + suiteTable).Rows<suiteRow>() {
+		Ok(rows) => {
+			for row := range rows {
+				if row.IsOk() {
+					count += 1
+				}
+			}
+		},
+		Err(e) => failures.Push("Rows: " + e.Error()),
+	}
+
+	if count != 5 {
+		failures.Push("Rows streamed the wrong number of rows")
+	}
+
+	match conn.Exec("UPDATE " + suiteTable + " SET NAME = 'changed' WHERE ID > 2").Run() {
+		Ok(affected) => {
+			if affected != 3 {
+				failures.Push("UPDATE counted the wrong number of rows")
+			}
+		},
+		Err(e) => failures.Push("UPDATE: " + e.Error()),
+	}
+
+	_ = run(conn.Exec("DROP TABLE "+suiteTable).Run(), "DROP TABLE", failures)
+}
+
+// checkTransactions checks that a transaction rolled back leaves nothing
+// and one committed keeps its work, and that a savepoint rolls back what
+// came after it.
+func checkTransactions<C: sql.Connection>(db ref sql.DB<C>, failures mut []string) {
+	match db.BeginFunc(sql.TxOptions{Isolation: sql.Serializable}, func(tx mut sql.Tx<C>) Result<i64, sql.Error> {
+		return tx.Query("SELECT 1").One<i64>()
+	}) {
+		Ok(one) => {
+			if one != 1 {
+				failures.Push("a serializable transaction read the wrong value")
+			}
+		},
+		Err(e) => failures.Push("BeginFunc: " + e.Error()),
+	}
+
+	var tx = match db.Begin() {
+		Ok(t) => t,
+		Err(e) => {
+			failures.Push("Begin: " + e.Error())
+			return
+		},
+	}
+
+	_ = run(tx.Exec("CREATE LOCAL TEMPORARY TABLE "+suiteTable+" (ID INTEGER)").Run(), "CREATE TABLE in a transaction", failures)
+	{
+		match tx.Begin() {
+			Ok(savepoint) => {
+				var inner = savepoint
+				_ = run(inner.Exec("INSERT INTO "+suiteTable+" VALUES (1)").Run(), "INSERT in a savepoint", failures)
+				_ = run(inner.Rollback(), "ROLLBACK TO SAVEPOINT", failures)
+			},
+			Err(e) => failures.Push("SAVEPOINT: " + e.Error()),
+		}
+	}
+
+	match tx.Query("SELECT COUNT(*) FROM " + suiteTable).One<i64>() {
+		Ok(n) => {
+			if n != 0 {
+				failures.Push("a savepoint rolled back kept its row")
+			}
+		},
+		Err(e) => failures.Push("COUNT after a savepoint: " + e.Error()),
+	}
+
+	_ = run(tx.Rollback(), "ROLLBACK", failures)
+}
+
+// checkFailures checks each kind a failure is classified as.
+func checkFailures<C: sql.Connection>(db ref sql.DB<C>, failures mut []string) {
+	expectKind(db.Query("SELECT 1 WHERE 1 = 0").One<i64>(), sql.NoRows, "no row", failures)
+	expectKind(db.Query("SELEKT 1").One<i64>(), sql.Syntax, "a syntax error", failures)
+	zero := 0
+	expectKind(db.Query("SELECT 1 / CAST(? AS INTEGER)").Bind(ref zero).One<i64>(), sql.Data, "a division by zero", failures)
+	big := 70000
+	expectKind(db.Query("SELECT CAST(? AS SMALLINT)").Bind(ref big).One<i64>(), sql.Data, "a SMALLINT out of range", failures)
+}
+
+// roundTrip writes value through text and checks the value read back.
+func roundTrip<T: Eq, C: sql.Connection>(db ref sql.DB<C>, text ref string, value T, failures mut []string) {
+	match db.Query(text).Bind(ref value).One<T>() {
+		Ok(back) => {
+			if back != value {
+				failures.Push(*text + ": read back a different value")
+			}
+		},
+		Err(e) => failures.Push(*text + ": " + e.Error()),
+	}
+}
+
+// roundTripSlice writes a slice through text and checks the slice read
+// back, element by element.
+func roundTripSlice<E: Eq, C: sql.Connection>(db ref sql.DB<C>, text ref string, value []E, failures mut []string) {
+	match db.Query(text).Bind(ref value).One<[]E>() {
+		Ok(back) => {
+			if !slices.Equal(ref back, ref value) {
+				failures.Push(*text + ": read back a different array")
+			}
+		},
+		Err(e) => failures.Push(*text + ": " + e.Error()),
+	}
+}
+
+// run reports a failure of a statement named what, and whether it ran.
+func run<R>(outcome Result<R, sql.Error>, what ref string, failures mut []string) bool {
+	return match outcome {
+		Ok(_) => true,
+		Err(e) => {
+			failures.Push(*what + ": " + e.Error())
+			false
+		},
+	}
+}
+
+// expectKind reports a statement that did not fail as kind says.
+func expectKind<R>(outcome Result<R, sql.Error>, kind sql.Kind, what ref string, failures mut []string) {
+	match outcome {
+		Ok(_) => failures.Push(*what + " did not fail"),
+		Err(e) => {
+			if e.Kind() != kind {
+				failures.Push(*what + " failed as another kind: " + e.Error())
+			}
+		},
+	}
+}

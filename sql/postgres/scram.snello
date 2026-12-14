@@ -1,0 +1,275 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"strconv"
+	"strings"
+	"unicode/norm"
+
+	"sql"
+)
+
+// SCRAM-SHA-256's name, RFC 7677, and the messages' parts, RFC 5802
+// section 7: the header of a client that binds no channel, the
+// attributes' names, and their separators.
+const scramMechanism = "SCRAM-SHA-256"
+const gs2Header = "n,,"
+const attributeSeparator = ","
+const attributeValue byte = '='
+const userAttribute byte = 'n'
+const nonceAttribute byte = 'r'
+const bindingAttribute byte = 'c'
+const proofAttribute byte = 'p'
+const saltAttribute byte = 's'
+const iterationsAttribute byte = 'i'
+const verifierAttribute byte = 'v'
+const errorAttribute byte = 'e'
+const mandatoryAttribute byte = 'm'
+
+// The keys SCRAM derives from the salted password, RFC 5802 section 3.
+const clientKeyText = "Client Key"
+const serverKeyText = "Server Key"
+
+// The random bytes of a client's nonce.
+const nonceBytes = 18
+
+// The characters a username escapes in SCRAM, and their escapes.
+const usernameComma = ","
+const usernameEquals = "="
+const escapedComma = "=2C"
+const escapedEquals = "=3D"
+
+// The prefix of every failure of the login.
+const scramFailure = "SCRAM-SHA-256: "
+
+// The code point of a space, which SASLprep maps the other spaces to.
+const space rune = ' '
+
+// A scram is the client's side of one SCRAM-SHA-256 exchange, RFC 5802:
+// its first message, then its final one once the server's first is
+// read, then the check of the server's final message, which proves the
+// server knows the password too.
+struct scram {
+	password        []byte
+	nonce           string
+	firstBare       string
+	authMessage     string
+	serverSignature []byte
+}
+
+// newSCRAM begins an exchange for user, which PostgreSQL leaves empty
+// and takes from the startup, and password, prepared by SASLprep, with
+// the client's nonce.
+func newSCRAM(user ref string, password ref string, nonce string) scram {
+	firstBare := attribute(userAttribute, ref escapeUsername(user)) + attributeSeparator + attribute(nonceAttribute, ref nonce)
+	return scram{password: []byte(saslPrep(password)), nonce: nonce, firstBare: firstBare, authMessage: "", serverSignature: []byte{}}
+}
+
+// firstMessage returns the client's first message.
+func (s ref scram) firstMessage() string {
+	return gs2Header + s.firstBare
+}
+
+// finalMessage reads the server's first message, its nonce, salt and
+// iteration count, and returns the client's final message, with its
+// proof; a server's nonce that does not extend the client's, or a
+// mandatory extension, is refused.
+func (s mut scram) finalMessage(serverFirst ref string) Result<string, sql.Error> {
+	var nonce = ""
+	var salt = ""
+	var iterations = 0
+	for _, part := range serverFirst.Split(attributeSeparator) {
+		if len(part) < 2 || part[1] != attributeValue {
+			return Err(scramError("the server's first message is malformed"))
+		}
+
+		value := part[2:]
+		match {
+			part[0] == nonceAttribute => nonce = value.Clone(),
+			part[0] == saltAttribute => salt = value.Clone(),
+			part[0] == iterationsAttribute => iterations = strconv.Atoi(value) ?? return Err(scramError("the iteration count is no number")),
+			part[0] == mandatoryAttribute => return Err(scramError("the server asks for an extension this client has not")),
+			_ => {},
+		}
+	}
+
+	if len(nonce) <= len(s.nonce) || !nonce.HasPrefix(ref s.nonce) {
+		return Err(scramError("the server's nonce does not extend the client's"))
+	}
+
+	if iterations <= 0 {
+		return Err(scramError("the iteration count is not positive"))
+	}
+
+	saltBytes := match base64.Std.DecodeString(ref salt) {
+		Ok(bytes) => bytes,
+		Err(_) => return Err(scramError("the salt is not base64")),
+	}
+
+	salted := pbkdf2SHA256(ref s.password, ref saltBytes, iterations)
+	clientKey := hmacSHA256(ref salted, ref clientKeyText.Bytes())
+	storedKey := sha256Sum(ref clientKey)
+	withoutProof := attribute(bindingAttribute, ref base64.Std.EncodeToString(ref gs2Header.Bytes())) + attributeSeparator + attribute(nonceAttribute, ref nonce)
+	s.authMessage = s.firstBare + attributeSeparator + serverFirst + attributeSeparator + withoutProof
+	clientSignature := hmacSHA256(ref storedKey, ref s.authMessage.Bytes())
+	var proof = clientKey.Clone()
+	for i := 0; i < len(proof); i++ {
+		proof[i] ^= clientSignature[i]
+	}
+
+	serverKey := hmacSHA256(ref salted, ref serverKeyText.Bytes())
+	s.serverSignature = hmacSHA256(ref serverKey, ref s.authMessage.Bytes())
+	return Ok(withoutProof + attributeSeparator + attribute(proofAttribute, ref base64.Std.EncodeToString(ref proof)))
+}
+
+// attribute returns a SCRAM attribute, its name, = and its value.
+func attribute(name byte, value ref string) string {
+	return string([]byte{name, attributeValue}) + value
+}
+
+// verify checks the server's final message: its signature must be the
+// one the password gives, or the server is refused, as it is when the
+// message comes before the client's final one, no signature known.
+func (s ref scram) verify(serverFinal ref string) Result<(), sql.Error> {
+	if len(s.serverSignature) == 0 {
+		return Err(scramError("the server's final message came before the client's"))
+	}
+
+	if len(serverFinal) < 2 || serverFinal[1] != attributeValue {
+		return Err(scramError("the server's final message is malformed"))
+	}
+
+	if serverFinal[0] == errorAttribute {
+		return Err(scramError(ref ("the server refused the login: " + serverFinal[2:])))
+	}
+
+	if serverFinal[0] != verifierAttribute {
+		return Err(scramError("the server's final message holds no signature"))
+	}
+
+	signature := match base64.Std.DecodeString(serverFinal[2:]) {
+		Ok(bytes) => bytes,
+		Err(_) => return Err(scramError("the server's signature is not base64")),
+	}
+
+	if !sameBytes(ref signature, ref s.serverSignature) {
+		return Err(scramError("the server's signature is wrong: it does not know the password"))
+	}
+
+	return Ok(())
+}
+
+// scramNonce returns a new client nonce: random bytes, base64.
+func scramNonce() Result<string, sql.Error> {
+	var bytes = []byte{}
+	for i := 0; i < nonceBytes; i++ {
+		bytes.Push(0)
+	}
+
+	match rand.Read(mut bytes) {
+		Ok(_) => return Ok(base64.Std.EncodeToString(ref bytes)),
+		Err(e) => return Err(sql.NewError(sql.Other, ref ("no random bytes for the login's nonce: " + e.Error()))),
+	}
+}
+
+// saslPrep prepares a password as SASLprep, RFC 4013, prepares it: the spaces of other scripts mapped to a space and the
+// characters of RFC 3454's table B.1 left out, then NFKC; a password
+// that holds a character the RFC prohibits is used as it is given, as
+// PostgreSQL uses it. The bidirectional rule and the check for
+// code points Unicode 3.2 leaves unassigned are not applied: both sides
+// fall back to the password as given when a check fails, so the two
+// differ only for a password NFKC changes that only those two checks
+// would refuse.
+func saslPrep(password ref string) string {
+	if isPlainASCII(password) {
+		return password.Clone()
+	}
+
+	var mapped = strings.Builder{}
+	for _, r := range password {
+		match {
+			isNonASCIISpace(r) => mapped.WriteRune(space),
+			isMappedToNothing(r) => {},
+			_ => mapped.WriteRune(r),
+		}
+	}
+
+	prepared := norm.String(norm.NFKC, ref mapped.String())
+	for _, r := range prepared {
+		if isProhibited(r) {
+			return password.Clone()
+		}
+	}
+
+	return prepared
+}
+
+// isPlainASCII reports whether text is printable ASCII, which SASLprep
+// leaves as it is.
+func isPlainASCII(text ref string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] < 0x20 || text[i] > 0x7e {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isNonASCIISpace reports whether r is in RFC 3454's table C.1.2.
+func isNonASCIISpace(r rune) bool {
+	return r == 0x00a0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200b) || r == 0x202f || r == 0x205f || r == 0x3000
+}
+
+// isMappedToNothing reports whether r is in RFC 3454's table B.1.
+func isMappedToNothing(r rune) bool {
+	return r == 0x00ad || r == 0x034f || r == 0x1806 || (r >= 0x180b && r <= 0x180d) || (r >= 0x200b && r <= 0x200d) || r == 0x2060 || (r >= 0xfe00 && r <= 0xfe0f) || r == 0xfeff
+}
+
+// isProhibited reports whether r is in one of the tables RFC 4013
+// section 2.3 prohibits: C.1.2, C.2.1, C.2.2, C.3, C.4, C.5, C.6, C.7,
+// C.8 and C.9 of RFC 3454.
+func isProhibited(r rune) bool {
+	return isNonASCIISpace(r) ||
+		r < 0x20 || r == 0x7f ||
+		(r >= 0x80 && r <= 0x9f) || r == 0x06dd || r == 0x070f || r == 0x180e || r == 0x200c || r == 0x200d || r == 0x2028 || r == 0x2029 ||
+		(r >= 0x2060 && r <= 0x2063) || (r >= 0x206a && r <= 0x206f) || r == 0xfeff || (r >= 0xfff9 && r <= 0xfffc) || (r >= 0x1d173 && r <= 0x1d17a) ||
+		(r >= 0xe000 && r <= 0xf8ff) || (r >= 0xf0000 && r <= 0xffffd) || (r >= 0x100000 && r <= 0x10fffd) ||
+		(r >= 0xfdd0 && r <= 0xfdef) || (r&0xfffe) == 0xfffe ||
+		(r >= 0xd800 && r <= 0xdfff) ||
+		r == 0xfffd ||
+		(r >= 0x2ff0 && r <= 0x2ffb) ||
+		r == 0x0340 || r == 0x0341 || r == 0x200e || r == 0x200f || (r >= 0x202a && r <= 0x202e) ||
+		r == 0xe0001 || (r >= 0xe0020 && r <= 0xe007f)
+}
+
+// escapeUsername writes a username as SCRAM writes it: = and , escaped.
+func escapeUsername(user ref string) string {
+	return user.ReplaceAll(usernameEquals, escapedEquals).ReplaceAll(usernameComma, escapedComma)
+}
+
+// sameBytes reports whether a and b are the same bytes, looking at
+// every byte whatever the first difference, so that a signature's check
+// takes the same time however much of it is right.
+func sameBytes(a ref []byte, b ref []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	var difference byte = 0
+	for i := 0; i < len(a); i++ {
+		difference |= a[i] ^ b[i]
+	}
+
+	return difference == 0
+}
+
+// scramError returns a failure of the login.
+func scramError(message ref string) sql.Error {
+	return sql.NewError(sql.Authorization, ref (scramFailure + message))
+}

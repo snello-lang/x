@@ -1,0 +1,17 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "expect"
+
+// Every type the driver writes in binary has a type name and travels in
+// binary, and so does an array of one.
+func TestBinaryTypesNamed() {
+	for _, oid := range []u32{boolType, byteaType, int2Type, int4Type, int8Type, float4Type, float8Type, numericType, textType, varcharType, dateType, timeType, timestampType, timestamptzType, intervalType, uuidType, jsonType, jsonbType} {
+		expect.True(isBinaryType(oid))
+		expect.Equal(ref formatOf(oid), ref binaryFormat)
+		expect.False(typeName(oid).HasPrefix("_"))
+	}
+}

@@ -1,0 +1,143 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"io"
+
+	"log"
+	"sql"
+)
+
+// The fields of an ErrorResponse and a NoticeResponse, by their type
+// byte, as PostgreSQL's documentation, "Error and Notice Message
+// Fields", names them.
+const severityField byte = 'V'
+const localizedSeverityField byte = 'S'
+const codeField byte = 'C'
+const messageField byte = 'M'
+const detailField byte = 'D'
+const hintField byte = 'H'
+const schemaField byte = 's'
+const tableField byte = 't'
+const columnField byte = 'c'
+const constraintField byte = 'n'
+
+// PostgreSQL's codes for what the SQL standard leaves to it: a deadlock,
+// a statement cancelled, and a server shutting down or not yet up.
+const deadlockCode = "40P01"
+const queryCanceledCode = "57014"
+const adminShutdownCode = "57P01"
+const crashShutdownCode = "57P02"
+const cannotConnectNowCode = "57P03"
+
+// The codes of a statement the cache holds that the server no longer
+// takes: changed under it, or gone.
+const planChangedCode = "0A000"
+const statementGoneCode = "26000"
+
+// The severity that ends the connection.
+const fatalSeverity = "FATAL"
+const panicSeverity = "PANIC"
+
+// The lines psql writes a detail and a hint on.
+const detailPrefix = "\nDETAIL:  "
+const hintPrefix = "\nHINT:  "
+
+// The prefix of a failure the driver meets outside the server.
+const driverFailure = "postgres: "
+
+// A serverError is an ErrorResponse read: the failure, and whether it
+// ends the connection.
+struct serverError {
+	failure sql.Error
+	fatal   bool
+	code    string
+}
+
+// readServerError reads the fields of an ErrorResponse or a
+// NoticeResponse.
+func readServerError(input ref []byte, body message) serverError {
+	var m = body
+	var diagnostics = sql.Diagnostics{Code: "", MessageText: "", Schema: "", Table: "", Column: "", Constraint: ""}
+	var severity = ""
+	var detail = ""
+	var hint = ""
+	for m.at < m.end {
+		field := input[m.at]
+		m.at += 1
+		if field == terminator {
+			break
+		}
+
+		value := m.readCString(input).Clone()
+		match {
+			field == severityField => severity = value,
+			field == localizedSeverityField && len(severity) == 0 => severity = value,
+			field == codeField => diagnostics.Code = value,
+			field == messageField => diagnostics.MessageText = value,
+			field == detailField => detail = value,
+			field == hintField => hint = value,
+			field == schemaField => diagnostics.Schema = value,
+			field == tableField => diagnostics.Table = value,
+			field == columnField => diagnostics.Column = value,
+			field == constraintField => diagnostics.Constraint = value,
+			_ => {},
+		}
+	}
+
+	if len(detail) > 0 {
+		diagnostics.MessageText = diagnostics.MessageText + detailPrefix + detail
+	}
+
+	if len(hint) > 0 {
+		diagnostics.MessageText = diagnostics.MessageText + hintPrefix + hint
+	}
+
+	fatal := severity == fatalSeverity || severity == panicSeverity
+	code := diagnostics.Code.Clone()
+	kind := kindOfCode(ref code, fatal)
+	return serverError{failure: sql.ErrorOf(kind, diagnostics), fatal: fatal, code: code}
+}
+
+// kindOfCode returns the Kind of a failure with code: the standard's
+// classes through sql.KindOf, and PostgreSQL's own codes for what the
+// standard leaves to it. A fatal error ends the connection.
+func kindOfCode(code ref string, fatal bool) sql.Kind {
+	return match {
+		*code == deadlockCode => sql.Serialization,
+		*code == queryCanceledCode => sql.Cancelled,
+		*code == adminShutdownCode || *code == crashShutdownCode || *code == cannotConnectNowCode => sql.ConnectionLost,
+		fatal && sql.KindOf(code) == sql.Other => sql.ConnectionLost,
+		_ => sql.KindOf(code),
+	}
+}
+
+// logNotice writes a NoticeResponse to logger: its severity, its code
+// and its message.
+func logNotice(logger ref log.Logger, input ref []byte, body message) {
+	notice := readServerError(input, body)
+	var event = logger.Info()
+	event.Str("code", notice.failure.Code()).Msg(notice.failure.MessageText())
+}
+
+// ioFailure returns the failure of a socket's call: a task cancelled or
+// past its deadline as Cancelled or TimedOut, any other as a lost
+// connection.
+func ioFailure(e ref io.Error) sql.Error {
+	kind := match e.Kind() {
+		io.Cancelled() => sql.Cancelled,
+		io.TimedOut() => sql.TimedOut,
+		_ => sql.ConnectionLost,
+	}
+
+	return sql.NewError(kind, ref (driverFailure + e.Error()))
+}
+
+// protocolError returns the failure of a server that broke the
+// protocol, which leaves the connection lost.
+func protocolError(message ref string) sql.Error {
+	return sql.NewError(sql.ConnectionLost, ref (driverFailure + "the server broke the protocol: " + message))
+}

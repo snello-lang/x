@@ -1,12 +1,12 @@
 # `x/sql`: SQL databases
 
-Status: built, `x/sql` and `x/sql/sqltest`, and measured; the first driver comes after. This note is the packages' design; where building them changed a decision, the section says so and why.
+Status: `x/sql` and `x/sql/sqltest` built and measured; `x/sql/postgres`, the first driver, built and tested, its measurements to come. This note is the packages' design; where building them changed a decision, the section says so and why.
 
 ## What it is for
 
 A program that keeps its data in an SQL database: one interface for statements, transactions, batches and a pool of connections, and drivers that speak each database's protocol behind it. `x/sql` is the interface and `x/sql/sqltest` its driver in memory, for the interface's tests and a program's own. Both are written as packages of a program's own: no function without a body, none of the standard library's privileges, no C.
 
-The interface holds to the SQL standard and to the RFCs alone: what one database does its own way is its driver's, and a driver adds it on its own connection type, which the interface reaches without leaving its pool (below). The first driver, for PostgreSQL, is designed and built in a change of its own, after this one.
+The interface holds to the SQL standard and to the RFCs alone: what one database does its own way is its driver's, and a driver adds it on its own connection type, which the interface reaches without leaving its pool (below). The first driver, `x/sql/postgres`, is in the last section.
 
 The aim is the one Go missed: **one interface that a driver never has to leave to be fast or complete.** A Go program that wants PostgreSQL's speed, its arrays, its batches or its `COPY` sets `database/sql` aside and uses pgx's own interface, and pgx exists in that form because of it. Here the interface costs nothing over a driver's own, and a driver's own features are reached through the same pool, the same connection and the same types.
 
@@ -88,7 +88,7 @@ for row := range conn.Query("select id, name, price from items").Rows<Item>()? {
 
 - **A statement is one SQL statement,** its arguments marked with `?`, the standard's dynamic parameter marker; the driver gives it to its database in the database's own form, as pgjdbc turns `?` into PostgreSQL's `$1`. The SQL is otherwise sent as written: no query builder and no ORM.
 - **`Exec(text)` … `.Run()`** gives the rows affected, an `i64`, as the database counted them.
-- **`Query(text)`** ends in **`One<T>()`**, the first row, the rest read and dropped, as Go's `QueryRow` and sqlx's `fetch_one` take it, and `Error` of kind `NoRows` when there is none (SQLSTATE 02000, "no data"); **`Optional<T>()`**, `None` when there is none; **`All<T>()`**, a slice; **`Each<T>(f)`**, which streams: `f` is given each row as a `T`, one at a time, in constant memory, and an `Err` it returns stops the read and is returned, a failure of the program's and not of the connection, which goes back to the pool as it was; **`EachRow(f)`**, the same with each row lent as a `Row`, its text and bytes lent from the driver's buffer with nothing copied.
+- **`Query(text)`** ends in **`One<T>()`**, the first row, the rest read and dropped, so a statement that fails after its first row fails `One`, as Go's `QueryRow` and sqlx's `fetch_one` take it, and `Error` of kind `NoRows` when there is none (SQLSTATE 02000, "no data"); **`Optional<T>()`**, `None` when there is none; **`All<T>()`**, a slice; **`Each<T>(f)`**, which streams: `f` is given each row as a `T`, one at a time, in constant memory, and an `Err` it returns stops the read and is returned, a failure of the program's and not of the connection, which goes back to the pool as it was; **`EachRow(f)`**, the same with each row lent as a `Row`, its text and bytes lent from the driver's buffer with nothing copied.
 - **Only what holds a connection gives a stream.** A `Conn` and a `Tx` each hold one, so their queries also end in **`Rows<T>()`**, a stream for a `for` loop whose items are `Result<T, Error>`, so a failure mid-stream is not lost in a separate `Err()` call as Go's is. The rows borrow the connection `mut` while they are read. A `DB` holds no connection, so every statement on it finishes inside the call that ran it, and the connection it took is back in the pool when the call returns. Spring's `JdbcTemplate` with its `RowCallbackHandler`, and pgx's `ForEachRow`, stream the same way, so that a connection cannot escape the call that took it. A program that wants a `for` loop over a stream from the pool takes the connection with `db.Conn()`, and the code shows it holds one, where Go's `Rows` hides it.
 - **`Bind(v)`** gives one argument, of any type the mapping below takes, to the driver, which writes it in the form its database takes for that place and refuses one the place cannot hold with an `Error` of kind `Data`, the standard's data exception. Arguments are a chain because Snello passes values of mixed types together only as a tuple, whose elements reflection at compile time does not reach, or as `fmt`'s `...ref any`, which is `fmt`'s alone.
 - **On a `DB`, the connection is taken from the pool at `Query` or `Exec`,** and given back when the chain's last step returns.
@@ -276,9 +276,9 @@ trait Connector<C>: Send {
 - **A value is written in the form the database takes for its place.** A driver whose database describes a statement's parameter types writes each value as its place's type, or refuses it with `Data`; one whose database does not writes it as its own type. Until `Send`, a driver may keep the values and write them then.
 - **Statements are queued, then sent:** `Execute` queues a statement and `Send` sends the queue. A single statement is a queue of one, so a driver for a database that takes one statement at a time sends at each `Execute` and loses nothing a single statement needs. `Statement` first reads and drops whatever is left of the results before it.
 - **What is read is lent:** `ReadVarChar`, `ReadVarBinary` and `ReadNumeric` lend the driver's buffer until the next read, so a `Row` and `EachRow` copy nothing, and a `string` field copies once, from the buffer into the string. Integers are read with `ReadBigInt` and floats with `ReadDouble`, whatever their width in the column.
-- **`ReadValue`** reads a column in the form of `Value` its type has, and a type the standard does not define as its `VarChar` text: what `Decode` is given.
+- **`ReadValue`** reads a column in the form of `Value` its type has, and a type the standard does not define as its `VarChar` text: what `Decode` is given. **`IsNull`** answers without moving: NULL is read, and moved past, with `ReadValue`, which gives `Null`, so a NULL element of an array is passed as any element is. A `Value` field takes NULL as `Null`.
 - **`Defer`, `Reset` and a drop do no I/O,** so a value dropped in a cancelled task queues what it owes and the next statement settles it.
-- **A driver adds methods of its own** on its connection type, reached through `Raw()`.
+- **A driver adds methods of its own** on its connection type, reached through `Raw()`. For one that loads rows in bulk, **`sql.Columns<T>()`** names the columns a row of `T` fills, its fields' names or those `sql.Column` gives, and **`sql.WriteRow(writer, row)`** writes the row's fields to its `Writer` in that order, each as `Bind` writes a value.
 
 ## `x/sql/sqltest`
 
@@ -288,11 +288,7 @@ trait Connector<C>: Send {
 - **What ran is recorded:** **`Ran()`**, each statement's text and its arguments as cells; **`Deferred()`**, the statements queued before the next one, as they ran; **`Resets()`**, **`Cancels()`**, **`Opened()`** and **`Closed()`**, for a test to read back.
 - **What a test needs to make happen:** **`Kill()`** makes the connections open no longer alive, as a database that restarted leaves them; **`Refuse(failure)`** makes the connector fail, and `Refuse(None)` open again.
 
-**A conformance suite,** `TestDriver(connector)`, which runs every behaviour this note gives a driver against a driver and its database, comes with the first driver, which is what it can be checked against: in memory it would check only its own script.
-
-## The first driver, later
-
-`x/sql/postgres`, PostgreSQL's protocol spoken in Snello as pgx, `lib/pq`, `tokio-postgres`, pgjdbc, Npgsql and asyncpg speak it, is designed and built in a change of its own, after this one, and adds there what PostgreSQL does its own way: its connection strings, its login by SCRAM-SHA-256, its binary formats, a cache of prepared statements, its pipeline, its `CancelRequest`, its own types (`interval` with months and days together, `uuid`, `jsonb`, `inet`) through `Encode` and `Decode`, its codes that the standard leaves to it (40P01, a deadlock, and 57014, a cancelled statement), its error fields beyond the standard's, and the translation of `?` into `$1`, as pgjdbc translates it.
+**A conformance suite,** `TestDriver(connector, dialect)`, runs every behaviour this note gives a driver against a driver and its database, in standard SQL, and returns what failed; it came with the first driver, which is what it can be checked against: in memory it would check only its own script.
 
 ## Not in this version
 
@@ -350,3 +346,134 @@ On an Apple M1, eight cores and 16 GB, macOS 27.2.1, in the Linux container of S
 Every row is ahead. The two allocations of `One` are the row's string and its `Decimal`, which the struct keeps.
 
 **What building it changed.** The first pool cost a statement 866 ns of `Exec`; each change was measured alone and kept for what it gave: reading the clock once per statement where it read five times; an `Error` of two words where its fields made every `Result` 150 bytes; each connection in one boxed entry where every move copied it; no semaphore beside the lock; and a statement that borrows the pool where it counted a reference. `All` was 49.6 µs before the connection moved into its entry, since the benchmarks' driver, which does nothing, then lost its counters to memory; a driver that reads a socket's buffer reads memory either way.
+
+## `x/sql/postgres`
+
+Status: built, and tested against PostgreSQL 14, 16 and 17; its measurements against other drivers are still to come.
+
+PostgreSQL's frontend/backend protocol, version 3.0, spoken in Snello, with no C and no client library beneath it. It implements `sql.Connection` and `sql.Connector`, and adds what PostgreSQL does its own way, notifications and `COPY`, on its own `Conn`, reached through `Raw()`. No TLS.
+
+### The standards
+
+- **The protocol,** PostgreSQL's documentation, chapter "Frontend/Backend Protocol": the startup and its parameters, the extended query protocol (`Parse`, `Bind`, `Describe`, `Execute`, `Sync`, `Close`), pipelining, the `COPY` sub-protocol, the messages a server sends at any time (`NotificationResponse`, `NoticeResponse`, `ParameterStatus`), `CancelRequest`, and `ErrorResponse`'s fields. Version 3.0, which every server since 7.4 speaks, PostgreSQL 18's included beside its 3.2; a `NegotiateProtocolVersion` is refused with its reason.
+- **The logins:** SCRAM-SHA-256, RFC 5802 and RFC 7677, the default since PostgreSQL 14, over SHA-256 (FIPS 180-4), HMAC (RFC 2104) and PBKDF2 (RFC 8018), the password prepared by SASLprep (RFC 4013: its mapping, then NFKC through `unicode/norm`, then its prohibited characters), and used as given when SASLprep refuses it, as the server does; MD5, the answer PostgreSQL's protocol defines over RFC 1321's digest, for a role whose password is still kept so; a cleartext password; and trust.
+- **The binary formats** of PostgreSQL's types, as its `send` and `recv` functions write them, and their text, as its output functions write it; **the lexical structure** of SQL (section 4.1), which `?` is found by.
+- **Connection strings** as PostgreSQL's documentation defines them: "Connection Strings", "Parameter Key Words", "Environment Variables", "The Password File" and "The Connection Service File".
+
+### Opening
+
+```
+config := postgres.ParseConfig("postgres://app@db1:5432,db2:5432/shop?target_session_attrs=read-write")?
+config.Password = secret
+db := sql.Open(config, sql.Settings{})     // sql.DB<postgres.Conn>
+```
+
+- **`ParseConfig(source)`** reads either form, the URI, `postgres://user:password@host:port/database?keyword=value` through `x/url`, or keywords and values, `host=/var/run/postgresql dbname=shop`, into a `Config` the program may change: `Host`, `HostAddr`, `Port`, `Fallbacks`, `LoadBalanceHosts`, `Database`, `User`, `Password`, `ApplicationName`, `ConnectTimeout`, `KeepAlive`, `RequireAuth`, `TargetSessionAttrs`, `StatementCache`, `RuntimeParams` and `Notices`. What the string leaves out comes from the service it or `PGSERVICE` names in the service file, `PGSERVICEFILE` or `~/.pg_service.conf`, then `pg_service.conf` in `PGSYSCONFDIR`; then from the `PG` environment variables; then from the password file, `PGPASSFILE` or `~/.pgpass`, passed over when others may read it; then from the defaults: port 5432, the user's login name for the user and the database.
+- **Every keyword PostgreSQL documents is read.** One the driver uses sets its field; one of TLS or GSSAPI is passed over while no TLS is asked for; one that asks for what the driver does not do, `sslmode=require` and the `verify-` modes, `requiressl=1`, `channel_binding=require`, `gssencmode=require`, `replication`, `requirepeer`, a protocol other than 3.0, is refused by its name; a value no kind of its keyword takes is refused. Any other keyword, `options` among them, is a setting the startup message gives the server: `search_path=app`.
+- **A host that begins with `/`** is the directory of a Unix socket, `.s.PGSQL.<port>` in it. With no host, the driver looks for the socket in `/var/run/postgresql`, `/private/tmp` and `/tmp`, and takes `localhost` after them. `hostaddr` is dialed in place of the host, which still names the server to the password file.
+- **Several hosts,** `host=db1,db2` or `postgres://db1:5432,db2:5433/shop`, an IPv6 address in brackets, are tried in order, in a random order with `load_balance_hosts=random`. Each host pairs with the port and the address at its place; one port serves every host, and an empty entry takes the default. The password file is read for each. A host that fails, or is not of the kind `target_session_attrs` asks for, passes the connection to the next, and the last failure is returned.
+- **`target_session_attrs`:** `read-write` and `read-only` read `transaction_read_only`, `primary` and `standby` read `pg_is_in_recovery()`, once logged in; `prefer-standby` tries every host for a standby, then every host for any; `any` checks nothing.
+- **`require_auth`:** the logins taken, `scram-sha-256,password`, or those refused, `!password,!md5`; a login the server asks for that it does not take is refused before anything is sent for it, and `none` refuses a server that asks for no password.
+- **`connect_timeout`** bounds the whole connection to a host, the dial, the login and the check of the server's kind, not the dial alone. **`keepalives`** and **`keepalives_idle`**: a TCP connection's first probe after 15 seconds idle by default, so a server gone without a word is found within a minute, where the system's own default waits two hours.
+- **`Config` implements `sql.Connector<Conn>`.** `Connect` dials, sends the startup message, `user`, `database`, `application_name`, `client_encoding` set to `UTF8` and the settings, answers the login, reads the server's parameters and the key `CancelRequest` needs, up to `ReadyForQuery`, and checks the server's kind.
+
+### Statements
+
+- **`?` becomes `$1`, `$2`, …,** found by PostgreSQL's lexical rules: not inside a string, `'…'` with `''` in it, `E'…'` with backslash escapes, a dollar-quoted `$tag$…$tag$`, a quoted identifier `"…"`, or a comment, `--` to the end of the line or a nested `/* … */`. `??` is a `?` written, for jsonb's operators `?`, `?|` and `?&`. The translation is cached with the statement.
+- **A value never enters a statement's text.** It travels in `Bind`, apart from the text the server has parsed, so no value can change what a statement does. The names the driver writes into a statement itself, a channel's, a table's and its columns', are quoted as identifiers, each `"` in them doubled.
+- **Statements are prepared once per connection and cached,** by `default_query_exec_mode`'s first mode, `cache_statement`: a text the connection has not met is sent as `Parse` under a name of its own and `Describe`; after that it is `Bind` and `Execute` alone, one round trip a statement. The cache keeps 512 statements by least recent use, a statement in a pipeline pinned, and one it evicts is closed by a `Close` sent in the next write. `cache_describe` keeps each statement's description and parses it unnamed with every run, for a server behind a pooler that keeps no prepared statement, and describes a statement again after it fails, since a changed schema may have made its description stale; `describe_exec` describes every statement.
+- **A pipeline is the `sql.Connection` queue:** `Execute` appends `Bind` and `Execute` to the output, `Send` appends one `Sync` and writes it in one write. A statement the cache does not hold is described when its turn comes: the pipeline is sent in segments, each beginning at such a statement, so a batch that creates a table and then fills it runs as written, and a batch of statements the cache holds is one write and one round trip.
+- **A statement the schema changed under** fails with `0A000` ("cached plan must not change result type"), and one a pooler discarded with `26000`: either is forgotten by the cache, and the failure is returned for the program to run again.
+- **Results not read** are read and dropped up to their `ReadyForQuery` by the next `Statement`. **`Defer`** writes its statement as a simple `Query` ahead of the next one, in the same write, its answer read and dropped. **`Reset`** defers what `DISCARD ALL` does, as PostgreSQL's documentation lists it, but its two that drop the cache of statements: `CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES`.
+- **`Alive`** reads the socket without waiting: nothing to read is alive; an end, or a `FATAL` `ErrorResponse` such as `57P01` (an administrator's shutdown), is not; a setting, a notice or a notification is read and the answer is alive.
+- **`Cancel`** opens a connection to the same host and port, or socket, sends `CancelRequest` with the key the server gave at the login, and closes both.
+
+### Types
+
+Each parameter is written, and each column asked for, in binary where the driver has the type's binary form, and in text otherwise: PostgreSQL lets `Bind` choose the format per parameter and per column.
+
+| PostgreSQL | Format | Read with, written from |
+|---|---|---|
+| `bool` | binary | `Boolean` |
+| `int2`, `int4`, `int8` | binary | `BigInt`, a value too large for the parameter's type an error of kind `Data`, as PostgreSQL's `22003` |
+| `oid`, `xid`, `cid`, `xid8` | binary | `BigInt`, unsigned: 32 bits, and 64 for `xid8` |
+| `float4`, `float8` | binary | `Double` |
+| `numeric` | binary | `Numeric`, exact; `BigInt` for a whole number that fits, `Double` for any |
+| `text`, `varchar`, `bpchar`, `name` | binary, its bytes | `VarChar`, lent from the row |
+| `bytea` | binary | `VarBinary`, lent from the row |
+| `date`, `time`, `timestamp` | binary | `Date`, `Time`, `Timestamp`, from days and microseconds since 2000-01-01 |
+| `timestamptz` | binary | `TimestampWithTimeZone`, an instant, whatever the session's time zone |
+| `interval` | binary | `IntervalYearToMonth` when it holds months alone, `IntervalDayToSecond`, read as a value, when it holds time alone; one that holds days, which are not always 24 hours, or months and time, is read as a value as its ISO 8601 text, `P1M2DT3S`, through `VarChar` or `Decode`, PostgreSQL's interval being no standard one. `ReadIntervalDayToSecond` takes days as 24 hours. Its text, ISO 8601's or PostgreSQL's, is written in binary |
+| `uuid` | binary | `VarChar`, its 36 characters, as the interface takes a UUID |
+| `json`, `jsonb` | binary | `VarChar`, for `sql.JSON<T>` |
+| arrays of the types above | binary | the interface's arrays, one dimension or several, rectangular; read as a value, its text, as the server writes an array's |
+| any other type: `regclass` and its kin, an enum, `inet`, a range | text | `VarChar`, its text; written from `VarChar`, which PostgreSQL parses as it parses a literal, or from a number |
+
+**A domain's column travels as its base type,** which the server gives for it. **A value that travels as text is read as the type a program asks for,** as `regclass` reads as its name or its number, and an element of an array of a domain as its base type: an integer, a float, `t` or `f`, a numeric, `bytea`'s hex form, a date, a time or a timestamp in the ISO `DateStyle`, the server's default, which the driver checks before it reads one, and an interval in the `postgres` or `iso_8601` `IntervalStyle`. **An array of a type of text** is read from its text, `{1,"a b",NULL}`, its quoted elements and escapes undone: the driver turns it into the binary form an array's reads walk, past the bytes it has read, where only the next message's read reaches, so its elements are read as any array's are.
+
+`infinity` and `-infinity` of a date or a timestamp are an error of kind `Mapping`, since `time` has no such value. `postgres.Interval`, months, days and microseconds as PostgreSQL keeps them, implements `Encode` and `Decode` for a program that wants PostgreSQL's interval whole.
+
+### Notifications
+
+```
+var raw = conn.Raw()?
+raw.Listen("orders")?
+db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind(ref payload).Run()?
+match raw.WaitForNotification(5 * time.Second)? {
+	Some(notification) => handle(ref notification.Payload),
+	None => {},                                        // none came in five seconds
+}
+```
+
+- **`Listen(channel)` and `Unlisten(channel)`** run `LISTEN` and `UNLISTEN`, the channel quoted as an identifier. `NOTIFY` is a statement like any other, `pg_notify(?, ?)` taking its channel and payload as arguments.
+- **A notification is kept, never dropped:** one the server sends while a statement's results are read is queued on the connection, in the order it came, for the next wait.
+- **`WaitForNotification(timeout)`** returns a queued `Notification`, its `ProcessID`, `Channel` and `Payload`, or waits for the next, at most `timeout`, and as long as the task does for 0. A wait that runs out returns `None` and leaves the connection as it was; what is left of the results of the statements sent is read and dropped first.
+- **A connection given back to the pool listens no more:** its reset runs `UNLISTEN *`, and the notifications received up to the reset's answer are dropped with it, so the next to hold the connection never meets them.
+
+### `COPY`
+
+```
+loaded := raw.CopyFrom("items", ref items)?                                     // typed rows, binary
+loaded := raw.CopyFromReader("COPY items FROM STDIN (FORMAT csv, HEADER)", mut file)?
+written := raw.CopyTo("COPY items TO STDOUT (FORMAT csv, HEADER)", mut out)?
+```
+
+- **`CopyFrom<T>(table, rows)`** loads a slice of the program's type in `COPY`'s binary format: each row's fields go to the columns `sql.Columns<T>()` names, each written as `Bind` writes a value, through `sql.WriteRow`, the mapping a driver that loads rows in bulk shares. The columns' types come from describing an `INSERT` of them, whose parameters are the columns, so every value is written in its column's binary form by the encoders statements use. The rows travel as one stream, in messages of 64 KiB, with no statement for each, and as one statement: a row the server or the mapping refuses ends the `COPY` with `CopyFail` and leaves the table as it was. The table's and the columns' names are folded to lower case, as PostgreSQL folds a name written bare, and quoted; `schema.table` names a schema's table. A column of a type the driver has no binary form for is refused before anything is sent.
+- **`CopyFromReader(statement, reader)`** gives the server what an `io.Reader` holds as the data of a `COPY … FROM STDIN`, in the format the statement names, text, CSV or binary, and loads any column type; a failure of the reader ends the `COPY` and the table is as it was. **`CopyTo(statement, writer)`** writes the data of a `COPY … TO STDOUT` to an `io.Writer`. Each returns the rows the server counted, and refuses a statement that is not a `COPY` of its direction, read to its end so the connection stays usable.
+
+### Errors
+
+An `ErrorResponse` becomes an `sql.Error`, its `Kind` read by `sql.KindOf` from the code, and from PostgreSQL's own codes for what the standard leaves to it: `40P01`, a deadlock, `Serialization`; `57014`, a statement cancelled, `Cancelled`; `57P01`, `57P02` and `57P03`, a server shutting down or not yet up, `ConnectionLost`. Its fields fill the diagnostics: `C` the code, `M` the message, `s` the schema, `t` the table, `c` the column, `n` the constraint. `D` and `H`, PostgreSQL's detail and hint, follow the message on lines of their own, `DETAIL:` and `HINT:`. A `FATAL` error closes the connection, `ConnectionLost`. A `NoticeResponse` goes to `Config.Notices`, an `x/log` logger, when one is given.
+
+### The connection's memory
+
+- **One buffer to read into,** 8 KiB to start, grown to the largest message and kept: a `DataRow` is read where it lies and its values lent from it, so a row costs no allocation and a text is copied only into a field that keeps it. An array read from its text is laid out past the bytes read, in the same buffer.
+- **One buffer to write into,** each pipeline one write, and each 64 KiB of a `COPY`'s rows one message.
+- **The statement cache** holds each statement's name, its translated text, its parameter types and its columns' types and formats, so a statement it holds is written with nothing looked up but the cache.
+- **The notifications** wait in a deque on the connection until they are taken or the connection is reset.
+
+### The logins' cryptography
+
+SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256 and MD5 are the driver's own, unexported, used for the login alone, and give way to `x/crypto` when it is built. The client's SCRAM nonce is 18 bytes of `crypto/rand`, base64-encoded. The server's signature is checked before the login is taken as done, and a server that ends the exchange without one is refused, so a server that does not know the password cannot pass for one that does.
+
+### Not in this version
+
+- **TLS,** and with it SCRAM-SHA-256-PLUS and hosted databases that require TLS, until `x/tls`.
+- **The GSSAPI, SSPI and OAuth logins,** and `requirepeer`, which reads the socket's peer.
+- **Replication,** and protocol 3.2.
+- **Text forms the server writes only when asked:** dates in a `DateStyle` other than ISO, intervals in the `sql_standard` and `postgres_verbose` styles, and arrays of `box`, whose elements are apart by `;`. Each is refused as a `Mapping` failure, and is read through `VarChar`.
+- **`CopyFrom` for a column of a type with no binary form here:** `CopyFromReader` loads it from text.
+
+### Tests
+
+- **Without a server:** each message written and read; `?` found and refused in every lexical place; each type both ways in each format, the unsigned ones included; the text forms, arrays' with their quotes, escapes, `NULL`s and refusals, dates before the first year and zones' offsets, intervals in both styles; SHA-256 against FIPS 180-4's examples, HMAC-SHA-256 against RFC 4231's, PBKDF2-HMAC-SHA-256 against RFC 7914's section 11, MD5 against RFC 1321's test suite, and the SCRAM exchange against RFC 7677's example; `ParseConfig` in both forms, every keyword and its refusals, several hosts, the service file and the password file. A server the tests play on a local socket checks the MD5 login, `require_auth` refusing it, and `connect_timeout` bounding a login that never ends.
+- **With a server:** in CI, each major version PostgreSQL supports, installed on the runner by `.github/ci/postgres/setup.sh` with a role for each login, none a superuser, and the job failing on a test that skips; locally, in containers. Without a server the tests skip with a message, the database named by `POSTGRES_TEST_DATABASE`. Each login, each type, domains and arrays of domains and of enums, the cache and its eviction and its modes, pipelines and batches, transactions, a cancelled statement, each error's kind, a Unix socket, `require_auth`, `target_session_attrs`, `hostaddr`, a host that fails passing to the next, notifications kept, waited for, timed out and dropped by the reset, and `COPY` in each direction, refused rows and refused statements included.
+- **The conformance suite comes with this driver:** `sqltest.TestDriver(connector, dialect)` runs every behaviour this note gives a driver, in standard SQL alone, and returns what failed; a `Dialect` gives the names a database spells its own way, `BYTEA` for `VARBINARY`. Any driver of `x/sql` is held to the same suite; this driver passes it on each version.
+
+### Measured
+
+Against the fastest PostgreSQL drivers of Go and Rust, and Go's `database/sql`: a row by its key, 1,000 rows into structs, 1,000 inserts in one batch, 100,000 rows by `COPY`, and 256 tasks on the pool's connections; one PostgreSQL in a container on the same machine, every version named. Every row behind is reported first.
+
+### What follows
+
+A program in `_examples` against PostgreSQL in a container, `docker compose` starting it, as the owner set the order: the driver first, then the example.

@@ -1,0 +1,282 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+// The messages the client sends, by their type byte, as PostgreSQL's
+// documentation, "Message Formats", names them.
+const bindMessage byte = 'B'
+const closeMessage byte = 'C'
+const describeMessage byte = 'D'
+const executeMessage byte = 'E'
+const parseMessage byte = 'P'
+const passwordMessage byte = 'p'
+const queryMessage byte = 'Q'
+const syncMessage byte = 'S'
+const terminateMessage byte = 'X'
+const copyFailMessage byte = 'f'
+
+// The messages of COPY's data both sides send: a piece of the data, and
+// its end.
+const copyDataMessage byte = 'd'
+const copyDoneMessage byte = 'c'
+
+// The messages the server sends.
+const authenticationMessage byte = 'R'
+const backendKeyMessage byte = 'K'
+const bindCompleteMessage byte = '2'
+const closeCompleteMessage byte = '3'
+const commandCompleteMessage byte = 'C'
+const copyInMessage byte = 'G'
+const copyOutMessage byte = 'H'
+const dataRowMessage byte = 'D'
+const emptyQueryMessage byte = 'I'
+const errorMessage byte = 'E'
+const negotiateVersionMessage byte = 'v'
+const noDataMessage byte = 'n'
+const noticeMessage byte = 'N'
+const notificationMessage byte = 'A'
+const parameterDescriptionMessage byte = 't'
+const parameterStatusMessage byte = 'S'
+const parseCompleteMessage byte = '1'
+const portalSuspendedMessage byte = 's'
+const readyMessage byte = 'Z'
+const rowDescriptionMessage byte = 'T'
+
+// What Describe and Close name: a prepared statement.
+const statementTarget byte = 'S'
+
+// The protocol's version, 3.0, as the startup message writes it, and
+// the code of a CancelRequest.
+const protocolVersion u32 = 196608
+const cancelRequestCode u32 = 80877102
+
+// The length of a message's header, its type and its length, and of the
+// length alone, which counts itself.
+const headerLength = 5
+const lengthBytes = 4
+
+// The length a NULL value is written with.
+const nullLength = -1
+
+// The bytes of an array's binary form before its dimensions, their
+// count, whether one is NULL and the elements' type, and of each
+// dimension, its length and its lower bound.
+const arrayHeaderLength = 12
+const dimensionLength = 8
+
+// The formats a value is written and read in.
+const textFormat i16 = 0
+const binaryFormat i16 = 1
+
+// The byte a C string ends with.
+const terminator byte = 0
+
+// An outgoing is the bytes a connection will write, whole messages one
+// after another: each begun with its type, its body appended, and its
+// length written in when it ends.
+struct outgoing {
+	bytes []byte
+	start int    // where the message being written began
+}
+
+// newOutgoing returns an empty buffer.
+func newOutgoing() outgoing {
+	return outgoing{bytes: []byte{}, start: 0}
+}
+
+// begin begins a message of type kind.
+func (o mut outgoing) begin(kind byte) {
+	o.bytes.Push(kind)
+	o.start = len(o.bytes)
+	o.int32(0)
+}
+
+// beginUntyped begins a message without a type byte: the startup message
+// and a CancelRequest.
+func (o mut outgoing) beginUntyped() {
+	o.start = len(o.bytes)
+	o.int32(0)
+}
+
+// end writes the message's length, which counts itself and its body.
+func (o mut outgoing) end() {
+	length := i32(len(o.bytes) - o.start)
+	start := o.start
+	putInt32(mut o.bytes, start, length)
+}
+
+// byte appends one byte.
+func (o mut outgoing) byte(b byte) {
+	o.bytes.Push(b)
+}
+
+// int16 appends n, most significant byte first.
+func (o mut outgoing) int16(n i16) {
+	o.bytes.Push(byte(u16(n) >> 8))
+	o.bytes.Push(byte(n))
+}
+
+// int32 appends n, most significant byte first.
+func (o mut outgoing) int32(n i32) {
+	appendWord(mut o.bytes, u32(n))
+}
+
+// int64 appends n, most significant byte first.
+func (o mut outgoing) int64(n i64) {
+	appendInt64(mut o.bytes, n)
+}
+
+// text appends a string's bytes.
+func (o mut outgoing) text(s ref string) {
+	o.bytes.Extend(s.Bytes())
+}
+
+// cString appends a string and the byte that ends it.
+func (o mut outgoing) cString(s ref string) {
+	o.bytes.Extend(s.Bytes())
+	o.bytes.Push(terminator)
+}
+
+// raw appends bytes.
+func (o mut outgoing) raw(b ref []byte) {
+	o.bytes.Extend(b)
+}
+
+// reserveLength appends a length to write later, and returns where it
+// is.
+func (o mut outgoing) reserveLength() int {
+	at := len(o.bytes)
+	o.int32(0)
+	return at
+}
+
+// fillLength writes, at at, the length of what was appended after it.
+func (o mut outgoing) fillLength(at int) {
+	length := i32(len(o.bytes) - at - lengthBytes)
+	putInt32(mut o.bytes, at, length)
+}
+
+// clear empties the buffer, keeping its room.
+func (o mut outgoing) clear() {
+	o.bytes.Clear()
+	o.start = 0
+}
+
+// A message is a message read from the server: its type, and where its
+// body lies in the connection's input, read from with a cursor.
+struct message {
+	kind  byte
+	start int
+	end   int
+	at    int
+}
+
+// readInt16 reads a 16-bit integer at the cursor and moves past it, or
+// 0 past the body's end.
+func (m mut message) readInt16(input ref []byte) i16 {
+	if m.at+2 > m.end {
+		m.at = m.end
+		return 0
+	}
+
+	n := i16(u16(input[m.at])<<8 | u16(input[m.at+1]))
+	m.at += 2
+	return n
+}
+
+// readInt32 reads a 32-bit integer at the cursor and moves past it, or
+// 0 past the body's end.
+func (m mut message) readInt32(input ref []byte) i32 {
+	if m.at+4 > m.end {
+		m.at = m.end
+		return 0
+	}
+
+	n := getInt32(input, m.at)
+	m.at += 4
+	return n
+}
+
+// readCString reads a C string at the cursor and moves past its end; one
+// with no end runs to the body's end.
+func (m mut message) readCString(keep input ref []byte) ref string {
+	start := m.at
+	for m.at < m.end && input[m.at] != terminator {
+		m.at += 1
+	}
+
+	text := input[start:m.at].Text()
+	if m.at < m.end {
+		m.at += 1
+	}
+
+	return text
+}
+
+// readBytes reads count bytes at the cursor and moves past them, or what
+// is left of the body.
+func (m mut message) readBytes(keep input ref []byte, count int) ref []byte {
+	start := m.at
+	m.at = min(m.at+max(count, 0), m.end)
+	return input[start:m.at]
+}
+
+// rest returns what is left of the body after the cursor.
+func (m ref message) rest(keep input ref []byte) ref []byte {
+	return input[m.at:m.end]
+}
+
+// getInt16 reads a 16-bit integer at at.
+func getInt16(input ref []byte, at int) i16 {
+	return i16(u16(input[at])<<8 | u16(input[at+1]))
+}
+
+// getInt32 reads a 32-bit integer at at.
+func getInt32(input ref []byte, at int) i32 {
+	return i32(u32(input[at])<<24 | u32(input[at+1])<<16 | u32(input[at+2])<<8 | u32(input[at+3]))
+}
+
+// getInt64 reads a 64-bit integer at at.
+func getInt64(input ref []byte, at int) i64 {
+	return i64(u64(u32(getInt32(input, at)))<<32 | u64(u32(getInt32(input, at+4))))
+}
+
+// putInt32 writes n at at.
+func putInt32(output mut []byte, at int, n i32) {
+	word := u32(n)
+	output[at] = byte(word >> 24)
+	output[at+1] = byte(word >> 16)
+	output[at+2] = byte(word >> 8)
+	output[at+3] = byte(word)
+}
+
+// appendWord appends word, most significant byte first.
+func appendWord(out mut []byte, word u32) {
+	out.Push(byte(word >> 24))
+	out.Push(byte(word >> 16))
+	out.Push(byte(word >> 8))
+	out.Push(byte(word))
+}
+
+// appendInt64 appends n, most significant byte first.
+func appendInt64(out mut []byte, n i64) {
+	appendWord(out, u32(u64(n)>>32))
+	appendWord(out, u32(n))
+}
+
+// appendArrayHeader appends the header of an array's binary form: its
+// dimensions, none when one of them is empty, whether an element is
+// NULL, the elements' type, and each dimension's length and its lower
+// bound, 1.
+func appendArrayHeader(out mut []byte, lengths ref []int, hasNull bool, element u32) {
+	dimensions := if lengths.Contains(0) { 0 } else { len(lengths) }
+	appendWord(out, u32(dimensions))
+	appendWord(out, if hasNull { 1 } else { 0 })
+	appendWord(out, element)
+	for d := 0; d < dimensions; d++ {
+		appendWord(out, u32(lengths[d]))
+		appendWord(out, 1)
+	}
+}
