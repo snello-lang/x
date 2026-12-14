@@ -1,0 +1,39 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cookiejar
+
+import (
+	"fmt"
+
+	"http"
+	"url"
+)
+
+// The public suffix of a domain, under which unrelated parties register
+// names, from publicsuffix.org's list.
+func ExamplePublicSuffixes() {
+	suffixes := PublicSuffixes()
+	fmt.Println(suffixes.PublicSuffix("shop.co.uk"))
+	fmt.Println(suffixes.PublicSuffix("someone.github.io"))
+	// Output:
+	// co.uk
+	// github.io
+}
+
+// A cookie a response set is given back to the requests it is for, and
+// one set for a public suffix is refused.
+func ExampleJar_SetCookies() {
+	jar := New(PublicSuffixes())
+	site := url.Parse("http://shop.co.uk/cart").Ok() ?? url.URL{}
+	jar.SetCookies(ref site, ref []http.Cookie{
+		http.Cookie{Name: "session", Value: "7", Path: "/"},
+		http.Cookie{Name: "everywhere", Value: "1", Domain: "co.uk"},
+	})
+
+	for _, cookie := range jar.Cookies(ref site) {
+		fmt.Println(cookie.Name, cookie.Value)
+	}
+	// Output: session 7
+}

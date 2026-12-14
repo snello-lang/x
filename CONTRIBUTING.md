@@ -33,10 +33,11 @@ make fmt      # lay out every Snello file with snello fmt
 
 ## A library
 
-- **Design first.** A library starts as `docs/design.md` in its package: what it is for, its API, the algorithms it follows, each named after its source, how it keeps memory safety without a garbage collector, how it is tested and measured. The design is reviewed before any code.
+- **Design first.** A library starts as its design note, `_designs/<package>.md`: what it is for, its API, the algorithms it follows, each named after its source, how it keeps memory safety without a garbage collector, how it is tested and measured. The design is reviewed before any code.
+- **Documented in the package.** Its overview is the package's doc comment, and its use is examples in `example_test.snello`, each ending in the output `snello test` checks; `snello doc` shows both. A package has no README.
 - **A package of a program's own.** Snello alone: no function without a body, no C, nothing the standard library is privileged to. A capability the core lacks is a gap to close in Snello's repository, in an issue of its own, not a workaround here.
 - **Never a panic** on what a program gives it: a value that may be missing is an option, an operation that may fail returns a `Result`.
-- **Measured.** Against the industry's reference implementation and against Go, on the same machine, named with its system and compilers, every row behind reported first; the numbers go in the package's README.
+- **Measured.** Against the industry's reference implementation and against Go, on the same machine, named with its system and compilers, every row behind reported first; the numbers go in the package's design note.
 - **The style** is Snello's: [chapter 27 of the book](https://github.com/snello-lang/snello/blob/main/_docs/book/27-writing-snello.md) and the [coding standards](https://github.com/snello-lang/snello/blob/main/CODING_STANDARDS.md), with a struct's methods directly after the struct. Every `.snello` file starts with the license header, and has its tests in a `_test.snello` file beside it.
 
 ## Releasing

@@ -3,10 +3,16 @@
 // license that can be found in the LICENSE file.
 
 // Package html escapes text for HTML and unescapes the character
-// references in it, as the HTML Standard defines them:
+// references in it, as the HTML Standard defines them: a program that
+// writes what a user sent into a page escapes it, and one that reads
+// text out of HTML unescapes it.
 //
 //	html.EscapeString("<a href=\"x\">") // "&lt;a href=&#34;x&#34;&gt;"
 //	html.UnescapeString("caf&eacute; &amp; cr&#232;me") // "café & crème"
+//
+// AppendEscape and AppendUnescape write into a buffer the program keeps
+// and allocate nothing. The package is not a parser and not a template
+// engine.
 package html
 
 import "unicode/utf8"

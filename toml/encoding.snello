@@ -48,9 +48,10 @@ func Unmarshal<T>(text ref string) Result<T, Error> {
 
 // Marshal writes a value of type T as a document: a struct, a
 // map[string]V, or a Value that is a table. The keys that hold values
-// are written first, key = value, then each table, [name], and each
-// array of tables, [[name]], under their parent's name; a None writes
-// nothing.
+// are written first, key = value, then each table under a header of
+// its name, and each array of tables under a header of its name in
+// double brackets for each element, beneath their parent's name; a None
+// writes nothing.
 //
 //	text := toml.Marshal(ref config)?
 func Marshal<T>(value ref T) Result<string, Error> {

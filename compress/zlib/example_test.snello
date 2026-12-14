@@ -1,0 +1,75 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package zlib
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+)
+
+// A zlib stream written, then read back, its Adler-32 checked at its end.
+func ExampleNewReader() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriterLevel(mut out, BestSpeed) ?? return
+	w.Write("a PNG's image data is a zlib stream".Bytes()) ?? return
+	w.Close() ?? return
+
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	z := match NewReader(mut source) {
+		Ok(made) => made,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	data := io.ReadAll(mut z) ?? return
+	fmt.Println(string(data))
+	// Output: a PNG's image data is a zlib stream
+}
+
+// A stream written with a preset dictionary is read with the same
+// dictionary, and refused without it.
+func ExampleNewReaderDict() {
+	dictionary := "GET / HTTP/1.1\r\nHost: \r\nAccept: */*\r\n".Bytes().Clone()
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriterLevelDict(mut out, DefaultCompression, ref dictionary) ?? return
+	w.Write("GET / HTTP/1.1\r\nHost: example.com\r\n".Bytes()) ?? return
+	w.Close() ?? return
+	stream := out.Bytes().Clone()
+
+	given := bytes.NewBuffer(stream.Clone())
+	z := NewReaderDict(mut given, ref dictionary) ?? return
+	data := io.ReadAll(mut z) ?? return
+	fmt.Printf("%q\n", string(data))
+
+	missing := bytes.NewBuffer(stream)
+	match NewReader(mut missing) {
+		Ok(_) => fmt.Println("read without it"),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output:
+	// "GET / HTTP/1.1\r\nHost: example.com\r\n"
+	// zlib: invalid dictionary
+}
+
+// A stream whose checksum is not its data's is refused.
+func ExampleNewReader_checksum() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out) ?? return
+	w.Write("checked at the end".Bytes()) ?? return
+	w.Close() ?? return
+	stream := out.Bytes().Clone()
+	stream[len(stream)-1] ^= 0xff
+
+	source := bytes.NewBuffer(stream)
+	z := NewReader(mut source) ?? return
+	match io.ReadAll(mut z) {
+		Ok(data) => fmt.Println(string(data)),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: zlib: checksum mismatch
+}

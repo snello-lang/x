@@ -5,46 +5,202 @@
 package log
 
 import (
-	"os"
+	"fmt"
+	"io"
+	"math"
 	"time"
 )
 
-// A server logs that it started, in the text form, to standard error.
+// A standardOutput writes each line it is given to standard output,
+// with the time the line starts with, which differs on every run,
+// written TIME, so that an example's output can be checked. A program
+// gives a logger os.Stdout(), os.Stderr() or a file instead.
+struct standardOutput impl io.Writer {}
+
+func (s mut standardOutput) Write(line ref []byte) Result<int, io.Error> {
+	fmt.Printf("%s", stable(line.Text()))
+	return Ok(len(line))
+}
+
+// A notFound is an error a program defines.
+struct notFound impl Error {
+	path string
+}
+
+func (n ref notFound) Error() string {
+	return "no such file: " + n.path
+}
+
+// An account is a value of a program's own that names itself.
+struct account impl fmt.Stringer {
+	name string
+}
+
+func (a ref account) String() string {
+	return a.name.Clone()
+}
+
+// A server logs that it started, in the text form.
 func Example() {
-	logger := NewText(os.Stderr())
+	logger := NewText(standardOutput{})
 	logger.Info().Str("dir", "public").Int("port", 8080).Msg("listening")
-	// time=2026-12-12T15:04:05.123Z level=INFO dir=public port=8080 msg=listening
+	// Output: time=TIME level=INFO dir=public port=8080 msg=listening
+}
+
+// The text form, key=value pairs, from InfoLevel up.
+func ExampleNewText() {
+	logger := NewText(standardOutput{})
+	logger.Debug().Msg("not written")
+	logger.Warn().Str("disk", "/var").Int("free", 5).Msg("disk nearly full")
+	// Output: time=TIME level=WARN disk=/var free=5 msg="disk nearly full"
 }
 
 // The JSON form, one object a line, from DebugLevel up.
 func ExampleNewJSON() {
-	logger := NewJSON(os.Stdout()).Level(DebugLevel)
+	logger := NewJSON(standardOutput{}).Level(DebugLevel)
 	logger.Debug().Int("entries", 42).Dur("took", 3*time.Millisecond).Msg("cache loaded")
-	// {"level":"debug","time":"2026-12-12T15:04:05.123Z","entries":42,"took":3000000,"message":"cache loaded"}
+	// Output: {"level":"debug","time":"TIME","entries":42,"took":3000000,"message":"cache loaded"}
 }
 
-// A logger for one request carries the request's fields on every line.
-func ExampleLogger_With() {
-	logger := NewText(os.Stderr())
-	requestLog := logger.With().Str("request", "r1").Str("method", "GET").Logger()
-	requestLog.Info().Int("status", 200).Msg("served")
-	// time=2026-12-12T15:04:05.123Z level=INFO request=r1 method=GET status=200 msg=served
+// A logger from another level writes the lines at that level and above.
+func ExampleLogger_Level() {
+	logger := NewText(standardOutput{}).Level(WarnLevel)
+	logger.Info().Msg("dropped")
+	logger.Error().Msg("kept")
+	// Output: time=TIME level=ERROR msg=kept
+}
+
+// A line at a level the program holds in a variable.
+func ExampleLogger_WithLevel() {
+	logger := NewText(standardOutput{})
+	level := WarnLevel
+	logger.WithLevel(level).Int("retries", 3).Msg("slow upstream")
+	// Output: time=TIME level=WARN retries=3 msg="slow upstream"
+}
+
+// Each field in the text form and in the JSON form.
+func Example_fields() {
+	at := time.Date(2026, time.December, 12, 15, 4, 5, 123*int(time.Millisecond)) ?? return
+	for _, logger := range []Logger{NewText(standardOutput{}), NewJSON(standardOutput{})} {
+		logger.Info().Strs("tags", ref []string{"a", "b"}).Bytes("body", ref []byte("ok")).Ints("ids", ref []int{1, 2}).Uint("size", 4096).Float64("ratio", 0.5).Bool("cached", true).Dur("took", 1500*time.Millisecond).Time("at", at).Msg("fields")
+	}
+	// Output:
+	// time=TIME level=INFO tags="[a b]" body=ok ids="[1 2]" size=4096 ratio=0.5 cached=true took=1.5s at=2026-12-12T15:04:05.123Z msg=fields
+	// {"level":"info","time":"TIME","tags":["a","b"],"body":"ok","ids":[1,2],"size":4096,"ratio":0.5,"cached":true,"took":1500000000,"at":"2026-12-12T15:04:05.123Z","message":"fields"}
+}
+
+// In the text form a value is quoted when it is empty or holds a space,
+// an equals sign, a quote or a character that does not print; the JSON
+// form escapes every string.
+func Example_quoting() {
+	for _, logger := range []Logger{NewText(standardOutput{}), NewJSON(standardOutput{})} {
+		logger.Info().Str("path", "/srv/my files").Str("query", "a=b").Str("note", "").Str("said", "\"hi\"\n").Msg("quoted")
+	}
+	// Output:
+	// time=TIME level=INFO path="/srv/my files" query="a=b" note="" said="\"hi\"\n" msg=quoted
+	// {"level":"info","time":"TIME","path":"/srv/my files","query":"a=b","note":"","said":"\"hi\"\n","message":"quoted"}
+}
+
+// A float that is not a number or is infinite is a string in the JSON
+// form, which has no number for it.
+func ExampleEvent_Float64() {
+	for _, logger := range []Logger{NewText(standardOutput{}), NewJSON(standardOutput{})} {
+		logger.Info().Float64("ratio", math.NaN()).Float64("limit", math.Inf(1)).Send()
+	}
+	// Output:
+	// time=TIME level=INFO ratio=NaN limit=+Inf
+	// {"level":"info","time":"TIME","ratio":"NaN","limit":"+Inf"}
+}
+
+// An error is logged by its message, under the key error.
+func ExampleEvent_Err() {
+	logger := NewText(standardOutput{})
+	problem := notFound{path: "settings.toml".Clone()}
+	logger.Error().Err(ref problem).Str("file", "settings.toml").Msg("settings not read")
+	// Output: time=TIME level=ERROR error="no such file: settings.toml" file=settings.toml msg="settings not read"
+}
+
+// A value of the program's own is logged by its String.
+func ExampleEvent_Stringer() {
+	logger := NewJSON(standardOutput{})
+	logger.Info().Stringer("user", ref account{name: "ada".Clone()}).Msg("signed in")
+	// Output: {"level":"info","time":"TIME","user":"ada","message":"signed in"}
 }
 
 // A group gathers the fields after it under one name.
 func ExampleEvent_Group() {
-	logger := NewJSON(os.Stdout())
-	logger.Info().Str("user", "ada").Group("db").Str("host", "h1").Int("port", 5432).Msg("connected")
-	// {"level":"info","time":"2026-12-12T15:04:05.123Z","user":"ada","db":{"host":"h1","port":5432},"message":"connected"}
+	for _, logger := range []Logger{NewText(standardOutput{}), NewJSON(standardOutput{})} {
+		logger.Info().Str("user", "ada").Group("db").Str("host", "h1").Int("port", 5432).Msg("connected")
+	}
+	// Output:
+	// time=TIME level=INFO user=ada db.host=h1 db.port=5432 msg=connected
+	// {"level":"info","time":"TIME","user":"ada","db":{"host":"h1","port":5432},"message":"connected"}
 }
 
-// An error is logged by its message; on a line below the level its
-// message is never made.
-func ExampleEvent_Err() {
-	logger := NewText(os.Stderr())
-	match os.ReadToString("settings.toml") {
-		Ok(text) => logger.Info().Int("bytes", len(text)).Msg("settings read"),
-		Err(e) => logger.Error().Err(ref e).Str("file", "settings.toml").Msg("settings not read"),
+// A message formatted as fmt.Printf formats one.
+func ExampleEvent_Msgf() {
+	logger := NewText(standardOutput{})
+	logger.Info().Msgf("cache holds %d entries", 42)
+	// Output: time=TIME level=INFO msg="cache holds 42 entries"
+}
+
+// A line whose fields say all, with no message.
+func ExampleEvent_Send() {
+	logger := NewText(standardOutput{})
+	logger.Info().Int("status", 200).Dur("took", 12*time.Millisecond).Send()
+	// Output: time=TIME level=INFO status=200 took=12ms
+}
+
+// Work that only a written line needs is skipped when the line is below
+// the level.
+func ExampleEvent_Enabled() {
+	logger := NewText(standardOutput{})
+	event := logger.Debug()
+	if event.Enabled() {
+		entries := []int{1, 2, 3}
+		event.Int("entries", len(entries)).Msg("cache")
 	}
-	// time=2026-12-12T15:04:05.123Z level=ERROR error="…" file=settings.toml msg="settings not read"
+
+	fmt.Println(event.Enabled())
+	// Output: false
+}
+
+// A logger for one request carries the request's fields on every line.
+func ExampleLogger_With() {
+	logger := NewText(standardOutput{})
+	requestLog := logger.With().Str("request", "r1").Str("method", "GET").Logger()
+	requestLog.Info().Int("status", 200).Msg("served")
+	// Output: time=TIME level=INFO request=r1 method=GET status=200 msg=served
+}
+
+// Each level, its text and the severity OpenTelemetry gives it.
+func ExampleLevel_Severity() {
+	for _, level := range []Level{DebugLevel, InfoLevel, WarnLevel, ErrorLevel} {
+		fmt.Println(level.String(), level.Severity())
+	}
+	// Output:
+	// DEBUG 5
+	// INFO 9
+	// WARN 13
+	// ERROR 17
+}
+
+// Each task logs through its own clone; every clone shares the writer,
+// and each line is written whole.
+func ExampleLogger_Clone() {
+	logger := NewText(standardOutput{})
+	done := make(chan int, 2)
+	for task := 1; task <= 2; task++ {
+		spawn func(own Logger, finished chan<- int, number int) {
+			own.Info().Int("task", number).Msg("working")
+			finished <- number
+		}(logger.Clone(), done.Clone(), task)
+	}
+
+	for task := 1; task <= 2; task++ {
+		_ = <-done
+	}
+	// Unordered output:
+	// time=TIME level=INFO task=1 msg=working
+	// time=TIME level=INFO task=2 msg=working
 }

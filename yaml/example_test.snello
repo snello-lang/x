@@ -1,0 +1,151 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package yaml
+
+import (
+	"bytes"
+	"fmt"
+)
+
+// The settings the examples read: a document's title and the
+// database it connects to, with an option it may leave out.
+struct Connection {
+	Host  string @Name("host")
+	Ports []u16  @Name("ports")
+}
+
+struct Config {
+	Title    string     @Name("title")
+	Database Connection @Name("database")
+	Debug    bool?      @Name("debug")
+}
+
+// A document read into a struct: a field is read from the key its name
+// gives, and an option whose key is not there is None.
+func ExampleUnmarshal() {
+	document := "title: Orders\ndatabase:\n  host: db.local\n  ports: [5432, 5433]\n"
+	config := match Unmarshal<Config>(document) {
+		Ok(read) => read,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	fmt.Println(config.Title, config.Database.Host, config.Database.Ports)
+	match config.Debug {
+		Some(debug) => fmt.Println(debug),
+		None => fmt.Println("debug not set"),
+	}
+	// Output:
+	// Orders db.local [5432 5433]
+	// debug not set
+}
+
+// A struct written as a document in block style, two spaces to a level.
+func ExampleMarshal() {
+	document := "title: Orders\ndatabase:\n  host: db.local\n  ports: [5432, 5433]\n"
+	config := Unmarshal<Config>(document).Ok() ?? return
+	config.Debug = Some(true)
+	match Marshal(ref config) {
+		Ok(written) => fmt.Println(written),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output:
+	// title: Orders
+	// database:
+	//   host: db.local
+	//   ports:
+	//     - 5432
+	//     - 5433
+	// debug: true
+}
+
+// A document read as a tree keeps its comments, styles and anchors, and
+// is written as it was read.
+func ExampleUnmarshal_tree() {
+	document := "# the orders service\ntitle: Orders\ndatabase: &primary\n  host: db.local # the primary\n  ports: [5432, 5433]\nreplica: *primary\n"
+	tree := Unmarshal<Node>(document).Ok() ?? return
+	database := tree.Get("database") ?? return
+	fmt.Println(database.Len())
+	replica := tree.Get("replica") ?? return
+	host := replica.Get("host") ?? return
+	fmt.Println(host.Value)
+	match Marshal(ref tree) {
+		Ok(written) => fmt.Println(written),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output:
+	// 2
+	// db.local
+	// # the orders service
+	// title: Orders
+	// database: &primary
+	//   host: db.local # the primary
+	//   ports: [5432, 5433]
+	// replica: *primary
+}
+
+// A refusal says where: the line and column of a stream's error, the
+// dotted key of a value's.
+func ExampleUnmarshal_refused() {
+	match Unmarshal<Node>("ports: [5432\n") {
+		Ok(tree) => fmt.Println(tree.Len()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+
+	match Unmarshal<Config>("title: Orders\ndatabase:\n  host: db.local\n  ports: [70000]\n") {
+		Ok(config) => fmt.Println(config.Title),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output:
+	// yaml: line 2, column 1: a flow sequence's entries are separated by , and closed by ]
+	// yaml: the key database.ports: the integer 70000 is past the range of u16
+}
+
+// A stream's documents read one at a time.
+func ExampleNewDecoder() {
+	decoder := NewDecoder("--- {host: a.local, ports: [1]}\n--- {host: b.local, ports: [2, 3]}\n")
+	for {
+		connection := match decoder.Decode<Connection>() {
+			Ok(Some(read)) => read,
+			Ok(None) => break,
+			Err(problem) => {
+				fmt.Println(problem.Error())
+				break
+			},
+		}
+
+		fmt.Println(connection.Host, connection.Ports)
+	}
+	// Output:
+	// a.local [1]
+	// b.local [2 3]
+}
+
+// Documents written one after another, --- between them.
+func ExampleNewEncoder() {
+	out := bytes.NewBuffer([]byte{})
+	encoder := NewEncoder(mut out)
+	first := Connection{Host: "a.local", Ports: []u16{1}}
+	second := Connection{Host: "b.local", Ports: []u16{2, 3}}
+	for _, connection := range ref []Connection{first, second} {
+		match encoder.Encode(connection) {
+			Ok(()) => {},
+			Err(problem) => fmt.Println(problem.Error()),
+		}
+	}
+
+	fmt.Println(out.String())
+	// Output:
+	// host: a.local
+	// ports:
+	//   - 1
+	// ---
+	// host: b.local
+	// ports:
+	//   - 2
+	//   - 3
+}

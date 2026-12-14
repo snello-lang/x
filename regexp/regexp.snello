@@ -13,6 +13,11 @@
 //	if re.Match(ref line) { ... }
 //	if span := re.Find(ref line) { fmt.Println(line[span.Start:span.End]) }
 //
+// New matches leftmost-first, as Perl and RE2 define a match: of the
+// matches that start leftmost, the one the order of the alternatives
+// and the greediness of the repetitions prefer. NewLongest matches
+// leftmost-longest, as POSIX does.
+//
 // A pattern is compiled when New is called, once, and the Regexp is
 // kept: it is immutable and cheap to share, and many tasks match with
 // one at once. A match is a Span of byte offsets into the text, which

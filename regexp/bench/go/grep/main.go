@@ -4,7 +4,7 @@
 
 // Command grep prints the lines of a file that hold a match of a
 // pattern, as regexp/examples/grep does, with Go's regexp: the Go side
-// of the grep the README measures.
+// of the grep _designs/regexp.md measures.
 //
 //	grep PATTERN FILE
 package main

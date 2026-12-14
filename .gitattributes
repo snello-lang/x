@@ -36,7 +36,7 @@ snello.lock linguist-language=go.sum
 /*/examples export-ignore
 /_examples export-ignore
 generate export-ignore
-docs export-ignore
+/_designs export-ignore
 /_assets export-ignore
 /_release export-ignore
 testdata export-ignore

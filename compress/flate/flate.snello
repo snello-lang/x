@@ -12,10 +12,27 @@
 //	z := flate.NewReader(mut f)
 //	io.Copy(mut out, mut z)?
 //
+// A [Writer] compresses what is written to it into a writer it borrows,
+// at a level: HuffmanOnly, every byte a literal; NoCompression, stored
+// blocks; BestSpeed, 1, to BestCompression, 9; or DefaultCompression,
+// 6. It holds what it is given until a block is full: Flush writes every
+// byte so far, so that a reader at the other end has them, and Close,
+// which a program defers where it makes the writer, ends the stream.
+//
+//	w := flate.NewWriter(mut f, flate.BestSpeed)?
+//	w.Write(ref data)?
+//	w.Close()?
+//
+// Both stream: a reader holds a window of 32 KiB, 40 KiB in all, and a
+// writer two, under 600 KiB, so a file of any size is read or written in
+// that memory. What a Writer writes is read by every other implementation
+// of DEFLATE.
+//
 // # Errors
 //
 // Nothing panics. Input that is no DEFLATE stream is an io.Error of the
 // kind Other whose message names what was wrong and the byte of the input
 // it was found at, "corrupt input at byte 812: distance too far back", and
-// a stream cut short is one of the kind UnexpectedEOF.
+// a stream cut short is one of the kind UnexpectedEOF. The first error a
+// reader or writer meets is kept, and every later call returns it.
 package flate

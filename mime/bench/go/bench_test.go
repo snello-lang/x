@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package mimebench measures Go's mime packages on the rows of x/mime's
-// README.
+// Package mimebench measures Go's mime packages on the rows
+// _designs/mime.md lists.
 package mimebench
 
 import (

@@ -5,13 +5,19 @@
 // Package mime reads and writes media types, RFC 6838 and RFC 2045, with
 // their parameters, the values RFC 2231 encodes decoded; gives the type
 // of a file by its extension; and decodes and encodes the encoded words of
-// RFC 2047 in a header.
+// RFC 2047 in a header: the formats of MIME a program meets on the web and
+// in mail.
 //
 //	t := mime.ParseMediaType("text/html; charset=UTF-8")?
 //	t.Type()           // "text/html"
 //	t.Param("charset") // Some("UTF-8")
 //
 //	mime.TypeByExtension(".css") // Some("text/css; charset=utf-8")
+//
+// FormatMediaType writes a media type. The library's table of types by
+// extension holds the common types of the web and never changes; a
+// program that adds types holds its own [Types], which looks at its own
+// first.
 //
 // Package x/mime/multipart reads and writes multipart bodies and forms,
 // and x/mime/quotedprintable the quoted-printable encoding.

@@ -1,0 +1,129 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"fmt"
+	"net"
+	"strconv"
+	"time"
+)
+
+// The host the examples' servers listen on, and the time they give the
+// requests under way when they are shut down.
+const exampleHost = "127.0.0.1"
+const exampleGrace = 5 * time.Second
+
+// A router serves a route on a port the system chose; the client calls
+// it, and the server is shut down.
+func Example() {
+	router := NewRouter()
+	router.Get("/items/{id}", Func(showItem)).Ok()
+	listener := match net.Listen(exampleHost, 0) {
+		Ok(listening) => listening,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	address := "http://" + exampleHost + ":" + strconv.Itoa(listener.Port())
+	server := NewServer(exampleHost, listener.Port(), router, Settings{})
+	spawn serve(server.Clone(), listener)
+	match Get(ref (address + "/items/7")).Send() {
+		Ok(response) => {
+			fmt.Println(response.StatusCode())
+			fmt.Println(response.Text().Ok() ?? "")
+		},
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+
+	server.Shutdown(exampleGrace)
+	// Output:
+	// 200
+	// item 7
+}
+
+// A handler's Err is answered as problem details, and the client's
+// ErrorForStatus gives the server's problem back.
+func Example_problem() {
+	router := NewRouter()
+	router.Get("/items/{id}", Func(showItem)).Ok()
+	listener := match net.Listen(exampleHost, 0) {
+		Ok(listening) => listening,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	address := "http://" + exampleHost + ":" + strconv.Itoa(listener.Port())
+	server := NewServer(exampleHost, listener.Port(), router, Settings{})
+	spawn serve(server.Clone(), listener)
+	match Get(ref (address + "/items/0")).Send() {
+		Ok(response) => match response.ErrorForStatus() {
+			Ok(_) => fmt.Println("found"),
+			Err(problem) => fmt.Println(problem.Status, problem.Detail),
+		},
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+
+	server.Shutdown(exampleGrace)
+	// Output: 404 no item 0
+}
+
+// A body written as it is made, a line at a time, without its length
+// known first.
+func ExampleResponseHead_Stream() {
+	router := NewRouter()
+	router.Get("/rows", Func(rows)).Ok()
+	listener := match net.Listen(exampleHost, 0) {
+		Ok(listening) => listening,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	address := "http://" + exampleHost + ":" + strconv.Itoa(listener.Port())
+	server := NewServer(exampleHost, listener.Port(), router, Settings{})
+	spawn serve(server.Clone(), listener)
+	match Get(ref (address + "/rows")).Send() {
+		Ok(response) => fmt.Println((response.Text().Ok() ?? "").TrimSpace()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+
+	server.Shutdown(exampleGrace)
+	// Output:
+	// {"row":1}
+	// {"row":2}
+	// {"row":3}
+}
+
+// showItem answers GET /items/{id} with the item, and with a 404
+// problem for item 0, which is not there.
+func showItem(request mut Request, respond Responder) Result<Sent, Problem> {
+	id := request.Param("id") ?? return Err(BadRequest("no id"))
+	if *id == "0" {
+		return Err(NotFound("no item 0"))
+	}
+
+	return Ok(respond.With(StatusOK).Header("Content-Type", "text/plain; charset=utf-8").Text("item " + id))
+}
+
+// rows answers with three lines of JSON, written one at a time.
+func rows(request mut Request, respond Responder) Result<Sent, Problem> {
+	body := respond.With(StatusOK).Header("Content-Type", "application/x-ndjson").Stream()
+	for row := 1; row <= 3; row++ {
+		body.WriteString("{\"row\":" + strconv.Itoa(row) + "}\n").Ok()
+	}
+
+	return Ok(body.End())
+}
+
+// serve serves on listener until the server is shut down.
+func serve(server Server<Router>, listener net.Listener) {
+	server.Serve(listener).Ok()
+}

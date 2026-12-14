@@ -17,6 +17,11 @@
 //	w.Write(ref data)?
 //	w.Close()?
 //
+// A Reader's Multistream(false) stops at the end of each member, and
+// Next goes on to the next. A Writer holds what it is given
+// until a block is full, so Close must be called. A header's name and
+// comment are Latin-1, and a character Latin-1 has not is refused.
+//
 // # Errors
 //
 // Nothing panics. A header that is no gzip header, and a CRC-32 or a

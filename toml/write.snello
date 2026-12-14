@@ -26,9 +26,10 @@ const farthestOffset = 23*3600 + 59*60
 enum placement impl Copy, Clone, Eq {
 	// Inline is a key's value, key = value.
 	Inline
-	// Section is a table of its own, [name].
+	// Section is a table of its own, under a header of its name.
 	Section
-	// Sections is an array of tables, [[name]] for each.
+	// Sections is an array of tables, under a header of its name in
+	// double brackets for each element.
 	Sections
 	// Nowhere is a None, which is written as no key.
 	Nowhere
@@ -276,8 +277,9 @@ struct sectionWriting {
 
 // writeSection writes the keys of a table under path, whose header is
 // written and whose level is counted: those that hold values first, key
-// = value, then each table, [path.key], then each array of tables,
-// [[path.key]], as TOML requires a table's keys before its sub-tables.
+// = value, then each table under the header path.key, then each array
+// of tables under that header in double brackets for each element, as
+// TOML requires a table's keys before its sub-tables.
 func writeSection<T>(w mut writer, value ref T, path ref string) Result<(), Error> {
 	match T {
 		Marshaler => return Err(valueError(Unwritable, w.where.Text(), "a type that writes its own value is written as a key's value")),

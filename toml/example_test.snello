@@ -1,0 +1,88 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package toml
+
+import "fmt"
+
+// The settings the examples read: a document's title and the
+// database it connects to, with an option it may leave out.
+struct Connection {
+	Host  string @Name("host")
+	Ports []u16  @Name("ports")
+}
+
+struct Config {
+	Title    string     @Name("title")
+	Database Connection @Name("database")
+	Debug    bool?      @Name("debug")
+}
+
+// A document read into a struct: a field is read from the key its name
+// gives, and an option whose key is not there is None.
+func ExampleUnmarshal() {
+	document := "title = \"Orders\"\n\n[database]\nhost = \"db.local\"\nports = [5432, 5433]\n"
+	config := match Unmarshal<Config>(document) {
+		Ok(read) => read,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	fmt.Println(config.Title, config.Database.Host, len(config.Database.Ports))
+	match config.Debug {
+		Some(debug) => fmt.Println(debug),
+		None => fmt.Println("debug not set"),
+	}
+	// Output:
+	// Orders db.local 2
+	// debug not set
+}
+
+// A struct written as a document: the keys that hold values first, then
+// each table.
+func ExampleMarshal() {
+	document := "title = \"Orders\"\n\n[database]\nhost = \"db.local\"\nports = [5432, 5433]\n"
+	config := Unmarshal<Config>(document).Ok() ?? return
+	config.Debug = Some(true)
+	match Marshal(ref config) {
+		Ok(written) => fmt.Println(written),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output:
+	// title = "Orders"
+	// debug = true
+	//
+	// [database]
+	// host = "db.local"
+	// ports = [5432, 5433]
+}
+
+// A document read as a tree of values, for a program that does not know
+// its shape.
+func ExampleUnmarshal_tree() {
+	document := "title = \"Orders\"\n\n[database]\nhost = \"db.local\"\nports = [5432, 5433]\n"
+	tree := Unmarshal<Value>(document).Ok() ?? return
+	database := tree.Get("database") ?? return
+	fmt.Println(database.Len())
+	host := database.Get("host") ?? return
+	fmt.Println(host.Text() ?? "")
+	ports := database.Get("ports") ?? return
+	first := ports.Index(0) ?? return
+	fmt.Println(first.Int() ?? 0)
+	// Output:
+	// 2
+	// db.local
+	// 5432
+}
+
+// A refusal says where: the dotted key of a value past its field's range.
+func ExampleUnmarshal_refused() {
+	match Unmarshal<Config>("title = \"Orders\"\n\n[database]\nhost = \"db.local\"\nports = [70000]\n") {
+		Ok(config) => fmt.Println(config.Title),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: toml: the key database.ports: the integer 70000 is past the range of u16
+}

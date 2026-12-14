@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package compressbench measures Go's compress packages on the rows of
-// x/compress's README.
+// Package compressbench measures Go's compress packages on the rows
+// _designs/compress.md lists.
 package compressbench
 
 import (

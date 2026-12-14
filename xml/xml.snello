@@ -9,7 +9,9 @@
 // The reader is a non-validating processor: it checks that a document
 // is well formed and namespace-well-formed, reads its internal DTD
 // subset, expands the entities declared there, supplies attributes'
-// default values, and never reads an external entity.
+// default values, and never reads an external entity. A token is lent
+// until the next read, its names and text in buffers the decoder reuses,
+// so reading allocates nothing a token.
 //
 //	d := xml.NewDecoder(mut file)
 //	for {

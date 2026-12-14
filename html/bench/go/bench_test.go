@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package htmlbench measures Go's html package on the rows of x/html's
-// README; Go has no form that appends to a buffer, so the Append rows
-// are x/html's alone.
+// Package htmlbench measures Go's html package on the rows
+// _designs/html.md lists; Go has no form that appends to a buffer, so
+// the Append rows are x/html's alone.
 package htmlbench
 
 import (
