@@ -1,0 +1,10 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package bench measures x/sql with its PostgreSQL driver against a
+// server, the one POSTGRES_TEST_DATABASE names, on the rows the design
+// lists: a row by its key, a thousand rows, and a statement that changes
+// a row; sql/postgres/bench/go measures Go's database/sql over pgx's
+// adapter, and pgx's own pool, against the same server and table.
+package bench

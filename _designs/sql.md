@@ -1,6 +1,6 @@
 # `x/sql`: SQL databases
 
-Status: `x/sql` and `x/sql/sqltest` built and measured; `x/sql/postgres`, the first driver, built and tested, its measurements to come. This note is the packages' design; where building them changed a decision, the section says so and why.
+Status: `x/sql`, `x/sql/sqltest` and `x/sql/postgres`, the first driver, built and measured. This note is the packages' design; where building them changed a decision, the section says so and why.
 
 ## What it is for
 
@@ -332,7 +332,7 @@ Two things the code met, each written around where it was met and recorded here,
 
 ## Measured
 
-What the interface costs between a program and a driver, against Go's `database/sql`, through a driver that holds its rows in memory and does nothing else, written for each (`sql/bench/snello` and `sql/bench/go`, `make bench BENCHED=sql`). Go's driver implements `QueryerContext` and `ExecerContext`, so `database/sql` prepares no statement. Against pgx with pgxpool when the first driver is built.
+What the interface costs between a program and a driver, against Go's `database/sql`, through a driver that holds its rows in memory and does nothing else, written for each (`sql/bench/snello` and `sql/bench/go`, `make bench BENCHED=sql`). Go's driver implements `QueryerContext` and `ExecerContext`, so `database/sql` prepares no statement. Against PostgreSQL itself, through the first driver, in the last section.
 
 On an Apple M1, eight cores and 16 GB, macOS 27.2.1, in the Linux container of Snello's development image (Linux 7.0.14, eight cores); Snello at e85b925 with clang 19.1.7, and Go 1.27.2; three runs each, every one within 5% of the others.
 
@@ -349,7 +349,7 @@ Every row is ahead. The two allocations of `One` are the row's string and its `D
 
 ## `x/sql/postgres`
 
-Status: built, and tested against PostgreSQL 14, 16 and 17; its measurements against other drivers are still to come.
+Status: built, tested against PostgreSQL 14 to 18, and measured.
 
 PostgreSQL's frontend/backend protocol, version 3.0, spoken in Snello, with no C and no client library beneath it. It implements `sql.Connection` and `sql.Connector`, and adds what PostgreSQL does its own way, notifications and `COPY`, on its own `Conn`, reached through `Raw()`. No TLS.
 
@@ -472,7 +472,19 @@ SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256 and MD5 are the driver's own, unexpor
 
 ### Measured
 
-Against the fastest PostgreSQL drivers of Go and Rust, and Go's `database/sql`: a row by its key, 1,000 rows into structs, 1,000 inserts in one batch, 100,000 rows by `COPY`, and 256 tasks on the pool's connections; one PostgreSQL in a container on the same machine, every version named. Every row behind is reported first.
+Against Go's `database/sql` over pgx's adapter, and pgx's own pool, the fastest of Go's drivers, through each one's pool with its defaults (`sql/postgres/bench/snello` and `sql/postgres/bench/go`, `make bench BENCHED=sql/postgres` with `POSTGRES_TEST_DATABASE` set): a row by its key into a struct, a table's 1,000 rows into structs, and an update of two arguments, on one table, against one server.
+
+On an Apple M1, eight cores and 16 GB, macOS 27.2.1; the benchmarks in the Linux container of Snello's development image (Linux 7.0.14, eight cores), PostgreSQL 17.12 in a container of its own on the same Docker network; Snello at e85b925 with clang 19.1.7, Go 1.27.2 and pgx 5.13.0; the median of three rounds, the two languages taking turns in each.
+
+| Row | `x/sql` with `x/sql/postgres` | `database/sql` with pgx | pgx's pool |
+|---|---|---|---|
+| A row by its key | 70.6 µs, 2 allocs, 21 B | 83.0 µs, 25 allocs, 1,103 B | 84.8 µs, 18 allocs, 851 B |
+| 1,000 rows into structs | 232 µs, 4.3 million rows a second, 2,009 allocs, 168 KB | 436 µs, 2.3 million rows a second, 6,241 allocs, 253 KB | 528 µs, 1.9 million rows a second, 10,985 allocs, 419 KB |
+| An update of two arguments | 152 µs, 1 alloc, 8 B | 177 µs, 5 allocs, 247 B | 169 µs, 3 allocs, 153 B |
+
+Every row is ahead, on time, allocations and bytes alike. Most of a row's time is the round trip to the server, the same for each driver; the rest is the driver's. The allocations left are what the program keeps: each row's `string` and `Decimal`.
+
+**What measuring changed.** The first measurement had the update behind pgx's pool on memory, 4 allocations and 613 bytes a statement against 3 and 153: each send made a new queue and a new buffer for its messages. The queue now swaps with the results it becomes, and the buffer is kept on the connection, each change measured alone: the first took the update to 3 allocations and 197 bytes, the second to 1 and 8.
 
 ### What follows
 
