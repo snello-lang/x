@@ -27,7 +27,10 @@ A build needs `clang`, which `snello doctor` checks. Once Snello 0.1.0 is releas
 make test     # snello test, over every package with tests
 make check    # snello check over every package, and snello fmt's layout over every file
 make fmt      # lay out every Snello file with snello fmt
+make test-postgres POSTGRES_VERSION=17 # x/sql's tests against a real PostgreSQL, all in Docker
 ```
+
+The tests of `sql/postgres` that need a server skip without one. `make test-postgres` runs them against the PostgreSQL version named, the server and the tests each in a container, the compiler built from Snello's checkout beside `x` (`SNELLO_SOURCE`, `../snello` by default) in Snello's development image, which `make image` in that checkout builds.
 
 `SNELLO` names the compiler when it is not `snello` on the path: `make test SNELLO=../snello/bin/snello`.
 
