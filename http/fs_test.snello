@@ -174,7 +174,8 @@ func TestEntityTagComparison() {
 // A HEAD answers as its GET would, from the file's information, and
 // reads none of its bytes: a sparse file of 4 GiB, which a read would
 // take seconds over, is answered at once with its whole length; and a
-// file the server may not open is 403 to both.
+// file the server may not open is 403 to both, where permissions bind
+// the process, which they do not for root.
 func TestHeadReadsNoFile() {
 	scratch := testing.TempDir()
 	expect.IsOk(os.WriteFile(ref (scratch.Path() + "/huge.bin"), ref []byte{}, 0o644))
@@ -191,8 +192,13 @@ func TestHeadReadsNoFile() {
 	expect.HasPrefix(ref huge, "HTTP/1.1 200 OK\r\n")
 	expect.Contains(ref huge, "Content-Length: 4294967296\r\n")
 
-	expect.HasPrefix(ref curl(port, "/files/locked.txt"), "HTTP/1.1 403 ")
-	expect.HasPrefix(ref curl(port, "/files/locked.txt", "--head"), "HTTP/1.1 403 ")
+	if os.ReadFile(ref (scratch.Path() + "/locked.txt")).IsErr() {
+		expect.HasPrefix(ref curl(port, "/files/locked.txt"), "HTTP/1.1 403 ")
+		expect.HasPrefix(ref curl(port, "/files/locked.txt", "--head"), "HTTP/1.1 403 ")
+	} else {
+		testing.Log("a file with no permissions is still read by this process, as by root: its 403 is not checked here")
+	}
+
 	server.Close()
 	expect.IsOk(os.Chmod(ref (scratch.Path() + "/locked.txt"), 0o644))
 }
