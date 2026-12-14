@@ -1,0 +1,109 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import "time"
+
+// A Writer takes a statement's arguments one value at a time, in the
+// order of its parameter markers: one method for each predefined type of
+// the SQL standard, and an array as its begin, its elements and its end.
+// A driver writes each value in the form its database takes for that
+// place, and refuses one the place cannot hold with an Error of kind
+// Data, as the standard's data exceptions do: a BIGINT too large for an
+// INTEGER parameter, a NUMERIC text that is no number. A driver may
+// write a value at once or keep it until Send. A writer is Send, since a
+// connection moves between tasks through the pool.
+trait Writer: Send {
+	func (w mut Self) WriteNull() Result<(), Error>
+	func (w mut Self) WriteBoolean(value bool) Result<(), Error>
+	func (w mut Self) WriteBigInt(value i64) Result<(), Error>
+	func (w mut Self) WriteDouble(value f64) Result<(), Error>
+	func (w mut Self) WriteNumeric(value ref string) Result<(), Error>
+	func (w mut Self) WriteVarChar(value ref string) Result<(), Error>
+	func (w mut Self) WriteVarBinary(value ref []byte) Result<(), Error>
+	func (w mut Self) WriteDate(value time.PlainDate) Result<(), Error>
+	func (w mut Self) WriteTime(value time.PlainTime) Result<(), Error>
+	func (w mut Self) WriteTimestamp(value time.PlainDateTime) Result<(), Error>
+	func (w mut Self) WriteTimestampWithTimeZone(value time.Time) Result<(), Error>
+	func (w mut Self) WriteIntervalYearToMonth(months i64) Result<(), Error>
+	func (w mut Self) WriteIntervalDayToSecond(value time.Duration) Result<(), Error>
+	func (w mut Self) BeginArray(length int) Result<(), Error>
+	func (w mut Self) EndArray() Result<(), Error>
+}
+
+// A Connection is a driver's connection to its database: all a driver
+// implements for this package, which calls nothing else. A connection
+// is used by one task at a time, which the pool sees to.
+//
+// A statement is one SQL statement whose arguments are marked with the
+// standard's dynamic parameter marker, ?, which the driver gives its
+// database in the database's own form. Statements are queued and sent
+// together: Statement begins one, the Writer's methods give its
+// arguments, Execute queues it, and Send sends the queue. A single
+// query is a queue of one, and a driver for a database that takes one
+// statement at a time sends at each Execute. Statement first reads and
+// drops whatever is left of the results before it, so that rows a
+// program stopped reading cost it nothing.
+//
+// Results are read in the order of the statements: NextResult moves to
+// the next statement's, failing with that statement's Error; NextRow to
+// its next row; Column to a column of the row, whose value one Read
+// method reads, an array as ReadArray, its elements and ReadArrayEnd.
+// ReadVarChar, ReadVarBinary and ReadNumeric lend the connection's
+// buffer until the next read, so nothing is copied that the program does
+// not keep. A driver reads a column of any exact integer type with
+// ReadBigInt and of any approximate numeric type with ReadDouble, and
+// refuses a read the column's type cannot give with an Error of kind
+// Mapping. ReadValue reads a column in the form of Value its type has,
+// and a type the standard does not define as its VarChar text.
+//
+// Defer and Reset queue work that runs before the next statement: they
+// do no I/O, so a value dropped in a cancelled task may call them. Alive
+// answers without waiting. Cancel asks the database to stop the
+// statement the connection is running, by whatever way the database has
+// for it, and is called by the pool's own task, never by the task the
+// statement was cancelled in.
+trait Connection: Writer {
+	func (c mut Self) Statement(text ref string) Result<(), Error>
+	func (c mut Self) Execute() Result<(), Error>
+	func (c mut Self) Send() Result<(), Error>
+
+	func (c mut Self) NextResult() Result<bool, Error>
+	func (c ref Self) Columns() int
+	func (c ref Self) ColumnName(index int) ref string
+	func (c ref Self) ColumnTypeName(index int) ref string
+	func (c mut Self) NextRow() Result<bool, Error>
+	func (c ref Self) RowsAffected() i64?
+
+	func (c mut Self) Column(index int) Result<(), Error>
+	func (c mut Self) IsNull() bool
+	func (c mut Self) ReadBoolean() Result<bool, Error>
+	func (c mut Self) ReadBigInt() Result<i64, Error>
+	func (c mut Self) ReadDouble() Result<f64, Error>
+	func (c mut Self) ReadNumeric() Result<ref string, Error>
+	func (c mut Self) ReadVarChar() Result<ref string, Error>
+	func (c mut Self) ReadVarBinary() Result<ref []byte, Error>
+	func (c mut Self) ReadDate() Result<time.PlainDate, Error>
+	func (c mut Self) ReadTime() Result<time.PlainTime, Error>
+	func (c mut Self) ReadTimestamp() Result<time.PlainDateTime, Error>
+	func (c mut Self) ReadTimestampWithTimeZone() Result<time.Time, Error>
+	func (c mut Self) ReadIntervalYearToMonth() Result<i64, Error>
+	func (c mut Self) ReadIntervalDayToSecond() Result<time.Duration, Error>
+	func (c mut Self) ReadValue() Result<Value, Error>
+	func (c mut Self) ReadArray() Result<int, Error>
+	func (c mut Self) ReadArrayEnd() Result<(), Error>
+
+	func (c mut Self) Defer(text ref string)
+	func (c mut Self) Reset()
+	func (c mut Self) Alive() bool
+	func (c mut Self) Cancel()
+}
+
+// A Connector is a driver in one configuration, which opens a
+// connection of type C each time the pool needs one. The pool keeps it
+// as a trait value and calls it once per connection.
+trait Connector<C>: Send {
+	func (c ref Self) Connect() Result<C, Error>
+}

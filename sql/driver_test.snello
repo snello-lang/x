@@ -1,0 +1,93 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The statements the tests of the driver's contract script.
+const selectGrid = "select grid from boards"
+const insertGrid = "insert into boards (grid) values (?)"
+
+// A board whose grid is an array of arrays.
+struct Board {
+	Grid [][]i64?
+}
+
+// An array of arrays is written as the arrays' begins, elements and
+// ends, in order, and read back the same way, NULL elements None.
+func TestNestedArrays() {
+	script := sqltest.New()
+	script.On(insertGrid, sqltest.Affected(1))
+	script.On(selectGrid, sqltest.Rows([]string{"grid"}, [][]sqltest.Cell{{
+		sqltest.ArrayOf([]sqltest.Cell{
+			sqltest.ArrayOf([]sqltest.Cell{sqltest.Of(sql.BigInt(1)), sqltest.Of(sql.Null)}),
+			sqltest.ArrayOf([]sqltest.Cell{}),
+			sqltest.ArrayOf([]sqltest.Cell{sqltest.Of(sql.BigInt(4))}),
+		}),
+	}}))
+
+	db := open(ref script)
+
+	var one i64? = Some(1)
+	var none i64? = None
+	grid := [][]i64?{{one, none}, {}}
+	_ = expect.IsOk(db.Exec(insertGrid).Bind(ref grid).Run())
+	ran := script.Ran()
+	match ref ran[0].Arguments[0] {
+		sqltest.ArrayOf(rows) => {
+			expect.Len(rows, 2)
+			match ref rows[0] {
+				sqltest.ArrayOf(cells) => expect.Len(cells, 2),
+				_ => expect.Fail("the first row was not an array"),
+			}
+		},
+		_ => expect.Fail("the grid was not an array"),
+	}
+
+	board := expect.IsOk(db.Query(selectGrid).One<Board>())
+	expect.Len(ref board.Grid, 3)
+	expect.Len(ref board.Grid[0], 2)
+	expect.Equal(ref board.Grid[0][0], ref one)
+	expect.IsNone(board.Grid[0][1])
+	expect.Len(ref board.Grid[1], 0)
+	expect.Equal(ref board.Grid[2][0], ref Some(4))
+}
+
+// A statement the database refuses fails with its Error, and the
+// connection stays in the pool.
+func TestDatabaseFailure() {
+	script := sqltest.New()
+	script.On(insertGrid, sqltest.Fail(sql.DatabaseError("23505", "duplicate key")))
+	db := open(ref script)
+	grid := [][]i64?{}
+	failure := expect.IsErr(db.Exec(insertGrid).Bind(ref grid).Run())
+	expect.Equal(ref failure.Kind(), ref sql.Integrity)
+	expect.Equal(ref db.Stats().Idle, ref 1)
+}
+
+// A statement nothing is scripted for is refused as Syntax, as a
+// database refuses a statement it cannot read.
+func TestUnscriptedStatement() {
+	script := sqltest.New()
+	db := open(ref script)
+	failure := expect.IsErr(db.Query("select nothing").All<i64>())
+	expect.Equal(ref failure.Kind(), ref sql.Syntax)
+}
+
+// A statement that loses its connection on a Conn leaves the next one
+// to fail as ConnectionLost, which a program reconnects on.
+func TestLostConnectionStaysLost() {
+	script := sqltest.New()
+	script.On(selectGrid, sqltest.Fail(sql.DatabaseError("08006", "connection failure")))
+	db := open(ref script)
+	var conn = expect.IsOk(db.Conn())
+	expect.Equal(ref expect.IsErr(conn.Query(selectGrid).All<Board>()).Kind(), ref sql.ConnectionLost)
+	expect.Equal(ref expect.IsErr(conn.Query(selectGrid).All<Board>()).Kind(), ref sql.ConnectionLost)
+}

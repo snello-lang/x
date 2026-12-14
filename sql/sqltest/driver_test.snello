@@ -1,0 +1,99 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sqltest_test
+
+import (
+	"expect"
+	"task"
+	"time"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The statement the connection's tests answer.
+const selectTags = "select tags from posts"
+
+// A connection read directly: a result's columns, its rows, each value
+// by its type, NULL, and the elements of an array in turn.
+func TestConnectionReads() {
+	script := sqltest.New()
+	script.On(selectTags, sqltest.Rows([]string{"tags", "title"}, [][]sqltest.Cell{
+		{sqltest.ArrayOf([]sqltest.Cell{sqltest.Of(sql.VarChar("a")), sqltest.Of(sql.Null)}), sqltest.Of(sql.VarChar("first"))},
+	}))
+
+	var connection = expect.IsOk(script.Connector().Connect())
+	_ = expect.IsOk(connection.Statement(selectTags))
+	_ = expect.IsOk(connection.Execute())
+	_ = expect.IsOk(connection.Send())
+	expect.True(expect.IsOk(connection.NextResult()))
+	expect.Equal(ref connection.Columns(), ref 2)
+	expect.EqualText(connection.ColumnName(1), "title")
+	expect.EqualText(connection.ColumnName(9), "")
+	expect.True(expect.IsOk(connection.NextRow()))
+
+	_ = expect.IsOk(connection.Column(0))
+	expect.Equal(ref expect.IsOk(connection.ReadArray()), ref 2)
+	expect.False(connection.IsNull())
+	expect.EqualText(expect.IsOk(connection.ReadVarChar()), "a")
+	expect.True(connection.IsNull())
+	_ = expect.IsOk(connection.ReadValue())
+	_ = expect.IsOk(connection.ReadArrayEnd())
+
+	_ = expect.IsOk(connection.Column(1))
+	expect.Equal(ref expect.IsErr(connection.ReadBigInt()).Kind(), ref sql.Mapping)
+	expect.EqualText(expect.IsOk(connection.ReadVarChar()), "first")
+	expect.False(expect.IsOk(connection.NextRow()))
+	expect.Equal(ref connection.RowsAffected(), ref Some(1))
+	expect.False(expect.IsOk(connection.NextResult()))
+}
+
+// A statement's arguments are recorded in order, arrays as cells of
+// their own; a statement begun but not sent is not recorded.
+func TestConnectionWrites() {
+	script := sqltest.New()
+	script.On(selectTags, sqltest.Affected(0))
+	var connection = expect.IsOk(script.Connector().Connect())
+	_ = expect.IsOk(connection.Statement(selectTags))
+	_ = expect.IsOk(connection.WriteBigInt(1))
+	_ = expect.IsOk(connection.BeginArray(1))
+	_ = expect.IsOk(connection.WriteVarChar("x"))
+	_ = expect.IsOk(connection.EndArray())
+	_ = expect.IsOk(connection.Execute())
+	expect.Len(ref script.Ran(), 0)
+	_ = expect.IsOk(connection.Send())
+
+	ran := script.Ran()
+	expect.Len(ref ran[0].Arguments, 2)
+	match ref ran[0].Arguments[1] {
+		sqltest.ArrayOf(elements) => expect.Len(elements, 1),
+		_ => expect.Fail("the array was not recorded as one"),
+	}
+
+	expect.Equal(ref expect.IsErr(connection.EndArray()).Kind(), ref sql.Other)
+	expect.Equal(ref expect.IsErr(connection.Execute()).Kind(), ref sql.Other)
+}
+
+// A waiting statement ends with Cancelled when its task's deadline
+// passes; Kill ends the connections open; Cancel is counted.
+func TestWaitKillAndCancel() {
+	script := sqltest.New()
+	script.On(selectTags, sqltest.Wait())
+	var connection = expect.IsOk(script.Connector().Connect())
+	_ = expect.IsOk(connection.Statement(selectTags))
+	_ = expect.IsOk(connection.Execute())
+	_ = expect.IsOk(connection.Send())
+	outcome := task.Within(10*time.Millisecond, func() Result<bool, sql.Error> {
+		return connection.NextResult()
+	})
+
+	expect.IsNone(outcome)
+
+	expect.True(connection.Alive())
+	script.Kill()
+	expect.False(connection.Alive())
+	connection.Cancel()
+	expect.Equal(ref script.Cancels(), ref 1)
+}

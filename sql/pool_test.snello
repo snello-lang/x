@@ -1,0 +1,247 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"sync"
+	"task"
+	"time"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The statements the pool's tests script.
+const selectSlow = "select pg_sleep(60)"
+const selectNumber = "select 1"
+
+// How long a test waits at most for the pool's own task.
+const patience = 2 * time.Second
+
+// numberRows returns a result of the one number 1.
+func numberRows() sqltest.Response {
+	return sqltest.Rows([]string{"number"}, [][]sqltest.Cell{{sqltest.Of(sql.BigInt(1))}})
+}
+
+// A pool opens a connection when a statement needs one, and reuses it.
+func TestPoolReuses() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	db := open(ref script)
+	expect.Equal(ref script.Opened(), ref 0)
+	for i := 0; i < 3; i++ {
+		_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+	}
+
+	expect.Equal(ref script.Opened(), ref 1)
+	stats := db.Stats()
+	expect.Equal(ref stats.Open, ref 1)
+	expect.Equal(ref stats.Idle, ref 1)
+	expect.Equal(ref stats.InUse, ref 0)
+}
+
+// A statement that finds every connection in use waits, up to
+// AcquireTimeout, and then fails with TimedOut.
+func TestAcquireTimeout() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	db := sql.Open(script.Connector(), sql.Settings{MaxConns: 1, AcquireTimeout: 20 * time.Millisecond})
+	held := expect.IsOk(db.Conn())
+	failure := expect.IsErr(db.Query(selectNumber).One<i64>())
+	expect.Equal(ref failure.Kind(), ref sql.TimedOut)
+	expect.Equal(ref db.Stats().Waits, ref 1)
+	_ = held
+	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+}
+
+// A statement that waits for a connection is handed the one another
+// task gives back, first come first served, and opens none of its own.
+func TestWaiterIsHandedTheConnection() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	db := sql.Open(script.Connector(), sql.Settings{MaxConns: 1})
+	held := expect.IsOk(db.Conn())
+	waiting := db.Clone()
+	h := spawn queryNumber(waiting)
+	expect.True(waitFor(func() bool { return db.Stats().Waits == 1 }))
+	_ = held
+	match h.Join() {
+		Ok(read) => expect.True(read),
+		Err(_) => expect.Fail("the waiting task failed"),
+	}
+
+	expect.Equal(ref script.Opened(), ref 1)
+}
+
+// queryNumber reports whether the statement read its number.
+func queryNumber(db sql.DB<sqltest.Connection>) bool {
+	return db.Query(selectNumber).One<i64>().IsOk()
+}
+
+// A connection past its lifetime, or idle longer than MaxConnIdleTime,
+// is closed by the pool's next sweep, and the statement after it opens
+// another.
+func TestLifetimeAndIdleTime() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	short := sql.Open(script.Connector(), sql.Settings{MaxConnLifetime: time.Nanosecond})
+	_ = expect.IsOk(short.Query(selectNumber).One<i64>())
+	_ = expect.IsOk(short.Query(selectNumber).One<i64>())
+	expect.Equal(ref script.Opened(), ref 2)
+	expect.Equal(ref script.Closed(), ref 1)
+	expect.Equal(ref short.Stats().Open, ref 1)
+
+	idle := sql.Open(script.Connector(), sql.Settings{MaxConnIdleTime: time.Millisecond})
+	_ = expect.IsOk(idle.Query(selectNumber).One<i64>())
+	time.Sleep(5 * time.Millisecond)
+	_ = expect.IsOk(idle.Query(selectNumber).One<i64>())
+	expect.Equal(ref script.Opened(), ref 4)
+	expect.Equal(ref script.Closed(), ref 2)
+}
+
+// A connection idle for more than half a second that is no longer alive
+// is closed, and the statement takes a new one.
+func TestDeadConnectionReplaced() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	db := open(ref script)
+	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+	script.Kill()
+	time.Sleep(600 * time.Millisecond)
+	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+	expect.Equal(ref script.Opened(), ref 2)
+	expect.Equal(ref script.Closed(), ref 1)
+}
+
+// Ping opens a connection and checks it; a connector that fails is told.
+func TestPing() {
+	script := sqltest.New()
+	db := open(ref script)
+	_ = expect.IsOk(db.Ping())
+	expect.Equal(ref script.Opened(), ref 1)
+
+	script.Refuse(Some(sql.NewError(sql.Authorization, "password refused")))
+	script.Kill()
+	time.Sleep(600 * time.Millisecond)
+	failure := expect.IsErr(db.Ping())
+	expect.Equal(ref failure.Kind(), ref sql.Authorization)
+}
+
+// A statement whose task is cancelled, or whose deadline passes, returns
+// at once; its connection goes to the pool's task, which cancels it on
+// the database and closes it.
+func TestCancellation() {
+	script := sqltest.New()
+	script.On(selectSlow, sqltest.Wait())
+	db := open(ref script)
+
+	outcome := task.Within(20*time.Millisecond, func() Result<i64, sql.Error> {
+		return db.Query(selectSlow).One<i64>()
+	})
+
+	expect.IsNone(outcome)
+	expect.True(waitFor(func() bool { return script.Cancels() == 1 }))
+	expect.True(waitFor(func() bool { return script.Closed() == 1 }))
+	expect.Equal(ref db.Stats().Open, ref 0)
+}
+
+// The events a tracer saw, shared with the test.
+struct recordingTracer impl sql.Tracer {
+	events sync.Arc<sync.Mutex<[]string>>
+}
+
+func (t ref recordingTracer) StatementStart(text ref string) u64 {
+	guard := t.events.Get().Lock()
+	guard.Get().Push("start " + text)
+	return 7
+}
+
+func (t ref recordingTracer) StatementEnd(span u64, trace ref sql.Trace) {
+	guard := t.events.Get().Lock()
+	ended := match ref trace.Failure {
+		Some(_) => "failed",
+		None => "ended",
+	}
+
+	guard.Get().Push(ended)
+	expect.Equal(ref span, ref 7)
+}
+
+// A handle made by WithTracer tells its tracer of each statement's start
+// and end; the handle it was made from tells nothing.
+func TestTracer() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	db := open(ref script)
+	events := sync.NewArc(sync.NewMutex([]string{}))
+	traced := db.WithTracer(recordingTracer{events: events.Clone()})
+	_ = expect.IsOk(traced.Query(selectNumber).One<i64>())
+	_ = expect.IsErr(traced.Query("select nothing").One<i64>())
+	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+
+	guard := events.Get().Lock()
+	expect.EqualSlice(guard.Get(), ref []string{"start select 1", "ended", "start select nothing", "failed"})
+}
+
+// waitFor reports whether done comes true within patience.
+func waitFor(done func() bool) bool {
+	deadline := time.Now().Add(patience)
+	for time.Now().Before(deadline) {
+		if done() {
+			return true
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	return done()
+}
+
+// Statements that time out while connections are handed to them leave
+// the pool whole: every connection it counts open is open, and a
+// statement after them runs.
+func TestTimeoutsUnderLoad() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	db := sql.Open(script.Connector(), sql.Settings{MaxConns: 2, AcquireTimeout: 50 * time.Microsecond})
+	var group = task.NewGroup()
+	for i := 0; i < 16; i++ {
+		group.Add(spawn runNumbers(db.Clone(), 200))
+	}
+
+	_ = group.Wait()
+	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+	expect.Equal(ref db.Stats().Open, ref script.Opened()-script.Closed())
+	expect.True(db.Stats().Open <= 2)
+}
+
+// runNumbers runs count statements, whatever each gives.
+func runNumbers(db sql.DB<sqltest.Connection>, count int) {
+	for i := 0; i < count; i++ {
+		_ = db.Query(selectNumber).One<i64>()
+	}
+}
+
+// An interrupted statement's connection keeps its slot until the pool's
+// task has cancelled and closed it, so no more connections are open
+// than MaxConns, and the pool serves again after.
+func TestInterruptedKeepsItsSlot() {
+	script := sqltest.New()
+	script.On(selectSlow, sqltest.Wait())
+	script.On(selectNumber, numberRows())
+	db := sql.Open(script.Connector(), sql.Settings{MaxConns: 1})
+	for i := 0; i < 3; i++ {
+		_ = task.Within(10*time.Millisecond, func() Result<i64, sql.Error> {
+			return db.Query(selectSlow).One<i64>()
+		})
+
+		expect.True(script.Opened()-script.Closed() <= 1)
+	}
+
+	expect.True(waitFor(func() bool { return script.Cancels() == 3 }))
+	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+	expect.Equal(ref db.Stats().Open, ref script.Opened()-script.Closed())
+}

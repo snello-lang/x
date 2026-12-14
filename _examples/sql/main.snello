@@ -1,0 +1,79 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command sql keeps a shop's stock through package sql, its database
+// the driver in memory of sql/sqltest: products read into structs, a
+// price changed in a transaction, new products sent as one batch, and
+// a statement the database refuses told apart by its kind.
+package main
+
+import (
+	"fmt"
+
+	"x/sql"
+	"x/sql/sqltest"
+)
+
+// The shop's statements, their arguments marked with ?.
+const selectProducts = "select id, name, price from products"
+const updatePrice = "update products set price = ? where id = ?"
+const insertProduct = "insert into products (id, name, price) values (?, ?, ?)"
+
+// A product, its fields read from the columns of their names.
+struct Product {
+	ID    i64
+	Name  string
+	Price sql.Decimal
+}
+
+func main() {
+	script := sqltest.New()
+	script.On(selectProducts, sqltest.Rows([]string{"id", "name", "price"}, [][]sqltest.Cell{
+		{sqltest.Of(sql.BigInt(1)), sqltest.Of(sql.VarChar("lamp")), sqltest.Of(sql.Numeric("12.50"))},
+		{sqltest.Of(sql.BigInt(2)), sqltest.Of(sql.VarChar("desk")), sqltest.Of(sql.Numeric("140.00"))},
+	}))
+
+	script.On(updatePrice, sqltest.Affected(1))
+	script.On(insertProduct, sqltest.Fail(sql.DatabaseError("23505", "duplicate key value violates unique constraint")))
+	script.On("START TRANSACTION", sqltest.Affected(0))
+	script.On("COMMIT", sqltest.Affected(0))
+
+	db := sql.Open(script.Connector(), sql.Settings{MaxConns: 4})
+	products := db.Query(selectProducts).All<Product>() ?? return
+	for _, product := range products {
+		fmt.Println(product.ID, product.Name, string(product.Price))
+	}
+
+	var tx = db.Begin() ?? return
+	price := sql.Decimal("129.00")
+	id := 2
+	affected := tx.Exec(updatePrice).Bind(ref price).Bind(ref id).Run() ?? return
+	tx.Commit() ?? return
+	fmt.Println("prices changed:", affected)
+
+	var batch = sql.NewBatch()
+	for _, name := range []string{"chair", "shelf"} {
+		next := 3
+		cost := sql.Decimal("45.00")
+		batch.Queue(insertProduct).Bind(ref next).Bind(ref name).Bind(ref cost)
+	}
+
+	var results = db.SendBatch(batch) ?? return
+	match results.Run() {
+		Ok(n) => fmt.Println("inserted", n),
+		Err(e) => fmt.Println("refused as", kindName(e.Kind()), "SQLSTATE", e.Code()),
+	}
+
+	stats := db.Stats()
+	fmt.Println("connections open:", stats.Open, "statements ran:", len(script.Ran()))
+}
+
+// kindName names the kinds of failure the program tells apart.
+func kindName(kind sql.Kind) string {
+	return match kind {
+		sql.Integrity() => "a constraint",
+		sql.Syntax() => "a mistake in the statement",
+		_ => "another failure",
+	}
+}

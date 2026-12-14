@@ -1,0 +1,63 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+
+	"sql"
+)
+
+// An SQLSTATE and the Kind its class gives.
+struct classified {
+	code string
+	kind sql.Kind
+}
+
+// Each class and code the standard defines gives its Kind, and any
+// other code Other.
+func TestKindOf() {
+	cases := []classified{
+		{code: "02000", kind: sql.NoRows},
+		{code: "08006", kind: sql.ConnectionLost},
+		{code: "22012", kind: sql.Data},
+		{code: "23505", kind: sql.Integrity},
+		{code: "40002", kind: sql.Integrity},
+		{code: "28000", kind: sql.Authorization},
+		{code: "40001", kind: sql.Serialization},
+		{code: "42601", kind: sql.Syntax},
+		{code: "40P01", kind: sql.Other},
+		{code: "57014", kind: sql.Other},
+		{code: "XX000", kind: sql.Other},
+		{code: "023", kind: sql.Other},
+	}
+
+	for _, each := range cases {
+		expect.Equal(ref sql.KindOf(ref each.code), ref each.kind)
+	}
+}
+
+// A database's failure carries its code and message, and says both.
+func TestDatabaseError() {
+	failure := sql.DatabaseError("23505", "duplicate key")
+	expect.Equal(ref failure.Kind(), ref sql.Integrity)
+	expect.EqualText(failure.Code(), "23505")
+	expect.EqualText(ref failure.Error(), "sql: duplicate key (SQLSTATE 23505)")
+	expect.False(failure.IsRetryable())
+}
+
+// A failure no database reported has no code.
+func TestNewError() {
+	failure := sql.NewError(sql.TimedOut, "too slow")
+	expect.EqualText(ref failure.Error(), "sql: too slow")
+	expect.Equal(ref sql.MappingError("no field").Kind(), ref sql.Mapping)
+}
+
+// A serialization failure is the one a transaction may be run again
+// after.
+func TestIsRetryable() {
+	expect.True(sql.DatabaseError("40001", "could not serialize").IsRetryable())
+	expect.False(sql.DatabaseError("40002", "constraint").IsRetryable())
+}

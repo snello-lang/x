@@ -1,0 +1,666 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"sync"
+	"time"
+)
+
+// The messages of the failures a statement meets outside its database.
+const lostMessage = "the connection was lost"
+const interruptedMessage = "a statement before it on the connection was interrupted: the connection takes no more"
+const noResultMessage = "the statement gave no result"
+const noRowMessage = "no row"
+
+// A Query is a statement on a DB: its text and its arguments, then what
+// is wanted of its result. It holds a connection from the pool from Exec
+// or Query to its last step, which gives it back. A failure on the way,
+// a connection the pool could not give or an argument the driver
+// refused, is kept and returned by the last step.
+//
+//	item := db.Query("select id, name from items where id = ?").Bind(ref id).One<Item>()?
+struct Query<C: Connection> impl Drop {
+	pool    ref pool<C>
+	lease   poolLease<C>?
+	failure Error?
+	trace   tracing
+}
+
+// Exec begins a statement that changes rows, which Run runs: an insert,
+// an update, a delete, or any statement whose rows are not read.
+func (db ref DB<C>) Exec(text ref string) Query<C> {
+	return db.Query(text)
+}
+
+// Query begins a statement whose rows are read: the text, one SQL
+// statement with its arguments marked ?, which the driver gives its
+// database in the database's own form.
+func (db ref DB<C>) Query(text ref string) Query<C> {
+	trace := startTracing(ref db.tracer, text)
+	shared := db.pool.Get()
+	var lease = match shared.acquire() {
+		Ok(l) => l,
+		Err(e) => return Query<C>{pool: shared, lease: None, failure: Some(e), trace: trace},
+	}
+
+	return match begin(mut lease, text) {
+		Ok(_) => Query<C>{pool: shared, lease: Some(lease), failure: None, trace: trace},
+		Err(e) => Query<C>{pool: shared, lease: Some(lease), failure: Some(e), trace: trace},
+	}
+}
+
+// Drop gives the statement's connection back to the pool.
+func (q mut Query<C>) Drop() {
+	if lease := mut q.lease {
+		taken := lease.taken
+		q.pool.giveBack(lease, taken)
+	}
+}
+
+// Bind gives the next argument, of a type the package maps: a bool, a
+// number, a string, a time, an option, a slice, or a type that
+// implements Encode. The driver refuses one its place cannot hold, and
+// the last step returns that failure.
+func (keep q Query<C>) Bind<V>(value ref V) Query<C> {
+	var query = q
+	if query.failure.IsNone() {
+		if lease := mut query.lease {
+			query.failure = bindValue<V, C>(lease, value).Err()
+		}
+	}
+
+	return query
+}
+
+// Run runs the statement and returns the rows it affected, as the
+// database counted them.
+func (q Query<C>) Run() Result<i64, Error> {
+	var query = q
+	return runStatement(heldOwned(mut query.lease, mut query.failure), ref query.trace, true)
+}
+
+// One runs the statement and returns its first row as a T, the rest read
+// and dropped, or an Error of kind NoRows when it gave none.
+func (q Query<C>) One<T>() Result<T, Error> {
+	var query = q
+	return queryOne<T, C>(heldOwned(mut query.lease, mut query.failure), ref query.trace, true)
+}
+
+// Optional runs the statement and returns its first row as a T, or None
+// when it gave none.
+func (q Query<C>) Optional<T>() Result<T?, Error> {
+	var query = q
+	return queryOptional<T, C>(heldOwned(mut query.lease, mut query.failure), ref query.trace, true)
+}
+
+// All runs the statement and returns every row, each as a T.
+func (q Query<C>) All<T>() Result<[]T, Error> {
+	var query = q
+	return queryAll<T, C>(heldOwned(mut query.lease, mut query.failure), ref query.trace, true)
+}
+
+// Each runs the statement and gives each row to f as a T, one at a time,
+// so that a result of any size is read in the memory of one row. An Err
+// f returns stops the read and is returned.
+func (q Query<C>) Each<T>(f func(T) Result<(), Error>) Result<(), Error> {
+	var query = q
+	return queryEach<T, C>(heldOwned(mut query.lease, mut query.failure), ref query.trace, true, f)
+}
+
+// EachRow runs the statement and lends f each row as a Row, its text and
+// bytes lent from the driver's buffer with nothing copied.
+func (q Query<C>) EachRow(f func(row mut Row<C>) Result<(), Error>) Result<(), Error> {
+	var query = q
+	return queryEachRow<C>(heldOwned(mut query.lease, mut query.failure), ref query.trace, true, f)
+}
+
+// A SessionQuery is a statement on a connection held across statements,
+// a Conn's or a Tx's, which it borrows until its last step: as a Query,
+// and also with Rows, a stream for a for loop.
+struct SessionQuery<C: Connection> {
+	lease   mut poolLease<C>
+	failure Error?
+	trace   tracing
+}
+
+// Bind gives the next argument, as a Query's Bind does.
+func (keep q SessionQuery<C>) Bind<V>(value ref V) SessionQuery<C> {
+	var query = q
+	if query.failure.IsNone() {
+		query.failure = bindValue<V, C>(query.lease, value).Err()
+	}
+
+	return query
+}
+
+// Run runs the statement and returns the rows it affected.
+func (q SessionQuery<C>) Run() Result<i64, Error> {
+	var query = q
+	return runStatement(heldLent(query.lease, mut query.failure), ref query.trace, true)
+}
+
+// One runs the statement and returns its first row, or an Error of kind
+// NoRows.
+func (q SessionQuery<C>) One<T>() Result<T, Error> {
+	var query = q
+	return queryOne<T, C>(heldLent(query.lease, mut query.failure), ref query.trace, true)
+}
+
+// Optional runs the statement and returns its first row, or None.
+func (q SessionQuery<C>) Optional<T>() Result<T?, Error> {
+	var query = q
+	return queryOptional<T, C>(heldLent(query.lease, mut query.failure), ref query.trace, true)
+}
+
+// All runs the statement and returns every row.
+func (q SessionQuery<C>) All<T>() Result<[]T, Error> {
+	var query = q
+	return queryAll<T, C>(heldLent(query.lease, mut query.failure), ref query.trace, true)
+}
+
+// Each runs the statement and gives each row to f, one at a time.
+func (q SessionQuery<C>) Each<T>(f func(T) Result<(), Error>) Result<(), Error> {
+	var query = q
+	return queryEach<T, C>(heldLent(query.lease, mut query.failure), ref query.trace, true, f)
+}
+
+// EachRow runs the statement and lends f each row.
+func (q SessionQuery<C>) EachRow(f func(row mut Row<C>) Result<(), Error>) Result<(), Error> {
+	var query = q
+	return queryEachRow<C>(heldLent(query.lease, mut query.failure), ref query.trace, true, f)
+}
+
+// Rows runs the statement and returns its rows as a stream, each a
+// Result<T, Error>, which borrows the connection until it is dropped;
+// rows left unread are dropped by the connection's next statement.
+//
+//	for row := range conn.Query("select id, name from items").Rows<Item>()? {
+//		item := row?
+//	}
+func (keep q SessionQuery<C>) Rows<T>() Result<Rows<C, T>, Error> {
+	var query = q
+	if failure := take(mut query.failure) {
+		query.lease.note(ref failure)
+		query.trace.end(ref Some(failure.Clone()), 0)
+		return Err(failure)
+	}
+
+	var opened Result<(), Error> = match sendQueued(query.lease) {
+		Ok(_) => openResult<T, C>(query.lease),
+		Err(e) => Err(e),
+	}
+
+	match opened {
+		Ok(_) => {},
+		Err(e) => {
+			query.lease.note(ref e)
+			query.trace.end(ref Some(e.Clone()), 0)
+			return Err(e)
+		},
+	}
+
+	return Ok(Rows<C, T>{lease: query.lease, trace: query.trace, done: false, count: 0})
+}
+
+// Rows is a stream of a statement's rows, each read into a T as it is
+// asked for: Next gives Some(Ok(row)), Some(Err(e)) for a row that
+// failed, after which it ends, and None at the end.
+struct Rows<C: Connection, T> {
+	lease mut poolLease<C>
+	trace tracing
+	done  bool
+	count i64
+}
+
+// Next reads the next row.
+func (r mut Rows<C, T>) Next() Result<T, Error>? {
+	if r.done {
+		return None
+	}
+
+	var outcome Result<T, Error> = match heldEntry(mut r.lease.entry) {
+		Ok(held) => match held.connection.NextRow() {
+			Ok(true) => readRow<T, C>(mut held.connection, ref held.table),
+			Ok(false) => {
+				r.done = true
+				r.trace.end(ref None, r.count)
+				return None
+			},
+			Err(e) => Err(e),
+		},
+		Err(e) => Err(e),
+	}
+
+	match outcome {
+		Ok(row) => {
+			r.count += 1
+			return Some(Ok(row))
+		},
+		Err(e) => {
+			r.done = true
+			r.lease.note(ref e)
+			r.trace.end(ref Some(e.Clone()), r.count)
+			return Some(Err(e))
+		},
+	}
+}
+
+// A Row is one row of a result, lent to the function EachRow is given:
+// its columns are read by index, their text and bytes lent from the
+// driver's buffer.
+struct Row<C: Connection> {
+	connection mut C
+	failed     bool  // a read failed, so a failure the function returns may be the driver's
+}
+
+// Columns returns the number of the row's columns.
+func (r ref Row<C>) Columns() int {
+	return r.connection.Columns()
+}
+
+// ColumnName returns the name of column index.
+func (r ref Row<C>) ColumnName(index int) ref string {
+	return r.connection.ColumnName(index)
+}
+
+// IsNull reports whether column index is NULL.
+func (r mut Row<C>) IsNull(index int) Result<bool, Error> {
+	r.column(index)?
+	return Ok(r.connection.IsNull())
+}
+
+// Get reads column index as a V, by the mapping a field of type V is
+// read by.
+func (r mut Row<C>) Get<V>(index int) Result<V, Error> {
+	r.column(index)?
+	return match readValue<V, C>(r.connection) {
+		Ok(value) => Ok(value),
+		Err(e) => {
+			r.failed = true
+			Err(e)
+		},
+	}
+}
+
+// VarChar lends the text of column index from the driver's buffer, until
+// the row's next read.
+func (r mut Row<C>) VarChar(index int) Result<ref string, Error> {
+	r.column(index)?
+	if r.connection.IsNull() {
+		return Err(MappingError("NULL read as text"))
+	}
+
+	earlier := r.failed
+	r.failed = true // until the read is seen to succeed: the text lent holds the row
+	return match r.connection.ReadVarChar() {
+		Ok(text) => {
+			r.failed = earlier
+			Ok(text)
+		},
+		Err(e) => Err(e),
+	}
+}
+
+// VarBinary lends the bytes of column index from the driver's buffer,
+// until the row's next read.
+func (r mut Row<C>) VarBinary(index int) Result<ref []byte, Error> {
+	r.column(index)?
+	if r.connection.IsNull() {
+		return Err(MappingError("NULL read as bytes"))
+	}
+
+	earlier := r.failed
+	r.failed = true // until the read is seen to succeed: the bytes lent hold the row
+	return match r.connection.ReadVarBinary() {
+		Ok(bytes) => {
+			r.failed = earlier
+			Ok(bytes)
+		},
+		Err(e) => Err(e),
+	}
+}
+
+// column moves the driver to column index, and records a failure.
+func (r mut Row<C>) column(index int) Result<(), Error> {
+	return match r.connection.Column(index) {
+		Ok(_) => Ok(()),
+		Err(e) => {
+			r.failed = true
+			Err(e)
+		},
+	}
+}
+
+// A tracing is a statement's tracer, the number its tracer knows it by,
+// and when it started, kept apart so that a statement with no tracer
+// carries one word, reads no clock and allocates nothing for it.
+struct tracing {
+	traced *traced?
+}
+
+// end tells the tracer how the statement ended.
+func (t ref tracing) end(failure ref (Error?), rows i64) {
+	if each := ref t.traced {
+		each.tracer.Get().StatementEnd(each.span, ref Trace{Elapsed: time.Now().Sub(each.started), Rows: rows, Failure: cloneFailure(failure)})
+	}
+}
+
+// A traced is what a statement with a tracer keeps of its start.
+struct traced {
+	tracer  sync.Arc<Tracer>
+	span    u64
+	started time.Time
+}
+
+// startTracing tells tracer of a statement's start, when there is one.
+func startTracing(tracer ref (sync.Arc<Tracer>?), text ref string) tracing {
+	return match tracer {
+		Some(t) => tracing{traced: Some(&traced{tracer: t.Clone(), span: t.Get().StatementStart(text), started: time.Now()})},
+		None => untraced(),
+	}
+}
+
+// untraced returns the tracing of a statement with no tracer.
+func untraced() tracing {
+	return tracing{traced: None}
+}
+
+// cloneFailure returns a copy of failure, when there is one.
+func cloneFailure(failure ref (Error?)) Error? {
+	return match failure {
+		Some(e) => Some(e.Clone()),
+		None => None,
+	}
+}
+
+// heldOwned returns the lease of a Query, or the failure it kept.
+func heldOwned<C: Connection>(keep lease mut (poolLease<C>?), failure mut (Error?)) Result<mut poolLease<C>, Error> {
+	if kept := take(mut *failure) {
+		if held := mut *lease {
+			held.note(ref kept)
+		}
+
+		return Err(kept)
+	}
+
+	return match mut *lease {
+		Some(held) => Ok(held),
+		None => Err(NewError(ConnectionLost, lostMessage)),
+	}
+}
+
+// heldLent returns the lease of a SessionQuery, or the failure it kept.
+func heldLent<C: Connection>(keep lease mut poolLease<C>, failure mut (Error?)) Result<mut poolLease<C>, Error> {
+	if kept := take(mut *failure) {
+		lease.note(ref kept)
+		return Err(kept)
+	}
+
+	return Ok(lease)
+}
+
+// begin begins a statement on the lease's connection.
+func begin<C: Connection>(lease mut poolLease<C>, text ref string) Result<(), Error> {
+	if lease.state == interrupted {
+		return Err(NewError(Other, interruptedMessage))
+	}
+
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	return connection.Statement(text)
+}
+
+// bindValue gives the lease's connection the next argument.
+func bindValue<V, C: Connection>(lease mut poolLease<C>, value ref V) Result<(), Error> {
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	return writeValue<V, C>(connection, value)
+}
+
+// sendQueued queues the lease's statement and sends it.
+func sendQueued<C: Connection>(lease mut poolLease<C>) Result<(), Error> {
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	connection.Execute()?
+	return connection.Send()
+}
+
+// sendIf sends the lease's statement when send says to: a statement sent
+// alone is sent at its last step, and a batch's statements all at once
+// before their results are read.
+func sendIf<C: Connection>(lease mut poolLease<C>, send bool) Result<(), Error> {
+	if send {
+		return sendQueued(lease)
+	}
+
+	return Ok(())
+}
+
+// advance moves to the next statement's result.
+func advance<C: Connection>(connection mut C) Result<(), Error> {
+	if !connection.NextResult()? {
+		return Err(NewError(Other, noResultMessage))
+	}
+
+	return Ok(())
+}
+
+// openResult moves to the statement's result and matches its columns to
+// the fields of T.
+func openResult<T, C: Connection>(lease mut poolLease<C>) Result<(), Error> {
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	advance(connection)?
+	return matchColumns<T, C>(connection, mut held.table)
+}
+
+// settle records what a failure of the driver's says of the lease,
+// tells the tracer how the statement ended, and returns its outcome. A
+// failure the program's own function returned, fromProgram, says
+// nothing of the connection.
+func settle<R, C: Connection>(lease mut poolLease<C>, outcome Result<R, Error>, trace ref tracing, rows i64, fromProgram bool) Result<R, Error> {
+	match ref outcome {
+		Ok(_) => trace.end(ref None, rows),
+		Err(e) => {
+			if !fromProgram {
+				lease.note(e)
+			}
+
+			trace.end(ref Some(e.Clone()), rows)
+		},
+	}
+
+	return outcome
+}
+
+// failEarly ends a statement that failed before it ran.
+func failEarly<R>(failure Error, trace ref tracing) Result<R, Error> {
+	trace.end(ref Some(failure.Clone()), 0)
+	return Err(failure)
+}
+
+// runStatement runs a statement and returns the rows it affected.
+func runStatement<C: Connection>(held Result<mut poolLease<C>, Error>, trace ref tracing, send bool) Result<i64, Error> {
+	lease := match held {
+		Ok(l) => l,
+		Err(e) => return failEarly(e, trace),
+	}
+
+	var outcome Result<i64, Error> = match sendIf(lease, send) {
+		Ok(_) => countAffected<C>(lease),
+		Err(e) => Err(e),
+	}
+
+	var rows i64 = match ref outcome {
+		Ok(n) => *n,
+		Err(_) => 0,
+	}
+
+	return settle(lease, outcome, trace, rows, false)
+}
+
+// countAffected moves to the statement's result, reads past any rows it
+// gave, and returns the rows it affected.
+func countAffected<C: Connection>(lease mut poolLease<C>) Result<i64, Error> {
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	advance(connection)?
+	for connection.NextRow()? {
+	}
+
+	return Ok(connection.RowsAffected() ?? 0)
+}
+
+// queryOne returns the first row, or NoRows.
+func queryOne<T, C: Connection>(held Result<mut poolLease<C>, Error>, trace ref tracing, send bool) Result<T, Error> {
+	return match queryOptional<T, C>(held, trace, send) {
+		Ok(Some(row)) => Ok(row),
+		Ok(None) => Err(NewError(NoRows, noRowMessage)),
+		Err(e) => Err(e),
+	}
+}
+
+// queryOptional returns the first row, or None.
+func queryOptional<T, C: Connection>(held Result<mut poolLease<C>, Error>, trace ref tracing, send bool) Result<T?, Error> {
+	lease := match held {
+		Ok(l) => l,
+		Err(e) => return failEarly(e, trace),
+	}
+
+	var outcome Result<T?, Error> = match sendIf(lease, send) {
+		Ok(_) => firstRow<T, C>(lease),
+		Err(e) => Err(e),
+	}
+
+	var rows i64 = match ref outcome {
+		Ok(Some(_)) => 1,
+		_ => 0,
+	}
+
+	return settle(lease, outcome, trace, rows, false)
+}
+
+// firstRow runs the statement and reads its first row.
+func firstRow<T, C: Connection>(lease mut poolLease<C>) Result<T?, Error> {
+	openResult<T, C>(lease)?
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	if !connection.NextRow()? {
+		return Ok(None)
+	}
+
+	return Ok(Some(readRow<T, C>(connection, ref held.table)?))
+}
+
+// queryAll returns every row.
+func queryAll<T, C: Connection>(held Result<mut poolLease<C>, Error>, trace ref tracing, send bool) Result<[]T, Error> {
+	lease := match held {
+		Ok(l) => l,
+		Err(e) => return failEarly(e, trace),
+	}
+
+	var outcome Result<[]T, Error> = match sendIf(lease, send) {
+		Ok(_) => everyRow<T, C>(lease),
+		Err(e) => Err(e),
+	}
+
+	var rows i64 = match ref outcome {
+		Ok(all) => i64(len(all)),
+		Err(_) => 0,
+	}
+
+	return settle(lease, outcome, trace, rows, false)
+}
+
+// everyRow runs the statement and reads all its rows.
+func everyRow<T, C: Connection>(lease mut poolLease<C>) Result<[]T, Error> {
+	openResult<T, C>(lease)?
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	rows := []T{}
+	for connection.NextRow()? {
+		rows.Push(readRow<T, C>(connection, ref held.table)?)
+	}
+
+	return Ok(rows)
+}
+
+// queryEach gives each row to f.
+func queryEach<T, C: Connection>(held Result<mut poolLease<C>, Error>, trace ref tracing, send bool, f func(T) Result<(), Error>) Result<(), Error> {
+	lease := match held {
+		Ok(l) => l,
+		Err(e) => return failEarly(e, trace),
+	}
+
+	var count i64 = 0
+	var fromProgram = false
+	var outcome Result<(), Error> = match sendIf(lease, send) {
+		Ok(_) => eachRow<T, C>(lease, f, mut count, mut fromProgram),
+		Err(e) => Err(e),
+	}
+
+	return settle(lease, outcome, trace, count, fromProgram)
+}
+
+// eachRow runs the statement and gives f its rows, counting them.
+func eachRow<T, C: Connection>(lease mut poolLease<C>, f func(T) Result<(), Error>, count mut i64, fromProgram mut bool) Result<(), Error> {
+	openResult<T, C>(lease)?
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	for connection.NextRow()? {
+		row := readRow<T, C>(connection, ref held.table)?
+		match f(row) {
+			Ok(_) => {},
+			Err(e) => {
+				*fromProgram = true
+				return Err(e)
+			},
+		}
+
+		*count += 1
+	}
+
+	return Ok(())
+}
+
+// queryEachRow lends f each row.
+func queryEachRow<C: Connection>(held Result<mut poolLease<C>, Error>, trace ref tracing, send bool, f func(row mut Row<C>) Result<(), Error>) Result<(), Error> {
+	lease := match held {
+		Ok(l) => l,
+		Err(e) => return failEarly(e, trace),
+	}
+
+	var count i64 = 0
+	var fromProgram = false
+	var outcome Result<(), Error> = match sendIf(lease, send) {
+		Ok(_) => lendRows<C>(lease, f, mut count, mut fromProgram),
+		Err(e) => Err(e),
+	}
+
+	return settle(lease, outcome, trace, count, fromProgram)
+}
+
+// lendRows moves to the statement's result and lends f its rows,
+// counting them.
+func lendRows<C: Connection>(lease mut poolLease<C>, f func(row mut Row<C>) Result<(), Error>, count mut i64, fromProgram mut bool) Result<(), Error> {
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	advance(connection)?
+	var row = Row<C>{connection: connection, failed: false}
+	for row.connection.NextRow()? {
+		match f(mut row) {
+			Ok(_) => {},
+			Err(e) => {
+				*fromProgram = !row.failed
+				return Err(e)
+			},
+		}
+
+		*count += 1
+	}
+
+	return Ok(())
+}

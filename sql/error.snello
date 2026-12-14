@@ -1,0 +1,185 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+// The length of an SQLSTATE, and of its class, the two characters a
+// code begins with.
+const codeLength = 5
+const classLength = 2
+
+// The SQLSTATE classes and codes a Kind is read from, as the SQL
+// standard defines them: no data, connection exception, data
+// exception, integrity constraint violation, invalid authorization
+// specification, the serialization failure and the integrity constraint
+// violation of the transaction rollback class, and syntax error or
+// access rule violation.
+const noDataCode = "02000"
+const connectionClass = "08"
+const dataClass = "22"
+const integrityClass = "23"
+const authorizationClass = "28"
+const serializationCode = "40001"
+const rollbackIntegrityCode = "40002"
+const syntaxClass = "42"
+
+// The prefix of every message an Error writes.
+const messagePrefix = "sql: "
+
+// Kind is what went wrong: read from a failure's SQLSTATE by its class,
+// as the SQL standard groups the codes, or set by this package and by a
+// driver for a failure the standard gives no code, or one its database
+// reports with a code of its own.
+enum Kind impl Copy, Clone, Eq {
+	NoRows         // SQLSTATE 02000, no data: One found no row
+	ConnectionLost // class 08, connection exception, or a socket that failed: the statement may not have run
+	Data           // class 22, data exception: a value out of range, a division by zero, an argument its place cannot hold
+	Integrity      // class 23 and 40002, integrity constraint violation: a key, unique, foreign or check constraint
+	Authorization  // class 28, invalid authorization specification: the login was refused
+	Serialization  // 40001, serialization failure: the transaction lost to another and may be run again
+	Syntax         // class 42, syntax error or access rule violation: a mistake in the statement, a missing table, a denied privilege
+	Cancelled      // the task's scope was cancelled
+	TimedOut       // a deadline of task.Within, or the pool's AcquireTimeout, passed
+	Mapping        // a column and a field that do not meet, NULL into a field that is no option
+	Other          // any other failure
+}
+
+// Diagnostics are the condition information the SQL standard's
+// diagnostics area holds of a failure, each empty when the database
+// gave none: the SQLSTATE Code, the MessageText, and the Schema, Table,
+// Column and Constraint the failure names.
+struct Diagnostics impl Clone {
+	Code        string
+	MessageText string
+	Schema      string
+	Table       string
+	Column      string
+	Constraint  string
+}
+
+// An Error is a failure of a statement, of the pool or of a driver: its
+// Kind, and its Diagnostics. It is two words, its diagnostics kept apart
+// and made only when a failure happens, so that every Result a
+// statement's calls return stays small on the path that succeeds.
+struct Error impl Error, Clone {
+	kind        Kind
+	diagnostics *Diagnostics
+}
+
+// ErrorOf returns the Error of kind with diagnostics: what a driver
+// makes of a failure its database reported, with the Kind KindOf reads
+// from the code, or the one a code of its database's own stands for.
+func ErrorOf(kind Kind, diagnostics Diagnostics) Error {
+	return Error{kind: kind, diagnostics: &diagnostics}
+}
+
+// DatabaseError returns the Error of a failure a database reported with
+// code, its SQLSTATE, and message, its Kind read from the code.
+func DatabaseError(code ref string, message ref string) Error {
+	return ErrorOf(KindOf(code), Diagnostics{Code: code.Clone(), MessageText: message.Clone(), Schema: "", Table: "", Column: "", Constraint: ""})
+}
+
+// NewError returns an Error of kind with message and no SQLSTATE, for a
+// failure no database reported: a lost connection, a cancelled task.
+func NewError(kind Kind, message ref string) Error {
+	return ErrorOf(kind, Diagnostics{Code: "", MessageText: message.Clone(), Schema: "", Table: "", Column: "", Constraint: ""})
+}
+
+// MappingError returns an Error of kind Mapping with message: a column
+// and a field that do not meet.
+func MappingError(message ref string) Error {
+	return NewError(Mapping, message)
+}
+
+// KindOf returns the Kind of a failure with SQLSTATE code, by the
+// classes and codes the SQL standard defines, or Other for any other.
+func KindOf(code ref string) Kind {
+	if len(code) != codeLength {
+		return Other
+	}
+
+	class := code[0:classLength]
+	return match {
+		*code == noDataCode => NoRows,
+		*code == serializationCode => Serialization,
+		*code == rollbackIntegrityCode => Integrity,
+		class == connectionClass => ConnectionLost,
+		class == dataClass => Data,
+		class == integrityClass => Integrity,
+		class == authorizationClass => Authorization,
+		class == syntaxClass => Syntax,
+		_ => Other,
+	}
+}
+
+// Kind returns what went wrong.
+func (e ref Error) Kind() Kind {
+	return e.kind
+}
+
+// Diagnostics returns the condition information of the failure.
+func (e ref Error) Diagnostics() ref Diagnostics {
+	return ref *e.diagnostics
+}
+
+// Code returns the failure's SQLSTATE, or "" when it has none.
+func (e ref Error) Code() ref string {
+	return ref e.diagnostics.Code
+}
+
+// MessageText returns what the database or the package said of the
+// failure.
+func (e ref Error) MessageText() ref string {
+	return ref e.diagnostics.MessageText
+}
+
+// Schema returns the schema the failure names, or "".
+func (e ref Error) Schema() ref string {
+	return ref e.diagnostics.Schema
+}
+
+// Table returns the table the failure names, or "".
+func (e ref Error) Table() ref string {
+	return ref e.diagnostics.Table
+}
+
+// Column returns the column the failure names, or "": the database's,
+// or the column a value read into a field came from.
+func (e ref Error) Column() ref string {
+	return ref e.diagnostics.Column
+}
+
+// Constraint returns the constraint the failure names, or "": the key,
+// unique, foreign or check constraint an Integrity failure broke.
+func (e ref Error) Constraint() ref string {
+	return ref e.diagnostics.Constraint
+}
+
+// Error returns the message, and its SQLSTATE when it has one:
+// sql: duplicate key value violates unique constraint "items_pkey" (SQLSTATE 23505).
+func (e ref Error) Error() string {
+	if len(e.diagnostics.Code) == 0 {
+		return messagePrefix + e.diagnostics.MessageText
+	}
+
+	return messagePrefix + e.diagnostics.MessageText + " (SQLSTATE " + e.diagnostics.Code + ")"
+}
+
+// IsRetryable reports whether the transaction the failure ended may be
+// run again and succeed: a serialization failure.
+func (e ref Error) IsRetryable() bool {
+	return e.kind == Serialization
+}
+
+// inColumn returns the error with the column it happened in named, when
+// it names none.
+func (e Error) inColumn(name ref string) Error {
+	var named = e
+	if len(named.diagnostics.Column) == 0 {
+		named.diagnostics.Column = name.Clone()
+		named.diagnostics.MessageText = named.diagnostics.MessageText + " (column " + name + ")"
+	}
+
+	return named
+}

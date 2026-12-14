@@ -1,0 +1,331 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"expect"
+	"testing"
+	"time"
+
+	"x/sql"
+)
+
+// The statements the benchmarks run, and how many rows the one that
+// reads them all gives.
+const selectOne = "select id, name, price, stock from products where id = ?"
+const selectAll = "select id, name, price, stock from products"
+const updatePrice = "update products set price = ? where id = ?"
+const allRows = 1000
+
+// The columns of a product, and the column that is NULL in every other
+// row.
+const columnCount = 4
+const stockColumn = 3
+
+// A product, its fields read from the columns of their names.
+struct Product {
+	ID    i64
+	Name  string
+	Price sql.Decimal
+	Stock i64?
+}
+
+// A connector of fixed connections.
+struct fixedConnector impl sql.Connector<fixedConnection> {}
+
+func (c ref fixedConnector) Connect() Result<fixedConnection, sql.Error> {
+	return Ok(fixedConnection{
+		columns: []string{"id", "name", "price", "stock"},
+		name: "a product's name",
+		price: "12.50",
+		rows: 0,
+		row: -1,
+		column: 0,
+		queued: 0,
+		pending: 0,
+		reads: false,
+		arguments: 0,
+	})
+}
+
+// A connection that holds its rows in memory and does nothing else: a
+// statement that reads products gives one row or allRows of them, the
+// stock NULL in every other row, and any other statement affects one
+// row.
+struct fixedConnection impl sql.Connection {
+	columns   []string
+	name      string
+	price     string
+	rows      int
+	row       int
+	column    int
+	queued    int
+	pending   int
+	reads     bool
+	arguments int
+}
+
+func (c mut fixedConnection) Statement(text ref string) Result<(), sql.Error> {
+	c.reads = *text != updatePrice
+	c.rows = match {
+		*text == selectAll => allRows,
+		*text == selectOne => 1,
+		_ => 0,
+	}
+
+	return Ok(())
+}
+
+func (c mut fixedConnection) Execute() Result<(), sql.Error> {
+	c.queued += 1
+	return Ok(())
+}
+
+func (c mut fixedConnection) Send() Result<(), sql.Error> {
+	c.pending += c.queued
+	c.queued = 0
+	return Ok(())
+}
+
+func (c mut fixedConnection) NextResult() Result<bool, sql.Error> {
+	if c.pending == 0 {
+		return Ok(false)
+	}
+
+	c.pending -= 1
+	c.row = -1
+	return Ok(true)
+}
+
+func (c ref fixedConnection) Columns() int {
+	return if c.reads { columnCount } else { 0 }
+}
+
+func (c ref fixedConnection) ColumnName(index int) ref string {
+	return ref c.columns[index]
+}
+
+func (c ref fixedConnection) ColumnTypeName(index int) ref string {
+	return ref c.columns[index]
+}
+
+func (c mut fixedConnection) NextRow() Result<bool, sql.Error> {
+	if c.row+1 >= c.rows {
+		return Ok(false)
+	}
+
+	c.row += 1
+	return Ok(true)
+}
+
+func (c ref fixedConnection) RowsAffected() i64? {
+	return Some(if c.reads { i64(c.rows) } else { 1 })
+}
+
+func (c mut fixedConnection) Column(index int) Result<(), sql.Error> {
+	c.column = index
+	return Ok(())
+}
+
+func (c mut fixedConnection) IsNull() bool {
+	return c.column == stockColumn && c.row%2 == 0
+}
+
+func (c mut fixedConnection) ReadBigInt() Result<i64, sql.Error> {
+	return Ok(i64(c.row * (c.column + 1)))
+}
+
+func (c mut fixedConnection) ReadVarChar() Result<ref string, sql.Error> {
+	return Ok(ref c.name)
+}
+
+func (c mut fixedConnection) ReadNumeric() Result<ref string, sql.Error> {
+	return Ok(ref c.price)
+}
+
+func (c mut fixedConnection) ReadBoolean() Result<bool, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadDouble() Result<f64, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadVarBinary() Result<ref []byte, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadDate() Result<time.PlainDate, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadTime() Result<time.PlainTime, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadTimestamp() Result<time.PlainDateTime, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadTimestampWithTimeZone() Result<time.Time, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadIntervalYearToMonth() Result<i64, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadIntervalDayToSecond() Result<time.Duration, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadValue() Result<sql.Value, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadArray() Result<int, sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) ReadArrayEnd() Result<(), sql.Error> {
+	return Err(unsupported())
+}
+
+func (c mut fixedConnection) WriteNull() Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteBoolean(value bool) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteBigInt(value i64) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteDouble(value f64) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteNumeric(value ref string) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteVarChar(value ref string) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteVarBinary(value ref []byte) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteDate(value time.PlainDate) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteTime(value time.PlainTime) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteTimestamp(value time.PlainDateTime) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteTimestampWithTimeZone(value time.Time) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteIntervalYearToMonth(months i64) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) WriteIntervalDayToSecond(value time.Duration) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) BeginArray(length int) Result<(), sql.Error> {
+	return c.take()
+}
+
+func (c mut fixedConnection) EndArray() Result<(), sql.Error> {
+	return Ok(())
+}
+
+func (c mut fixedConnection) Defer(text ref string) {}
+
+func (c mut fixedConnection) Reset() {}
+
+func (c mut fixedConnection) Alive() bool {
+	return true
+}
+
+func (c mut fixedConnection) Cancel() {}
+
+// take counts an argument.
+func (c mut fixedConnection) take() Result<(), sql.Error> {
+	c.arguments += 1
+	return Ok(())
+}
+
+// unsupported is the failure of a read the benchmarks never make.
+func unsupported() sql.Error {
+	return sql.MappingError("the benchmarks' driver reads no such type")
+}
+
+// open returns a pool over the fixed driver.
+func open() sql.DB<fixedConnection> {
+	return sql.Open(fixedConnector{}, sql.Settings{})
+}
+
+// BenchmarkOne reads one row by its key into a struct, from the pool.
+func BenchmarkOne() {
+	db := open()
+	id := 7
+	testing.ReportAllocs()
+	for testing.Loop() {
+		product := expect.IsOk(db.Query(selectOne).Bind(ref id).One<Product>())
+		_ = product
+	}
+}
+
+// BenchmarkAll reads allRows rows into a slice of structs.
+func BenchmarkAll() {
+	db := open()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		products := expect.IsOk(db.Query(selectAll).All<Product>())
+		_ = products
+	}
+}
+
+// BenchmarkEachRow reads allRows rows lent, a number and the length of a
+// text from each, with nothing copied.
+func BenchmarkEachRow() {
+	db := open()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		var total i64 = 0
+		outcome := db.Query(selectAll).EachRow(func(row mut sql.Row<fixedConnection>) Result<(), sql.Error> {
+			total += row.Get<i64>(0)?
+			total += i64(len(row.VarChar(1)?))
+			return Ok(())
+		})
+
+		_ = expect.IsOk(outcome)
+		_ = total
+	}
+}
+
+// BenchmarkExec runs a statement of two arguments that changes a row.
+func BenchmarkExec() {
+	db := open()
+	price := sql.Decimal("9.99")
+	id := 7
+	testing.ReportAllocs()
+	for testing.Loop() {
+		affected := expect.IsOk(db.Exec(updatePrice).Bind(ref price).Bind(ref id).Run())
+		_ = affected
+	}
+}

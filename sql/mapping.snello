@@ -1,0 +1,316 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"math"
+	"strconv"
+	"time"
+
+	"uuid"
+)
+
+// The months of a year, which an INTERVAL YEAR TO MONTH counts in.
+const monthsInYear i64 = 12
+
+// The distance from an upper-case ASCII letter to its lower case.
+const caseDistance byte = 'a' - 'A'
+
+// The index a field's entry in a column table holds when no column
+// fills the field, which then takes its default.
+const noColumn = -1
+
+// writeValue gives value to w as the SQL type its Snello type stands
+// for: a type of the program's own through Encode, NULL for None, an
+// array for a slice, and refuses where the program is compiled a type
+// with no SQL type.
+func writeValue<V, W: Writer>(w mut W, value ref V) Result<(), Error> {
+	return match V {
+		Encode => writeEncoded(w, ref value.EncodeSQL()?),
+		Value => writeEncoded(w, value),
+		bool => w.WriteBoolean(*value),
+		i8 | i16 | i32 | i64 | int | u8 | u16 | u32 => w.WriteBigInt(i64(*value)),
+		u64 | uint => {
+			if u64(*value) > u64(math.MaxInt64) {
+				return Err(NewError(Data, "an unsigned integer larger than the largest BIGINT"))
+			}
+
+			w.WriteBigInt(i64(*value))
+		},
+		f32 | f64 => w.WriteDouble(f64(*value)),
+		Decimal => w.WriteNumeric(string(value)),
+		string => w.WriteVarChar(value),
+		[]byte => w.WriteVarBinary(value),
+		time.PlainDate => w.WriteDate(*value),
+		time.PlainTime => w.WriteTime(*value),
+		time.PlainDateTime => w.WriteTimestamp(*value),
+		time.Time => w.WriteTimestampWithTimeZone(*value),
+		time.Period => {
+			if value.Days != 0 {
+				return Err(NewError(Data, "an INTERVAL YEAR TO MONTH holds no days"))
+			}
+
+			w.WriteIntervalYearToMonth(i64(value.Years)*monthsInYear + i64(value.Months))
+		},
+		time.Duration => w.WriteIntervalDayToSecond(*value),
+		uuid.UUID => w.WriteVarChar(ref value.String()),
+		E? => match value {
+			Some(inner) => writeValue<E, W>(w, inner),
+			None => w.WriteNull(),
+		},
+		[]E => {
+			w.BeginArray(len(value))?
+			for i := 0; i < len(value); i++ {
+				writeValue<E, W>(w, ref value[i])?
+			}
+
+			w.EndArray()
+		},
+		_ => refuse("sql writes a bool, a number, sql.Decimal, a string, []byte, a time of package time, uuid.UUID, an option or a slice of one, sql.Value, or a type that implements sql.Encode"),
+	}
+}
+
+// writeEncoded gives w the value a Value holds.
+func writeEncoded<W: Writer>(w mut W, value ref Value) Result<(), Error> {
+	return match value {
+		Null => w.WriteNull(),
+		Boolean(b) => w.WriteBoolean(*b),
+		BigInt(n) => w.WriteBigInt(*n),
+		Double(f) => w.WriteDouble(*f),
+		Numeric(text) => w.WriteNumeric(text),
+		VarChar(text) => w.WriteVarChar(text),
+		VarBinary(bytes) => w.WriteVarBinary(bytes),
+		Date(d) => w.WriteDate(*d),
+		Time(t) => w.WriteTime(*t),
+		Timestamp(t) => w.WriteTimestamp(*t),
+		TimestampWithTimeZone(t) => w.WriteTimestampWithTimeZone(*t),
+		IntervalYearToMonth(months) => w.WriteIntervalYearToMonth(*months),
+		IntervalDayToSecond(d) => w.WriteIntervalDayToSecond(*d),
+	}
+}
+
+// readValue reads the value of type V the column or the array element
+// c is at holds: None for NULL into an option, and an error of kind
+// Mapping for NULL into any other type.
+func readValue<V, C: Connection>(c mut C) Result<V, Error> {
+	return match V {
+		E? => {
+			if c.IsNull() {
+				return Ok(None)
+			}
+
+			Ok(Some(readValue<E, C>(c)?))
+		},
+		_ => {
+			if c.IsNull() {
+				return Err(MappingError("NULL read into a field that is no option"))
+			}
+
+			readPresent<V, C>(c)
+		},
+	}
+}
+
+// readPresent reads a value of type V that is not NULL.
+func readPresent<V, C: Connection>(c mut C) Result<V, Error> {
+	return match V {
+		Decode => V.DecodeSQL(c.ReadValue()?),
+		Value => c.ReadValue(),
+		bool => c.ReadBoolean(),
+		i8 => Ok(i8(readInteger(c, i64(math.MinInt8), i64(math.MaxInt8))?)),
+		i16 => Ok(i16(readInteger(c, i64(math.MinInt16), i64(math.MaxInt16))?)),
+		i32 => Ok(i32(readInteger(c, i64(math.MinInt32), i64(math.MaxInt32))?)),
+		i64 | int => Ok(V(c.ReadBigInt()?)),
+		u8 => Ok(u8(readInteger(c, 0, i64(math.MaxUint8))?)),
+		u16 => Ok(u16(readInteger(c, 0, i64(math.MaxUint16))?)),
+		u32 => Ok(u32(readInteger(c, 0, i64(math.MaxUint32))?)),
+		u64 | uint => Ok(V(readInteger(c, 0, math.MaxInt64)?)),
+		f64 => c.ReadDouble(),
+		f32 => {
+			value := c.ReadDouble()?
+			if !math.IsInf(value, 0) && (value > f64(math.MaxFloat32) || value < -f64(math.MaxFloat32)) {
+				return Err(MappingError("the value is out of the range of its field"))
+			}
+
+			Ok(f32(value))
+		},
+		Decimal => Ok(Decimal(c.ReadNumeric()?.Clone())),
+		string => Ok(c.ReadVarChar()?.Clone()),
+		[]byte => Ok(c.ReadVarBinary()?.Clone()),
+		time.PlainDate => c.ReadDate(),
+		time.PlainTime => c.ReadTime(),
+		time.PlainDateTime => c.ReadTimestamp(),
+		time.Time => c.ReadTimestampWithTimeZone(),
+		time.Period => {
+			months := c.ReadIntervalYearToMonth()?
+			Ok(time.Period{Years: int(months / monthsInYear), Months: int(months % monthsInYear), Days: 0})
+		},
+		time.Duration => c.ReadIntervalDayToSecond(),
+		uuid.UUID => match uuid.Parse(c.ReadVarChar()?) {
+			Ok(id) => Ok(id),
+			Err(e) => Err(MappingError("the column holds no UUID: " + e.Error())),
+		},
+		[]E => {
+			length := c.ReadArray()?
+			elements := []E{}
+			for i := 0; i < length; i++ {
+				elements.Push(readValue<E, C>(c)?)
+			}
+
+			c.ReadArrayEnd()?
+			Ok(elements)
+		},
+		_ => refuse("sql reads a bool, a number, sql.Decimal, a string, []byte, a time of package time, uuid.UUID, an option or a slice of one, sql.Value, or a type that implements sql.Decode"),
+	}
+}
+
+// readInteger reads an exact number that lies between least and most,
+// or says it is too large for its field.
+func readInteger<C: Connection>(c mut C, least i64, most i64) Result<i64, Error> {
+	n := c.ReadBigInt()?
+	if n < least || n > most {
+		return Err(MappingError("the value is out of the range of its field"))
+	}
+
+	return Ok(n)
+}
+
+// matchColumns fills table with the column each field of T is read
+// from, noColumn for a field no column fills that declares a default,
+// and refuses a field no column fills with no default, or a column no
+// field takes. A T that is no struct, or a struct the mapping reads as
+// one value, takes a result of one column.
+func matchColumns<T, C: Connection>(c ref C, table mut []int) Result<(), Error> {
+	table.Clear()
+	match T {
+		Decode => return matchOneColumn(c, table),
+		uuid.UUID | time.PlainDate | time.PlainTime | time.PlainDateTime | time.Time | time.Period => return matchOneColumn(c, table),
+		struct => {
+			for f := range fields(T) {
+				name := columnName(attr(f, Column), f.name)
+				index := findColumn(c, ref name)
+				if index == noColumn && f.default.IsNone() {
+					return Err(MappingError("no column " + name + " for the field " + f.name + ", which has no default"))
+				}
+
+				table.Push(index)
+			}
+
+			for i := 0; i < c.Columns(); i++ {
+				if !table.Contains(i) {
+					return Err(MappingError("no field takes the column " + c.ColumnName(i)))
+				}
+			}
+		},
+		_ => return matchOneColumn(c, table),
+	}
+
+	return Ok(())
+}
+
+// matchOneColumn fills table for a result read into one value, which
+// takes a result of one column alone.
+func matchOneColumn<C: Connection>(c ref C, table mut []int) Result<(), Error> {
+	if c.Columns() != 1 {
+		return Err(MappingError("a result of " + strconv.Itoa(c.Columns()) + " columns read into one value"))
+	}
+
+	table.Push(0)
+	return Ok(())
+}
+
+// readRow reads the row c is at into a T, each field from the column
+// table gives it; a type the mapping reads as one value, a struct of
+// package time or uuid.UUID among them, from the one column.
+func readRow<T, C: Connection>(c mut C, table ref []int) Result<T, Error> {
+	return match T {
+		Decode => readField<T, C>(c, 0, None),
+		uuid.UUID | time.PlainDate | time.PlainTime | time.PlainDateTime | time.Time | time.Period => readField<T, C>(c, 0, None),
+		struct => {
+			cursor := 0
+			Ok(T{ for f := range fields(T) {
+				[f]: readField<f.type, C>(c, nextColumn(table, mut cursor), f.default)?
+			} })
+		},
+		_ => readField<T, C>(c, 0, None),
+	}
+}
+
+// readField reads the value of a field from column index, or gives the
+// field its default when no column fills it, naming the column in an
+// error.
+func readField<V, C: Connection>(c mut C, index int, fallback V?) Result<V, Error> {
+	if index == noColumn {
+		return match fallback {
+			Some(v) => Ok(v),
+			None => Err(MappingError("no column for a field with no default")),
+		}
+	}
+
+	c.Column(index)?
+	return match readValue<V, C>(c) {
+		Ok(v) => Ok(v),
+		Err(e) => Err(e.inColumn(c.ColumnName(index))),
+	}
+}
+
+// columnName returns the column a field is read from: the name
+// sql.Column gives it, or the one it is declared with.
+func columnName(given Column?, declared string) string {
+	return match given {
+		Some(name) => string(name),
+		None => declared,
+	}
+}
+
+// findColumn returns the index of the column named name, compared
+// without regard to ASCII case, or noColumn.
+func findColumn<C: Connection>(c ref C, name ref string) int {
+	for i := 0; i < c.Columns(); i++ {
+		if equalIgnoringCase(c.ColumnName(i), name) {
+			return i
+		}
+	}
+
+	return noColumn
+}
+
+// nextColumn returns the column the next field reads from table, and
+// moves cursor on to the field after it.
+func nextColumn(table ref []int, cursor mut int) int {
+	at := *cursor
+	*cursor += 1
+	if at >= len(table) {
+		return noColumn
+	}
+
+	return table[at]
+}
+
+// equalIgnoringCase reports whether a and b are the same text when ASCII
+// letters are compared without regard to case.
+func equalIgnoringCase(a ref string, b ref string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for i := 0; i < len(a); i++ {
+		if lowerASCII(a[i]) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// lowerASCII returns c in lower case when it is an upper-case ASCII
+// letter, and c otherwise.
+func lowerASCII(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + caseDistance
+	}
+
+	return c
+}

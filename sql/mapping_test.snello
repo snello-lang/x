@@ -1,0 +1,248 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"math"
+	"time"
+
+	"sql"
+	"sql/sqltest"
+	"uuid"
+)
+
+// The statements the mapping's tests script.
+const selectTypes = "select * from types"
+const insertTypes = "insert into types values (?)"
+const selectOne = "select value from one"
+
+// A row of every type the mapping reads.
+struct Every {
+	Flag     bool
+	Small    i8
+	Medium   i32
+	Large    i64
+	Unsigned u16
+	Ratio    f32
+	Exact    sql.Decimal
+	Text     string
+	Bytes    []byte
+	Day      time.PlainDate
+	Clock    time.PlainTime
+	Moment   time.PlainDateTime
+	Instant  time.Time
+	Span     time.Period
+	Elapsed  time.Duration
+	ID       uuid.UUID
+	Missing  string?
+	Tags     []string
+	Scores   []i64?
+}
+
+// The id every row of the tests holds.
+const exampleID = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"
+
+// everyRow returns a row of a value for each field of Every.
+func everyRow() sqltest.Response {
+	day := time.PlainDate.Of(2026, time.March, 14) ?? return sqltest.Affected(0)
+	clock := time.PlainTime.Of(9, 30, 0, 0) ?? return sqltest.Affected(0)
+	moment := time.PlainDateTime.Of(2026, time.March, 14, 9, 30, 0, 0) ?? return sqltest.Affected(0)
+	instant := time.Date(2026, time.March, 14, 9, 30, 0, 0) ?? return sqltest.Affected(0)
+	return sqltest.Rows(
+		[]string{"flag", "small", "medium", "large", "unsigned", "ratio", "exact", "text", "bytes", "day", "clock", "moment", "instant", "span", "elapsed", "id", "missing", "tags", "scores"},
+		[][]sqltest.Cell{{
+			sqltest.Of(sql.Boolean(true)),
+			sqltest.Of(sql.BigInt(-7)),
+			sqltest.Of(sql.BigInt(70000)),
+			sqltest.Of(sql.BigInt(math.MaxInt64)),
+			sqltest.Of(sql.BigInt(65535)),
+			sqltest.Of(sql.Double(0.5)),
+			sqltest.Of(sql.Numeric("3.14")),
+			sqltest.Of(sql.VarChar("words")),
+			sqltest.Of(sql.VarBinary([]byte{1, 2, 3})),
+			sqltest.Of(sql.Date(day)),
+			sqltest.Of(sql.Time(clock)),
+			sqltest.Of(sql.Timestamp(moment)),
+			sqltest.Of(sql.TimestampWithTimeZone(instant)),
+			sqltest.Of(sql.IntervalYearToMonth(14)),
+			sqltest.Of(sql.IntervalDayToSecond(90 * time.Second)),
+			sqltest.Of(sql.VarChar(exampleID)),
+			sqltest.Of(sql.Null),
+			sqltest.ArrayOf([]sqltest.Cell{sqltest.Of(sql.VarChar("a")), sqltest.Of(sql.VarChar("b"))}),
+			sqltest.ArrayOf([]sqltest.Cell{sqltest.Of(sql.BigInt(1)), sqltest.Of(sql.Null), sqltest.Of(sql.BigInt(3))}),
+		}},
+	)
+}
+
+// Every type is read from its column: integers narrowed, intervals made
+// periods and durations, a UUID parsed from its text, NULL None, arrays
+// slices with NULL elements None.
+func TestReadEveryType() {
+	script := sqltest.New()
+	script.On(selectTypes, everyRow())
+	db := open(ref script)
+	every := expect.IsOk(db.Query(selectTypes).One<Every>())
+
+	expect.True(every.Flag)
+	expect.Equal(ref every.Small, ref -7)
+	expect.Equal(ref every.Medium, ref 70000)
+	expect.Equal(ref every.Large, ref math.MaxInt64)
+	expect.Equal(ref every.Unsigned, ref 65535)
+	expect.Equal(ref every.Ratio, ref 0.5)
+	expect.EqualText(ref string(every.Exact), "3.14")
+	expect.EqualText(ref every.Text, "words")
+	expect.EqualSlice(ref every.Bytes, ref []byte{1, 2, 3})
+	expect.Equal(ref every.Day.Year(), ref 2026)
+	expect.Equal(ref every.Clock.Hour(), ref 9)
+	expect.Equal(ref every.Moment.Date().Day(), ref 14)
+	expect.Equal(ref every.Instant.Minute(), ref 30)
+	expect.Equal(ref every.Span.Years, ref 1)
+	expect.Equal(ref every.Span.Months, ref 2)
+	expect.Equal(ref every.Elapsed, ref 90*time.Second)
+	expect.EqualText(ref every.ID.String(), exampleID)
+	expect.IsNone(every.Missing)
+	expect.EqualSlice(ref every.Tags, ref []string{"a", "b"})
+	expect.Len(ref every.Scores, 3)
+	expect.IsNone(every.Scores[1])
+}
+
+// A row of every type the mapping writes, given as the arguments of one
+// statement.
+func TestWriteEveryType() {
+	script := sqltest.New()
+	script.On(insertTypes, sqltest.Affected(1))
+	db := open(ref script)
+	id := expect.IsOk(uuid.Parse(exampleID))
+	period := time.Period{Years: 2, Months: 3, Days: 0}
+	elapsed := 5 * time.Minute
+	tags := []string{"x"}
+	var missing string? = None
+	var small u32 = 4000000000
+	_ = expect.IsOk(db.Exec(insertTypes).Bind(ref id).Bind(ref period).Bind(ref elapsed).Bind(ref tags).Bind(ref missing).Bind(ref small).Run())
+
+	ran := script.Ran()
+	arguments := ref ran[0].Arguments
+	expect.Len(arguments, 6)
+	expectVarChar(ref arguments[0], exampleID)
+	expectValue(ref arguments[1], func(value ref sql.Value) bool {
+		return match value {
+			sql.IntervalYearToMonth(months) => *months == 27,
+			_ => false,
+		}
+	})
+
+	expectValue(ref arguments[2], func(value ref sql.Value) bool {
+		return match value {
+			sql.IntervalDayToSecond(d) => *d == 5*time.Minute,
+			_ => false,
+		}
+	})
+
+	match ref arguments[3] {
+		sqltest.ArrayOf(elements) => {
+			expect.Len(elements, 1)
+			expectVarChar(ref elements[0], "x")
+		},
+		_ => expect.Fail("a slice was not given as an array"),
+	}
+
+	expectValue(ref arguments[4], func(value ref sql.Value) bool {
+		return match value {
+			sql.Null() => true,
+			_ => false,
+		}
+	})
+
+	expectValue(ref arguments[5], func(value ref sql.Value) bool {
+		return match value {
+			sql.BigInt(n) => *n == 4000000000,
+			_ => false,
+		}
+	})
+}
+
+// An unsigned integer above the largest BIGINT, and a period with days,
+// are refused with Data before anything is sent.
+func TestWriteRefusesWhatSQLCannotHold() {
+	script := sqltest.New()
+	script.On(insertTypes, sqltest.Affected(1))
+	db := open(ref script)
+
+	var huge u64 = math.MaxUint64
+	expect.Equal(ref expect.IsErr(db.Exec(insertTypes).Bind(ref huge).Run()).Kind(), ref sql.Data)
+
+	days := time.Period{Years: 0, Months: 1, Days: 2}
+	expect.Equal(ref expect.IsErr(db.Exec(insertTypes).Bind(ref days).Run()).Kind(), ref sql.Data)
+	expect.Len(ref script.Ran(), 0)
+}
+
+// A value too large for its field, NULL into a field that is no option,
+// and a column of another type are Mapping failures naming the column.
+func TestReadRefusals() {
+	script := sqltest.New()
+	db := open(ref script)
+
+	script.On(selectOne, oneValue(sql.BigInt(300)))
+	failure := expect.IsErr(db.Query(selectOne).One<i8>())
+	expect.Equal(ref failure.Kind(), ref sql.Mapping)
+	expect.EqualText(failure.Column(), "value")
+
+	script.On(selectOne, oneValue(sql.Null))
+	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<string>()).Kind(), ref sql.Mapping)
+	expect.IsNone(expect.IsOk(db.Query(selectOne).One<string?>()))
+
+	script.On(selectOne, oneValue(sql.VarChar("text")))
+	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<i64>()).Kind(), ref sql.Mapping)
+
+	script.On(selectOne, oneValue(sql.Double(1e300)))
+	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<f32>()).Kind(), ref sql.Mapping)
+	script.On(selectOne, oneValue(sql.Double(math.Inf(1))))
+	expect.True(math.IsInf(f64(expect.IsOk(db.Query(selectOne).One<f32>())), 1))
+
+	script.On(selectOne, oneValue(sql.VarChar("no uuid")))
+	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<uuid.UUID>()).Kind(), ref sql.Mapping)
+}
+
+// A struct with a field of a default.
+struct WithDefault {
+	ID    i64
+	Notes string = "none"
+}
+
+// A struct with a field neither a column nor a default fills.
+struct WithoutDefault {
+	ID    i64
+	Notes string
+}
+
+// A field no column fills takes its default, and is refused without one;
+// a column no field takes is refused; one value takes one column alone.
+func TestColumnsAndFields() {
+	script := sqltest.New()
+	script.On(selectOne, sqltest.Rows([]string{"id"}, [][]sqltest.Cell{{sqltest.Of(sql.BigInt(5))}}))
+	db := open(ref script)
+
+	filled := expect.IsOk(db.Query(selectOne).One<WithDefault>())
+	expect.EqualText(ref filled.Notes, "none")
+	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<WithoutDefault>()).Kind(), ref sql.Mapping)
+
+	script.On(selectOne, sqltest.Rows([]string{"id", "extra"}, [][]sqltest.Cell{{sqltest.Of(sql.BigInt(5)), sqltest.Of(sql.BigInt(6))}}))
+	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<WithDefault>()).Kind(), ref sql.Mapping)
+	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<i64>()).Kind(), ref sql.Mapping)
+}
+
+// oneValue returns a result of one row of one column named value.
+func oneValue(value sql.Value) sqltest.Response {
+	return sqltest.Rows([]string{"value"}, [][]sqltest.Cell{{sqltest.Of(value)}})
+}
+
+// expectValue checks that cell is a value that holds says yes to.
+func expectValue(cell ref sqltest.Cell, holds func(ref sql.Value) bool) {
+	match cell {
+		sqltest.Of(value) => expect.True(holds(value)),
+		_ => expect.Fail("the value is an array"),
+	}
+}

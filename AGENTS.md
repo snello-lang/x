@@ -50,6 +50,7 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | `log/` | Structured logging, text and JSON lines: `example_test.snello` its use, `bench/` Snello's rows and their Go twins, zerolog's and `slog`'s |
 | `mime/` | Media types, types by extension, `multipart/` and `quotedprintable/`: `example_test.snello` their use, `testdata/` forms curl and a browser send, with `testdata/capture`, the program that writes them, `bench/` Snello's rows and their Go twins |
 | `regexp/` | Regular expressions in linear time: `example_test.snello` its use, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
+| `sql/` | SQL databases, the interface every driver implements, and `sqltest/`, a driver in memory scripted with each statement's result: `example_test.snello` their use; no driver of a database yet |
 | `toml/` | TOML 1.0.0, read and written: `example_test.snello` its use, `testdata/toml-test` the cases of the official `toml-test` suite with its licence, `bench/` Snello's rows and their Go twins, `BurntSushi/toml` |
 | `url/` | URLs as RFC 3986 defines them, and query strings: `example_test.snello` its use, `bench/` Snello's rows and their Go twins |
 | `uuid/` | UUIDs as RFC 9562 defines them: `example_test.snello` its use, `bench/` Snello's rows and their Go twins, Google's `uuid` |

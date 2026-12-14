@@ -1,0 +1,105 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"time"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// A Conn holds one connection for all its statements, streams rows for a
+// for loop, and resets the session when it is dropped.
+func TestConnHoldsOneConnection() {
+	script := sqltest.New()
+	script.On(selectItems, itemRows())
+	db := open(ref script)
+	{
+		var conn = expect.IsOk(db.Conn())
+		names := []string{}
+		for row := range expect.IsOk(conn.Query(selectItems).Rows<Item>()) {
+			item := expect.IsOk(row)
+			names.Push(item.Name)
+		}
+
+		expect.EqualSlice(ref names, ref []string{"lamp", "desk"})
+		_ = expect.IsOk(conn.Query(selectItems).All<Item>())
+		expect.Equal(ref db.Stats().InUse, ref 1)
+		expect.Equal(ref script.Resets(), ref 0)
+	}
+
+	expect.Equal(ref script.Resets(), ref 1)
+	expect.Equal(ref script.Opened(), ref 1)
+	expect.Equal(ref db.Stats().Idle, ref 1)
+}
+
+// Raw lends the driver's own connection.
+func TestRaw() {
+	script := sqltest.New()
+	db := open(ref script)
+	var conn = expect.IsOk(db.Conn())
+	raw := expect.IsSome(conn.Raw())
+	expect.True(raw.Alive())
+}
+
+// A stream stopped early leaves its rows for the connection's next
+// statement to drop.
+func TestRowsStoppedEarly() {
+	script := sqltest.New()
+	script.On(selectItems, itemRows())
+	db := open(ref script)
+	var conn = expect.IsOk(db.Conn())
+	for row := range expect.IsOk(conn.Query(selectItems).Rows<Item>()) {
+		_ = expect.IsOk(row)
+		break
+	}
+
+	items := expect.IsOk(conn.Query(selectItems).All<Item>())
+	expect.Len(ref items, 2)
+}
+
+// A row of another shape fails as the stream's item, and ends the
+// stream.
+func TestRowsFailure() {
+	script := sqltest.New()
+	script.On(selectItems, sqltest.Rows([]string{"id", "name", "price"}, [][]sqltest.Cell{
+		{sqltest.Of(sql.VarChar("one")), sqltest.Of(sql.VarChar("lamp")), sqltest.Of(sql.Numeric("1"))},
+	}))
+
+	db := open(ref script)
+	var conn = expect.IsOk(db.Conn())
+	var failures = 0
+	for row := range expect.IsOk(conn.Query(selectItems).Rows<Item>()) {
+		match row {
+			Ok(_) => expect.Fail("a row of text read as a number"),
+			Err(e) => {
+				expect.Equal(ref e.Kind(), ref sql.Mapping)
+				failures += 1
+			},
+		}
+	}
+
+	expect.Equal(ref failures, ref 1)
+}
+
+// A connection held across statements counts its idle time from when it
+// is given back, not from when it was taken.
+func TestHeldConnectionIdleFromItsReturn() {
+	script := sqltest.New()
+	script.On(selectItems, itemRows())
+	db := sql.Open(script.Connector(), sql.Settings{MaxConnIdleTime: 50 * time.Millisecond})
+	{
+		var conn = expect.IsOk(db.Conn())
+		for i := 0; i < 10; i++ {
+			_ = expect.IsOk(conn.Query(selectItems).All<Item>())
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	_ = expect.IsOk(db.Query(selectItems).All<Item>())
+	expect.Equal(ref script.Opened(), ref 1)
+}

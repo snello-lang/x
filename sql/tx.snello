@@ -1,0 +1,284 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"strconv"
+	"sync"
+	"time"
+)
+
+// The SQL standard's isolation levels, and the database's own default,
+// which a transaction takes when it names none.
+const DefaultIsolation Isolation = 0
+const ReadUncommitted Isolation = 1
+const ReadCommitted Isolation = 2
+const RepeatableRead Isolation = 3
+const Serializable Isolation = 4
+
+// The SQL standard's transaction statements and the parts they are
+// written with.
+const startTransaction = "START TRANSACTION"
+const isolationLevel = " ISOLATION LEVEL "
+const accessModeSeparator = ","
+const readOnlyMode = " READ ONLY"
+const commitStatement = "COMMIT"
+const rollbackStatement = "ROLLBACK"
+const savepointStatement = "SAVEPOINT "
+const releaseStatement = "RELEASE SAVEPOINT "
+const rollbackToStatement = "ROLLBACK TO SAVEPOINT "
+
+// The names of a transaction's savepoints, one for each depth of
+// nesting.
+const savepointPrefix = "sql_savepoint_"
+
+// An Isolation is one of the SQL standard's isolation levels, which say
+// what a transaction may see of the others running beside it.
+type Isolation int
+
+// TxOptions are how a transaction runs, each with a default: its
+// Isolation, the database's own when DefaultIsolation; ReadOnly, which
+// lets it read and change nothing; and Retries, how many times
+// BeginFunc runs it again after a serialization failure.
+struct TxOptions impl Copy, Clone {
+	Isolation Isolation = DefaultIsolation
+	ReadOnly  bool      = false
+	Retries   int       = 0
+}
+
+// A Tx is a transaction, which holds one connection from Begin to its
+// Commit or Rollback. One dropped without either is rolled back: the
+// drop queues a ROLLBACK on its connection, which runs before the
+// connection's next statement, so a drop does no I/O.
+//
+//	tx := db.Begin()?
+//	tx.Exec("update stock set count = count - 1 where item = ?").Bind(ref item).Run()?
+//	tx.Commit()?
+struct Tx<C: Connection> impl Drop {
+	pool   sync.Arc<pool<C>>
+	lease  poolLease<C>
+	tracer sync.Arc<Tracer>?
+	done   bool
+}
+
+// Begin starts a transaction with the database's own isolation level.
+func (db ref DB<C>) Begin() Result<Tx<C>, Error> {
+	return db.BeginWith(TxOptions{})
+}
+
+// BeginWith starts a transaction as options say, with the SQL standard's
+// START TRANSACTION.
+func (db ref DB<C>) BeginWith(options TxOptions) Result<Tx<C>, Error> {
+	var tx = Tx<C>{pool: db.pool.Clone(), lease: db.pool.Get().acquire()?, tracer: cloneTracer(ref db.tracer), done: false}
+	match runText(mut tx.lease, ref startText(options), ref tx.tracer) {
+		Ok(_) => return Ok(tx),
+		Err(e) => {
+			tx.done = true
+			return Err(e)
+		},
+	}
+}
+
+// BeginFunc runs body in a transaction, commits it when body returns Ok
+// and rolls it back when body returns Err, and returns what body
+// returned. After a serialization failure it runs body again in a new
+// transaction, up to options.Retries times.
+//
+//	total := db.BeginFunc(sql.TxOptions{Isolation: sql.Serializable, Retries: 3}, func(tx mut sql.Tx<C>) Result<i64, sql.Error> {
+//		return tx.Query("select sum(count) from stock").One<i64>()
+//	})?
+func (db ref DB<C>) BeginFunc<R>(options TxOptions, body func(tx mut Tx<C>) Result<R, Error>) Result<R, Error> {
+	var attempt = 0
+	for {
+		var tx = db.BeginWith(options)?
+		failure := match body(mut tx) {
+			Ok(value) => match tx.Commit() {
+				Ok(_) => return Ok(value),
+				Err(e) => e,
+			},
+			Err(e) => {
+				_ = tx.Rollback()
+				e
+			},
+		}
+
+		if !failure.IsRetryable() || attempt >= options.Retries {
+			return Err(failure)
+		}
+
+		attempt += 1
+	}
+}
+
+// Query begins a statement in the transaction, whose rows are read.
+func (tx mut Tx<C>) Query(text ref string) SessionQuery<C> {
+	return newSessionQuery(mut tx.lease, text, ref tx.tracer)
+}
+
+// Exec begins a statement in the transaction that changes rows.
+func (tx mut Tx<C>) Exec(text ref string) SessionQuery<C> {
+	return newSessionQuery(mut tx.lease, text, ref tx.tracer)
+}
+
+// Begin starts a transaction nested in this one: a SAVEPOINT, released
+// by its Commit and rolled back to by its Rollback or its drop.
+func (tx mut Tx<C>) Begin() Result<Savepoint<C>, Error> {
+	return beginSavepoint(mut tx.lease, ref tx.tracer, 1)
+}
+
+// Commit ends the transaction and keeps what it did. When COMMIT fails,
+// whether the transaction ended is not known, so the connection is
+// closed, which ends it on the database, and none is given back with a
+// transaction open.
+func (tx Tx<C>) Commit() Result<(), Error> {
+	var ending = tx
+	return ending.end(commitStatement)
+}
+
+// Rollback ends the transaction and undoes what it did; when ROLLBACK
+// fails, the connection is closed, as for Commit.
+func (tx Tx<C>) Rollback() Result<(), Error> {
+	var ending = tx
+	return ending.end(rollbackStatement)
+}
+
+// Drop queues a ROLLBACK when the transaction was neither committed nor
+// rolled back, and gives the connection back to the pool.
+func (tx mut Tx<C>) Drop() {
+	if !tx.done {
+		if held := mut tx.lease.entry {
+			held.connection.Defer(rollbackStatement)
+		}
+	}
+
+	tx.pool.Get().giveBack(mut tx.lease, time.Now())
+}
+
+// end runs the statement that ends the transaction, and closes the
+// connection when it fails.
+func (tx mut Tx<C>) end(statement ref string) Result<(), Error> {
+	tx.done = true
+	match runText(mut tx.lease, statement, ref tx.tracer) {
+		Ok(_) => return Ok(()),
+		Err(e) => {
+			tx.lease.lose()
+			return Err(e)
+		},
+	}
+}
+
+// A Savepoint is a transaction nested in another, which it borrows: the
+// SQL standard's SAVEPOINT, released by Commit and rolled back to by
+// Rollback or a drop.
+struct Savepoint<C: Connection> impl Drop {
+	lease  mut poolLease<C>
+	tracer sync.Arc<Tracer>?
+	name   string
+	depth  int
+	done   bool
+}
+
+// Query begins a statement in the savepoint's transaction.
+func (s mut Savepoint<C>) Query(text ref string) SessionQuery<C> {
+	return newSessionQuery(s.lease, text, ref s.tracer)
+}
+
+// Exec begins a statement in the savepoint's transaction that changes
+// rows.
+func (s mut Savepoint<C>) Exec(text ref string) SessionQuery<C> {
+	return newSessionQuery(s.lease, text, ref s.tracer)
+}
+
+// Begin starts a savepoint nested in this one.
+func (s mut Savepoint<C>) Begin() Result<Savepoint<C>, Error> {
+	return beginSavepoint(s.lease, ref s.tracer, s.depth+1)
+}
+
+// Commit releases the savepoint, keeping what was done since it.
+func (s Savepoint<C>) Commit() Result<(), Error> {
+	var ending = s
+	ending.done = true
+	runText(ending.lease, ref (releaseStatement + ending.name), ref ending.tracer)?
+	return Ok(())
+}
+
+// Rollback rolls back what was done since the savepoint, and releases it.
+func (s Savepoint<C>) Rollback() Result<(), Error> {
+	var ending = s
+	ending.done = true
+	runText(ending.lease, ref (rollbackToStatement + ending.name), ref ending.tracer)?
+	runText(ending.lease, ref (releaseStatement + ending.name), ref ending.tracer)?
+	return Ok(())
+}
+
+// Drop queues a ROLLBACK TO SAVEPOINT when the savepoint was neither
+// released nor rolled back.
+func (s mut Savepoint<C>) Drop() {
+	if s.done {
+		return
+	}
+
+	if held := mut s.lease.entry {
+		held.connection.Defer(ref (rollbackToStatement + s.name))
+	}
+}
+
+// startText returns the START TRANSACTION statement options ask for, its
+// modes separated by commas as the standard writes them.
+func startText(options TxOptions) string {
+	var text = startTransaction
+	level := isolationName(options.Isolation)
+	if len(level) > 0 {
+		text = text + isolationLevel + level
+	}
+
+	if options.ReadOnly {
+		if len(level) > 0 {
+			text = text + accessModeSeparator
+		}
+
+		text = text + readOnlyMode
+	}
+
+	return text
+}
+
+// isolationName returns the level as the standard writes it, or "" for
+// the database's own.
+func isolationName(level Isolation) string {
+	return match {
+		level == ReadUncommitted => "READ UNCOMMITTED",
+		level == ReadCommitted => "READ COMMITTED",
+		level == RepeatableRead => "REPEATABLE READ",
+		level == Serializable => "SERIALIZABLE",
+		_ => "",
+	}
+}
+
+// beginSavepoint starts the savepoint of depth on the lease's
+// connection.
+func beginSavepoint<C: Connection>(keep lease mut poolLease<C>, tracer ref (sync.Arc<Tracer>?), depth int) Result<Savepoint<C>, Error> {
+	name := savepointPrefix + strconv.Itoa(depth)
+	runText(lease, ref (savepointStatement + name), tracer)?
+	return Ok(Savepoint<C>{lease: lease, tracer: cloneTracer(tracer), name: name, depth: depth, done: false})
+}
+
+// newSessionQuery begins a statement on a connection held across
+// statements.
+func newSessionQuery<C: Connection>(keep lease mut poolLease<C>, text ref string, tracer ref (sync.Arc<Tracer>?)) SessionQuery<C> {
+	trace := startTracing(tracer, text)
+	failure := begin(lease, text).Err()
+	return SessionQuery<C>{lease: lease, failure: failure, trace: trace}
+}
+
+// runText runs a statement with no arguments, traced, and returns the
+// rows it affected.
+func runText<C: Connection>(lease mut poolLease<C>, text ref string, tracer ref (sync.Arc<Tracer>?)) Result<i64, Error> {
+	trace := startTracing(tracer, text)
+	return match begin(lease, text) {
+		Ok(_) => runStatement<C>(Ok(lease), ref trace, true),
+		Err(e) => settle<i64, C>(lease, Err(e), ref trace, 0, false),
+	}
+}

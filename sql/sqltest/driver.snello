@@ -1,0 +1,597 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sqltest
+
+import (
+	"sync"
+	"task"
+	"time"
+
+	"sql"
+)
+
+// How long a waiting statement sleeps between looks at its task.
+const waitStep = time.Millisecond
+
+// The row a result is at before its first NextRow.
+const beforeFirstRow = -1
+
+// A Connector opens the connections of a script, the connector sql.Open
+// takes.
+struct Connector impl sql.Connector<Connection> {
+	state sync.Arc<sync.Mutex<scriptState>>
+}
+
+// Connect opens a connection, or fails with the failure Refuse set.
+func (c ref Connector) Connect() Result<Connection, sql.Error> {
+	guard := c.state.Get().Lock()
+	state := guard.Get()
+	if refusal := ref state.refusal {
+		return Err(refusal.Clone())
+	}
+
+	number := state.opened
+	state.opened += 1
+	return Ok(Connection{
+		state: c.state.Clone(),
+		number: number,
+		text: None,
+		arguments: []Cell{},
+		arrays: [][]Cell{},
+		queue: []Ran{},
+		results: []Response{},
+		columns: []string{},
+		rows: [][]Cell{},
+		affected: None,
+		row: beforeFirstRow,
+		path: []int{},
+		advance: false,
+		deferred: []string{},
+		empty: "",
+	})
+}
+
+// A Connection is a connection of a script: it answers each statement
+// with the response its text is scripted with, and records what ran.
+struct Connection impl sql.Connection, Drop {
+	state     sync.Arc<sync.Mutex<scriptState>>
+	number    int                               // the order it was opened in, which Kill compares
+	text      string?                           // the statement begun
+	arguments []Cell                            // its arguments so far
+	arrays    [][]Cell                          // the arrays being written, innermost last
+	queue     []Ran                             // the statements executed and not yet sent
+	results   []Response                        // the responses sent and not yet read, first first
+	columns   []string                          // the result being read
+	rows      [][]Cell
+	affected  i64?
+	row       int                               // the row being read
+	path      []int                             // where in the row the reader is: a column, then an element of each array
+	advance   bool                              // whether the next read moves to the next element first
+	deferred  []string                          // the statements to run before the next one
+	empty     string                            // what an absent name is lent from
+}
+
+// Statement begins a statement, after dropping what was left of the
+// results before it and running what was deferred; a text no response
+// is scripted for fails with an Error of kind Syntax.
+func (c mut Connection) Statement(text ref string) Result<(), sql.Error> {
+	c.results.Clear()
+	c.closeResult()
+	guard := c.state.Get().Lock()
+	state := guard.Get()
+	for i := 0; i < len(c.deferred); i++ {
+		state.deferred.Push(c.deferred[i].Clone())
+	}
+
+	c.deferred.Clear()
+	if responseOf(ref state.responses, text).IsNone() {
+		return Err(sql.NewError(sql.Syntax, ref ("no response is scripted for: " + text)))
+	}
+
+	c.text = Some(text.Clone())
+	c.arguments.Clear()
+	c.arrays.Clear()
+	return Ok(())
+}
+
+// Execute queues the statement begun.
+func (c mut Connection) Execute() Result<(), sql.Error> {
+	text := take(mut c.text) ?? return Err(sql.NewError(sql.Other, "no statement was begun"))
+	c.queue.Push(Ran{Text: text, Arguments: replace(mut c.arguments, []Cell{})})
+	return Ok(())
+}
+
+// Send records the queued statements as ran and readies their
+// responses.
+func (c mut Connection) Send() Result<(), sql.Error> {
+	guard := c.state.Get().Lock()
+	state := guard.Get()
+	for i := 0; i < len(c.queue); i++ {
+		state.ran.Push(c.queue[i].Clone())
+		response := match responseOf(ref state.responses, ref c.queue[i].Text) {
+			Some(r) => r.Clone(),
+			None => Fail(sql.NewError(sql.Syntax, ref ("no response is scripted for: " + c.queue[i].Text))),
+		}
+
+		c.results.Push(response)
+	}
+
+	c.queue.Clear()
+	return Ok(())
+}
+
+// NextResult moves to the next statement's response, waiting first when
+// it waits, and fails with its failure when it has one.
+func (c mut Connection) NextResult() Result<bool, sql.Error> {
+	c.closeResult()
+	if len(c.results) == 0 {
+		return Ok(false)
+	}
+
+	response := c.results.Remove(0)
+	if response.waits {
+		for !task.Cancelled() {
+			time.Sleep(waitStep)
+		}
+
+		return Err(sql.NewError(sql.Cancelled, "the statement was cancelled"))
+	}
+
+	if failure := response.failure {
+		return Err(failure)
+	}
+
+	c.columns = response.columns
+	c.rows = response.rows
+	c.affected = Some(response.affected)
+	return Ok(true)
+}
+
+// Columns returns the number of the result's columns.
+func (c ref Connection) Columns() int {
+	return len(c.columns)
+}
+
+// ColumnName returns the name of column index, or "" for none.
+func (c ref Connection) ColumnName(index int) ref string {
+	if index < 0 || index >= len(c.columns) {
+		return ref c.empty
+	}
+
+	return ref c.columns[index]
+}
+
+// ColumnTypeName returns "": a script's columns have no types.
+func (c ref Connection) ColumnTypeName(index int) ref string {
+	return ref c.empty
+}
+
+// NextRow moves to the next row.
+func (c mut Connection) NextRow() Result<bool, sql.Error> {
+	if c.row+1 >= len(c.rows) {
+		c.row = len(c.rows)
+		return Ok(false)
+	}
+
+	c.row += 1
+	return Ok(true)
+}
+
+// RowsAffected returns the count the response gave.
+func (c ref Connection) RowsAffected() i64? {
+	return c.affected
+}
+
+// Column moves the reader to column index of the row.
+func (c mut Connection) Column(index int) Result<(), sql.Error> {
+	if index < 0 || index >= len(c.columns) || c.row < 0 || c.row >= len(c.rows) {
+		return Err(sql.NewError(sql.Other, "no such column in the row"))
+	}
+
+	c.path.Clear()
+	c.path.Push(index)
+	c.advance = false
+	return Ok(())
+}
+
+// IsNull reports whether the value the reader is at is NULL.
+func (c mut Connection) IsNull() bool {
+	c.settle()
+	value := c.value() ?? return false
+	return match value {
+		sql.Null() => true,
+		_ => false,
+	}
+}
+
+// ReadBoolean reads the value the reader is at as a BOOLEAN, and
+// refuses one of another type with Mapping.
+func (c mut Connection) ReadBoolean() Result<bool, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("BOOLEAN"))
+	return match value {
+		sql.Boolean(b) => Ok(*b),
+		_ => Err(mismatch("BOOLEAN")),
+	}
+}
+
+// ReadBigInt reads the value the reader is at as a BIGINT, and refuses
+// one of another type with Mapping.
+func (c mut Connection) ReadBigInt() Result<i64, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("BIGINT"))
+	return match value {
+		sql.BigInt(n) => Ok(*n),
+		_ => Err(mismatch("BIGINT")),
+	}
+}
+
+// ReadDouble reads the value the reader is at as a DOUBLE PRECISION,
+// and refuses one of another type with Mapping.
+func (c mut Connection) ReadDouble() Result<f64, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("DOUBLE PRECISION"))
+	return match value {
+		sql.Double(f) => Ok(*f),
+		_ => Err(mismatch("DOUBLE PRECISION")),
+	}
+}
+
+// ReadNumeric reads the value the reader is at as a NUMERIC lent from
+// the row, and refuses one of another type with Mapping.
+func (c mut Connection) ReadNumeric() Result<ref string, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("NUMERIC"))
+	return match value {
+		sql.Numeric(text) => Ok(text),
+		_ => Err(mismatch("NUMERIC")),
+	}
+}
+
+// ReadVarChar reads the value the reader is at as a VARCHAR lent from
+// the row, and refuses one of another type with Mapping.
+func (c mut Connection) ReadVarChar() Result<ref string, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("VARCHAR"))
+	return match value {
+		sql.VarChar(text) => Ok(text),
+		_ => Err(mismatch("VARCHAR")),
+	}
+}
+
+// ReadVarBinary reads the value the reader is at as a VARBINARY lent
+// from the row, and refuses one of another type with Mapping.
+func (c mut Connection) ReadVarBinary() Result<ref []byte, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("VARBINARY"))
+	return match value {
+		sql.VarBinary(bytes) => Ok(bytes),
+		_ => Err(mismatch("VARBINARY")),
+	}
+}
+
+// ReadDate reads the value the reader is at as a DATE, and refuses one
+// of another type with Mapping.
+func (c mut Connection) ReadDate() Result<time.PlainDate, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("DATE"))
+	return match value {
+		sql.Date(d) => Ok(*d),
+		_ => Err(mismatch("DATE")),
+	}
+}
+
+// ReadTime reads the value the reader is at as a TIME, and refuses one
+// of another type with Mapping.
+func (c mut Connection) ReadTime() Result<time.PlainTime, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("TIME"))
+	return match value {
+		sql.Time(t) => Ok(*t),
+		_ => Err(mismatch("TIME")),
+	}
+}
+
+// ReadTimestamp reads the value the reader is at as a TIMESTAMP, and
+// refuses one of another type with Mapping.
+func (c mut Connection) ReadTimestamp() Result<time.PlainDateTime, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("TIMESTAMP"))
+	return match value {
+		sql.Timestamp(t) => Ok(*t),
+		_ => Err(mismatch("TIMESTAMP")),
+	}
+}
+
+// ReadTimestampWithTimeZone reads the value the reader is at as a
+// TIMESTAMP WITH TIME ZONE, and refuses one of another type with
+// Mapping.
+func (c mut Connection) ReadTimestampWithTimeZone() Result<time.Time, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("TIMESTAMP WITH TIME ZONE"))
+	return match value {
+		sql.TimestampWithTimeZone(t) => Ok(*t),
+		_ => Err(mismatch("TIMESTAMP WITH TIME ZONE")),
+	}
+}
+
+// ReadIntervalYearToMonth reads the value the reader is at as a
+// INTERVAL YEAR TO MONTH, and refuses one of another type with Mapping.
+func (c mut Connection) ReadIntervalYearToMonth() Result<i64, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("INTERVAL YEAR TO MONTH"))
+	return match value {
+		sql.IntervalYearToMonth(months) => Ok(*months),
+		_ => Err(mismatch("INTERVAL YEAR TO MONTH")),
+	}
+}
+
+// ReadIntervalDayToSecond reads the value the reader is at as a
+// INTERVAL DAY TO SECOND, and refuses one of another type with Mapping.
+func (c mut Connection) ReadIntervalDayToSecond() Result<time.Duration, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("INTERVAL DAY TO SECOND"))
+	return match value {
+		sql.IntervalDayToSecond(d) => Ok(*d),
+		_ => Err(mismatch("INTERVAL DAY TO SECOND")),
+	}
+}
+
+// ReadValue reads the value the reader is at as it was scripted.
+func (c mut Connection) ReadValue() Result<sql.Value, sql.Error> {
+	c.consume()
+	value := c.value() ?? return Err(mismatch("a value that is no array"))
+	return Ok(value.Clone())
+}
+
+// ReadArray moves the reader into the array it is at, before its first
+// element, and returns its length.
+func (c mut Connection) ReadArray() Result<int, sql.Error> {
+	c.settle()
+	length := c.arrayLength() ?? return Err(mismatch("ARRAY"))
+
+	c.path.Push(0)
+	c.advance = false
+	return Ok(length)
+}
+
+// ReadArrayEnd moves the reader out of the array it is in.
+func (c mut Connection) ReadArrayEnd() Result<(), sql.Error> {
+	if len(c.path) < 2 {
+		return Err(sql.NewError(sql.Other, "the reader is in no array"))
+	}
+
+	_ = c.path.Pop()
+	c.advance = len(c.path) > 1
+	return Ok(())
+}
+
+// WriteNull gives the statement being built NULL as its next argument.
+func (c mut Connection) WriteNull() Result<(), sql.Error> {
+	return c.write(sql.Null)
+}
+
+// WriteBoolean gives the statement being built its next argument, a
+// BOOLEAN.
+func (c mut Connection) WriteBoolean(value bool) Result<(), sql.Error> {
+	return c.write(sql.Boolean(value))
+}
+
+// WriteBigInt gives the statement being built its next argument, a
+// BIGINT.
+func (c mut Connection) WriteBigInt(value i64) Result<(), sql.Error> {
+	return c.write(sql.BigInt(value))
+}
+
+// WriteDouble gives the statement being built its next argument, a
+// DOUBLE PRECISION.
+func (c mut Connection) WriteDouble(value f64) Result<(), sql.Error> {
+	return c.write(sql.Double(value))
+}
+
+// WriteNumeric gives the statement being built its next argument, a
+// NUMERIC.
+func (c mut Connection) WriteNumeric(value ref string) Result<(), sql.Error> {
+	return c.write(sql.Numeric(value.Clone()))
+}
+
+// WriteVarChar gives the statement being built its next argument, a
+// VARCHAR.
+func (c mut Connection) WriteVarChar(value ref string) Result<(), sql.Error> {
+	return c.write(sql.VarChar(value.Clone()))
+}
+
+// WriteVarBinary gives the statement being built its next argument, a
+// VARBINARY.
+func (c mut Connection) WriteVarBinary(value ref []byte) Result<(), sql.Error> {
+	return c.write(sql.VarBinary(value.Clone()))
+}
+
+// WriteDate gives the statement being built its next argument, a
+// DATE.
+func (c mut Connection) WriteDate(value time.PlainDate) Result<(), sql.Error> {
+	return c.write(sql.Date(value))
+}
+
+// WriteTime gives the statement being built its next argument, a
+// TIME.
+func (c mut Connection) WriteTime(value time.PlainTime) Result<(), sql.Error> {
+	return c.write(sql.Time(value))
+}
+
+// WriteTimestamp gives the statement being built its next argument, a
+// TIMESTAMP.
+func (c mut Connection) WriteTimestamp(value time.PlainDateTime) Result<(), sql.Error> {
+	return c.write(sql.Timestamp(value))
+}
+
+// WriteTimestampWithTimeZone gives the statement being built its next argument, a
+// TIMESTAMP WITH TIME ZONE.
+func (c mut Connection) WriteTimestampWithTimeZone(value time.Time) Result<(), sql.Error> {
+	return c.write(sql.TimestampWithTimeZone(value))
+}
+
+// WriteIntervalYearToMonth gives the statement being built its next argument, a
+// INTERVAL YEAR TO MONTH.
+func (c mut Connection) WriteIntervalYearToMonth(months i64) Result<(), sql.Error> {
+	return c.write(sql.IntervalYearToMonth(months))
+}
+
+// WriteIntervalDayToSecond gives the statement being built its next argument, a
+// INTERVAL DAY TO SECOND.
+func (c mut Connection) WriteIntervalDayToSecond(value time.Duration) Result<(), sql.Error> {
+	return c.write(sql.IntervalDayToSecond(value))
+}
+
+// BeginArray begins an array argument, whose elements the next writes
+// give.
+func (c mut Connection) BeginArray(length int) Result<(), sql.Error> {
+	c.arrays.Push([]Cell{})
+	return Ok(())
+}
+
+// EndArray ends the array argument begun last.
+func (c mut Connection) EndArray() Result<(), sql.Error> {
+	elements := c.arrays.Pop() ?? return Err(sql.NewError(sql.Other, "no array was begun"))
+	c.place(ArrayOf(elements))
+	return Ok(())
+}
+
+// Defer keeps text to run before the next statement.
+func (c mut Connection) Defer(text ref string) {
+	c.deferred.Push(text.Clone())
+}
+
+// Reset counts a reset of the session.
+func (c mut Connection) Reset() {
+	guard := c.state.Get().Lock()
+	guard.Get().resets += 1
+}
+
+// Alive reports whether the connection was opened after the script's
+// last Kill.
+func (c mut Connection) Alive() bool {
+	guard := c.state.Get().Lock()
+	return c.number >= guard.Get().deadBefore
+}
+
+// Cancel counts a statement cancelled on the database.
+func (c mut Connection) Cancel() {
+	guard := c.state.Get().Lock()
+	guard.Get().cancels += 1
+}
+
+// Drop counts the connection closed.
+func (c mut Connection) Drop() {
+	guard := c.state.Get().Lock()
+	guard.Get().closed += 1
+}
+
+// closeResult leaves the result being read.
+func (c mut Connection) closeResult() {
+	c.columns.Clear()
+	c.rows.Clear()
+	c.affected = None
+	c.row = beforeFirstRow
+	c.path.Clear()
+	c.advance = false
+}
+
+// write gives the statement being built its next value, or the array
+// being written its next element.
+func (c mut Connection) write(value sql.Value) Result<(), sql.Error> {
+	c.place(Of(value))
+	return Ok(())
+}
+
+// place puts a cell where the next value goes.
+func (c mut Connection) place(cell Cell) {
+	last := len(c.arrays) - 1
+	if last >= 0 {
+		c.arrays[last].Push(cell)
+		return
+	}
+
+	c.arguments.Push(cell)
+}
+
+// settle moves the reader to the next element of its array when the
+// read before it asked for that.
+func (c mut Connection) settle() {
+	if c.advance {
+		last := len(c.path) - 1
+		c.path[last] += 1
+		c.advance = false
+	}
+}
+
+// consume readies a read of the value the reader is at, and asks the
+// next read to move past it when it is an element of an array.
+func (c mut Connection) consume() {
+	c.settle()
+	c.advance = len(c.path) > 1
+}
+
+// cell returns the cell the reader is at, or None.
+func (c ref Connection) cell() ref Cell? {
+	if c.row < 0 || c.row >= len(c.rows) || len(c.path) == 0 {
+		return None
+	}
+
+	var cells = ref c.rows[c.row]
+	for depth := 0; depth < len(c.path); depth++ {
+		at := c.path[depth]
+		if at < 0 || at >= len(cells) {
+			return None
+		}
+
+		if depth == len(c.path)-1 {
+			return Some(ref cells[at])
+		}
+
+		match ref cells[at] {
+			ArrayOf(elements) => cells = elements,
+			Of(_) => return None,
+		}
+	}
+
+	return None
+}
+
+// value returns the value the reader is at, or None for none or an
+// array.
+func (c ref Connection) value() ref sql.Value? {
+	cell := c.cell() ?? return None
+	return match cell {
+		Of(value) => Some(value),
+		ArrayOf(_) => None,
+	}
+}
+
+// arrayLength returns the length of the array the reader is at, or None
+// when it is at no array.
+func (c ref Connection) arrayLength() int? {
+	cell := c.cell() ?? return None
+	return match cell {
+		ArrayOf(elements) => Some(len(elements)),
+		Of(_) => None,
+	}
+}
+
+// responseOf returns the response scripted for text.
+func responseOf(keep responses ref []scripted, text ref string) ref Response? {
+	for i := 0; i < len(responses); i++ {
+		if responses[i].text == *text {
+			return Some(ref responses[i].response)
+		}
+	}
+
+	return None
+}
+
+// mismatch returns the failure of a read of a value of another type.
+func mismatch(wanted ref string) sql.Error {
+	return sql.MappingError(ref ("the value is not of type " + wanted))
+}

@@ -1,0 +1,267 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"sync"
+	"time"
+)
+
+// The message of a result asked for past a batch's last statement.
+const noStatementMessage = "the batch has no more statements"
+
+// A Batch is statements sent together and answered in order, each with
+// its arguments: one round trip for many statements, where the driver's
+// database allows it. It keeps each argument with its type as it is
+// built, so no connection is held until it is sent. Whether its
+// statements run as one transaction is the database's: a batch that
+// must be one queues START TRANSACTION first and COMMIT last.
+//
+//	batch := sql.NewBatch()
+//	for item := range items {
+//		batch.Queue("insert into items (id, name) values (?, ?)").Bind(ref item.id).Bind(ref item.name)
+//	}
+//	results := db.SendBatch(batch)?
+struct Batch {
+	statements []queuedStatement
+	recorder   recorder
+	failure    Error?
+}
+
+// NewBatch returns an empty batch.
+func NewBatch() Batch {
+	return Batch{statements: []queuedStatement{}, recorder: recorder{entries: []recorded{}}, failure: None}
+}
+
+// Queue adds a statement to the batch, whose arguments the returned
+// Queued's Bind gives.
+func (b mut Batch) Queue(text ref string) Queued {
+	start := len(b.recorder.entries)
+	b.statements.Push(queuedStatement{text: text.Clone(), start: start, end: start})
+	return Queued{batch: b}
+}
+
+// Len returns the number of statements queued.
+func (b ref Batch) Len() int {
+	return len(b.statements)
+}
+
+// A Queued is a statement just queued in a batch, which takes its
+// arguments.
+struct Queued {
+	batch mut Batch
+}
+
+// Bind gives the statement's next argument, as a Query's Bind does; a
+// value the package cannot write is kept as the batch's failure, which
+// SendBatch returns.
+func (keep q Queued) Bind<V>(value ref V) Queued {
+	var queued = q
+	if queued.batch.failure.IsNone() {
+		queued.batch.failure = writeValue<V, recorder>(mut queued.batch.recorder, value).Err()
+		last := len(queued.batch.statements) - 1
+		queued.batch.statements[last].end = len(queued.batch.recorder.entries)
+	}
+
+	return queued
+}
+
+// SendBatch takes a connection, sends the batch's statements together,
+// and returns their results, which hold the connection until they are
+// dropped.
+func (db ref DB<C>) SendBatch(batch Batch) Result<BatchResults<C>, Error> {
+	if failure := ref batch.failure {
+		return Err(failure.Clone())
+	}
+
+	var results = BatchResults<C>{pool: db.pool.Clone(), lease: db.pool.Get().acquire()?, traces: []tracing{}, next: 0}
+	for i := 0; i < len(batch.statements); i++ {
+		results.traces.Push(startTracing(ref db.tracer, ref batch.statements[i].text))
+	}
+
+	match sendStatements(mut results.lease, ref batch) {
+		Ok(_) => {},
+		Err(e) => {
+			results.lease.note(ref e) // an interrupted send goes to the pool's task to be cancelled
+			results.lease.lose()      // otherwise closed: statements queued before the failure must not run on its next use
+			for i := 0; i < len(results.traces); i++ {
+				results.traces[i].end(ref Some(e.Clone()), 0)
+			}
+
+			return Err(e)
+		},
+	}
+
+	return Ok(results)
+}
+
+// BatchResults are the results of a batch's statements, read in order:
+// each call reads the next statement's. What is not read is dropped by
+// the connection's next statement.
+struct BatchResults<C: Connection> impl Drop {
+	pool   sync.Arc<pool<C>>
+	lease  poolLease<C>
+	traces []tracing
+	next   int
+}
+
+// Run reads the next statement's result and returns the rows it
+// affected.
+func (r mut BatchResults<C>) Run() Result<i64, Error> {
+	trace := r.nextTrace()?
+	return runStatement<C>(Ok(mut r.lease), ref trace, false)
+}
+
+// One reads the next statement's first row, or an Error of kind NoRows.
+func (r mut BatchResults<C>) One<T>() Result<T, Error> {
+	trace := r.nextTrace()?
+	return queryOne<T, C>(Ok(mut r.lease), ref trace, false)
+}
+
+// Optional reads the next statement's first row, or None.
+func (r mut BatchResults<C>) Optional<T>() Result<T?, Error> {
+	trace := r.nextTrace()?
+	return queryOptional<T, C>(Ok(mut r.lease), ref trace, false)
+}
+
+// All reads every row of the next statement.
+func (r mut BatchResults<C>) All<T>() Result<[]T, Error> {
+	trace := r.nextTrace()?
+	return queryAll<T, C>(Ok(mut r.lease), ref trace, false)
+}
+
+// Drop gives the connection back to the pool.
+func (r mut BatchResults<C>) Drop() {
+	r.pool.Get().giveBack(mut r.lease, time.Now())
+}
+
+// nextTrace returns the tracing of the next statement, or says the batch
+// has none left.
+func (r mut BatchResults<C>) nextTrace() Result<tracing, Error> {
+	if r.next >= len(r.traces) {
+		return Err(NewError(Other, noStatementMessage))
+	}
+
+	at := r.next
+	r.next += 1
+	return Ok(replace(mut r.traces[at], untraced()))
+}
+
+// A queuedStatement is a statement of a batch: its text and where its
+// arguments lie among the batch's recorded values.
+struct queuedStatement {
+	text  string
+	start int
+	end   int
+}
+
+// sendStatements gives the connection each statement of the batch with
+// its arguments, and sends them together.
+func sendStatements<C: Connection>(lease mut poolLease<C>, batch ref Batch) Result<(), Error> {
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	for i := 0; i < len(batch.statements); i++ {
+		statement := ref batch.statements[i]
+		connection.Statement(ref statement.text)?
+		for at := statement.start; at < statement.end; at++ {
+			replay(connection, ref batch.recorder.entries[at])?
+		}
+
+		connection.Execute()?
+	}
+
+	return connection.Send()
+}
+
+// replay gives w a value the recorder kept.
+func replay<W: Writer>(w mut W, entry ref recorded) Result<(), Error> {
+	return match entry {
+		recordedValue(value) => writeEncoded(w, value),
+		recordedArrayBegin(length) => w.BeginArray(*length),
+		recordedArrayEnd => w.EndArray(),
+	}
+}
+
+// A recorder keeps a batch's arguments as they are written, to give them
+// to a connection when the batch is sent.
+struct recorder impl Writer {
+	entries []recorded
+}
+
+// A recorded is one argument a recorder kept, or an array's begin or
+// end.
+enum recorded {
+	recordedValue(Value)
+	recordedArrayBegin(int)
+	recordedArrayEnd
+}
+
+func (r mut recorder) WriteNull() Result<(), Error> {
+	return r.record(Null)
+}
+
+func (r mut recorder) WriteBoolean(value bool) Result<(), Error> {
+	return r.record(Boolean(value))
+}
+
+func (r mut recorder) WriteBigInt(value i64) Result<(), Error> {
+	return r.record(BigInt(value))
+}
+
+func (r mut recorder) WriteDouble(value f64) Result<(), Error> {
+	return r.record(Double(value))
+}
+
+func (r mut recorder) WriteNumeric(value ref string) Result<(), Error> {
+	return r.record(Numeric(value.Clone()))
+}
+
+func (r mut recorder) WriteVarChar(value ref string) Result<(), Error> {
+	return r.record(VarChar(value.Clone()))
+}
+
+func (r mut recorder) WriteVarBinary(value ref []byte) Result<(), Error> {
+	return r.record(VarBinary(value.Clone()))
+}
+
+func (r mut recorder) WriteDate(value time.PlainDate) Result<(), Error> {
+	return r.record(Date(value))
+}
+
+func (r mut recorder) WriteTime(value time.PlainTime) Result<(), Error> {
+	return r.record(Time(value))
+}
+
+func (r mut recorder) WriteTimestamp(value time.PlainDateTime) Result<(), Error> {
+	return r.record(Timestamp(value))
+}
+
+func (r mut recorder) WriteTimestampWithTimeZone(value time.Time) Result<(), Error> {
+	return r.record(TimestampWithTimeZone(value))
+}
+
+func (r mut recorder) WriteIntervalYearToMonth(months i64) Result<(), Error> {
+	return r.record(IntervalYearToMonth(months))
+}
+
+func (r mut recorder) WriteIntervalDayToSecond(value time.Duration) Result<(), Error> {
+	return r.record(IntervalDayToSecond(value))
+}
+
+func (r mut recorder) BeginArray(length int) Result<(), Error> {
+	r.entries.Push(recordedArrayBegin(length))
+	return Ok(())
+}
+
+func (r mut recorder) EndArray() Result<(), Error> {
+	r.entries.Push(recordedArrayEnd)
+	return Ok(())
+}
+
+// record keeps value.
+func (r mut recorder) record(value Value) Result<(), Error> {
+	r.entries.Push(recordedValue(value))
+	return Ok(())
+}
