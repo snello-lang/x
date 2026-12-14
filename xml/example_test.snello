@@ -1,0 +1,112 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package xml
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// A member of a team, as the examples read and write it: an attribute,
+// an element of text, and an element repeated.
+struct Member @Element("member") {
+	ID     int      @Attribute("id")
+	Name   string   @Element("name")
+	Phones []string @Element("phone")
+}
+
+// A document read token by token: each token is lent until the next
+// read, so reading copies nothing.
+func ExampleNewDecoder() {
+	source := strings.NewReader("<team><member id=\"7\"><name>Ada</name></member><member id=\"8\"/></team>".Clone())
+	d := NewDecoder(mut source)
+	for {
+		token := match d.Token() {
+			Ok(Some(token)) => token,
+			Ok(None) => break,
+			Err(problem) => {
+				fmt.Println(problem.Error())
+				break
+			},
+		}
+
+		if token.Kind() == StartElement {
+			match token.Attr("", "id") {
+				Some(id) => fmt.Println(token.Name().Local, id),
+				None => fmt.Println(token.Name().Local),
+			}
+		}
+	}
+	// Output:
+	// team
+	// member 7
+	// name
+	// member 8
+}
+
+// A document that is not well formed is refused with its line and
+// column, and the reader stops.
+func ExampleDecoder_Token_refused() {
+	source := strings.NewReader("<team>\n  <member></team>".Clone())
+	d := NewDecoder(mut source)
+	for {
+		match d.Token() {
+			Ok(Some(_)) => {},
+			Ok(None) => break,
+			Err(problem) => {
+				fmt.Println(problem.Error())
+				break
+			},
+		}
+	}
+	// Output: xml: syntax error on line 2, column 11: the element <member> is closed by </team>
+}
+
+// greet writes an element of text and flushes it.
+func greet<W: io.Writer>(e mut Encoder<W>) Result<(), Error> {
+	e.StartElement(Name{Local: "greeting"}, ref []Attr{})?
+	e.CharData("hello & welcome")?
+	e.EndElement(Name{Local: "greeting"})?
+	return e.Flush()
+}
+
+// Tokens written one by one: text is escaped, and Flush writes out what
+// the encoder holds.
+func ExampleNewEncoder() {
+	out := bytes.NewBuffer([]byte{})
+	e := NewEncoder(mut out)
+	match greet(mut e) {
+		Ok(()) => fmt.Println(out.String()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: <greeting>hello &amp; welcome</greeting>
+}
+
+// An element read into a struct: each field an element or an attribute,
+// a repeated element a slice.
+func ExampleUnmarshal() {
+	member := match Unmarshal<Member>("<member id=\"7\"><name>Ada</name><phone>1</phone><phone>2</phone></member>") {
+		Ok(read) => read,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	fmt.Println(member.ID, member.Name, member.Phones)
+	// Output: 7 Ada [1 2]
+}
+
+// A struct written as an element, named as its type's xml.Element says.
+func ExampleMarshal() {
+	member := Member{ID: 7, Name: "Ada", Phones: []string{"1"}}
+	match Marshal(ref member) {
+		Ok(text) => fmt.Println(text),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: <member id="7"><name>Ada</name><phone>1</phone></member>
+}

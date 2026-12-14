@@ -1,0 +1,110 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package csv
+
+import (
+	"fmt"
+	"strings"
+)
+
+// A row of a table of towns, its fields matched to the header's columns
+// by name.
+struct Town {
+	Name       string @Name("name")
+	Population int    @Name("population")
+}
+
+// Records read one at a time, each lent until the next read, its
+// fields with nothing copied.
+func ExampleReader_Read() {
+	input := strings.NewReader("name,city\nAda,\"London, UK\"\nAlan,Wilmslow\n")
+	r := NewReader(mut input)
+	for {
+		match r.Read() {
+			Ok(Some(record)) => fmt.Println(record.Field(0) ?? "", "|", record.Field(1) ?? ""),
+			Ok(None) => break,
+			Err(problem) => {
+				fmt.Println(problem.Error())
+				break
+			},
+		}
+	}
+	// Output:
+	// name | city
+	// Ada | London, UK
+	// Alan | Wilmslow
+}
+
+// A refused record says where, and the next read goes on after it.
+func ExampleReader_Read_refused() {
+	input := strings.NewReader("a,b\nc,\"d\"e\nf,g\n")
+	r := NewReader(mut input)
+	for {
+		match r.Read() {
+			Ok(Some(record)) => fmt.Println(record.Field(0) ?? ""),
+			Ok(None) => break,
+			Err(problem) => fmt.Println(problem.Error()),
+		}
+	}
+	// Output:
+	// a
+	// csv: parse error on line 2, column 5: extraneous or missing " in quoted field
+	// f
+}
+
+// A field is quoted where it must be, when it holds the separator, a
+// quote or a line break.
+func ExampleWriter_Write() {
+	var out strings.Builder
+	{
+		w := NewWriter(mut out)
+		w.Write(ref []string{"Ada", "London, UK"}) ?? return
+		w.Write(ref []string{"Grace", "said \"hello\""}) ?? return
+		w.Flush() ?? return
+	}
+
+	fmt.Printf("%s", out.String())
+	// Output:
+	// Ada,"London, UK"
+	// Grace,"said ""hello"""
+}
+
+// Records read into a struct, the header matched to its fields once.
+func ExampleReader_Decode() {
+	input := strings.NewReader("population,name\n15388000,Lagos\n1235880,Abuja\n")
+	r := NewReader(mut input)
+	for {
+		decoded := r.Decode<Town>() ?? return
+		town := decoded ?? break
+		fmt.Println(town.Name, town.Population)
+	}
+	// Output:
+	// Lagos 15388000
+	// Abuja 1235880
+}
+
+// Structs written as records, a header first.
+func ExampleWriter_Encode() {
+	towns := []Town{
+		Town{Name: "Lagos".Clone(), Population: 15388000},
+		Town{Name: "Washington, D.C.".Clone(), Population: 678972},
+	}
+
+	var out strings.Builder
+	{
+		w := NewWriter(mut out)
+		for _, town := range ref towns {
+			w.Encode(town) ?? return
+		}
+
+		w.Flush() ?? return
+	}
+
+	fmt.Printf("%s", out.String())
+	// Output:
+	// name,population
+	// Lagos,15388000
+	// "Washington, D.C.",678972
+}

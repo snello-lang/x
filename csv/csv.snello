@@ -17,6 +17,9 @@
 //	w.Write(ref []string{"name", "city"})?
 //	w.Flush()?
 //
+// Reading streams: a record is lent until the next read, its fields
+// with nothing copied, and the writer quotes a field only where it must.
+//
 // Records are read into a struct and written from one, a header row
 // naming the columns, as encoding/json reads and writes a struct:
 //

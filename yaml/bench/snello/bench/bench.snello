@@ -2,6 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package bench measures x/yaml on the rows its README lists;
+// Package bench measures x/yaml on the rows _designs/yaml.md lists;
 // yaml/bench/go measures Go's gopkg.in/yaml.v3 on the same document.
 package bench

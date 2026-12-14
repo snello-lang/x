@@ -20,24 +20,24 @@
 
 The [standard library](https://github.com/snello-lang/snello/tree/main/std) is Snello's small core; what speaks a protocol, talks to a service, or reads a format other than JSON and the byte encodings lives here, one module, each library a directory of it, imported under `x/`.
 
-Each library is written as a package of a program's own: Snello alone, and nothing the standard library is privileged to. Each is held to the industry's reference implementation and measured against it and against Go, with its numbers in its README, and each never panics on what a program gives it.
+Each library is written as a package of a program's own: Snello alone, and nothing the standard library is privileged to. Each is held to the industry's reference implementation and measured against it and against Go, with its numbers in its design note, and each never panics on what a program gives it.
 
 ## Packages
 
-| Package                 | Description                                                                                                               |
-|-------------------------|---------------------------------------------------------------------------------------------------------------------------|
-| [`compress`](compress/) | DEFLATE, gzip and zlib: streaming readers and writers at every level                                                      |
-| [`csv`](csv/)           | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            |
-| [`html`](html/)         | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      |
-| [`http`](http/)         | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` |
-| [`log`](log/)           | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      |
-| [`mime`](mime/)         | Media types, types by extension, multipart forms, quoted-printable and encoded words                                      |
-| [`regexp`](regexp/)     | Regular expressions in time linear in the text, RE2's syntax                                                              |
-| [`toml`](toml/)         | TOML 1.0.0, the whole of it: documents read into structs and written from them, and read as a tree of values              |
-| [`url`](url/)           | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              |
-| [`uuid`](uuid/)         | UUIDs as RFC 9562 defines them: read and written in every form, version 4 random and version 7 ordered by time            |
-| [`xml`](xml/)           | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       |
-| [`yaml`](yaml/)         | YAML 1.2.2: streams read into structs and written from them, or read as trees of nodes that keep their comments           |
+| Package                 | Description                                                                                                               | Design                              |
+|-------------------------|---------------------------------------------------------------------------------------------------------------------------|-------------------------------------|
+| [`compress`](compress/) | DEFLATE, gzip and zlib: streaming readers and writers at every level                                                      | [compress.md](_designs/compress.md) |
+| [`csv`](csv/)           | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            | [csv.md](_designs/csv.md)           |
+| [`html`](html/)         | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      | [html.md](_designs/html.md)         |
+| [`http`](http/)         | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` | [http.md](_designs/http.md)         |
+| [`log`](log/)           | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      | [log.md](_designs/log.md)           |
+| [`mime`](mime/)         | Media types, types by extension, multipart forms, quoted-printable and encoded words                                      | [mime.md](_designs/mime.md)         |
+| [`regexp`](regexp/)     | Regular expressions in time linear in the text, RE2's syntax                                                              | [regexp.md](_designs/regexp.md)     |
+| [`toml`](toml/)         | TOML 1.0.0, the whole of it: documents read into structs and written from them, and read as a tree of values              | [toml.md](_designs/toml.md)         |
+| [`url`](url/)           | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              | [url.md](_designs/url.md)           |
+| [`uuid`](uuid/)         | UUIDs as RFC 9562 defines them: read and written in every form, version 4 random and version 7 ordered by time            | [uuid.md](_designs/uuid.md)         |
+| [`xml`](xml/)           | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       | [xml.md](_designs/xml.md)           |
+| [`yaml`](yaml/)         | YAML 1.2.2: streams read into structs and written from them, or read as trees of nodes that keep their comments           | [yaml.md](_designs/yaml.md)         |
 
 The libraries to come are planned in [this repository's issues](https://github.com/snello-lang/x/issues), in the order Snello's [Roadmap](https://github.com/snello-lang/snello/issues/122) gives.
 
@@ -57,7 +57,7 @@ import (
 )
 ```
 
-`x` has no release yet; the first comes with Snello 0.1.0. Until then a module requires a clone of `x` by its directory, `require x ../x`, and builds with Snello built from its main branch, as [CONTRIBUTING.md](CONTRIBUTING.md) says. Each library's documentation is in its package, its doc comments, which `snello doc` shows, and a `docs/` folder with its design.
+`x` has no release yet; the first comes with Snello 0.1.0. Until then a module requires a clone of `x` by its directory, `require x ../x`, and builds with Snello built from its main branch, as [CONTRIBUTING.md](CONTRIBUTING.md) says. Each library's documentation is in its package, its doc comments and its examples, which `snello doc x/<package>` shows; its design, what it covers and leaves out, and its measurements are its note in [_designs/](_designs/).
 
 ## Contributing
 

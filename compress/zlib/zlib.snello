@@ -14,6 +14,9 @@
 //	w.Write(ref data)?
 //	w.Close()?
 //
+// A stream written with a dictionary, [NewWriterLevelDict], is read with
+// [NewReaderDict], given the same dictionary.
+//
 // # Errors
 //
 // Nothing panics. A header that is no zlib header, a stream that names a

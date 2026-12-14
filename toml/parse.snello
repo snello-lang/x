@@ -60,10 +60,10 @@ enum nodeKind impl Copy, Clone, Eq {
 // How a table or an array came to be, which decides what may define it
 // again or add to it, as TOML 1.0's rules of tables say.
 enum origin impl Copy, Clone, Eq {
-	// Implicit is a table a longer header made, [a.b] making a, which a
-	// header of its own may define once.
+	// Implicit is a table a longer header made, as the header a.b makes
+	// a, which a header of its own may define once.
 	Implicit
-	// Header is a table its header defined, [a], or an element of an
+	// Header is a table its own header defined, or an element of an
 	// array of tables.
 	Header
 	// Dotted is a table dotted keys defined, a.b = 1 defining a: more
@@ -73,8 +73,8 @@ enum origin impl Copy, Clone, Eq {
 	// Whole is an inline table, a static array or a value: nothing is
 	// added to it.
 	Whole
-	// Tables is an array of tables, [[a]], to which each header of its
-	// name adds a table.
+	// Tables is an array of tables, to which each header of its name in
+	// double brackets adds a table.
 	Tables
 }
 
@@ -159,9 +159,9 @@ func (d mut document) parse() Result<(), Error> {
 	}
 }
 
-// header reads a table's header, [a.b], or an array of tables', [[a]],
-// and returns the table the keys after it go into: the table it defines,
-// or the array's table it adds.
+// header reads a table's header, a name such as a.b in brackets, or an
+// array of tables', in double brackets, and returns the table the keys
+// after it go into: the table it defines, or the array's table it adds.
 func (d mut document) header() Result<int, Error> {
 	at := d.at
 	tables := d.at+1 < len(d.text) && d.text[d.at+1] == openBracket

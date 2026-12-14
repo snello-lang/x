@@ -5,11 +5,14 @@
 // Command measure is the HTTP harness: x/http, fasthttp and net/http
 // each serve GET /hello, which answers "hello", and POST /echo, which
 // reads a body of 1 KiB whole and sends it back, and wrk loads each over
-// kept-alive connections. The rounds are interleaved, each starting at
-// another server, so that a change of the machine's state falls on
-// every server alike; a table for each request gives the median of the
-// rounds: requests per second, latency at the 50th and 99th
-// percentiles, and the server's peak resident memory. Run it in
+// kept-alive connections, one request at a time; then GET /hello again,
+// pipelined sixteen to a write, so that sixteen requests share each
+// round trip through the kernel and the server's own cost is what is
+// left. The rounds are interleaved, each starting at another server, so
+// that a change of the machine's state falls on every server alike; a
+// table for each request gives the median of the rounds: requests per
+// second, latency at the 50th and 99th percentiles, but for the
+// pipelined GET, and the server's peak resident memory. Run it in
 // http/bench/snello:
 //
 //	snello run ./measure
@@ -51,6 +54,9 @@ const postScript = "../post.lua"
 const postPiece = "0123456789abcdef"
 const postPieces = 64
 
+// The script wrk sends the pipelined GET with, sixteen requests a write.
+const pipelineScript = "../pipeline.lua"
+
 // The defaults of the rounds and of each run's seconds.
 const defaultRounds = 3
 const defaultSeconds = 5
@@ -62,11 +68,14 @@ struct server {
 }
 
 // A workload is a request measured: its name, the path wrk is pointed
-// at, and the script that makes it, none for a GET.
+// at, the script that makes it, none for a GET, and whether its latency
+// is reported: not for a pipelined one, whose percentiles wrk reads as
+// zero where its mean is not.
 struct workload {
 	name   string
 	path   string
 	script string?
+	timed  bool
 }
 
 // A run is what wrk measured of a server under one load, and its peak
@@ -133,8 +142,9 @@ func measure(given ref settings, directory ref string) int {
 	}
 
 	workloads := []workload{
-		workload{name: "GET /hello", path: "/hello", script: None},
-		workload{name: "POST /echo, 1 KiB", path: "/echo", script: Some(postScript)},
+		workload{name: "GET /hello", path: "/hello", script: None, timed: true},
+		workload{name: "POST /echo, 1 KiB", path: "/echo", script: Some(postScript), timed: true},
+		workload{name: "GET /hello, 16 pipelined", path: "/hello", script: Some(pipelineScript), timed: false},
 	}
 
 	connections := []int{1, 64, 256}
@@ -405,6 +415,11 @@ func table(work ref workload, servers ref []server, connections ref []int, resul
 
 			if len(rates) == 0 {
 				fmt.Println("|", servers[s].label, "|", connections[c], "| - | - | - | - |", failed, "|")
+				continue
+			}
+
+			if !work.timed {
+				fmt.Printf("| %s | %d | %.0f | - | - | %.1f MB | %d |\n", servers[s].label, connections[c], median(mut rates), median(mut memories), failed)
 				continue
 			}
 

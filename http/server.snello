@@ -2,6 +2,46 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+// Package http is HTTP/1.1 for a server and a client, as RFC 9110 gives
+// its semantics and RFC 9112 its messages, with cookies (RFC 6265),
+// problem details for errors (RFC 9457), and routes written as URI
+// templates (RFC 6570).
+//
+// A handler answers through a [Responder] it uses up, so a response sent
+// twice, a field set after the body began, or no response at all fails
+// to compile. It returns Result<Sent, Problem>, so ? passes a failure to
+// the server, which answers it as application/problem+json; the
+// client's failures are the same [Problem], so a service passes
+// another's failure on with ?.
+//
+//	func item(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+//		id := request.Param("id") ?? return Err(http.BadRequest("no id"))
+//		found := store.Find(id) ?? return Err(http.NotFound("no item " + id))
+//		return Ok(respond.With(http.StatusOK).JSON(ref found))
+//	}
+//
+// A route is a method and an RFC 6570 template, the most specific route
+// winning and a conflict refused when the route is added:
+//
+//	router := http.NewRouter()
+//	router.Get("/items/{id}", http.Func(item))?
+//	router.Get("/static/{+path}", http.StripPrefix("/static", http.ServeDir("./public")))?
+//	http.ListenAndServe("127.0.0.1", 8080, http.Compressed(http.Logged(router, logger)))?
+//
+// The client is a chain, with a pool of kept connections, redirects, a
+// proxy from the environment, gzip, cookies through x/http/cookiejar,
+// and a timeout by default; nothing is closed by hand:
+//
+//	text := http.Get("http://api.test/items/7").Send()?.Text()?
+//	created := http.Post(url).JSON(ref draft).Send()?.ErrorForStatus()?.JSON<Item>()?
+//
+// A client's failure is a Problem: 500 for a request it cannot send or
+// a URL that is not http://, 502 for a connection refused, reset or
+// answered wrong, 504 for a timeout, and 503 for a cancelled task.
+//
+// A connection reuses its buffers, and its request's and response's
+// state, from one request to the next. Nothing panics: every failure is
+// a Result or an Option.
 package http
 
 import (

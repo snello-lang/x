@@ -1,0 +1,52 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package httptest
+
+import (
+	"fmt"
+
+	"http"
+)
+
+// A handler run on a request built in memory, with no network, and its
+// response read from the recorder.
+func ExampleServe() {
+	router := http.NewRouter()
+	router.Post("/items", http.Func(create)).Ok()
+	request := NewRequest("POST", "/items")
+	request.SetBodyText("ada")
+	recorder := Serve(ref router, ref request)
+	fmt.Println(recorder.Code())
+	fmt.Println(*recorder.BodyText())
+	// Output:
+	// 201
+	// created ada
+}
+
+// A handler served on a loopback port for a client to call; the server
+// shuts down when it goes out of scope.
+func ExampleNewServer() {
+	router := http.NewRouter()
+	router.Post("/items", http.Func(create)).Ok()
+	server := match NewServer(router) {
+		Ok(serving) => serving,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	match http.Post(ref (server.URL() + "/items")).Text("ada").Send() {
+		Ok(response) => fmt.Println(response.Text().Ok() ?? ""),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: created ada
+}
+
+// create answers a POST with 201 and the name it was sent.
+func create(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	name := request.Text()?
+	return Ok(respond.With(http.StatusCreated).Text("created " + name))
+}

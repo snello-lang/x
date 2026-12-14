@@ -1,0 +1,94 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Text compressed at the fastest level, then read back.
+func ExampleNewWriter() {
+	text := strings.Repeat("the quick brown fox jumps over the lazy dog. ", 100) ?? ""
+	out := bytes.NewBuffer([]byte{})
+	w := match NewWriter(mut out, BestSpeed) {
+		Ok(made) => made,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	w.Write(text.Bytes()) ?? return
+	w.Close() ?? return
+	compressed := out.Bytes().Clone()
+	fmt.Println(len(compressed) < len(text))
+
+	source := bytes.NewBuffer(compressed)
+	r := NewReader(mut source)
+	read := io.ReadAll(mut r) ?? return
+	fmt.Println(string(read) == text)
+	// Output:
+	// true
+	// true
+}
+
+// Every level, from Huffman codes alone to the smallest, reads back the
+// same; a level past them is refused.
+func ExampleNewWriter_levels() {
+	text := strings.Repeat("a line of a log, written again and again\n", 50) ?? ""
+	for _, level := range []int{HuffmanOnly, NoCompression, BestSpeed, DefaultCompression, BestCompression} {
+		out := bytes.NewBuffer([]byte{})
+		w := NewWriter(mut out, level) ?? return
+		w.Write(text.Bytes()) ?? return
+		w.Close() ?? return
+		source := bytes.NewBuffer(out.Bytes().Clone())
+		r := NewReader(mut source)
+		read := io.ReadAll(mut r) ?? return
+		fmt.Println(level, string(read) == text)
+	}
+
+	match NewWriter(mut bytes.NewBuffer([]byte{}), 10) {
+		Ok(_) => fmt.Println("written"),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output:
+	// -2 true
+	// 0 true
+	// 1 true
+	// -1 true
+	// 9 true
+	// flate: invalid compression level 10
+}
+
+// Flush writes every byte so far, so that a reader at the other end has
+// them before the stream ends.
+func ExampleWriter_Flush() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out, DefaultCompression) ?? return
+	w.Write("hello".Bytes()) ?? return
+	w.Flush() ?? return
+
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	r := NewReader(mut source)
+	received := make([]byte, len("hello"))
+	io.ReadFull(mut r, mut received) ?? return
+	fmt.Println(string(received))
+	// Output: hello
+}
+
+// Input that is no DEFLATE stream is refused with what was wrong and the
+// byte it was found at.
+func ExampleNewReader_corrupt() {
+	source := bytes.NewBuffer([]byte{0x07, 0x00})
+	r := NewReader(mut source)
+	match io.ReadAll(mut r) {
+		Ok(read) => fmt.Println(len(read)),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: flate: corrupt input at byte 0: invalid block type
+}

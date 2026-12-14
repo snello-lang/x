@@ -1,0 +1,85 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import "fmt"
+
+// A UUID read from its text form, written back, and its parts.
+func ExampleParse() {
+	id := match Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bf6") {
+		Ok(read) => read,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	fmt.Println(id.String())
+	fmt.Println(id.URN())
+	fmt.Println(id.Version())
+	fmt.Println(id.Variant() == RFC4122)
+	// Output:
+	// f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+	// urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+	// 1
+	// true
+}
+
+// Each form a UUID is written in is read alike, in either case.
+func ExampleParse_forms() {
+	forms := []string{
+		"urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+		"{F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6}",
+		"f81d4fae7dec11d0a76500a0c91e6bf6",
+	}
+
+	for _, form := range ref forms {
+		fmt.Println((Parse(form).Ok() ?? Nil).String())
+	}
+	// Output:
+	// f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+	// f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+	// f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+}
+
+// A refusal says what was wrong and where.
+func ExampleParse_refused() {
+	match Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bfg") {
+		Ok(id) => fmt.Println(id.String()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: uuid: invalid character 0x67 at offset 35
+}
+
+// Version 7 UUIDs order as they were made: a database's keys.
+func ExampleNewV7() {
+	first := NewV7().Ok() ?? Nil
+	second := NewV7().Ok() ?? Nil
+	fmt.Println(first.Version(), second.Cmp(ref first) == Greater)
+	// Output: 7 true
+}
+
+// A UUID written into a buffer the program keeps, which allocates
+// nothing.
+func ExampleUUID_AppendText() {
+	id := Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bf6").Ok() ?? Nil
+	line := []byte("id=")
+	id.AppendText(mut line)
+	fmt.Println(string(line))
+	// Output: id=f81d4fae-7dec-11d0-a765-00a0c91e6bf6
+}
+
+// A pool a task holds makes many keys from random bits read ahead; a
+// UUID that is a secret is made with NewRandom instead.
+func ExampleNewRandPool() {
+	pool := NewRandPool()
+	keys := []UUID{}
+	for i := 0; i < 3; i++ {
+		keys.Push(pool.NewV7().Ok() ?? Nil)
+	}
+
+	fmt.Println(keys[1].Cmp(ref keys[0]) == Greater, keys[2].Cmp(ref keys[1]) == Greater)
+	// Output: true true
+}

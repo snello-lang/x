@@ -53,6 +53,11 @@
 // [PathEscape] and [QueryEscape] escape one path segment and one form
 // value, [PathUnescape] and [QueryUnescape] decode them.
 //
+// A control character written in a URL is refused, but one escaped,
+// %0A, is decoded in the path, the fragment, the user name or a query
+// value, as RFC 3986 reads it: a program that writes a decoded part
+// into a header or a log line writes it escaped, or checks it first.
+//
 // # Queries
 //
 // [Values] is a query's keys, each with its values in order: [ParseQuery]

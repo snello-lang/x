@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package urlbench measures Go's net/url on the rows of x/url's README.
+// Package urlbench measures Go's net/url on the rows of _designs/url.md.
 package urlbench
 
 import (

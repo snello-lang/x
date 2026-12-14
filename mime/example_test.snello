@@ -1,0 +1,111 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mime
+
+import (
+	"fmt"
+	"strings"
+)
+
+// A media type read into its type and its parameters.
+func ExampleParseMediaType() {
+	mediaType := match ParseMediaType("text/html; charset=UTF-8") {
+		Ok(read) => read,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	fmt.Println(mediaType.Type())
+	fmt.Println(mediaType.Param("charset") ?? "none")
+	// Output:
+	// text/html
+	// UTF-8
+}
+
+// A Content-Disposition whose file name RFC 2231 encodes, decoded.
+func ExampleParseMediaType_rfc2231() {
+	disposition := ParseMediaType("attachment; filename*=utf-8''caf%C3%A9.txt") ?? return
+	fmt.Println(disposition.Type())
+	fmt.Println(disposition.Param("filename") ?? "none")
+	// Output:
+	// attachment
+	// café.txt
+}
+
+// A value in a charset other than UTF-8, US-ASCII and ISO-8859-1 is left
+// out, and the rest of the type is read.
+func ExampleParseMediaType_charset() {
+	disposition := ParseMediaType("attachment; filename*=koi8-r''%F0%D2; size=12") ?? return
+	fmt.Println(disposition.Param("filename") ?? "none")
+	fmt.Println(disposition.Param("size") ?? "none")
+	// Output:
+	// none
+	// 12
+}
+
+// A type that is no media type is refused with what was wrong.
+func ExampleParseMediaType_refused() {
+	match ParseMediaType("text/html; charset=a; charset=b") {
+		Ok(mediaType) => fmt.Println(mediaType.Type()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: mime: duplicate parameter name
+}
+
+// A media type written, its parameters sorted and quoted where they must
+// be.
+func ExampleFormatMediaType() {
+	params := []Param{Param{Name: "title", Value: "my notes"}, Param{Name: "charset", Value: "utf-8"}}
+	fmt.Println(FormatMediaType("text/plain", ref params) ?? "none")
+	// Output: text/plain; charset=utf-8; title="my notes"
+}
+
+// The type of a file by its extension, from the library's table.
+func ExampleTypeByExtension() {
+	fmt.Println(TypeByExtension(".css") ?? "none")
+	fmt.Println(TypeByExtension(".PNG") ?? "none")
+	fmt.Println(TypeByExtension(".unknown") ?? "none")
+	// Output:
+	// text/css; charset=utf-8
+	// image/png
+	// none
+}
+
+// The extensions of a type, from the library's table.
+func ExampleExtensionsByType() {
+	extensions := ExtensionsByType("image/jpeg") ?? return
+	fmt.Println(strings.Join(ref extensions, " "))
+	// Output: .jpeg .jpg
+}
+
+// A program's own table of types, which it looks at before the
+// library's.
+func ExampleTypes_AddExtensionType() {
+	types := NewTypes()
+	types.AddExtensionType(".snello", "text/x-snello; charset=utf-8") ?? return
+	fmt.Println(types.TypeByExtension(".snello") ?? "none")
+	fmt.Println(types.TypeByExtension(".css") ?? "none")
+	// Output:
+	// text/x-snello; charset=utf-8
+	// text/css; charset=utf-8
+}
+
+// A header holding encoded words, decoded.
+func ExampleWordDecoder_DecodeHeader() {
+	decoder := WordDecoder{}
+	fmt.Println(decoder.DecodeHeader("=?utf-8?q?caf=C3=A9?= au lait") ?? "")
+	// Output: café au lait
+}
+
+// Text written as an encoded word, Q encoded and B encoded.
+func ExampleWordEncoder_Encode() {
+	fmt.Println(QEncoding.Encode("utf-8", "café"))
+	fmt.Println(BEncoding.Encode("utf-8", "café"))
+	// Output:
+	// =?utf-8?q?caf=C3=A9?=
+	// =?utf-8?b?Y2Fmw6k=?=
+}

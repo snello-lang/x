@@ -1,0 +1,215 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"fmt"
+	"strconv"
+	"sync"
+)
+
+// A pattern used across a package, compiled the first time it is asked
+// for.
+var dated = sync.NewLazy(func() Result<Regexp, Error> {
+	return New(`(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})`)
+})
+
+// A pattern compiled once and kept; a raw string keeps its backslashes
+// as they are written.
+func ExampleNew() {
+	re := match New(`(\d{4})-(\d{2})-(\d{2})`) {
+		Ok(compiled) => compiled,
+		Err(refused) => {
+			fmt.Println(refused.Error())
+			return
+		},
+	}
+
+	fmt.Println(re.String(), re.GroupCount())
+	// Output: (\d{4})-(\d{2})-(\d{2}) 3
+}
+
+// A pattern refused says what is wrong and where, and its Kind says
+// why: a backreference no linear-time match can follow.
+func ExampleNew_refused() {
+	match New(`(a+)\1`) {
+		Ok(re) => fmt.Println(re.String()),
+		Err(refused) => {
+			fmt.Println(refused.Error())
+			fmt.Println(refused.Kind() == Backreference)
+		},
+	}
+	// Output:
+	// regexp: backreferences are not supported: \1
+	// true
+}
+
+// A pattern kept in a package variable, compiled on first use.
+func ExampleNew_lazy() {
+	text := "released 2026-12-24, patched 2027-01-05"
+	match dated.Get() {
+		Ok(re) => fmt.Println(re.Match(text)),
+		Err(refused) => fmt.Println(refused.Error()),
+	}
+	// Output: true
+}
+
+// Of the matches that start leftmost, New takes the one the order of
+// the alternatives prefers, NewLongest the longest.
+func ExampleNewLongest() {
+	first := New("a|ab").Ok() ?? return
+	longest := NewLongest("a|ab").Ok() ?? return
+	if span := first.Find("ab") {
+		fmt.Println(span.Start, span.End)
+	}
+
+	if span := longest.Find("ab") {
+		fmt.Println(span.Start, span.End)
+	}
+	// Output:
+	// 0 1
+	// 0 2
+}
+
+// Match is the fastest question: it stops where the first match ends.
+func ExampleRegexp_Match() {
+	words := New(`\w+`).Expect("a valid pattern")
+	fmt.Println(words.Match("the quick brown fox"), words.Match("..."))
+	// Output: true false
+}
+
+// A match is a Span of byte offsets: the text sliced with it is what
+// matched.
+func ExampleRegexp_Find() {
+	words := New(`\w+`).Expect("a valid pattern")
+	line := "the quick brown fox"
+	if span := words.Find(ref line) {
+		fmt.Println(line[span.Start:span.End])
+	}
+	// Output: the
+}
+
+// Every match that does not overlap the one before it, in order.
+func ExampleRegexp_FindAll() {
+	words := New(`\w+`).Expect("a valid pattern")
+	line := "the quick brown fox"
+	for _, span := range words.FindAll(ref line) {
+		fmt.Println(line[span.Start:span.End])
+	}
+	// Output:
+	// the
+	// quick
+	// brown
+	// fox
+}
+
+// The first match with its groups, each found by its number or its name.
+func ExampleRegexp_Captures() {
+	text := "released 2026-12-24, patched 2027-01-05"
+	date := New(`(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})`).Ok() ?? return
+	if captures := date.Captures(ref text) {
+		if year := captures.Named("year") {
+			fmt.Println(text[year.Start:year.End])
+		}
+
+		if month := captures.Get(2) {
+			fmt.Println(text[month.Start:month.End])
+		}
+
+		fmt.Println(captures.Expand("$day/$month/$year", ref text))
+	}
+	// Output:
+	// 2026
+	// 12
+	// 24/12/2026
+}
+
+// Every match with its groups.
+func ExampleRegexp_CapturesAll() {
+	text := "released 2026-12-24, patched 2027-01-05"
+	date := New(`(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})`).Ok() ?? return
+	for _, captures := range date.CapturesAll(ref text) {
+		fmt.Println(captures.Expand("${year}${month}${day}", ref text))
+	}
+	// Output:
+	// 20261224
+	// 20270105
+}
+
+// Every match replaced with a template, its groups by name.
+func ExampleRegexp_Replace() {
+	text := "released 2026-12-24, patched 2027-01-05"
+	date := New(`(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})`).Ok() ?? return
+	fmt.Println(date.Replace(text, "${day}.${month}.${year}"))
+	// Output: released 24.12.2026, patched 05.01.2027
+}
+
+// A replacement taken as it is, a $ standing for itself.
+func ExampleRegexp_ReplaceLiteral() {
+	digits := New(`\d+`).Ok() ?? return
+	fmt.Println(digits.ReplaceLiteral("room 101", "$1"))
+	// Output: room $1
+}
+
+// Each match's replacement asked of a function.
+func ExampleRegexp_ReplaceFunc() {
+	digits := New(`\d+`).Ok() ?? return
+	counted := digits.ReplaceFunc("3 apples and 12 pears", func(c ref Captures) string {
+		span := c.Span()
+		return strconv.Itoa(span.End - span.Start)
+	})
+
+	fmt.Println(counted)
+	// Output: 1 apples and 2 pears
+}
+
+// The pieces between the matches; a limit below 0 gives every piece.
+func ExampleRegexp_Split() {
+	fields := New(`\s*,\s*`).Ok() ?? return
+	line := "a , b,c ,d"
+	for _, span := range fields.Split(ref line, -1) {
+		fmt.Println(line[span.Start:span.End])
+	}
+	// Output:
+	// a
+	// b
+	// c
+	// d
+}
+
+// The twin of Find that takes a []byte.
+func ExampleRegexp_FindBytes() {
+	digits := New(`\d+`).Ok() ?? return
+	data := []byte("id=42")
+	if span := digits.FindBytes(ref data) {
+		fmt.Println(span.Start, span.End)
+	}
+	// Output: 3 5
+}
+
+// A handle for another task: the task owns its clone, and both search
+// with the one compiled pattern at once, each with scratch memory of
+// its own.
+func ExampleRegexp_Clone() {
+	shared := New(`\w+@\w+\.com`).Ok() ?? return
+	found := make(chan bool, 1)
+	spawn func(re Regexp, out chan<- bool) {
+		out <- re.Match("write to ada@example.com")
+	}(shared.Clone(), found.Clone())
+
+	fmt.Println(<-found ?? false)
+	// Output: true
+}
+
+// The pattern that matches a text literally.
+func ExampleQuoteMeta() {
+	quoted := QuoteMeta("1.5")
+	fmt.Println(quoted)
+	price := New(ref ("\\$" + quoted)).Ok() ?? return
+	fmt.Println(price.Match("costs $1.5"), price.Match("costs $105"))
+	// Output:
+	// 1\.5
+	// true false
+}

@@ -1,0 +1,164 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package url
+
+import "fmt"
+
+// A URL read into its parts: each part is a view into the URL's text,
+// the path and the fragment decoded, the query as written.
+func ExampleParse() {
+	u := match Parse("https://ada@example.com:8443/a%20b/c?q=1&q=2#top") {
+		Ok(read) => read,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	fmt.Println(u.Scheme())
+	fmt.Println(u.Username())
+	fmt.Println(u.Password())
+	fmt.Println(u.Host())
+	fmt.Println(u.Hostname())
+	fmt.Println(u.Port())
+	fmt.Println(u.Path())
+	fmt.Println(u.EscapedPath())
+	fmt.Println(u.RawQuery())
+	fmt.Println(u.Query().GetAll("q"))
+	fmt.Println(u.Fragment())
+	fmt.Println(u.Text())
+	// Output:
+	// https
+	// Some("ada")
+	// None
+	// example.com:8443
+	// example.com
+	// 8443
+	// /a b/c
+	// /a%20b/c
+	// q=1&q=2
+	// [1 2]
+	// top
+	// https://ada@example.com:8443/a%20b/c?q=1&q=2#top
+}
+
+// A URL that is not one is refused with what was wrong and where.
+func ExampleParse_refused() {
+	match Parse("http://[::1") {
+		Ok(u) => fmt.Println(u.Text()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: parse "http://[::1": missing ']' in host
+}
+
+// A URL built from its parts, each written escaped as its component
+// allows; a part left out is empty.
+func ExampleParts_URL() {
+	u := Parts{Scheme: "https", Host: "example.com", Path: "/a b", RawQuery: "q=snello"}.URL()
+	fmt.Println(u.Text())
+	// Output: https://example.com/a%20b?q=snello
+}
+
+// Each setter writes the URL again with one part changed, every other
+// part as it was written.
+func ExampleURL_SetPath() {
+	u := Parse("https://example.com/a%2Fb?q=1#top").Ok() ?? return
+	u.SetPath("/docs/guide")
+	u.SetRawQuery(Some("page=2"))
+	u.SetFragment(None)
+	fmt.Println(u.Text())
+	// Output: https://example.com/docs/guide?page=2
+}
+
+// A path that starts with two slashes is written after an empty host,
+// never read back as a host.
+func ExampleURL_SetPath_slashes() {
+	u := Parse("http:/x").Ok() ?? return
+	u.SetPath("//evil.com/x")
+	fmt.Println(u.Text())
+	fmt.Println(u.Host() == "")
+	// Output:
+	// http:////evil.com/x
+	// true
+}
+
+// A host Parse would refuse is refused, and the URL left as it was.
+func ExampleURL_SetHost() {
+	u := Parse("https://example.com/docs").Ok() ?? return
+	match u.SetHost("example.org:8443") {
+		Ok(()) => fmt.Println(u.Text()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+
+	match u.SetHost("exa mple.org") {
+		Ok(()) => fmt.Println(u.Text()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+
+	fmt.Println(u.Text())
+	// Output:
+	// https://example.org:8443/docs
+	// set host "exa mple.org": invalid character " " in host name
+	// https://example.org:8443/docs
+}
+
+// A reference resolved against a base, and segments added to a path.
+func ExampleURL_Parse() {
+	base := Parse("https://example.com/docs/guide/").Ok() ?? return
+	match base.Parse("../api?v=2") {
+		Ok(resolved) => fmt.Println(resolved.Text()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+
+	fmt.Println(base.JoinPath("intro", "setup").Text())
+	// Output:
+	// https://example.com/docs/api?v=2
+	// https://example.com/docs/guide/intro/setup
+}
+
+// A query's keys, each with its values in order; Encode sorts the keys,
+// so the same values always write the same text.
+func ExampleValues_Encode() {
+	values := NewValues()
+	values.Add("tag", "a")
+	values.Add("tag", "b")
+	values.Set("page", "2")
+	fmt.Println(values.Encode())
+	// Output: page=2&tag=a&tag=b
+}
+
+// A query string read as a form encodes it, a + read as a space; a ; is
+// refused, since it is no separator.
+func ExampleParseQuery() {
+	values := ParseQuery("q=snello+lang").Ok() ?? return
+	fmt.Println(values.Get("q") ?? "")
+	match ParseQuery("a=1;b=2") {
+		Ok(read) => fmt.Println(read.Len()),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output:
+	// snello lang
+	// parse query "a=1;b=2": invalid semicolon separator in query
+}
+
+// One path segment escaped, a slash with the rest, and decoded back.
+func ExamplePathEscape() {
+	escaped := PathEscape("a b/c")
+	fmt.Println(escaped)
+	fmt.Println(PathUnescape(escaped).Ok() ?? "")
+	// Output:
+	// a%20b%2Fc
+	// a b/c
+}
+
+// One form value escaped, a space as +, and decoded back.
+func ExampleQueryEscape() {
+	escaped := QueryEscape("a b/c")
+	fmt.Println(escaped)
+	fmt.Println(QueryUnescape(escaped).Ok() ?? "")
+	// Output:
+	// a+b%2Fc
+	// a b/c
+}

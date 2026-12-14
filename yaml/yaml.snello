@@ -7,6 +7,13 @@
 // read as a tree of nodes that keep their styles and comments, for a
 // program that does not know its shape or edits a document by hand.
 //
+// A scalar's type is the YAML 1.2 core schema's: yes, no, on and off
+// are strings, and no tag constructs a type of the program's. A Decoder
+// reads a stream's documents one at a time, and an Encoder writes them
+// one after another. A stream that breaks a rule is refused with the
+// line and column where it does, and a value a field cannot hold with
+// the dotted key of it.
+//
 //	struct Server { Host string @yaml.Name("host"); Port int @yaml.Name("port") }
 //
 //	server := yaml.Unmarshal<Server>(document)?

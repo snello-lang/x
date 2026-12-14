@@ -15,6 +15,11 @@
 //
 //	form := r.ReadForm(10 << 20)? // every field and file, at most 10 MiB
 //
+// ReadForm refuses a form past its limit, counting its parts' headers
+// and names with its fields and files, or of more than 1,000 parts, and
+// keeps nothing past it. A Writer encodes a name as browsers encode it,
+// so that no name can add a header.
+//
 // A Reader is the io.Reader of its part, so no part holds a borrow of it;
 // a part sent quoted-printable is read through
 // quotedprintable.NewReader over the Reader.

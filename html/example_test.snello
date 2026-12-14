@@ -1,0 +1,47 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package html
+
+import "fmt"
+
+// Text a user sent, escaped so that it is safe in an element and in an
+// attribute value quoted either way.
+func ExampleEscapeString() {
+	fmt.Println(EscapeString("<a href=\"x\">Tom & Jerry's</a>"))
+	// Output: &lt;a href=&#34;x&#34;&gt;Tom &amp; Jerry&#39;s&lt;/a&gt;
+}
+
+// Named and numeric references decoded, a legacy name without its
+// semicolon too.
+func ExampleUnescapeString() {
+	fmt.Println(UnescapeString("caf&eacute; &amp; cr&#232;me &copy 2026 &#x263A;"))
+	// Output: café & crème © 2026 ☺
+}
+
+// A name is the longest the text starts with, and 0x80 to 0x9F are read
+// as Windows-1252, as browsers read them.
+func ExampleUnescapeString_corners() {
+	fmt.Println(UnescapeString("&notit; &#128;"))
+	// Output: ¬it; €
+}
+
+// Text escaped into a buffer the program keeps, which allocates
+// nothing.
+func ExampleAppendEscape() {
+	comment := "1 < 2 & 3 > 2"
+	page := []byte("<p>")
+	AppendEscape(mut page, ref comment)
+	page.Extend("</p>".Bytes())
+	fmt.Println(string(page))
+	// Output: <p>1 &lt; 2 &amp; 3 &gt; 2</p>
+}
+
+// Text unescaped into a buffer the program keeps.
+func ExampleAppendUnescape() {
+	text := []byte("title: ")
+	AppendUnescape(mut text, "Tom &amp; Jerry")
+	fmt.Println(string(text))
+	// Output: title: Tom & Jerry
+}

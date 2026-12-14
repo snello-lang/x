@@ -1,0 +1,94 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gzip
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+)
+
+// A file written with a name in its header, then read back, its CRC-32
+// and length checked at its end.
+func ExampleNewReader() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriterLevel(mut out, BestSpeed) ?? return
+	w.Header.Name = "report.csv"
+	w.Write("name,city\nAda,London\n".Bytes()) ?? return
+	w.Close() ?? return
+
+	source := bytes.NewBuffer(out.Bytes().Clone())
+	z := match NewReader(mut source) {
+		Ok(made) => made,
+		Err(problem) => {
+			fmt.Println(problem.Error())
+			return
+		},
+	}
+
+	fmt.Println(z.Header().Name)
+	data := io.ReadAll(mut z) ?? return
+	fmt.Printf("%s", string(data))
+	// Output:
+	// report.csv
+	// name,city
+	// Ada,London
+}
+
+// Two members read as one stream, as gzip -d reads them, or one by one
+// with Multistream(false) and Next.
+func ExampleReader_Multistream() {
+	out := bytes.NewBuffer([]byte{})
+	for _, name := range []string{"first.txt", "second.txt"} {
+		w := NewWriter(mut out) ?? return
+		w.Header.Name = name.Clone()
+		w.Write(("the text of " + name + "\n").Bytes()) ?? return
+		w.Close() ?? return
+	}
+
+	file := out.Bytes().Clone()
+	whole := bytes.NewBuffer(file.Clone())
+	z := NewReader(mut whole) ?? return
+	data := io.ReadAll(mut z) ?? return
+	fmt.Printf("%s", string(data))
+
+	apart := bytes.NewBuffer(file)
+	members := NewReader(mut apart) ?? return
+	members.Multistream(false)
+	for {
+		member := io.ReadAll(mut members) ?? return
+		fmt.Println(members.Header().Name, len(member))
+		if !(members.Next() ?? false) {
+			break
+		}
+	}
+	// Output:
+	// the text of first.txt
+	// the text of second.txt
+	// first.txt 22
+	// second.txt 23
+}
+
+// A name with a character Latin-1 has not is refused.
+func ExampleWriter_Close() {
+	out := bytes.NewBuffer([]byte{})
+	w := NewWriter(mut out) ?? return
+	w.Header.Name = "中.txt"
+	match w.Close() {
+		Ok(_) => fmt.Println("written"),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: gzip: a header string that is not Latin-1
+}
+
+// Input that is no gzip file is refused.
+func ExampleNewReader_invalid() {
+	source := bytes.NewBuffer([]byte("plain text, not compressed"))
+	match NewReader(mut source) {
+		Ok(_) => fmt.Println("a gzip file"),
+		Err(problem) => fmt.Println(problem.Error()),
+	}
+	// Output: gzip: invalid header
+}

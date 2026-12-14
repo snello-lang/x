@@ -1,0 +1,39 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quotedprintable
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Quoted-printable text decoded, its escapes and soft line breaks undone.
+func ExampleNewReader() {
+	body := strings.NewReader("caf=C3=A9 au lait, =\r\nsans sucre")
+	r := NewReader(mut body)
+	text := io.ReadAll(mut r) ?? return
+	fmt.Println(string(text))
+	// Output: café au lait, sans sucre
+}
+
+// Text encoded: a byte past ASCII and an = as =XX, a line longer than 76
+// characters broken by a soft line break.
+func ExampleNewWriter() {
+	out := bytes.NewBuffer([]byte{})
+	{
+		w := NewWriter(mut out)
+		w.Write(ref []byte("café = coffee; " + (strings.Repeat("long ", 14) ?? ""))) ?? return
+		w.Close() ?? return
+	}
+
+	for _, line := range out.String().Lines() {
+		fmt.Println(line.TrimSuffix("\r"))
+	}
+	// Output:
+	// caf=C3=A9 =3D coffee; long long long long long long long long long long lon=
+	// g long long long=20
+}

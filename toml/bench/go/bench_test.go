@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package tomlbench measures Go's BurntSushi/toml on the rows of
-// x/toml's README, over the same document.
+// _designs/toml.md, over the same document.
 package tomlbench
 
 import (
