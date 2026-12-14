@@ -40,7 +40,9 @@ configuration=/etc/postgresql/$version/main
 sudo cp "$here/pg_hba.conf" "$configuration/pg_hba.conf"
 sudo cp "$here/postgresql.conf" "$configuration/conf.d/snello.conf"
 sudo pg_ctlcluster "$version" main restart
-sudo -u postgres psql -q -v ON_ERROR_STOP=1 -f "$here/setup.sql"
+# The runner's home is closed to the postgres user, so the file is read
+# here and given to psql on its input.
+sudo -u postgres psql -q -v ON_ERROR_STOP=1 -f - <"$here/setup.sql"
 
 variables="POSTGRES_TEST_DATABASE=postgres://snello_scram:$password@$host:$port/$database
 POSTGRES_TEST_MD5_DATABASE=postgres://snello_md5:$password@$host:$port/$database
