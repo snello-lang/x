@@ -136,40 +136,56 @@ text := http.Get(ref (server.URL() + "/items/7")).Send()?.Text()?
 
 ## Measurements
 
-On an Apple M1, eight cores and 16 GB, macOS 27.2.1; Snello built from source with Apple clang 21, Go 1.27.4, fasthttp 1.82.0, and wrk 4.2.0 on the same machine with four threads. Each server answers the same two requests with the same timeouts set, over kept connections; the median of three interleaved rounds of 5 s after 2 s of warm-up (`bench/`, `make bench-http`).
+On an Apple M1, eight cores and 16 GB, macOS 27.2.1; Snello built from source with Apple clang 21, Go 1.27.5, fasthttp 1.82.0, and wrk 4.2.0 on the same machine with four threads. Each server answers the same two requests with the same timeouts set, over kept connections, one request at a time, and then the GET again pipelined, sixteen requests to a write; the median of three interleaved rounds of 5 s after 2 s of warm-up (`bench/`, `make bench-http`).
 
-**Behind fasthttp first.** On one connection `x/http` serves 3% fewer GETs a second than fasthttp and 8% fewer POSTs. A task woken on a socket that has a deadline pending costs Snello's scheduler a thread switch Go's does not take, which is [snello#296](https://github.com/snello-lang/snello/issues/296); with its timeouts off, `x/http` serves 46,032 GETs a second on one connection where fasthttp with none serves 44,565.
+**Ahead of fasthttp.** On one connection `x/http` serves 6% more GETs a second than fasthttp and 2% more POSTs. Pipelined, it serves 21% more on one connection, 12% more on 64 and 15% more on 256, over 2.2 million requests a second.
 
 `GET /hello`, which answers `hello`:
 
 | Server | Connections | Requests a second | Median | 99th percentile | Peak memory |
 |---|---|---|---|---|---|
-| `x/http` | 1 | 41,141 | 0.024 ms | 0.041 ms | 2.5 MB |
-| fasthttp | 1 | 42,197 | 0.022 ms | 0.064 ms | 10.7 MB |
-| net/http | 1 | 32,948 | 0.028 ms | 0.064 ms | 18.4 MB |
-| `x/http` | 64 | 182,138 | 0.213 ms | 1.700 ms | 7.1 MB |
-| fasthttp | 64 | 174,774 | 0.209 ms | 3.240 ms | 12.9 MB |
-| net/http | 64 | 159,845 | 0.221 ms | 4.900 ms | 21.1 MB |
-| `x/http` | 256 | 177,107 | 0.762 ms | 5.150 ms | 16.0 MB |
-| fasthttp | 256 | 178,821 | 0.720 ms | 4.990 ms | 16.9 MB |
-| net/http | 256 | 160,867 | 0.781 ms | 9.220 ms | 26.7 MB |
+| `x/http` | 1 | 44,891 | 0.022 ms | 0.037 ms | 2.6 MB |
+| fasthttp | 1 | 42,504 | 0.023 ms | 0.045 ms | 10.6 MB |
+| net/http | 1 | 32,693 | 0.028 ms | 0.064 ms | 18.5 MB |
+| `x/http` | 64 | 175,532 | 0.205 ms | 1.980 ms | 6.7 MB |
+| fasthttp | 64 | 175,978 | 0.212 ms | 2.660 ms | 13.3 MB |
+| net/http | 64 | 156,780 | 0.220 ms | 5.230 ms | 21.2 MB |
+| `x/http` | 256 | 179,558 | 0.756 ms | 4.740 ms | 17.4 MB |
+| fasthttp | 256 | 177,289 | 0.747 ms | 4.850 ms | 16.9 MB |
+| net/http | 256 | 160,088 | 0.789 ms | 8.570 ms | 26.5 MB |
 
 `POST /echo`, which reads a body of 1 KiB whole and sends it back:
 
 | Server | Connections | Requests a second | Median | 99th percentile | Peak memory |
 |---|---|---|---|---|---|
-| `x/http` | 1 | 39,209 | 0.025 ms | 0.060 ms | 2.7 MB |
-| fasthttp | 1 | 42,625 | 0.023 ms | 0.035 ms | 10.8 MB |
-| net/http | 1 | 31,252 | 0.029 ms | 0.064 ms | 18.4 MB |
-| `x/http` | 64 | 178,743 | 0.212 ms | 1.990 ms | 7.3 MB |
-| fasthttp | 64 | 178,076 | 0.214 ms | 3.300 ms | 13.3 MB |
-| net/http | 64 | 139,386 | 0.253 ms | 2.920 ms | 22.5 MB |
-| `x/http` | 256 | 181,433 | 0.772 ms | 5.240 ms | 16.1 MB |
-| fasthttp | 256 | 177,444 | 0.734 ms | 6.610 ms | 17.5 MB |
-| net/http | 256 | 146,891 | 0.890 ms | 9.340 ms | 29.0 MB |
+| `x/http` | 1 | 42,637 | 0.023 ms | 0.046 ms | 2.6 MB |
+| fasthttp | 1 | 41,805 | 0.023 ms | 0.048 ms | 10.8 MB |
+| net/http | 1 | 29,714 | 0.030 ms | 0.405 ms | 18.2 MB |
+| `x/http` | 64 | 176,604 | 0.212 ms | 1.950 ms | 6.8 MB |
+| fasthttp | 64 | 178,685 | 0.212 ms | 2.970 ms | 13.3 MB |
+| net/http | 64 | 140,888 | 0.252 ms | 2.740 ms | 21.7 MB |
+| `x/http` | 256 | 180,045 | 0.769 ms | 5.180 ms | 16.8 MB |
+| fasthttp | 256 | 171,345 | 0.747 ms | 10.520 ms | 17.6 MB |
+| net/http | 256 | 146,576 | 0.930 ms | 10.070 ms | 30.0 MB |
+
+`GET /hello` pipelined, sixteen requests in each write, the next write sent once all sixteen are answered:
+
+| Server | Connections | Requests a second | Peak memory |
+|---|---|---|---|
+| `x/http` | 1 | 483,778 | 2.6 MB |
+| fasthttp | 1 | 400,937 | 10.7 MB |
+| net/http | 1 | 103,906 | 19.2 MB |
+| `x/http` | 64 | 2,268,552 | 7.5 MB |
+| fasthttp | 64 | 2,017,198 | 13.2 MB |
+| net/http | 64 | 312,220 | 24.6 MB |
+| `x/http` | 256 | 2,307,901 | 18.5 MB |
+| fasthttp | 256 | 2,003,334 | 17.0 MB |
+| net/http | 256 | 304,213 | 37.0 MB |
 
 What the rows do and do not say:
 - **One connection** is a request's own cost, and the row to read for it.
-- **At 64 and 256 connections** wrk shares the eight cores with the server, and every server stops near 180,000 requests a second: those rows show that none falls away under load, and how much memory each takes, more than which is faster.
-- **Memory** is the server's peak resident memory under the load: `x/http` takes a quarter of fasthttp's on one connection, a little over half on 64, and is level with it on 256.
-- **Not measured:** a connection for each request, the client's own rate, and what a request allocates. One of fasthttp's nine runs at 256 connections reported socket errors, 164 reads and 106 writes; no run of `x/http` reported any.
+- **At 64 and 256 connections, one request at a time,** wrk shares the eight cores with the server and every request is a round trip through the kernel; every server stops near 180,000 requests a second. Those rows show that none falls away under load, and how much memory each takes, more than which is faster.
+- **Pipelined,** sixteen requests share each round trip, so what is left is mostly the server's own work, and the rows show which server is faster under load. fasthttp's README gives figures of over two million requests a second; those come from its benchmarks in memory, through a connection with no socket and no client, and none of the rows here is comparable with them.
+- **Latency is left out of the pipelined rows:** on one connection wrk reads every percentile as zero where its mean is 10 µs, so its percentiles under pipelining are not a measure.
+- **Memory** is the server's peak resident memory under the load: `x/http` takes a quarter of fasthttp's on one connection and about half on 64; on 256 it is level with fasthttp one request at a time, and takes 9% more pipelined.
+- **Not measured:** a connection for each request, the client's own rate, and what a request allocates.
