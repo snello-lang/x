@@ -1,0 +1,5 @@
+1 lamp 12.50
+2 desk 140.00
+prices changed: 1
+refused as a constraint SQLSTATE 23505
+connections open: 1 statements ran: 6

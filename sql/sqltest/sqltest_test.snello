@@ -1,0 +1,94 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sqltest_test
+
+import (
+	"expect"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The statement the script's tests answer.
+const selectName = "select name from people"
+
+// open returns a pool over script.
+func open(script ref sqltest.Script) sql.DB<sqltest.Connection> {
+	return sql.Open(script.Connector(), sql.Settings{})
+}
+
+// On replaces a statement's response, and Ran records each statement
+// with its arguments.
+func TestOnAndRan() {
+	script := sqltest.New()
+	script.On(selectName, sqltest.Affected(1))
+	script.On(selectName, sqltest.Rows([]string{"name"}, [][]sqltest.Cell{{sqltest.Of(sql.VarChar("ada"))}}))
+	db := open(ref script)
+	name := expect.IsOk(db.Query(selectName).One<string>())
+	expect.EqualText(ref name, "ada")
+
+	ran := script.Ran()
+	expect.Len(ref ran, 1)
+	expect.EqualText(ref ran[0].Text, selectName)
+	expect.Len(ref ran[0].Arguments, 0)
+}
+
+// A response of rows counts its rows as affected; Affected gives no
+// rows; Fail fails with its failure.
+func TestResponses() {
+	script := sqltest.New()
+	db := open(ref script)
+
+	script.On(selectName, sqltest.Rows([]string{"name"}, [][]sqltest.Cell{{sqltest.Of(sql.VarChar("a"))}, {sqltest.Of(sql.VarChar("b"))}}))
+	expect.Equal(ref expect.IsOk(db.Exec(selectName).Run()), ref 2)
+
+	script.On(selectName, sqltest.Affected(5))
+	expect.Equal(ref expect.IsOk(db.Exec(selectName).Run()), ref 5)
+	expect.Equal(ref expect.IsErr(db.Query(selectName).All<string>()).Kind(), ref sql.Mapping)
+
+	script.On(selectName, sqltest.Fail(sql.DatabaseError("42P01", "no such table")))
+	expect.Equal(ref expect.IsErr(db.Exec(selectName).Run()).Kind(), ref sql.Syntax)
+}
+
+// Opened and Closed count connections; Refuse fails the connections
+// opened after it, and None lets them open again.
+func TestConnectionsCounted() {
+	script := sqltest.New()
+	script.On(selectName, sqltest.Affected(0))
+	{
+		db := sql.Open(script.Connector(), sql.Settings{MaxConnLifetime: 1})
+		_ = expect.IsOk(db.Exec(selectName).Run())
+	}
+
+	expect.Equal(ref script.Opened(), ref 1)
+	expect.Equal(ref script.Closed(), ref 1)
+
+	script.Refuse(Some(sql.NewError(sql.ConnectionLost, "no route to host")))
+	db := open(ref script)
+	expect.Equal(ref expect.IsErr(db.Exec(selectName).Run()).Kind(), ref sql.ConnectionLost)
+	script.Refuse(None)
+	_ = expect.IsOk(db.Exec(selectName).Run())
+	expect.Equal(ref script.Opened(), ref 2)
+}
+
+// Deferred statements and resets are recorded when they run.
+func TestDeferredAndResets() {
+	script := sqltest.New()
+	script.On(selectName, sqltest.Affected(0))
+	script.On("START TRANSACTION", sqltest.Affected(0))
+	db := open(ref script)
+	{
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec(selectName).Run())
+	}
+
+	expect.Equal(ref script.Resets(), ref 1)
+	{
+		_tx := expect.IsOk(db.Begin())
+	}
+
+	_ = expect.IsOk(db.Exec(selectName).Run())
+	expect.EqualSlice(ref script.Deferred(), ref []string{"ROLLBACK"})
+}

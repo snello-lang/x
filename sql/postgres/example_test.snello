@@ -1,0 +1,50 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"fmt"
+
+	"sql"
+)
+
+// A connection string in either of its forms.
+func ExampleParseConfig() {
+	match ParseConfig("postgres://app:secret@db.example:5433/shop?application_name=orders") {
+		Ok(config) => fmt.Println(config.Host, config.Port, config.Database, config.User, config.ApplicationName),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	match ParseConfig("host=/var/run/postgresql dbname=shop user=app") {
+		Ok(config) => fmt.Println(config.Host, config.Database),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	match ParseConfig("host=db.example sslmode=require") {
+		Ok(_) => fmt.Println("taken"),
+		Err(e) => fmt.Println(e.Error()),
+	}
+	// Output:
+	// db.example 5433 shop app orders
+	// /var/run/postgresql shop
+	// sql: postgres: sslmode require asks for TLS, which is not built yet
+}
+
+// A pool of connections to a server, and a statement read into a struct.
+func ExampleConfig_Connect() {
+	config := ParseConfig("postgres://app@localhost/shop") ?? return
+	db := sql.Open(config, sql.Settings{})
+	id := 7
+	match db.Query("SELECT id, name FROM items WHERE id = ?").Bind(ref id).One<ExampleItem>() {
+		Ok(item) => fmt.Println(item.Name),
+		Err(e) => fmt.Println(e.Error()),
+	}
+}
+
+// An item of the examples' shop.
+struct ExampleItem {
+	ID   i64
+	Name string
+}

@@ -1,0 +1,98 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"fmt"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// A product as the program keeps it: its fields read from the columns
+// of their names.
+struct Product {
+	ID    i64
+	Name  string
+	Price sql.Decimal
+	Stock i64?
+}
+
+// shop returns a script of a small shop's statements, standing in for a
+// driver of a database.
+func shop() sqltest.Script {
+	script := sqltest.New()
+	script.On("select id, name, price, stock from products where id = ?", sqltest.Rows(
+		[]string{"id", "name", "price", "stock"},
+		[][]sqltest.Cell{{sqltest.Of(sql.BigInt(1)), sqltest.Of(sql.VarChar("lamp")), sqltest.Of(sql.Numeric("12.50")), sqltest.Of(sql.Null)}},
+	))
+	script.On("select id, name, price, stock from products", sqltest.Rows(
+		[]string{"id", "name", "price", "stock"},
+		[][]sqltest.Cell{
+			{sqltest.Of(sql.BigInt(1)), sqltest.Of(sql.VarChar("lamp")), sqltest.Of(sql.Numeric("12.50")), sqltest.Of(sql.Null)},
+			{sqltest.Of(sql.BigInt(2)), sqltest.Of(sql.VarChar("desk")), sqltest.Of(sql.Numeric("140.00")), sqltest.Of(sql.BigInt(3))},
+		},
+	))
+	script.On("update products set price = ? where id = ?", sqltest.Affected(1))
+	script.On("START TRANSACTION", sqltest.Affected(0))
+	script.On("COMMIT", sqltest.Affected(0))
+	return script
+}
+
+// A row read into a struct, a NULL into an option, and a statement that
+// changes rows.
+func ExampleDB_Query() {
+	script := shop()
+	db := sql.Open(script.Connector(), sql.Settings{})
+	id := 1
+	match db.Query("select id, name, price, stock from products where id = ?").Bind(ref id).One<Product>() {
+		Ok(product) => fmt.Println(product.Name, string(product.Price), product.Stock == None),
+		Err(e) => fmt.Println(e.Error()),
+	}
+
+	price := sql.Decimal("11.00")
+	match db.Exec("update products set price = ? where id = ?").Bind(ref price).Bind(ref id).Run() {
+		Ok(affected) => fmt.Println("updated", affected),
+		Err(e) => fmt.Println(e.Error()),
+	}
+	// Output:
+	// lamp 12.50 true
+	// updated 1
+}
+
+// Rows given one at a time, in the memory of one row.
+func ExampleQuery_Each() {
+	script := shop()
+	db := sql.Open(script.Connector(), sql.Settings{})
+	outcome := db.Query("select id, name, price, stock from products").Each<Product>(func(product Product) Result<(), sql.Error> {
+		fmt.Println(product.ID, product.Name)
+		return Ok(())
+	})
+
+	if outcome.IsErr() {
+		fmt.Println("the read failed")
+	}
+	// Output:
+	// 1 lamp
+	// 2 desk
+}
+
+// A transaction's statements, kept by its Commit.
+func ExampleDB_Begin() {
+	script := shop()
+	db := sql.Open(script.Connector(), sql.Settings{})
+	var tx = db.Begin() ?? return
+	price := sql.Decimal("139.00")
+	id := 2
+	_ = tx.Exec("update products set price = ? where id = ?").Bind(ref price).Bind(ref id).Run()
+	_ = tx.Commit()
+	for _, statement := range script.Ran() {
+		fmt.Println(statement.Text)
+	}
+	// Output:
+	// START TRANSACTION
+	// update products set price = ? where id = ?
+	// COMMIT
+}

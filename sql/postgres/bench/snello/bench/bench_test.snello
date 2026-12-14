@@ -1,0 +1,83 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"expect"
+	"os"
+	"testing"
+
+	"x/sql"
+	"x/sql/postgres"
+)
+
+// The variable that names the server, and the statements: the table's
+// making, each with its thousand rows, the stock NULL in every other,
+// and the statements measured.
+const databaseVariable = "POSTGRES_TEST_DATABASE"
+const dropTable = "DROP TABLE IF EXISTS bench_products"
+const createTable = "CREATE TABLE bench_products (id int8 PRIMARY KEY, name text NOT NULL, price numeric(10, 2) NOT NULL, stock int8)"
+const fillTable = "INSERT INTO bench_products SELECT n, 'a product''s name', 12.50, CASE WHEN n % 2 = 0 THEN NULL ELSE n * 4 END FROM generate_series(0, 999) AS n"
+const selectOne = "SELECT id, name, price, stock FROM bench_products WHERE id = ?"
+const selectAll = "SELECT id, name, price, stock FROM bench_products"
+const updatePrice = "UPDATE bench_products SET price = ? WHERE id = ?"
+
+// A product, its fields read from the columns of their names.
+struct Product {
+	ID    i64
+	Name  string
+	Price sql.Decimal
+	Stock i64?
+}
+
+// open returns a pool over the server with the table made afresh, or
+// None, the benchmark skipped, where no server is named.
+func open() sql.DB<postgres.Conn>? {
+	source := os.LookupEnv(databaseVariable) ?? {
+		testing.Skip("no PostgreSQL to measure against: set POSTGRES_TEST_DATABASE to a connection string")
+		return None
+	}
+
+	config := expect.IsOk(postgres.ParseConfig(ref source))
+	db := sql.Open(config, sql.Settings{})
+	for _, statement := range []string{dropTable, createTable, fillTable} {
+		_ = expect.IsOk(db.Exec(ref statement).Run())
+	}
+
+	return Some(db)
+}
+
+// BenchmarkOne reads one row by its key into a struct.
+func BenchmarkOne() {
+	db := open() ?? return
+	id := 7
+	testing.ReportAllocs()
+	for testing.Loop() {
+		product := expect.IsOk(db.Query(selectOne).Bind(ref id).One<Product>())
+		_ = product
+	}
+}
+
+// BenchmarkAll reads a thousand rows into a slice of structs.
+func BenchmarkAll() {
+	db := open() ?? return
+	testing.ReportAllocs()
+	for testing.Loop() {
+		products := expect.IsOk(db.Query(selectAll).All<Product>())
+		_ = products
+	}
+}
+
+// BenchmarkExec runs a statement of two arguments that changes a row.
+func BenchmarkExec() {
+	db := open() ?? return
+	price := sql.Decimal("9.99")
+	id := 7
+	testing.ReportAllocs()
+	for testing.Loop() {
+		affected := expect.IsOk(db.Exec(updatePrice).Bind(ref price).Bind(ref id).Run())
+		_ = affected
+	}
+}

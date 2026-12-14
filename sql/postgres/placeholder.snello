@@ -1,0 +1,246 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"strconv"
+	"strings"
+)
+
+// The characters PostgreSQL's lexical structure, section 4.1 of its
+// documentation, is read by where a parameter marker may stand.
+const marker byte = '?'
+const singleQuote byte = '\''
+const doubleQuote byte = '"'
+const backslash byte = '\\'
+const dollar byte = '$'
+const dash byte = '-'
+const slash byte = '/'
+const star byte = '*'
+const newline byte = '\n'
+const underscore byte = '_'
+
+// An identifier's quote, the two that write one inside it, and the dot
+// between a schema's name and a table's.
+const identifierQuote = "\""
+const doubledQuote = "\"\""
+const nameSeparator = "."
+
+// The prefix of a positional parameter, PostgreSQL's form of a marker.
+const positional = "$"
+
+// quoteIdentifier returns name quoted as an identifier, in double
+// quotes, each double quote in it doubled, so that it names what it
+// says and nothing else: orders is "orders", a"b is "a""b".
+func quoteIdentifier(name ref string) string {
+	return identifierQuote + name.ReplaceAll(identifierQuote, doubledQuote) + identifierQuote
+}
+
+// qualifiedName returns a table's name, or schema.name, each name
+// folded to lower case, as PostgreSQL folds a name written bare, and
+// quoted as an identifier.
+func qualifiedName(name ref string) string {
+	parts := []string{}
+	for _, part := range name.Split(nameSeparator) {
+		parts.Push(foldedIdentifier(part))
+	}
+
+	return strings.Join(ref parts, nameSeparator)
+}
+
+// foldedIdentifier returns name folded to lower case, as PostgreSQL
+// folds a name written bare, and quoted as an identifier.
+func foldedIdentifier(name ref string) string {
+	return quoteIdentifier(ref name.ToLower())
+}
+
+// translate returns text with each standard parameter marker, ?, made
+// PostgreSQL's positional one, $1, $2 and on, and how many there are. A
+// ? is a marker outside a string, a quoted identifier, a dollar-quoted
+// string and a comment; ?? is a ? written, for the
+// operators of jsonb.
+func translate(text ref string) (string, int) {
+	var out = strings.Builder{}
+	var count = 0
+	var at = 0
+	for at < len(text) {
+		c := text[at]
+		match {
+			c == marker => {
+				if at+1 < len(text) && text[at+1] == marker {
+					out.WriteByte(marker)
+					at += 2
+				} else {
+					count += 1
+					out.WriteString(positional)
+					out.WriteString(ref strconv.Itoa(count))
+					at += 1
+				}
+			},
+			c == singleQuote => {
+				end := stringEnd(text, at, isEscapeString(text, at))
+				out.WriteString(text[at:end])
+				at = end
+			},
+			c == doubleQuote => {
+				end := identifierEnd(text, at)
+				out.WriteString(text[at:end])
+				at = end
+			},
+			c == dollar && !(at > 0 && isIdentifierByte(text[at-1])) => {
+				end := dollarQuoteEnd(text, at)
+				out.WriteString(text[at:end])
+				at = end
+			},
+			c == dash && at+1 < len(text) && text[at+1] == dash => {
+				end := lineCommentEnd(text, at)
+				out.WriteString(text[at:end])
+				at = end
+			},
+			c == slash && at+1 < len(text) && text[at+1] == star => {
+				end := blockCommentEnd(text, at)
+				out.WriteString(text[at:end])
+				at = end
+			},
+			_ => {
+				out.WriteByte(c)
+				at += 1
+			},
+		}
+	}
+
+	return (out.String(), count)
+}
+
+// isEscapeString reports whether the string that starts at at is an
+// escape string, E'…', whose backslash escapes the next character.
+func isEscapeString(text ref string, at int) bool {
+	if at == 0 {
+		return false
+	}
+
+	prefix := text[at-1]
+	if prefix != 'E' && prefix != 'e' {
+		return false
+	}
+
+	return at < 2 || !isIdentifierByte(text[at-2])
+}
+
+// stringEnd returns where the string that starts at at ends, after its
+// closing quote: '' is a quote in it, and in an escape string a
+// backslash escapes the next character. An unclosed string runs to the
+// end of the text, which the server refuses.
+func stringEnd(text ref string, at int, escapes bool) int {
+	var i = at + 1
+	for i < len(text) {
+		c := text[i]
+		match {
+			escapes && c == backslash => i += 2,
+			c == singleQuote && i+1 < len(text) && text[i+1] == singleQuote => i += 2,
+			c == singleQuote => return i + 1,
+			_ => i += 1,
+		}
+	}
+
+	return len(text)
+}
+
+// identifierEnd returns where the quoted identifier that starts at at
+// ends: "" is a quote in it.
+func identifierEnd(text ref string, at int) int {
+	var i = at + 1
+	for i < len(text) {
+		if text[i] == doubleQuote {
+			if i+1 < len(text) && text[i+1] == doubleQuote {
+				i += 2
+				continue
+			}
+
+			return i + 1
+		}
+
+		i += 1
+	}
+
+	return len(text)
+}
+
+// dollarQuoteEnd returns where the dollar-quoted string that starts at
+// at ends, after its closing $tag$; a $ that begins no dollar quote, a
+// positional parameter or a lone $, ends after itself.
+func dollarQuoteEnd(text ref string, at int) int {
+	var i = at + 1
+	if i < len(text) && isDigit(text[i]) {
+		return i
+	}
+
+	for i < len(text) && isTagByte(text[i]) {
+		i += 1
+	}
+
+	if i >= len(text) || text[i] != dollar {
+		return at + 1
+	}
+
+	tag := text[at : i+1]
+	body := i + 1
+	closing := text[body:].Index(tag) ?? return len(text)
+	return body + closing + len(tag)
+}
+
+// lineCommentEnd returns where the comment -- that starts at at ends:
+// after its line.
+func lineCommentEnd(text ref string, at int) int {
+	var i = at + 2
+	for i < len(text) && text[i] != newline {
+		i += 1
+	}
+
+	return i
+}
+
+// blockCommentEnd returns where the comment /* that starts at at ends,
+// after its closing */; comments nest, as PostgreSQL's do.
+func blockCommentEnd(text ref string, at int) int {
+	var depth = 1
+	var i = at + 2
+	for i < len(text) {
+		match {
+			text[i] == slash && i+1 < len(text) && text[i+1] == star => {
+				depth += 1
+				i += 2
+			},
+			text[i] == star && i+1 < len(text) && text[i+1] == slash => {
+				depth -= 1
+				i += 2
+				if depth == 0 {
+					return i
+				}
+			},
+			_ => i += 1,
+		}
+	}
+
+	return len(text)
+}
+
+// isIdentifierByte reports whether c may be part of an identifier: a
+// letter, a digit, an underscore, a $, or a byte of a letter beyond
+// ASCII.
+func isIdentifierByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDigit(c) || c == underscore || c == dollar || c >= 0x80
+}
+
+// isTagByte reports whether c may be part of a dollar quote's tag: an
+// identifier's bytes but $, which ends the tag.
+func isTagByte(c byte) bool {
+	return c != dollar && isIdentifierByte(c)
+}
+
+// isDigit reports whether c is an ASCII digit.
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}

@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "expect"
+
+// A message is its type, its length counting itself and its body, and
+// its body: a Sync is S and 4.
+func TestOutgoingMessage() {
+	var out = newOutgoing()
+	out.begin(syncMessage)
+	out.end()
+	expect.EqualSlice(ref out.bytes, ref []byte{'S', 0, 0, 0, 4})
+
+	out.clear()
+	out.begin(queryMessage)
+	out.cString("SELECT 1")
+	out.end()
+	expect.EqualSlice(ref out.bytes, ref []byte{'Q', 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0})
+}
+
+// The startup message has no type: its length, the protocol's version
+// 3.0, and its settings.
+func TestStartupLayout() {
+	var out = newOutgoing()
+	out.beginUntyped()
+	out.int32(i32(protocolVersion))
+	out.byte(terminator)
+	out.end()
+	expect.EqualSlice(ref out.bytes, ref []byte{0, 0, 0, 9, 0, 3, 0, 0, 0})
+}
+
+// Integers are written and read most significant byte first, negative
+// ones too; a length reserved is filled once its contents are written.
+func TestIntegers() {
+	var out = newOutgoing()
+	out.int16(-2)
+	out.int32(-1)
+	out.int64(1 << 40)
+	expect.Equal(ref getInt16(ref out.bytes, 0), ref -2)
+	expect.Equal(ref getInt32(ref out.bytes, 2), ref -1)
+	expect.Equal(ref getInt64(ref out.bytes, 6), ref 1<<40)
+
+	var framed = newOutgoing()
+	at := framed.reserveLength()
+	framed.text("abc")
+	framed.fillLength(at)
+	expect.Equal(ref getInt32(ref framed.bytes, 0), ref 3)
+}
+
+// A message's body is read with a cursor that never passes its end.
+func TestMessageReading() {
+	input := []byte{0, 7, 'h', 'i', 0, 0, 0, 0, 1}
+	var m = message{kind: 'T', start: 0, end: len(input), at: 0}
+	expect.Equal(ref m.readInt16(ref input), ref 7)
+	expect.EqualText(m.readCString(ref input), "hi")
+	expect.Equal(ref m.readInt32(ref input), ref 1)
+	expect.Equal(ref m.readInt32(ref input), ref 0)
+	expect.Equal(ref m.at, ref m.end)
+}

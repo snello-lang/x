@@ -1,0 +1,125 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The statements the tests script.
+const selectItem = "select id, name, price from items where id = ?"
+const selectItems = "select id, name, price from items"
+const updatePrice = "update items set price = ? where id = ?"
+const countItems = "select count(*) from items"
+
+// An item as a program keeps it, its price an exact number; its fields
+// are read from the columns id, name and price, whatever the case.
+struct Item {
+	ID    i64
+	Name  string
+	Price sql.Decimal
+}
+
+// itemRows returns the rows of two items.
+func itemRows() sqltest.Response {
+	return sqltest.Rows([]string{"id", "name", "price"}, [][]sqltest.Cell{
+		{sqltest.Of(sql.BigInt(1)), sqltest.Of(sql.VarChar("lamp")), sqltest.Of(sql.Numeric("12.50"))},
+		{sqltest.Of(sql.BigInt(2)), sqltest.Of(sql.VarChar("desk")), sqltest.Of(sql.Numeric("140.00"))},
+	})
+}
+
+// open returns a pool over script.
+func open(script ref sqltest.Script) sql.DB<sqltest.Connection> {
+	return sql.Open(script.Connector(), sql.Settings{})
+}
+
+// One reads the first row into a struct, by the names of the columns.
+func TestOneReadsTheFirstRow() {
+	script := sqltest.New()
+	script.On(selectItem, itemRows())
+	db := open(ref script)
+	id := 1
+	item := expect.IsOk(db.Query(selectItem).Bind(ref id).One<Item>())
+	expect.Equal(ref item.ID, ref 1)
+	expect.EqualText(ref item.Name, "lamp")
+	expect.EqualText(ref string(item.Price), "12.50")
+}
+
+// The arguments reach the driver in order, as BIGINT and VARCHAR.
+func TestBindGivesTheArgumentsInOrder() {
+	script := sqltest.New()
+	script.On(updatePrice, sqltest.Affected(1))
+	db := open(ref script)
+	price := sql.Decimal("9.99")
+	id := 7
+	affected := expect.IsOk(db.Exec(updatePrice).Bind(ref price).Bind(ref id).Run())
+	expect.Equal(ref affected, ref 1)
+
+	ran := script.Ran()
+	expect.Len(ref ran, 1)
+	expect.EqualText(ref ran[0].Text, updatePrice)
+	expect.Len(ref ran[0].Arguments, 2)
+	match ref ran[0].Arguments[0] {
+		sqltest.Of(value) => match value {
+			sql.Numeric(text) => expect.EqualText(text, "9.99"),
+			_ => expect.Fail("the price was not given as NUMERIC"),
+		},
+		_ => expect.Fail("the price was given as an array"),
+	}
+
+	match ref ran[0].Arguments[1] {
+		sqltest.Of(value) => match value {
+			sql.BigInt(n) => expect.Equal(n, ref 7),
+			_ => expect.Fail("the id was not given as BIGINT"),
+		},
+		_ => expect.Fail("the id was given as an array"),
+	}
+}
+
+// All reads every row; One of a single value reads the one column.
+func TestAllAndOneValue() {
+	script := sqltest.New()
+	script.On(selectItems, itemRows())
+	script.On(countItems, sqltest.Rows([]string{"count"}, [][]sqltest.Cell{{sqltest.Of(sql.BigInt(2))}}))
+	db := open(ref script)
+
+	items := expect.IsOk(db.Query(selectItems).All<Item>())
+	expect.Len(ref items, 2)
+	expect.EqualText(ref items[1].Name, "desk")
+
+	count := expect.IsOk(db.Query(countItems).One<i64>())
+	expect.Equal(ref count, ref 2)
+}
+
+// One of no row is NoRows, and Optional of no row is None.
+func TestNoRows() {
+	script := sqltest.New()
+	script.On(selectItem, sqltest.Rows([]string{"id", "name", "price"}, [][]sqltest.Cell{}))
+	db := open(ref script)
+	id := 3
+
+	failure := expect.IsErr(db.Query(selectItem).Bind(ref id).One<Item>())
+	expect.Equal(ref failure.Kind(), ref sql.NoRows)
+	expect.IsNone(expect.IsOk(db.Query(selectItem).Bind(ref id).Optional<Item>()))
+}
+
+// An error the program's own function returns stops Each and is
+// returned, and the connection goes back to the pool as it was.
+func TestEachProgramErrorKeepsTheConnection() {
+	script := sqltest.New()
+	script.On(selectItems, itemRows())
+	db := open(ref script)
+	failure := expect.IsErr(db.Query(selectItems).Each<Item>(func(item Item) Result<(), sql.Error> {
+		return Err(sql.NewError(sql.TimedOut, "the program's own deadline"))
+	}))
+
+	expect.Equal(ref failure.Kind(), ref sql.TimedOut)
+	expect.Equal(ref db.Stats().Idle, ref 1)
+	expect.Equal(ref script.Closed(), ref 0)
+	expect.Equal(ref script.Cancels(), ref 0)
+}

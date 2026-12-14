@@ -1,0 +1,209 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"task"
+	"time"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The statements the transactions' tests script.
+const updateStock = "update stock set count = count - 1 where item = ?"
+const sumStock = "select sum(count) from stock"
+
+// scriptTransactions returns a script that answers the standard's
+// transaction statements and the tests' own.
+func scriptTransactions() sqltest.Script {
+	script := sqltest.New()
+	for _, text := range []string{
+		"START TRANSACTION",
+		"START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+		"START TRANSACTION ISOLATION LEVEL READ COMMITTED",
+		"COMMIT",
+		"ROLLBACK",
+		"SAVEPOINT sql_savepoint_1",
+		"SAVEPOINT sql_savepoint_2",
+		"RELEASE SAVEPOINT sql_savepoint_1",
+		"RELEASE SAVEPOINT sql_savepoint_2",
+		"ROLLBACK TO SAVEPOINT sql_savepoint_1",
+	} {
+		script.On(ref text, sqltest.Affected(0))
+	}
+
+	script.On(updateStock, sqltest.Affected(1))
+	script.On(sumStock, numberRows())
+	return script
+}
+
+// textsRan returns the text of each statement that ran, in order.
+func textsRan(script ref sqltest.Script) []string {
+	texts := []string{}
+	for _, each := range script.Ran() {
+		texts.Push(each.Text.Clone())
+	}
+
+	return texts
+}
+
+// A transaction is the standard's START TRANSACTION, its statements and
+// COMMIT, on one connection.
+func TestCommit() {
+	script := scriptTransactions()
+	db := open(ref script)
+	var tx = expect.IsOk(db.Begin())
+	item := 3
+	_ = expect.IsOk(tx.Exec(updateStock).Bind(ref item).Run())
+	_ = expect.IsOk(tx.Commit())
+	expect.EqualSlice(ref textsRan(ref script), ref []string{"START TRANSACTION", updateStock, "COMMIT"})
+	expect.Equal(ref script.Opened(), ref 1)
+}
+
+// The options are written as the standard writes them.
+func TestBeginWith() {
+	script := scriptTransactions()
+	db := open(ref script)
+	tx := expect.IsOk(db.BeginWith(sql.TxOptions{Isolation: sql.Serializable, ReadOnly: true}))
+	_ = expect.IsOk(tx.Rollback())
+	expect.EqualSlice(ref textsRan(ref script), ref []string{"START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY", "ROLLBACK"})
+}
+
+// A transaction dropped without Commit or Rollback queues a ROLLBACK,
+// which runs before the connection's next statement.
+func TestDropRollsBack() {
+	script := scriptTransactions()
+	db := open(ref script)
+	{
+		var tx = expect.IsOk(db.Begin())
+		item := 3
+		_ = expect.IsOk(tx.Exec(updateStock).Bind(ref item).Run())
+	}
+
+	expect.Len(ref script.Deferred(), 0)
+	_ = expect.IsOk(db.Query(sumStock).One<i64>())
+	expect.EqualSlice(ref script.Deferred(), ref []string{"ROLLBACK"})
+}
+
+// A savepoint is released by its Commit, rolled back to by its Rollback,
+// and nests.
+func TestSavepoints() {
+	script := scriptTransactions()
+	db := open(ref script)
+	var tx = expect.IsOk(db.Begin())
+	{
+		var outer = expect.IsOk(tx.Begin())
+		{
+			inner := expect.IsOk(outer.Begin())
+			_ = expect.IsOk(inner.Commit())
+		}
+
+		_ = expect.IsOk(outer.Rollback())
+	}
+
+	_ = expect.IsOk(tx.Commit())
+	expect.EqualSlice(ref textsRan(ref script), ref []string{
+		"START TRANSACTION",
+		"SAVEPOINT sql_savepoint_1",
+		"SAVEPOINT sql_savepoint_2",
+		"RELEASE SAVEPOINT sql_savepoint_2",
+		"ROLLBACK TO SAVEPOINT sql_savepoint_1",
+		"RELEASE SAVEPOINT sql_savepoint_1",
+		"COMMIT",
+	})
+}
+
+// A savepoint dropped without Commit or Rollback queues its ROLLBACK TO
+// SAVEPOINT.
+func TestSavepointDropped() {
+	script := scriptTransactions()
+	db := open(ref script)
+	var tx = expect.IsOk(db.Begin())
+	{
+		savepoint := expect.IsOk(tx.Begin())
+		expect.True(savepoint.Query(sumStock).One<i64>().IsOk())
+	}
+
+	_ = expect.IsOk(tx.Commit())
+	expect.EqualSlice(ref script.Deferred(), ref []string{"ROLLBACK TO SAVEPOINT sql_savepoint_1"})
+}
+
+// BeginFunc commits what body returns Ok for, and rolls back what it
+// returns Err for.
+func TestBeginFunc() {
+	script := scriptTransactions()
+	db := open(ref script)
+	total := expect.IsOk(db.BeginFunc(sql.TxOptions{}, func(tx mut sql.Tx<sqltest.Connection>) Result<i64, sql.Error> {
+		return tx.Query(sumStock).One<i64>()
+	}))
+
+	expect.Equal(ref total, ref 1)
+
+	failure := expect.IsErr(db.BeginFunc(sql.TxOptions{}, func(tx mut sql.Tx<sqltest.Connection>) Result<i64, sql.Error> {
+		return Err(sql.NewError(sql.Other, "changed its mind"))
+	}))
+
+	expect.EqualText(failure.MessageText(), "changed its mind")
+	expect.EqualSlice(ref textsRan(ref script), ref []string{"START TRANSACTION", sumStock, "COMMIT", "START TRANSACTION", "ROLLBACK"})
+}
+
+// BeginFunc runs body again after a serialization failure, up to
+// Retries times, and returns the failure after the last.
+func TestBeginFuncRetries() {
+	script := scriptTransactions()
+	db := open(ref script)
+	var attempts = 0
+	failure := expect.IsErr(db.BeginFunc(sql.TxOptions{Retries: 2}, func(tx mut sql.Tx<sqltest.Connection>) Result<i64, sql.Error> {
+		attempts += 1
+		return Err(sql.DatabaseError("40001", "could not serialize access"))
+	}))
+
+	expect.Equal(ref failure.Kind(), ref sql.Serialization)
+	expect.Equal(ref attempts, ref 3)
+
+	var tries = 0
+	_ = expect.IsErr(db.BeginFunc(sql.TxOptions{Retries: 2}, func(tx mut sql.Tx<sqltest.Connection>) Result<i64, sql.Error> {
+		tries += 1
+		return Err(sql.DatabaseError("23505", "duplicate key"))
+	}))
+
+	expect.Equal(ref tries, ref 1)
+}
+
+// A COMMIT that fails leaves no transaction open on a pooled connection:
+// the connection is closed.
+func TestCommitFailureClosesTheConnection() {
+	script := scriptTransactions()
+	script.On("COMMIT", sqltest.Fail(sql.DatabaseError("08006", "connection failure")))
+	db := open(ref script)
+	tx := expect.IsOk(db.Begin())
+	_ = expect.IsErr(tx.Commit())
+	expect.Equal(ref script.Closed(), ref 1)
+	expect.Equal(ref db.Stats().Open, ref 0)
+}
+
+// After a statement of a transaction is interrupted, the transaction
+// runs no more statements and commits nothing, and its connection is
+// cancelled.
+func TestInterruptedTransactionStops() {
+	script := scriptTransactions()
+	script.On(selectSlow, sqltest.Wait())
+	db := open(ref script)
+	{
+		var tx = expect.IsOk(db.Begin())
+		_ = task.Within(10*time.Millisecond, func() Result<i64, sql.Error> {
+			return tx.Query(selectSlow).One<i64>()
+		})
+
+		item := 3
+		_ = expect.IsErr(tx.Exec(updateStock).Bind(ref item).Run())
+		_ = expect.IsErr(tx.Commit())
+	}
+
+	expect.True(waitFor(func() bool { return script.Cancels() == 1 }))
+	expect.False(textsRan(ref script).Contains("COMMIT"))
+}

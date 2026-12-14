@@ -27,6 +27,18 @@
 # not in this repository. make test runs x/xml's test of it once it is
 # there, and skips it otherwise.
 #
+# make test-postgres runs x/sql's tests against a real PostgreSQL, all
+# in Docker: the server, the major version POSTGRES_VERSION names, in a
+# container of the official image, a download the first time, given
+# the database and the roles of .github/ci/postgres, a role for each
+# login, as CI has them; and the tests in a container of SNELLO_IMAGE,
+# Snello's development image, which make image in Snello's repository
+# builds, with the compiler built from the checkout SNELLO_SOURCE names,
+# every variable the tests read set, and a test that skips failing the
+# run, as in CI. The server, its network and its socket's volume are
+# removed when the tests end; the volume x-test-postgres-cache keeps
+# the builds' caches.
+#
 # make examples builds and runs each program of _examples, a module of
 # its own that uses x's packages as a program does, and holds what each
 # prints to its expected.txt. make generate runs each package's
@@ -43,16 +55,45 @@ SILESIA_URL = https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
 XML_SUITE ?= $(patsubst %/,%,$(or $(TMPDIR),/tmp))/x-xml-suite/xmlconf
 XML_SUITE_URL = https://www.w3.org/XML/Test/xmlts20130923.tar.gz
 XML_SUITE_SHA256 = 9b61db9f5dbffa545f4b8d78422167083a8568c59bd1129f94138f936cf6fc1f
+POSTGRES_VERSION ?= 17
+POSTGRES_TEST = x-test-postgres
+SNELLO_SOURCE ?= ../snello
+SNELLO_IMAGE ?= snello-dev
 GENERATED = $(sort $(patsubst ./%/generate,%,$(shell find . -path '*/generate' -type d -not -path './.git/*')))
 
 PACKAGES = $(shell find . -name '*.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 TESTED = $(shell find . -name '*_test.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 
-.PHONY: test check fmt examples generate bench bench-http bench-silesia xml-suite release-prepare release-dry-run
+.PHONY: test test-postgres check fmt examples generate bench bench-http bench-silesia xml-suite release-prepare release-dry-run
 
 test:
 	@status=0; suite=""; if [ -f "$(XML_SUITE)/xmlconf.xml" ]; then suite="$(XML_SUITE)"; fi; \
 	for p in $(TESTED); do XML_SUITE="$$suite" $(SNELLO) test $$p || status=1; done; exit $$status
+
+test-postgres:
+	@set -e; server=$(POSTGRES_TEST)-$(POSTGRES_VERSION); network=$(POSTGRES_TEST); socket=$(POSTGRES_TEST)-socket; \
+	docker rm -f $$server >/dev/null 2>&1 || true; \
+	docker volume rm $$socket >/dev/null 2>&1 || true; \
+	docker network create $$network >/dev/null 2>&1 || true; \
+	trap "docker rm -f $$server >/dev/null; docker volume rm $$socket >/dev/null; docker network rm $$network >/dev/null" EXIT; \
+	docker run -d --name $$server --network $$network --memory 1g -v $$socket:/var/run/postgresql \
+		-e POSTGRES_PASSWORD=secret postgres:$(POSTGRES_VERSION)-alpine >/dev/null; \
+	until docker exec $$server pg_isready -q -h 127.0.0.1; do sleep 1; done; \
+	docker exec -i -u postgres $$server psql -q -v ON_ERROR_STOP=1 -f - < .github/ci/postgres/setup.sql; \
+	sed -e 's|127.0.0.1/32|0.0.0.0/0|' -e 's|::1/128 |::/0    |' .github/ci/postgres/pg_hba.conf | \
+		docker exec -i $$server sh -c 'cat > "$$PGDATA/pg_hba.conf"'; \
+	docker exec -u postgres $$server psql -q -c 'SELECT pg_reload_conf()' >/dev/null; \
+	database=$$server:5432/snello_test; \
+	docker run --rm --network $$network --memory 4g -v $$socket:/var/run/postgresql \
+		-v "$(CURDIR)":/x -v "$(abspath $(SNELLO_SOURCE))":/snello:ro -v $(POSTGRES_TEST)-cache:/cache \
+		-e HOME=/cache -e GOCACHE=/cache/go -e POSTGRES_TEST_SOCKET=/var/run/postgresql \
+		-e POSTGRES_TEST_DATABASE=postgres://snello_scram:secret@$$database \
+		-e POSTGRES_TEST_MD5_DATABASE=postgres://snello_md5:secret@$$database \
+		-e POSTGRES_TEST_PASSWORD_DATABASE=postgres://snello_password:secret@$$database \
+		-e POSTGRES_TEST_TRUST_DATABASE=postgres://snello_trust@$$database \
+		$(SNELLO_IMAGE) sh -c 'cd /snello && go build -buildvcs=false -o /cache/bin/snello ./cmd/snello && cd /x && \
+			status=0; /cache/bin/snello test -v ./sql/... > /cache/sql.txt 2>&1 || status=1; cat /cache/sql.txt; \
+			if grep -q -- "--- SKIP" /cache/sql.txt; then echo "a test skipped: its server was not reached"; status=1; fi; exit $$status'
 
 xml-suite:
 	@set -e; directory="$$(dirname "$(XML_SUITE)")"; mkdir -p "$$directory"; cd "$$directory"; \

@@ -1,0 +1,146 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "strconv"
+
+// The statements a connection keeps, and the prefix of
+// the names it prepares them under.
+const cacheCapacity = 512
+const statementPrefix = "snello_"
+
+// A column of a statement's result: its name, its type, the format it
+// is asked for in, and its type's name.
+struct column {
+	name     string
+	oid      u32
+	format   i16
+	typeName string
+}
+
+// A description is what the server said of a statement: the types of
+// its parameters and its columns. A statement prepared under a name
+// keeps it; an unnamed one is parsed again with each run.
+struct description {
+	text       string   // the statement as PostgreSQL reads it, ? made $1
+	name       string   // the prepared statement's, "" for one parsed unnamed
+	parameters []u32
+	columns    []column
+	prepared   bool     // prepared under name on the server
+}
+
+// An entry is a statement the cache keeps, by its text as the program
+// wrote it, with when it was last used and how many statements in
+// flight use it now.
+struct entry {
+	key         string
+	description description
+	used        u64
+	pins        int
+	stale       bool        // described for one run, and to be described again
+}
+
+// A statementCache is a connection's statements, at most cacheCapacity,
+// the least recently used given up first, and the names of the prepared
+// statements given up, to be closed in the next write.
+struct statementCache {
+	entries  []entry
+	index    map[string]int
+	clock    u64
+	nextName u64
+	closing  []string
+}
+
+// newStatementCache returns an empty cache.
+func newStatementCache() statementCache {
+	return statementCache{entries: []entry{}, index: map[string]int{}, clock: 0, nextName: 0, closing: []string{}}
+}
+
+// find returns the entry of a statement the program wrote as text, when
+// the cache holds one fit to run.
+func (c mut statementCache) find(text ref string) int? {
+	at := c.index.Get(text) ?? return None
+	slot := *at
+	if c.entries[slot].stale {
+		return None
+	}
+
+	c.clock += 1
+	c.entries[slot].used = c.clock
+	return Some(slot)
+}
+
+// add keeps a new description of the statement written as text, in its
+// old slot, a free one, or the slot of the least recently used entry no
+// statement in flight uses, and returns the slot. A prepared statement
+// given up is queued to be closed.
+func (c mut statementCache) add(text ref string, description description) int {
+	c.clock += 1
+	if at := c.index.Get(text) {
+		slot := *at
+		c.retire(slot)
+		c.entries[slot].description = description
+		c.entries[slot].used = c.clock
+		c.entries[slot].stale = false
+		return slot
+	}
+
+	if len(c.entries) < cacheCapacity {
+		c.entries.Push(entry{key: text.Clone(), description: description, used: c.clock, pins: 0, stale: false})
+		slot := len(c.entries) - 1
+		c.index.Insert(text.Clone(), slot)
+		return slot
+	}
+
+	var victim = -1
+	for i := 0; i < len(c.entries); i++ {
+		if c.entries[i].pins == 0 && (victim < 0 || c.entries[i].used < c.entries[victim].used) {
+			victim = i
+		}
+	}
+
+	if victim < 0 {
+		c.entries.Push(entry{key: text.Clone(), description: description, used: c.clock, pins: 0, stale: false})
+		slot := len(c.entries) - 1
+		c.index.Insert(text.Clone(), slot)
+		return slot
+	}
+
+	c.retire(victim)
+	_ = c.index.Remove(ref c.entries[victim].key)
+	c.entries[victim] = entry{key: text.Clone(), description: description, used: c.clock, pins: 0, stale: false}
+	c.index.Insert(text.Clone(), victim)
+	return victim
+}
+
+// newName returns a name for a statement to prepare.
+func (c mut statementCache) newName() string {
+	c.nextName += 1
+	return statementPrefix + strconv.Itoa(int(c.nextName))
+}
+
+// forget marks an entry to be described again, its prepared statement
+// closed: the server refused it as changed or gone.
+func (c mut statementCache) forget(slot int) {
+	c.retire(slot)
+	c.entries[slot].stale = true
+}
+
+// retire queues the entry's prepared statement, if it has one, to be
+// closed.
+func (c mut statementCache) retire(slot int) {
+	if c.entries[slot].description.prepared {
+		c.closing.Push(c.entries[slot].description.name.Clone())
+		c.entries[slot].description.prepared = false
+	}
+}
+
+// clear forgets every statement, for a session reset that deallocates
+// them on the server.
+func (c mut statementCache) clear() {
+	c.entries.Clear()
+	c.index = map[string]int{}
+	c.closing.Clear()
+}

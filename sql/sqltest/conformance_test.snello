@@ -1,0 +1,41 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sqltest_test
+
+import (
+	"expect"
+	"os"
+	"testing"
+
+	"sql"
+	"sql/postgres"
+	"sql/sqltest"
+)
+
+// The suite passes for the PostgreSQL driver against the database the
+// tests are given, and says what failed, a line each, when one fails.
+func TestDriverWithPostgres() {
+	source := os.LookupEnv("POSTGRES_TEST_DATABASE") ?? {
+		testing.Skip("no PostgreSQL to run the suite against: set POSTGRES_TEST_DATABASE to a connection string")
+		return
+	}
+
+	config := expect.IsOk(postgres.ParseConfig(ref source))
+	failures := sqltest.TestDriver(config, sqltest.Dialect{BinaryType: "BYTEA", ArrayOfArrays: "BIGINT ARRAY"})
+	for _, failure := range ref failures {
+		testing.Log(failure)
+	}
+
+	expect.Empty(ref failures)
+}
+
+// The suite says why it stops when it cannot reach a database.
+func TestDriverUnreachable() {
+	script := sqltest.New()
+	script.Refuse(Some(sql.NewError(sql.ConnectionLost, "no route to host")))
+	failures := sqltest.TestDriver(script.Connector(), sqltest.Dialect{})
+	expect.Len(ref failures, 1)
+	expect.Contains(ref failures[0], "no route to host")
+}

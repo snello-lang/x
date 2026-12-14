@@ -1,0 +1,52 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"io"
+
+	"sql"
+)
+
+// An ErrorResponse's fields fill the diagnostics, the detail and the
+// hint after the message, and its code gives the kind.
+func TestReadServerError() {
+	var fields = []byte{}
+	for _, pair := range []string{"VERROR", "C23505", "Mduplicate key", "Ddetail here", "Htry another", "spublic", "titems", "cid", "nitems_pkey"} {
+		fields.Extend(pair.Bytes())
+		fields.Push(0)
+	}
+
+	fields.Push(0)
+	read := readServerError(ref fields, message{kind: errorMessage, start: 0, end: len(fields), at: 0})
+	expect.False(read.fatal)
+	expect.Equal(ref read.failure.Kind(), ref sql.Integrity)
+	expect.EqualText(read.failure.Table(), "items")
+	expect.EqualText(read.failure.Constraint(), "items_pkey")
+	expect.EqualText(read.failure.MessageText(), "duplicate key\nDETAIL:  detail here\nHINT:  try another")
+}
+
+// A FATAL error ends the connection.
+func TestFatalError() {
+	var fields = []byte{}
+	for _, pair := range []string{"VFATAL", "C57P01", "Mterminating connection"} {
+		fields.Extend(pair.Bytes())
+		fields.Push(0)
+	}
+
+	fields.Push(0)
+	read := readServerError(ref fields, message{kind: errorMessage, start: 0, end: len(fields), at: 0})
+	expect.True(read.fatal)
+	expect.Equal(ref read.failure.Kind(), ref sql.ConnectionLost)
+}
+
+// A socket's failure is Cancelled or TimedOut for a task's scope, and a
+// lost connection otherwise.
+func TestIOFailure() {
+	expect.Equal(ref ioFailure(ref io.NewError("read", "socket", "cancelled", io.Cancelled)).Kind(), ref sql.Cancelled)
+	expect.Equal(ref ioFailure(ref io.NewError("read", "socket", "deadline", io.TimedOut)).Kind(), ref sql.TimedOut)
+	expect.Equal(ref ioFailure(ref io.NewError("read", "socket", "reset", io.Other)).Kind(), ref sql.ConnectionLost)
+}

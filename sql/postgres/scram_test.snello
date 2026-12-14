@@ -1,0 +1,71 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+
+	"sql"
+)
+
+// RFC 7677's example exchange: user "user", password "pencil", the
+// client's nonce, the server's first message, and the messages the
+// client and the server must write.
+const exampleNonce = "rOprNGfwEbeRWgbNEkqO"
+const exampleServerFirst = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+const exampleClientFinal = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+const exampleServerFinal = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+
+// The client writes RFC 7677's messages, and takes the server's.
+func TestSCRAMExample() {
+	var client = newSCRAM("user", "pencil", exampleNonce)
+	expect.EqualText(ref client.firstMessage(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+	expect.EqualText(ref expect.IsOk(client.finalMessage(exampleServerFirst)), exampleClientFinal)
+	_ = expect.IsOk(client.verify(exampleServerFinal))
+}
+
+// A server whose signature is wrong, or which refuses, or whose nonce
+// does not extend the client's, is refused, and so is a final message
+// that comes before the client's final one.
+func TestSCRAMRefusals() {
+	var client = newSCRAM("user", "pencil", exampleNonce)
+	_ = expect.IsOk(client.finalMessage(exampleServerFirst))
+	expect.Equal(ref expect.IsErr(client.verify("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")).Kind(), ref sql.Authorization)
+	expect.Contains(expect.IsErr(client.verify("e=invalid-proof")).MessageText(), "invalid-proof")
+
+	early := newSCRAM("user", "pencil", exampleNonce)
+	expect.Equal(ref expect.IsErr(early.verify("v=")).Kind(), ref sql.Authorization)
+
+	var other = newSCRAM("user", "pencil", exampleNonce)
+	_ = expect.IsErr(other.finalMessage("r=someoneElse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+	_ = expect.IsErr(other.finalMessage("r=rOprNGfwEbeRWgbNEkqOmore,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0"))
+	_ = expect.IsErr(other.finalMessage("m=ext,r=rOprNGfwEbeRWgbNEkqOmore,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+}
+
+// A username's = and , are escaped; PostgreSQL's empty one is n=.
+func TestUsernameEscaped() {
+	expect.EqualText(ref newSCRAM("a=b,c", "x", "n").firstMessage(), "n,,n=a=3Db=2Cc,r=n")
+	expect.EqualText(ref newSCRAM("", "x", "n").firstMessage(), "n,,n=,r=n")
+}
+
+// SASLprep leaves ASCII as it is, maps other spaces to a space, leaves
+// out what B.1 maps to nothing, applies NFKC, and uses a password with a
+// prohibited character as it is given.
+func TestSASLPrep() {
+	expect.EqualText(ref saslPrep("pencil"), "pencil")
+	expect.EqualText(ref saslPrep("I­X"), "IX")
+	expect.EqualText(ref saslPrep("a b"), "a b")
+	expect.EqualText(ref saslPrep("Ⅸ"), "IX")
+	expect.EqualText(ref saslPrep("ª"), "a")
+	expect.EqualText(ref saslPrep("a\u0007bé"), "a\u0007bé")
+}
+
+// A nonce is new each time, and base64 of 18 bytes.
+func TestNonce() {
+	first := expect.IsOk(scramNonce())
+	second := expect.IsOk(scramNonce())
+	expect.Equal(ref len(first), ref 24)
+	expect.True(first != second)
+}

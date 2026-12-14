@@ -1,0 +1,501 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"math/rand"
+	"os"
+	"sync"
+	"task"
+	"time"
+)
+
+// The fewest connections a pool allows by default, whatever the cores.
+const leastMaxConns = 4
+
+// The share of MaxConnLifetime a connection's lifetime is shortened by
+// at most, at random, so that the connections opened together do not
+// all end together.
+const lifetimeVariance = 0.025
+
+// How long a connection may stay idle and still be used without asking
+// the driver whether it is alive.
+const aliveWindow = 500 * time.Millisecond
+
+// The room of the channel a waiting statement is handed its connection
+// on: one, so that the hand-off never waits.
+const handoffRoom = 1
+
+// Settings are a pool's limits, each with a default, so that
+// Settings{MaxConns: 16} writes only what differs.
+//
+// MaxConns bounds the connections open at once, idle or in use; 0 is the
+// larger of 4 and the machine's cores. MaxConnLifetime is how long a
+// connection is used before it is closed, each shortened by up to 2.5%
+// at random; MaxConnIdleTime how long it may wait unused. AcquireTimeout
+// bounds how long a statement waits for a connection when every one is
+// in use; 0 waits for as long as the task does.
+struct Settings {
+	MaxConns        int           = 0
+	MaxConnLifetime time.Duration = time.Hour
+	MaxConnIdleTime time.Duration = 30 * time.Minute
+	AcquireTimeout  time.Duration = 30 * time.Second
+}
+
+// A Tracer is told of each statement a pool runs: StatementStart with
+// its text when it is sent, returning a number the tracer chooses to
+// know it by, and StatementEnd with that number and how it ended. A
+// program logs through it, or records spans for OpenTelemetry.
+trait Tracer: Send {
+	func (t ref Self) StatementStart(text ref string) u64
+	func (t ref Self) StatementEnd(span u64, trace ref Trace)
+}
+
+// A Trace is how a statement ended: how long it took from its start to
+// the end of its results, the rows it read or affected, and its failure.
+struct Trace {
+	Elapsed time.Duration
+	Rows    i64
+	Failure Error?
+}
+
+// Stats are a pool's connections and its waits: Open, the connections
+// open, Idle and InUse among them; Waits, the acquisitions that found
+// every connection in use, and WaitTime, how long they waited in all.
+struct Stats {
+	Open     int
+	Idle     int
+	InUse    int
+	Waits    int
+	WaitTime time.Duration
+}
+
+// A DB is a pool of connections of a driver, C its connection type. It
+// is a handle: a clone is the same pool, so every task holds its own and
+// they share the connections. The idle connections are closed when the
+// last handle is dropped, and the others as they come back. A handle
+// made by WithTracer tells its tracer of every statement run through it.
+struct DB<C: Connection> impl Clone {
+	pool   sync.Arc<pool<C>>
+	tracer sync.Arc<Tracer>?
+}
+
+// Open returns a pool of the connections connector opens, opening none
+// until a statement needs one. It starts the pool's own task, which
+// cancels on the database the statements whose tasks were cancelled;
+// that task is in the scope of the task that calls Open, so a pool is
+// opened where it will live, in main or a server's own task.
+//
+//	db := sql.Open(connector, sql.Settings{MaxConns: 16})
+func Open<C: Connection>(connector Connector<C>, settings Settings) DB<C> {
+	var limits = settings
+	if limits.MaxConns <= 0 {
+		limits.MaxConns = os.Cores()
+		if limits.MaxConns < leastMaxConns {
+			limits.MaxConns = leastMaxConns
+		}
+	}
+
+	cancels := make(chan *entry<C>, limits.MaxConns)
+	state := sync.NewArc(sync.NewMutex(poolState<C>{idle: []*entry<C>{}, open: 0, waiters: []waiter<C>{}, nextWaiter: 0}))
+	spawn cancelInterrupted<C>(cancels.Clone(), state.Clone())
+	return DB<C>{tracer: None, pool: sync.NewArc(pool<C>{
+		connector: connector,
+		settings: limits,
+		state: state,
+		waits: sync.NewCounter(0),
+		waited: sync.NewCounter(0),
+		cancels: cancels,
+	})}
+}
+
+// Clone returns another handle on the same pool, with the same tracer.
+func (db ref DB<C>) Clone() DB<C> {
+	return DB<C>{pool: db.pool.Clone(), tracer: cloneTracer(ref db.tracer)}
+}
+
+// WithTracer returns a handle on the same pool that tells tracer of every
+// statement run through it, and through the transactions, connections
+// and batches it gives.
+func (db ref DB<C>) WithTracer(tracer Tracer) DB<C> {
+	return DB<C>{pool: db.pool.Clone(), tracer: Some(sync.NewArc(tracer))}
+}
+
+// Ping takes a connection, opening one if none is idle, and checks it is
+// alive, so that a program learns at its start that its database is
+// reachable.
+func (db ref DB<C>) Ping() Result<(), Error> {
+	shared := db.pool.Get()
+	var lease = shared.acquire()?
+	alive := match heldEntry(mut lease.entry) {
+		Ok(held) => held.connection.Alive(),
+		Err(_) => false,
+	}
+
+	if !alive {
+		lease.lose()
+	}
+
+	taken := lease.taken
+	shared.giveBack(mut lease, taken)
+	if !alive {
+		return Err(NewError(ConnectionLost, "the connection is not alive"))
+	}
+
+	return Ok(())
+}
+
+// Stats returns the pool's connections and its waits now.
+func (db ref DB<C>) Stats() Stats {
+	shared := db.pool.Get()
+	guard := shared.state.Get().Lock()
+	state := guard.Get()
+	return Stats{Open: state.open, Idle: len(state.idle), InUse: state.open - len(state.idle), Waits: shared.waits.Load(), WaitTime: time.Duration(shared.waited.Load())}
+}
+
+// A pool is what a DB's handles share: the driver's connector, the
+// settings, the state its lock guards, which the task that cancels
+// interrupted statements shares too, the counts of its waits, and the
+// channel to that task.
+struct pool<C: Connection> impl Drop {
+	connector Connector<C>
+	settings  Settings
+	state     sync.Arc<sync.Mutex<poolState<C>>>
+	waits     sync.Counter
+	waited    sync.Counter
+	cancels   chan<- *entry<C>
+}
+
+// Drop closes the idle connections when the pool's last handle goes;
+// the others close as they come back.
+func (p mut pool<C>) Drop() {
+	guard := p.state.Get().Lock()
+	state := guard.Get()
+	state.open -= len(state.idle)
+	state.idle.Clear()
+}
+
+// acquire returns a lease on a connection: the newest idle one that is
+// still fit to use, or a new one while fewer than MaxConns are open, or
+// the first one given back after it while every one is in use, up to
+// AcquireTimeout. It reads the clock once, and the lease gives the
+// connection back with that reading.
+func (p ref pool<C>) acquire() Result<poolLease<C>, Error> {
+	now := time.Now()
+	for {
+		match p.reserve(now) {
+			takenIdle(found) => {
+				var idle = found
+				if now.Sub(idle.since) > aliveWindow && !idle.connection.Alive() {
+					freeSlot(p.state.Get())
+					continue
+				}
+
+				return Ok(poolLease<C>{entry: Some(idle), taken: now, state: healthy})
+			},
+			mayOpen => return p.openNew(now),
+			mustWait(number, receiver) => return p.wait(number, receiver),
+		}
+	}
+}
+
+// reserve takes, under the pool's lock, what the next connection comes
+// from: an idle one, a slot to open one in, or a place among the
+// waiters, first come first served.
+func (p ref pool<C>) reserve(now time.Time) reservation<C> {
+	guard := p.state.Get().Lock()
+	state := guard.Get()
+	sweep(mut state.idle, now, p.settings.MaxConnIdleTime, mut state.open)
+	if idle := state.idle.Pop() {
+		return takenIdle(idle)
+	}
+
+	if state.open < p.settings.MaxConns {
+		state.open += 1
+		return mayOpen
+	}
+
+	channel := make(chan handoff<C>, handoffRoom)
+	state.nextWaiter += 1
+	state.waiters.Push(waiter<C>{number: state.nextWaiter, channel: channel.Clone()})
+	return mustWait(state.nextWaiter, channel)
+}
+
+// openNew opens a connection in the slot reserve gave, and frees the
+// slot when the driver cannot open one.
+func (p ref pool<C>) openNew(now time.Time) Result<poolLease<C>, Error> {
+	connection := match p.connector.Connect() {
+		Ok(c) => c,
+		Err(e) => {
+			freeSlot(p.state.Get())
+			return Err(e)
+		},
+	}
+
+	opened := &entry<C>{connection: connection, born: now, since: now, lifetime: p.lifetime(), table: []int{}}
+	return Ok(poolLease<C>{entry: Some(opened), taken: now, state: healthy})
+}
+
+// wait waits for the connection or the slot a release hands the waiter
+// numbered number, up to AcquireTimeout, and fails with Cancelled when
+// the task is cancelled or TimedOut when the wait or a deadline ran out.
+func (p ref pool<C>) wait(number u64, receiver <-chan handoff<C>) Result<poolLease<C>, Error> {
+	started := time.Now()
+	p.waits.Add(1)
+	var got handoff<C>? = None
+	if p.settings.AcquireTimeout > 0 {
+		_ = task.Within(p.settings.AcquireTimeout, func() {
+			got = <-receiver // kept here, not in Within's result, which is None at the deadline even after a value came
+		})
+	} else {
+		got = <-receiver
+	}
+
+	now := time.Now()
+	p.waited.Add(int(now.Sub(started)))
+	return match got {
+		Some(given(found)) => Ok(poolLease<C>{entry: Some(found), taken: now, state: healthy}),
+		Some(opening) => p.openNew(now),
+		None => {
+			p.leave(number, ref receiver, now)
+			match task.Cancelled() {
+				true => Err(NewError(Cancelled, "the task was cancelled while it waited for a connection")),
+				false => Err(NewError(TimedOut, "every connection stayed in use past the wait allowed")),
+			}
+		},
+	}
+}
+
+// leave takes a waiter that stopped waiting out of the waiters; when a
+// release had already handed it something, which lies in its channel,
+// it gives that back.
+func (p ref pool<C>) leave(number u64, receiver ref <-chan handoff<C>, now time.Time) {
+	{
+		guard := p.state.Get().Lock()
+		state := guard.Get()
+		for i := 0; i < len(state.waiters); i++ {
+			if state.waiters[i].number == number {
+				_ = state.waiters.Remove(i)
+				return
+			}
+		}
+	}
+
+	match <-*receiver {
+		Some(given(found)) => p.release(found, now),
+		Some(opening) => freeSlot(p.state.Get()),
+		None => {},
+	}
+}
+
+// release gives a connection back at returned: to the first waiter when
+// one waits, among the idle ones otherwise, or closes it when its
+// lifetime is over, freeing its slot.
+func (p ref pool<C>) release(back *entry<C>, returned time.Time) {
+	if returned.Sub(back.born) >= back.lifetime {
+		freeSlot(p.state.Get())
+		return
+	}
+
+	var idle = back
+	idle.since = returned
+	guard := p.state.Get().Lock()
+	state := guard.Get()
+	if len(state.waiters) > 0 {
+		first := state.waiters.Remove(0)
+		first.channel <- given(idle) // the channel has room for one: the send does not wait
+		return
+	}
+
+	state.idle.Push(idle)
+	sweep(mut state.idle, returned, p.settings.MaxConnIdleTime, mut state.open)
+}
+
+// giveBack gives the lease's connection back as its state says: to the
+// pool when it is healthy, as idle since returned; to the pool's task
+// when its statement was interrupted, which cancels it on the database,
+// closes it and then frees its slot; and its slot freed when it was
+// lost. A lease is given back once; a second time does nothing.
+func (p ref pool<C>) giveBack(lease mut poolLease<C>, returned time.Time) {
+	state := lease.state
+	lease.state = givenBack
+	match state {
+		healthy => {
+			if back := take(mut lease.entry) {
+				p.release(back, returned)
+			}
+		},
+		interrupted => {
+			if back := take(mut lease.entry) {
+				p.cancels <- back // the slot stays taken until the task frees it, so the channel has room: the send does not wait
+			}
+		},
+		lost => freeSlot(p.state.Get()),
+		givenBack => {},
+	}
+}
+
+// lifetime returns a new connection's lifetime: MaxConnLifetime less up
+// to lifetimeVariance of it, at random.
+func (p ref pool<C>) lifetime() time.Duration {
+	whole := p.settings.MaxConnLifetime
+	return whole - time.Duration(f64(whole)*lifetimeVariance*rand.Float64())
+}
+
+// A poolState is what the pool's lock guards: the idle connections,
+// newest last; the connections open, idle, in use or being opened; and
+// the statements waiting for one, first first, each numbered.
+struct poolState<C: Connection> {
+	idle       []*entry<C>
+	open       int
+	waiters    []waiter<C>
+	nextWaiter u64
+}
+
+// A waiter is a statement waiting for a connection, and the channel it
+// is handed one on.
+struct waiter<C: Connection> {
+	number  u64
+	channel chan<- handoff<C>
+}
+
+// A handoff is what a waiter is handed: a connection given back, or the
+// slot of one closed, to open a new one in.
+enum handoff<C: Connection> {
+	given(*entry<C>)
+	opening
+}
+
+// A reservation is where reserve says the next connection comes from.
+enum reservation<C: Connection> {
+	takenIdle(*entry<C>)
+	mayOpen
+	mustWait(u64, <-chan handoff<C>)
+}
+
+// An entry is all the pool keeps of one connection: the connection, when
+// it was opened, since when it waits when it is idle, how long it may
+// live, and the table of columns its statements map rows with. It is
+// held in an owned pointer, allocated once when the connection opens, so
+// that it moves between the pool and its leases as one word, whatever
+// the driver's connection holds.
+struct entry<C: Connection> {
+	connection C
+	born       time.Time
+	since      time.Time
+	lifetime   time.Duration
+	table      []int
+}
+
+// A poolLease is a connection taken from a pool, which its holder gives
+// back with giveBack when it is done with it: a statement on a DB, which
+// borrows the pool, as returned when it was taken, or a Tx, a Conn or a
+// batch's results, which hold a handle on it, as returned when they are
+// dropped. A lease keeps no handle of its own, so that a statement
+// counts no reference to the pool.
+struct poolLease<C: Connection> {
+	entry *entry<C>?
+	taken time.Time
+	state leaseState
+}
+
+// note records what a failure says of the connection: lost, it is
+// closed now; interrupted, it goes to the pool's task to be cancelled.
+func (l mut poolLease<C>) note(failure ref Error) {
+	match failure.Kind() {
+		ConnectionLost => l.lose(),
+		Cancelled | TimedOut => {
+			if l.state == healthy {
+				l.state = interrupted
+			}
+		},
+		_ => {},
+	}
+}
+
+// lose closes the connection now; its slot is freed when the lease is
+// given back. A connection whose statement was interrupted is left to
+// the pool's task, which cancels the statement before it closes it.
+func (l mut poolLease<C>) lose() {
+	if l.state != healthy {
+		return
+	}
+
+	if take(mut l.entry).IsSome() {
+		l.state = lost
+	}
+}
+
+// A leaseState is how a lease gives its connection back, or that it has.
+enum leaseState impl Copy, Clone, Eq {
+	healthy
+	interrupted
+	lost
+	givenBack
+}
+
+// sweep closes the idle connections past their lifetime or idle longer
+// than idleTime at now, counting each off open.
+func sweep<C: Connection>(idle mut []*entry<C>, now time.Time, idleTime time.Duration, open mut int) {
+	kept := 0
+	for i := 0; i < len(idle); i++ {
+		fit := now.Sub(idle[i].born) < idle[i].lifetime && now.Sub(idle[i].since) < idleTime
+		if fit {
+			idle.Swap(kept, i)
+			kept += 1
+		} else {
+			*open -= 1
+		}
+	}
+
+	idle.Truncate(kept) // the ones past their time are closed as they are dropped
+}
+
+// heldEntry lends the entry a lease holds, or says its connection was
+// lost.
+func heldEntry<C: Connection>(keep held mut (*entry<C>?)) Result<mut entry<C>, Error> {
+	return match held {
+		Some(boxed) => Ok(mut **boxed),
+		None => Err(NewError(ConnectionLost, lostMessage)),
+	}
+}
+
+// cloneTracer returns another handle on tracer, when there is one.
+func cloneTracer(tracer ref (sync.Arc<Tracer>?)) sync.Arc<Tracer>? {
+	return match tracer {
+		Some(t) => Some(t.Clone()),
+		None => None,
+	}
+}
+
+// freeSlot gives the slot of a connection that was closed, or never
+// opened, to the first waiter, to open one in, or frees it.
+func freeSlot<C: Connection>(shared ref sync.Mutex<poolState<C>>) {
+	guard := shared.Lock()
+	state := guard.Get()
+	if len(state.waiters) > 0 {
+		first := state.waiters.Remove(0)
+		first.channel <- opening // the channel has room for one: the send does not wait
+		return
+	}
+
+	state.open -= 1
+}
+
+// cancelInterrupted is the pool's own task: it asks the database to stop
+// the statement each connection it is given was running, closes the
+// connection, and then frees its slot, so that no more connections are
+// open, or waiting to be cancelled, than MaxConns. It ends when the
+// pool's last handle is dropped.
+func cancelInterrupted<C: Connection>(connections <-chan *entry<C>, shared sync.Arc<sync.Mutex<poolState<C>>>) {
+	for interrupted := range connections {
+		{
+			var cancelled = interrupted
+			cancelled.connection.Cancel()
+		}
+
+		freeSlot(shared.Get())
+	}
+}

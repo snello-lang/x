@@ -1,0 +1,135 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package sql is one interface to SQL databases, as the SQL standard
+// defines them: a pool of connections safe to share between tasks,
+// statements whose rows are read into a program's own types,
+// transactions, batches, and the drivers that speak each database's
+// protocol behind it.
+//
+//	db := sql.Open(connector, sql.Settings{})
+//	affected := db.Exec("update items set price = ? where id = ?").Bind(ref price).Bind(ref id).Run()?
+//	item := db.Query("select id, name, price from items where id = ?").Bind(ref id).One<Item>()?
+//	items := db.Query("select id, name, price from items").All<Item>()?
+//
+// A statement is one SQL statement, its arguments marked with the
+// standard's dynamic parameter marker, ?, which each driver gives its
+// database in the database's own form.
+//
+// The interface is compiled for each driver: a DB<C> is a pool of the
+// driver's connection type C, so every call into the driver is direct
+// and nothing is boxed or looked up when the program runs. A driver
+// reads and writes one value at a time, one method for each predefined
+// type of the standard, and this package maps the program's types onto
+// those calls once, when the program is compiled: a struct's fields by
+// the names of the columns, an option for NULL, a slice for an array,
+// and a type of the program's own through Encode and Decode.
+//
+// A query on a DB finishes inside the call that ran it, and its
+// connection is back in the pool when the call returns. A stream of
+// rows for a for loop comes from what holds a connection, a Conn or a
+// Tx, and borrows that connection while it is read. Cancellation is the
+// task's: a statement stops with its task's scope, and at a deadline of
+// task.Within, with nothing passed along.
+package sql
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// Column names the column a field is read from, in place of the name it
+// is declared with: Created time.Time @sql.Column("created_at").
+type Column string impl FieldAttribute
+
+// A Decimal is an exact number, the SQL standard's NUMERIC and DECIMAL,
+// kept as its text, "12.50", since a float would lose its digits.
+type Decimal string
+
+// A Value is one value as the SQL standard's predefined types hold it,
+// or NULL: what a type of the program's own becomes through Encode and
+// is made from through Decode. An interval is an INTERVAL YEAR TO MONTH
+// of months, or an INTERVAL DAY TO SECOND of a Duration. A driver gives a
+// column of a type the standard does not define as its VarChar text.
+enum Value impl Clone {
+	Null
+	Boolean(bool)
+	BigInt(i64)
+	Double(f64)
+	Numeric(string)
+	VarChar(string)
+	VarBinary([]byte)
+	Date(time.PlainDate)
+	Time(time.PlainTime)
+	Timestamp(time.PlainDateTime)
+	TimestampWithTimeZone(time.Time)
+	IntervalYearToMonth(i64)
+	IntervalDayToSecond(time.Duration)
+}
+
+// Clone returns a copy of the value, its text and bytes copied.
+func (v ref Value) Clone() Value {
+	return match v {
+		Null => Null,
+		Boolean(b) => Boolean(*b),
+		BigInt(n) => BigInt(*n),
+		Double(f) => Double(*f),
+		Numeric(text) => Numeric(text.Clone()),
+		VarChar(text) => VarChar(text.Clone()),
+		VarBinary(bytes) => VarBinary(bytes.Clone()),
+		Date(d) => Date(*d),
+		Time(t) => Time(*t),
+		Timestamp(t) => Timestamp(*t),
+		TimestampWithTimeZone(t) => TimestampWithTimeZone(*t),
+		IntervalYearToMonth(months) => IntervalYearToMonth(*months),
+		IntervalDayToSecond(d) => IntervalDayToSecond(*d),
+	}
+}
+
+// Encode is a type of the program's own that a statement takes as an
+// argument: EncodeSQL gives the value it stands for.
+//
+//	func (e ref Email) EncodeSQL() Result<sql.Value, sql.Error> { return Ok(sql.VarChar(e.text.Clone())) }
+trait Encode { func (v ref Self) EncodeSQL() Result<Value, Error> }
+
+// Decode is a type of the program's own that a column is read into:
+// DecodeSQL makes it from the column's value, which is never Null, NULL
+// being read into an option of the type as None.
+//
+//	func Email.DecodeSQL(value sql.Value) Result<Email, sql.Error> {
+//		return match value {
+//			sql.VarChar(text) => Ok(Email{text: text}),
+//			_ => Err(sql.MappingError("an email is text")),
+//		}
+//	}
+trait Decode { func DecodeSQL(value Value) Result<Self, Error> }
+
+// A JSON is a value of T kept in a column as its JSON text, RFC 8259,
+// written and read through encoding/json.
+//
+//	struct Order { id i64; lines sql.JSON<[]Line> }
+struct JSON<T> impl Encode, Decode {
+	Value T
+}
+
+// EncodeSQL writes the value as its JSON text.
+func (j ref JSON<T>) EncodeSQL() Result<Value, Error> {
+	return match json.Marshal(ref j.Value) {
+		Ok(text) => Ok(VarChar(text)),
+		Err(e) => Err(MappingError("the value has no JSON text: " + e.Error())),
+	}
+}
+
+// DecodeSQL reads the value from a column's JSON text.
+func JSON<T>.DecodeSQL(value Value) Result<JSON<T>, Error> {
+	text := match value {
+		VarChar(text) => text,
+		_ => return Err(MappingError("a JSON value is read from its text")),
+	}
+
+	return match json.Unmarshal<T>(ref text) {
+		Ok(v) => Ok(JSON<T>{Value: v}),
+		Err(e) => Err(MappingError("the column holds no JSON of the field's type: " + e.Error())),
+	}
+}

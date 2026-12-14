@@ -1,0 +1,79 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"math"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The statement the batches' tests insert with.
+const insertItem = "insert into items (id, name) values (?, ?)"
+
+// A batch's statements are sent together, each with its arguments, and
+// their results read in order.
+func TestBatch() {
+	script := sqltest.New()
+	script.On(insertItem, sqltest.Affected(1))
+	script.On(selectItems, itemRows())
+	db := open(ref script)
+
+	var batch = sql.NewBatch()
+	names := []string{"lamp", "desk"}
+	for i := 0; i < len(names); i++ {
+		id := i + 1
+		batch.Queue(insertItem).Bind(ref id).Bind(ref names[i])
+	}
+
+	batch.Queue(selectItems)
+	expect.Equal(ref batch.Len(), ref 3)
+
+	var results = expect.IsOk(db.SendBatch(batch))
+	expect.Equal(ref expect.IsOk(results.Run()), ref 1)
+	expect.Equal(ref expect.IsOk(results.Run()), ref 1)
+	items := expect.IsOk(results.All<Item>())
+	expect.Len(ref items, 2)
+	expect.Equal(ref expect.IsErr(results.Run()).Kind(), ref sql.Other)
+
+	ran := script.Ran()
+	expect.Len(ref ran, 3)
+	expect.Len(ref ran[1].Arguments, 2)
+	expectVarChar(ref ran[1].Arguments[1], "desk")
+}
+
+// An argument the package cannot write fails the batch when it is sent,
+// before any statement goes.
+func TestBatchRefusedArgument() {
+	script := sqltest.New()
+	script.On(insertItem, sqltest.Affected(1))
+	db := open(ref script)
+	var batch = sql.NewBatch()
+	var huge u64 = math.MaxUint64
+	batch.Queue(insertItem).Bind(ref huge)
+	failure := expect.IsErr(db.SendBatch(batch))
+	expect.Equal(ref failure.Kind(), ref sql.Data)
+	expect.Len(ref script.Ran(), 0)
+}
+
+// A batch that fails part way leaves none of its statements to run on
+// the connection's next use: the connection is closed.
+func TestBatchFailureRunsNothingLater() {
+	script := sqltest.New()
+	script.On(insertItem, sqltest.Affected(1))
+	script.On(updatePrice, sqltest.Affected(5))
+	db := open(ref script)
+	var batch = sql.NewBatch()
+	id := 1
+	name := "lamp"
+	batch.Queue(insertItem).Bind(ref id).Bind(ref name)
+	batch.Queue("a statement nothing answers")
+	_ = expect.IsErr(db.SendBatch(batch))
+	price := sql.Decimal("1.00")
+	expect.Equal(ref expect.IsOk(db.Exec(updatePrice).Bind(ref price).Bind(ref id).Run()), ref 5)
+	expect.Len(ref script.Ran(), 1)
+}

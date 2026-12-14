@@ -1,0 +1,193 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package sqltest is a driver of package sql that keeps no database: a
+// Script says what each statement gives, and records what ran, so that
+// a program tests its functions written over sql.DB<C> without a
+// database, and package sql tests itself.
+//
+//	script := sqltest.New()
+//	script.On("select id, name from items where id = ?", sqltest.Rows([]string{"id", "name"}, [][]sqltest.Cell{
+//		{sqltest.Of(sql.BigInt(7)), sqltest.Of(sql.VarChar("lamp"))},
+//	}))
+//	db := sql.Open(script.Connector(), sql.Settings{})
+//	item := db.Query("select id, name from items where id = ?").Bind(ref id).One<Item>()?
+//	script.Ran()[0].Arguments                // what the statement was given
+//
+// A statement no response is scripted for fails with an Error of kind
+// Syntax, as a database refuses a statement it cannot read.
+package sqltest
+
+import (
+	"sync"
+
+	"sql"
+)
+
+// A Cell is one value of a row, or of a statement's arguments: a value,
+// or an array of cells.
+enum Cell impl Clone {
+	Of(sql.Value)
+	ArrayOf([]Cell)
+}
+
+// Ran is a statement that ran: its text and the arguments it was given.
+struct Ran impl Clone {
+	Text      string
+	Arguments []Cell
+}
+
+// A Response is what a statement gives: rows, made by Rows; a count of
+// rows affected, made by Affected; a failure, made by Fail; or a wait
+// until its task is cancelled, made by Wait.
+struct Response impl Clone {
+	columns  []string
+	rows     [][]Cell
+	affected i64
+	failure  sql.Error?
+	waits    bool
+}
+
+// Rows returns the response of a statement that gives rows, each a cell
+// for every column.
+func Rows(columns []string, rows [][]Cell) Response {
+	affected := i64(len(rows))
+	return Response{columns: columns, rows: rows, affected: affected, failure: None, waits: false}
+}
+
+// Affected returns the response of a statement that changes count rows
+// and gives none.
+func Affected(count i64) Response {
+	return Response{columns: []string{}, rows: [][]Cell{}, affected: count, failure: None, waits: false}
+}
+
+// Fail returns the response of a statement that fails with failure.
+func Fail(failure sql.Error) Response {
+	return Response{columns: []string{}, rows: [][]Cell{}, affected: 0, failure: Some(failure), waits: false}
+}
+
+// Wait returns the response of a statement that runs until its task is
+// cancelled, or its deadline passes, and then fails with an Error of
+// kind Cancelled.
+func Wait() Response {
+	return Response{columns: []string{}, rows: [][]Cell{}, affected: 0, failure: None, waits: true}
+}
+
+// A Script is what the driver's statements give and what they did: a
+// handle the test and the driver's connections share.
+struct Script impl Clone {
+	state sync.Arc<sync.Mutex<scriptState>>
+}
+
+// New returns an empty script.
+func New() Script {
+	return Script{state: sync.NewArc(sync.NewMutex(scriptState{
+		responses: []scripted{},
+		ran: []Ran{},
+		deferred: []string{},
+		opened: 0,
+		closed: 0,
+		resets: 0,
+		cancels: 0,
+		deadBefore: 0,
+		refusal: None,
+	}))}
+}
+
+// Clone returns another handle on the same script.
+func (s ref Script) Clone() Script {
+	return Script{state: s.state.Clone()}
+}
+
+// On sets the response of the statement whose text is text, in place of
+// any set before.
+func (s ref Script) On(text ref string, response Response) {
+	guard := s.state.Get().Lock()
+	state := guard.Get()
+	for i := 0; i < len(state.responses); i++ {
+		if state.responses[i].text == *text {
+			state.responses[i].response = response
+			return
+		}
+	}
+
+	state.responses.Push(scripted{text: text.Clone(), response: response})
+}
+
+// Connector returns the connector sql.Open takes, whose connections
+// answer from this script.
+func (s ref Script) Connector() Connector {
+	return Connector{state: s.state.Clone()}
+}
+
+// Ran returns the statements that ran, in order, with their arguments.
+func (s ref Script) Ran() []Ran {
+	guard := s.state.Get().Lock()
+	return guard.Get().ran.Clone()
+}
+
+// Deferred returns the statements connections were asked to run before
+// their next one, in the order they ran.
+func (s ref Script) Deferred() []string {
+	guard := s.state.Get().Lock()
+	return guard.Get().deferred.Clone()
+}
+
+// Opened returns the number of connections opened.
+func (s ref Script) Opened() int {
+	guard := s.state.Get().Lock()
+	return guard.Get().opened
+}
+
+// Closed returns the number of connections closed.
+func (s ref Script) Closed() int {
+	guard := s.state.Get().Lock()
+	return guard.Get().closed
+}
+
+// Resets returns the number of times a connection's session was reset.
+func (s ref Script) Resets() int {
+	guard := s.state.Get().Lock()
+	return guard.Get().resets
+}
+
+// Cancels returns the number of statements cancelled on the database.
+func (s ref Script) Cancels() int {
+	guard := s.state.Get().Lock()
+	return guard.Get().cancels
+}
+
+// Kill makes every connection open now no longer alive, as a database
+// that restarted leaves them.
+func (s ref Script) Kill() {
+	guard := s.state.Get().Lock()
+	state := guard.Get()
+	state.deadBefore = state.opened
+}
+
+// Refuse makes the connections opened from now fail with failure, or
+// open again for None.
+func (s ref Script) Refuse(failure sql.Error?) {
+	guard := s.state.Get().Lock()
+	guard.Get().refusal = failure
+}
+
+// scriptState is what a script's handles share.
+struct scriptState {
+	responses  []scripted
+	ran        []Ran
+	deferred   []string
+	opened     int
+	closed     int
+	resets     int
+	cancels    int
+	deadBefore int
+	refusal    sql.Error?
+}
+
+// scripted is a statement's text and its response.
+struct scripted {
+	text     string
+	response Response
+}

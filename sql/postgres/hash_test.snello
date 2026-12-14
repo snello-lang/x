@@ -1,0 +1,75 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"encoding/hex"
+	"expect"
+)
+
+// SHA-256 gives FIPS 180-4's example digests: the empty message, "abc",
+// and the message of two blocks.
+func TestSHA256() {
+	expectHex(ref sha256Sum(ref "".Bytes()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+	expectHex(ref sha256Sum(ref "abc".Bytes()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+	expectHex(ref sha256Sum(ref "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".Bytes()), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+}
+
+// A message written in pieces of every size hashes as when written
+// whole.
+func TestSHA256InPieces() {
+	message := "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".Bytes()
+	for piece := 1; piece <= len(message); piece++ {
+		var state = newSHA256()
+		for at := 0; at < len(message); at += piece {
+			end := min(at+piece, len(message))
+			state.write(ref message[at:end].Clone())
+		}
+
+		expectHex(ref state.sum(), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+	}
+}
+
+// HMAC-SHA-256 gives RFC 4231's test cases 1, 2 and 6: a key of a block
+// or less, and one longer, which is hashed first.
+func TestHMACSHA256() {
+	expectHex(ref hmacSHA256(ref repeatByte(0x0b, 20), ref "Hi There".Bytes()), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+	expectHex(ref hmacSHA256(ref "Jefe".Bytes(), ref "what do ya want for nothing?".Bytes()), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+	expectHex(ref hmacSHA256(ref repeatByte(0xaa, 131), ref "Test Using Larger Than Block-Size Key - Hash Key First".Bytes()), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+}
+
+// PBKDF2-HMAC-SHA-256 gives the first 32 bytes of RFC 7914's section 11
+// test vectors, of one iteration and of 80,000.
+func TestPBKDF2SHA256() {
+	expectHex(ref pbkdf2SHA256(ref "passwd".Bytes(), ref "salt".Bytes(), 1), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc")
+	expectHex(ref pbkdf2SHA256(ref "Password".Bytes(), ref "NaCl".Bytes(), 80000), "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56")
+}
+
+// MD5 gives RFC 1321's test suite, appendix A.5, the last two messages
+// spanning two blocks and more.
+func TestMD5() {
+	expectHex(ref md5Sum(ref "".Bytes()), "d41d8cd98f00b204e9800998ecf8427e")
+	expectHex(ref md5Sum(ref "a".Bytes()), "0cc175b9c0f1b6a831c399e269772661")
+	expectHex(ref md5Sum(ref "abc".Bytes()), "900150983cd24fb0d6963f7d28e17f72")
+	expectHex(ref md5Sum(ref "message digest".Bytes()), "f96b697d7cb7938d525a2f31aaf161d0")
+	expectHex(ref md5Sum(ref "abcdefghijklmnopqrstuvwxyz".Bytes()), "c3fcd3d76192e4007dfb496cca67e13b")
+	expectHex(ref md5Sum(ref "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".Bytes()), "d174ab98d277d9f5a5611c2c9f419d9f")
+	expectHex(ref md5Sum(ref "12345678901234567890123456789012345678901234567890123456789012345678901234567890".Bytes()), "57edf4a22be3c955ac49da2e2107b67a")
+}
+
+// expectHex checks that got is the bytes want writes in hexadecimal.
+func expectHex(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}
+
+// repeatByte returns count bytes of b.
+func repeatByte(b byte, count int) []byte {
+	out := []byte{}
+	for i := 0; i < count; i++ {
+		out.Push(b)
+	}
+
+	return out
+}

@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"sync"
+	"time"
+)
+
+// A Conn is one connection taken from the pool until it is dropped, for
+// what lasts a session: a setting, a temporary table, a lock. Raw lends
+// the driver's own connection, with every method its driver gives. When
+// it is dropped the driver's Reset is queued, so that nothing of the
+// session passes to the next task that takes the connection.
+//
+//	conn := db.Conn()?
+//	for row := range conn.Query("select id, name from items").Rows<Item>()? {
+//		item := row?
+//	}
+struct Conn<C: Connection> impl Drop {
+	pool   sync.Arc<pool<C>>
+	lease  poolLease<C>
+	tracer sync.Arc<Tracer>?
+}
+
+// Conn takes a connection from the pool, opening one if none is idle,
+// and holds it until the Conn is dropped.
+func (db ref DB<C>) Conn() Result<Conn<C>, Error> {
+	lease := db.pool.Get().acquire()?
+	return Ok(Conn<C>{pool: db.pool.Clone(), lease: lease, tracer: cloneTracer(ref db.tracer)})
+}
+
+// Query begins a statement on the connection, whose rows are read.
+func (c mut Conn<C>) Query(text ref string) SessionQuery<C> {
+	return newSessionQuery(mut c.lease, text, ref c.tracer)
+}
+
+// Exec begins a statement on the connection that changes rows.
+func (c mut Conn<C>) Exec(text ref string) SessionQuery<C> {
+	return newSessionQuery(mut c.lease, text, ref c.tracer)
+}
+
+// Raw lends the driver's connection, or None when it was lost.
+func (c mut Conn<C>) Raw() mut C? {
+	return match heldEntry(mut c.lease.entry) {
+		Ok(held) => Some(mut held.connection),
+		Err(_) => None,
+	}
+}
+
+// Drop queues the driver's Reset, which undoes the session's state
+// before the connection's next statement, and gives the connection back
+// to the pool.
+func (c mut Conn<C>) Drop() {
+	if held := mut c.lease.entry {
+		held.connection.Reset()
+	}
+
+	c.pool.Get().giveBack(mut c.lease, time.Now())
+}

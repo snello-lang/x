@@ -1,0 +1,10 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package bench measures x/sql on the rows _designs/sql.md lists,
+// through a driver that holds its rows in memory and does nothing else,
+// so that what is measured is what the interface costs between the
+// program and a driver; sql/bench/go measures Go's database/sql through
+// the same driver written for it.
+package bench

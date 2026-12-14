@@ -1,0 +1,77 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"time"
+)
+
+// An array's text becomes the binary form its reads walk: its
+// dimensions and lengths, then each element's text, quoted or bare,
+// escapes undone, a bare NULL as NULL.
+func TestArrayFromText() {
+	var out = []byte{}
+	expect.True(arrayFromText(ref "{{1,\"a b\"},{NULL,\"c\\\"d\"}}".Bytes(), mut out))
+	expect.Equal(ref getInt32(ref out, 0), ref i32(2))
+	expect.Equal(ref getInt32(ref out, 4), ref i32(1))
+	expect.Equal(ref getInt32(ref out, 12), ref i32(2))
+	expect.Equal(ref getInt32(ref out, 20), ref i32(2))
+	var at = 28
+	for _, want := range []string{"1", "a b"} {
+		length := int(getInt32(ref out, at))
+		expect.EqualText(out[at+4:at+4+length].Text(), ref want)
+		at += 4 + length
+	}
+
+	expect.Equal(ref getInt32(ref out, at), ref i32(nullLength))
+	at += 4
+	expect.EqualText(out[at+4:].Text(), "c\"d")
+
+	expect.True(arrayFromText(ref "{}".Bytes(), mut out))
+	expect.Equal(ref getInt32(ref out, 0), ref i32(0))
+	expect.True(arrayFromText(ref "[0:1]={ x , y }".Bytes(), mut out))
+	expect.Equal(ref getInt32(ref out, 12), ref i32(2))
+	expect.EqualText(out[24:25].Text(), "x")
+
+	for _, malformed := range []string{"{1,{2}}", "{{1},{2,3}}", "{\"open}", "{1", "1}", "{{{{{{{1}}}}}}}"} {
+		expect.False(arrayFromText(ref malformed.Bytes(), mut out))
+	}
+}
+
+// Dates, times and timestamps read as the ISO DateStyle writes them,
+// years before the first and zones' offsets included.
+func TestDateAndTimeText() {
+	date := expect.IsSome(dateFromText("2026-01-31"))
+	expect.Equal(ref date, ref expect.IsSome(time.PlainDate.Of(2026, time.January, 31)))
+	beforeChrist := expect.IsSome(dateFromText("0044-03-15 BC"))
+	expect.Equal(ref beforeChrist.Year(), ref -43)
+	expect.IsNone(dateFromText("2026-02-30"))
+	expect.IsNone(dateFromText("infinity"))
+
+	expect.Equal(ref expect.IsSome(clockFromText("13:45:30.25")), ref (13*microsPerHour + 45*microsPerMinute + 30*microsPerSecond + 250000))
+	expect.Equal(ref expect.IsSome(clockFromText("00:00:01.1234567")), ref (microsPerSecond + 123456))
+
+	plain := expect.IsSome(timestampFromText("2000-01-02 00:00:01"))
+	expect.Equal(ref plain, ref (microsPerDay + microsPerSecond))
+	east := expect.IsSome(timestampFromText("2000-01-01 05:30:00+05:30"))
+	expect.Equal(ref east, ref i64(0))
+	west := expect.IsSome(timestampFromText("1999-12-31 20:29:45-03:30:15"))
+	expect.Equal(ref west, ref i64(0))
+}
+
+// Intervals read as the postgres and iso_8601 IntervalStyles write them.
+func TestIntervalFromText() {
+	interval := expect.IsSome(intervalFromText("1 year 2 mons -3 days +04:05:06.5"))
+	expect.Equal(ref interval, ref Interval{Months: 14, Days: -3, Microseconds: 4*microsPerHour + 5*microsPerMinute + 6500000})
+	negative := expect.IsSome(intervalFromText("-00:00:01"))
+	expect.Equal(ref negative.Microseconds, ref -microsPerSecond)
+	long := expect.IsSome(intervalFromText("100:00:00"))
+	expect.Equal(ref long.Microseconds, ref (100 * microsPerHour))
+	expect.Equal(ref expect.IsSome(intervalFromText("P1Y2M3DT4H")), ref Interval{Months: 14, Days: 3, Microseconds: 4 * microsPerHour})
+	expect.Equal(ref expect.IsSome(intervalFromText("PT1.000001S")).Microseconds, ref i64(1000001))
+	expect.IsNone(intervalFromText("1 fortnight"))
+	expect.IsNone(intervalFromText("1-2"))
+}
