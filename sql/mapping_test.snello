@@ -19,6 +19,12 @@ const selectTypes = "select * from types"
 const insertTypes = "insert into types values (?)"
 const selectOne = "select value from one"
 
+// A row whose second field names its column.
+struct Pair {
+	Key   string
+	Value i64?   @sql.Column("amount")
+}
+
 // A row of every type the mapping reads.
 struct Every {
 	Flag     bool
@@ -105,8 +111,7 @@ func TestReadEveryType() {
 	expect.EqualText(ref every.ID.String(), exampleID)
 	expect.IsNone(every.Missing)
 	expect.EqualSlice(ref every.Tags, ref []string{"a", "b"})
-	expect.Len(ref every.Scores, 3)
-	expect.IsNone(every.Scores[1])
+	expect.EqualSlice(ref every.Scores, ref []i64?{Some(1), None, Some(3)})
 }
 
 // A row of every type the mapping writes, given as the arguments of one
@@ -164,6 +169,32 @@ func TestWriteEveryType() {
 	})
 }
 
+// A row's fields are given in their order, each as Bind gives a value,
+// under the names Columns gives them; one value is one unnamed column.
+func TestWriteRow() {
+	script := sqltest.New()
+	script.On(insertTypes, sqltest.Affected(1))
+	var conn = expect.IsOk(script.Connector().Connect())
+	columns := sql.Columns<Pair>()
+	expect.EqualSlice(ref columns, ref []string{"Key", "amount"})
+	expect.EqualSlice(ref sql.Columns<i64>(), ref []string{""})
+
+	_ = expect.IsOk(conn.Statement(insertTypes))
+	_ = expect.IsOk(sql.WriteRow(mut conn, ref Pair{Key: "k", Value: Some(7)}))
+	_ = expect.IsOk(conn.Execute())
+	_ = expect.IsOk(conn.Send())
+	ran := script.Ran()
+	arguments := ref ran[0].Arguments
+	expect.Len(arguments, 2)
+	expectVarChar(ref arguments[0], "k")
+	expectValue(ref arguments[1], func(value ref sql.Value) bool {
+		return match value {
+			sql.BigInt(n) => *n == 7,
+			_ => false,
+		}
+	})
+}
+
 // An unsigned integer above the largest BIGINT, and a period with days,
 // are refused with Data before anything is sent.
 func TestWriteRefusesWhatSQLCannotHold() {
@@ -179,8 +210,9 @@ func TestWriteRefusesWhatSQLCannotHold() {
 	expect.Len(ref script.Ran(), 0)
 }
 
-// A value too large for its field, NULL into a field that is no option,
-// and a column of another type are Mapping failures naming the column.
+// A value too large for its field, NULL into a field that is no option
+// nor a Value, and a column of another type are Mapping failures naming
+// the column; NULL into a Value is Null.
 func TestReadRefusals() {
 	script := sqltest.New()
 	db := open(ref script)
@@ -193,6 +225,10 @@ func TestReadRefusals() {
 	script.On(selectOne, oneValue(sql.Null))
 	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<string>()).Kind(), ref sql.Mapping)
 	expect.IsNone(expect.IsOk(db.Query(selectOne).One<string?>()))
+	expect.True(match expect.IsOk(db.Query(selectOne).One<sql.Value>()) {
+		sql.Null() => true,
+		_ => false,
+	})
 
 	script.On(selectOne, oneValue(sql.VarChar("text")))
 	expect.Equal(ref expect.IsErr(db.Query(selectOne).One<i64>()).Kind(), ref sql.Mapping)

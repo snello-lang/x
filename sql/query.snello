@@ -543,7 +543,9 @@ func queryOptional<T, C: Connection>(held Result<mut poolLease<C>, Error>, trace
 	return settle(lease, outcome, trace, rows, false)
 }
 
-// firstRow runs the statement and reads its first row.
+// firstRow runs the statement and reads its first row, then reads the
+// rest of the result to its end, so a statement that fails after its
+// first row fails here and not unseen.
 func firstRow<T, C: Connection>(lease mut poolLease<C>) Result<T?, Error> {
 	openResult<T, C>(lease)?
 	held := heldEntry(mut lease.entry)?
@@ -552,7 +554,11 @@ func firstRow<T, C: Connection>(lease mut poolLease<C>) Result<T?, Error> {
 		return Ok(None)
 	}
 
-	return Ok(Some(readRow<T, C>(connection, ref held.table)?))
+	row := readRow<T, C>(connection, ref held.table)?
+	for connection.NextRow()? {
+	}
+
+	return Ok(Some(row))
 }
 
 // queryAll returns every row.

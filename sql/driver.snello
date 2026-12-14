@@ -57,7 +57,9 @@ trait Writer: Send {
 // ReadBigInt and of any approximate numeric type with ReadDouble, and
 // refuses a read the column's type cannot give with an Error of kind
 // Mapping. ReadValue reads a column in the form of Value its type has,
-// and a type the standard does not define as its VarChar text.
+// and a type the standard does not define as its VarChar text. IsNull
+// answers without moving: NULL is read, and moved past, with ReadValue,
+// which gives Null.
 //
 // Defer and Reset queue work that runs before the next statement: they
 // do no I/O, so a value dropped in a cancelled task may call them. Alive

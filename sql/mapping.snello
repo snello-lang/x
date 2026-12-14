@@ -22,6 +22,45 @@ const caseDistance byte = 'a' - 'A'
 // fills the field, which then takes its default.
 const noColumn = -1
 
+// Columns returns the columns a row of T fills, in the order of its
+// fields: each field's name, or the one sql.Column gives it. A type the
+// mapping takes as one value fills one column, named by an empty name.
+// A driver that loads rows in bulk names a table's columns with it.
+func Columns<T>() []string {
+	return match T {
+		Encode => []string{""},
+		uuid.UUID | time.PlainDate | time.PlainTime | time.PlainDateTime | time.Time | time.Period => []string{""},
+		struct => {
+			names := []string{}
+			for f := range fields(T) {
+				names.Push(columnName(attr(f, Column), f.name))
+			}
+
+			names
+		},
+		_ => []string{""},
+	}
+}
+
+// WriteRow gives w the value of each of row's fields, in the order
+// Columns names them, each as Bind gives a value; a type the mapping
+// takes as one value gives one. A driver that loads rows in bulk writes
+// each row with it.
+func WriteRow<T, W: Writer>(w mut W, row ref T) Result<(), Error> {
+	return match T {
+		Encode => writeValue<T, W>(w, row),
+		uuid.UUID | time.PlainDate | time.PlainTime | time.PlainDateTime | time.Time | time.Period => writeValue<T, W>(w, row),
+		struct => {
+			for f := range fields(T) {
+				writeValue<f.type, W>(w, ref row.[f])?
+			}
+
+			Ok(())
+		},
+		_ => writeValue<T, W>(w, row),
+	}
+}
+
 // writeValue gives value to w as the SQL type its Snello type stands
 // for: a type of the program's own through Encode, NULL for None, an
 // array for a slice, and refuses where the program is compiled a type
@@ -92,12 +131,14 @@ func writeEncoded<W: Writer>(w mut W, value ref Value) Result<(), Error> {
 }
 
 // readValue reads the value of type V the column or the array element
-// c is at holds: None for NULL into an option, and an error of kind
-// Mapping for NULL into any other type.
+// c is at holds: None for NULL into an option, Null into a Value, and
+// an error of kind Mapping for NULL into any other type.
 func readValue<V, C: Connection>(c mut C) Result<V, Error> {
 	return match V {
+		Value => c.ReadValue(),
 		E? => {
 			if c.IsNull() {
+				_ = c.ReadValue()?
 				return Ok(None)
 			}
 
