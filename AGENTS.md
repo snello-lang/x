@@ -29,6 +29,7 @@ make test     # snello test over every package with tests
 make check    # snello check over every package, and snello fmt -l
 make fmt      # snello fmt over every Snello file
 make examples # build and run each program of _examples, held to its expected.txt
+make test-postgres POSTGRES_VERSION=17 # x/sql's tests against a real PostgreSQL, the server and the tests in Docker
 make generate # each package's generate program, which writes its table.snello
 make bench    # every package's benchmark rows in Snello and in Go, COUNT runs each; BENCHED picks packages
 make bench-http                      # x/http, fasthttp and net/http under wrk
@@ -50,7 +51,7 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | `log/` | Structured logging, text and JSON lines: `example_test.snello` its use, `bench/` Snello's rows and their Go twins, zerolog's and `slog`'s |
 | `mime/` | Media types, types by extension, `multipart/` and `quotedprintable/`: `example_test.snello` their use, `testdata/` forms curl and a browser send, with `testdata/capture`, the program that writes them, `bench/` Snello's rows and their Go twins |
 | `regexp/` | Regular expressions in linear time: `example_test.snello` its use, `testdata/` RE2's and AT&T's conformance tests with their licences, `examples/grep` a module of its own that requires `x`, `bench/` the measurements, Snello's rows and their Go twins |
-| `sql/` | SQL databases, the interface every driver implements, and `sqltest/`, a driver in memory scripted with each statement's result: `example_test.snello` their use; no driver of a database yet |
+| `sql/` | SQL databases, the interface every driver implements, `sqltest/`, a driver in memory scripted with each statement's result and the conformance suite every driver is held to, and `postgres/`, the driver of PostgreSQL: `example_test.snello` their use; `postgres/`'s tests that need a server skip without `POSTGRES_TEST_DATABASE`, which `.github/ci/postgres` sets in CI |
 | `toml/` | TOML 1.0.0, read and written: `example_test.snello` its use, `testdata/toml-test` the cases of the official `toml-test` suite with its licence, `bench/` Snello's rows and their Go twins, `BurntSushi/toml` |
 | `url/` | URLs as RFC 3986 defines them, and query strings: `example_test.snello` its use, `bench/` Snello's rows and their Go twins |
 | `uuid/` | UUIDs as RFC 9562 defines them: `example_test.snello` its use, `bench/` Snello's rows and their Go twins, Google's `uuid` |
@@ -62,4 +63,5 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | `.gitattributes` | LF line endings everywhere, the bytes of `mime/testdata` kept as they are, GitHub's highlighting of Snello, and `export-ignore` on all a program fetching `x` does not need to build: a release holds `snello.mod`, `LICENSE` and the packages' Snello files, and nothing else, no README, design note, script, `testdata` directory, benchmark or example |
 | `_assets/` | Snello's logo, light and dark, which the README shows |
 | `_release/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `_release/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
-| `.github/workflows/` | `test.yml` builds Snello from the main branch of its repository, until Snello 0.1.0 is released, and runs `make check`, `make test`, `make examples`, the check that each table is what its generator writes, and `_release/verify.sh`; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |
+| `.github/ci/` | The services a package's tests run against in CI, a directory each, `postgres/` the first: its `setup.sh` provisions the service on the runner and writes the variables the tests read; its README lists them |
+| `.github/workflows/` | `test.yml` builds Snello from the main branch of its repository, until Snello 0.1.0 is released, and runs `make check`, `make test`, `make examples`, the check that each table is what its generator writes, and `_release/verify.sh`; the `postgres` job runs `x/sql`'s tests against each supported major version of PostgreSQL, provisioned by `.github/ci/postgres`, and fails on a test that skips; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |

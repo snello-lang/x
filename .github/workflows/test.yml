@@ -89,3 +89,51 @@ jobs:
           git diff --exit-code -- '*/table.snello'
       - name: a release holds what a build needs and builds the examples
         run: sh _release/verify.sh 0.0.0
+
+  postgres:
+    # x/sql/postgres's tests against a real server, of each major version
+    # PostgreSQL supports, provisioned on the runner by
+    # .github/ci/postgres/setup.sh with a role for each login the driver
+    # speaks; the test job above runs the same tests without a server,
+    # where those that need one skip.
+    name: x/sql against PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 15, 16, 17, 18]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: snello-lang/snello
+          ref: main
+          path: snello-src
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: snello-src/go.mod
+          cache-dependency-path: snello-src/go.mod
+      - name: Build Snello from main
+        run: |
+          mv snello-src "$RUNNER_TEMP/snello-src"
+          (cd "$RUNNER_TEMP/snello-src" && go build -o "$RUNNER_TEMP/bin/snello" ./cmd/snello)
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: PostgreSQL ${{ matrix.postgres }}
+        run: sh .github/ci/postgres/setup.sh
+        env:
+          POSTGRES_VERSION: ${{ matrix.postgres }}
+      - name: snello test ./sql/..., no test skipped
+        # bash by name runs with pipefail, so snello's failure is the
+        # step's, not tee's success.
+        shell: bash
+        run: |
+          # Every variable the setup wrote is set, so a test that skips
+          # here lost its server: the job fails on it.
+          snello test -v ./sql/... | tee "$RUNNER_TEMP/sql.txt"
+          if grep -- '--- SKIP' "$RUNNER_TEMP/sql.txt"; then
+            exit 1
+          fi
