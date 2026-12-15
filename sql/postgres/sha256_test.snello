@@ -47,18 +47,6 @@ func TestPBKDF2SHA256() {
 	expectHex(ref pbkdf2SHA256(ref "Password".Bytes(), ref "NaCl".Bytes(), 80000), "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56")
 }
 
-// MD5 gives RFC 1321's test suite, appendix A.5, the last two messages
-// spanning two blocks and more.
-func TestMD5() {
-	expectHex(ref md5Sum(ref "".Bytes()), "d41d8cd98f00b204e9800998ecf8427e")
-	expectHex(ref md5Sum(ref "a".Bytes()), "0cc175b9c0f1b6a831c399e269772661")
-	expectHex(ref md5Sum(ref "abc".Bytes()), "900150983cd24fb0d6963f7d28e17f72")
-	expectHex(ref md5Sum(ref "message digest".Bytes()), "f96b697d7cb7938d525a2f31aaf161d0")
-	expectHex(ref md5Sum(ref "abcdefghijklmnopqrstuvwxyz".Bytes()), "c3fcd3d76192e4007dfb496cca67e13b")
-	expectHex(ref md5Sum(ref "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".Bytes()), "d174ab98d277d9f5a5611c2c9f419d9f")
-	expectHex(ref md5Sum(ref "12345678901234567890123456789012345678901234567890123456789012345678901234567890".Bytes()), "57edf4a22be3c955ac49da2e2107b67a")
-}
-
 // expectHex checks that got is the bytes want writes in hexadecimal.
 func expectHex(got ref []byte, want ref string) {
 	expect.EqualText(ref hex.EncodeToString(got), want)

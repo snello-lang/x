@@ -44,6 +44,7 @@ func (c mut Conn) IsNull() bool {
 	}
 }
 
+// ReadBoolean reads a bool.
 func (c mut Conn) ReadBoolean() Result<bool, sql.Error> {
 	data, oid := c.take()?
 	if oid == boolType && data.length == 1 {
@@ -58,6 +59,10 @@ func (c mut Conn) ReadBoolean() Result<bool, sql.Error> {
 	}
 }
 
+// ReadBigInt reads a whole number: an int2, int4 or int8; an oid, xid,
+// cid or xid8, which are unsigned; or a numeric with no fraction that
+// fits 64 bits. A numeric with a fraction, or too large, is a failure of
+// kind Mapping and is never rounded.
 func (c mut Conn) ReadBigInt() Result<i64, sql.Error> {
 	data, oid := c.take()?
 	if n := readInteger(c.valueAt(data), oid) {
@@ -86,6 +91,8 @@ func (c mut Conn) ReadBigInt() Result<i64, sql.Error> {
 	}
 }
 
+// ReadDouble reads a float4 or a float8, or a numeric as the float8
+// nearest to it. NaN and the infinities are read as they are.
 func (c mut Conn) ReadDouble() Result<f64, sql.Error> {
 	data, oid := c.take()?
 	if f := readFloat(c.valueAt(data), oid) {
@@ -110,6 +117,9 @@ func (c mut Conn) ReadDouble() Result<f64, sql.Error> {
 	return Err(mismatch(oid, "DOUBLE PRECISION"))
 }
 
+// ReadNumeric reads a numeric, or a whole number, as its decimal text,
+// exact and with the scale it is kept with: 12.50, NaN, Infinity. The
+// text is lent until the next read.
 func (c mut Conn) ReadNumeric() Result<ref string, sql.Error> {
 	data, oid := c.take()?
 	match {
@@ -126,6 +136,13 @@ func (c mut Conn) ReadNumeric() Result<ref string, sql.Error> {
 	return Ok(c.scratch.Text())
 }
 
+// ReadVarChar reads a value as text: the text types, json and jsonb as
+// they are; a uuid as its 36 characters; an interval as ISO 8601 writes
+// it, P1M2DT3S; and a value of a type the driver has no binary form for,
+// an enum, an inet or a range, as the server writes it. A number, a date
+// or an array is a failure of kind Mapping, and is read by the method of
+// its own type. The text is lent until the next read: it lies in the
+// connection's input, or in a buffer the next value may use.
 func (c mut Conn) ReadVarChar() Result<ref string, sql.Error> {
 	data, oid := c.take()?
 	match {
@@ -149,6 +166,7 @@ func (c mut Conn) ReadVarChar() Result<ref string, sql.Error> {
 	}
 }
 
+// ReadVarBinary reads a bytea. The bytes are lent until the next read.
 func (c mut Conn) ReadVarBinary() Result<ref []byte, sql.Error> {
 	data, oid := c.take()?
 	if oid == byteaType {
@@ -168,6 +186,8 @@ func (c mut Conn) ReadVarBinary() Result<ref []byte, sql.Error> {
 	return Ok(ref c.scratch)
 }
 
+// ReadDate reads a date. An infinite one is a failure of kind Mapping,
+// since no value of package time stands for it.
 func (c mut Conn) ReadDate() Result<time.PlainDate, sql.Error> {
 	data, oid := c.take()?
 	if oid == dateType && data.length == 4 {
@@ -184,6 +204,8 @@ func (c mut Conn) ReadDate() Result<time.PlainDate, sql.Error> {
 	return Ok(date)
 }
 
+// ReadTime reads a time, to the microsecond; 24:00:00, which PostgreSQL
+// tells from 00:00:00, is read as 00:00:00.
 func (c mut Conn) ReadTime() Result<time.PlainTime, sql.Error> {
 	data, oid := c.take()?
 	micros := match {
@@ -196,6 +218,8 @@ func (c mut Conn) ReadTime() Result<time.PlainTime, sql.Error> {
 	return Ok(clock)
 }
 
+// ReadTimestamp reads a timestamp, a date and a time of day in no zone,
+// to the microsecond. An infinite one is a failure of kind Mapping.
 func (c mut Conn) ReadTimestamp() Result<time.PlainDateTime, sql.Error> {
 	data, oid := c.take()?
 	micros := c.timestampAt(data, oid, timestampType, "TIMESTAMP")?
@@ -203,6 +227,9 @@ func (c mut Conn) ReadTimestamp() Result<time.PlainDateTime, sql.Error> {
 	return Ok(moment)
 }
 
+// ReadTimestampWithTimeZone reads a timestamptz, an instant, the same
+// whatever the session's time zone, to the microsecond. An infinite one
+// is a failure of kind Mapping.
 func (c mut Conn) ReadTimestampWithTimeZone() Result<time.Time, sql.Error> {
 	data, oid := c.take()?
 	micros := c.timestampAt(data, oid, timestamptzType, "TIMESTAMP WITH TIME ZONE")?
@@ -210,6 +237,8 @@ func (c mut Conn) ReadTimestampWithTimeZone() Result<time.Time, sql.Error> {
 	return Ok(instant)
 }
 
+// ReadIntervalYearToMonth reads an interval of months alone as their
+// number. One that holds days or time is a failure of kind Mapping.
 func (c mut Conn) ReadIntervalYearToMonth() Result<i64, sql.Error> {
 	data, oid := c.take()?
 	micros, days, months := c.intervalAt(data, oid, "INTERVAL YEAR TO MONTH")?
@@ -220,6 +249,10 @@ func (c mut Conn) ReadIntervalYearToMonth() Result<i64, sql.Error> {
 	return Ok(i64(months))
 }
 
+// ReadIntervalDayToSecond reads an interval of days and time as a
+// Duration, a day as 24 hours. One that holds months, which have no
+// fixed length, is a failure of kind Mapping. Interval keeps any
+// interval whole.
 func (c mut Conn) ReadIntervalDayToSecond() Result<time.Duration, sql.Error> {
 	data, oid := c.take()?
 	micros, days, months := c.intervalAt(data, oid, "INTERVAL DAY TO SECOND")?
@@ -231,8 +264,10 @@ func (c mut Conn) ReadIntervalDayToSecond() Result<time.Duration, sql.Error> {
 }
 
 // ReadValue reads the value the reads are at in the form of sql.Value
-// its type has; a type the standard does not define, a uuid, a json, an
-// interval with both months and time, as its VarChar text.
+// its type has, NULL as Null. A type the standard does not define, a
+// uuid or a json, is its VarChar text, and so are an array, as the
+// server writes it, and an interval that holds days, or months and time,
+// which no one form of Value keeps whole.
 func (c mut Conn) ReadValue() Result<sql.Value, sql.Error> {
 	if c.atSubArray() {
 		return Err(sql.MappingError(deeperArrayMessage))
@@ -339,7 +374,7 @@ func (c mut Conn) ReadArrayEnd() Result<(), sql.Error> {
 // readRow reads a DataRow: where each value lies.
 func (c mut Conn) readRow(m message) Result<(), sql.Error> {
 	var body = m
-	count := int(body.readInt16(ref c.input))
+	count := body.readCount(ref c.input)
 	c.values.Clear()
 	if count != c.Columns() {
 		if slot := c.currentSlot() {

@@ -498,6 +498,12 @@ func (c mut Connection) Reset() {
 	guard.Get().resets += 1
 }
 
+// IsClosed reports false: a script's connection meets no failure that
+// closes it.
+func (c ref Connection) IsClosed() bool {
+	return false
+}
+
 // Alive reports whether the connection was opened after the script's
 // last Kill.
 func (c mut Connection) Alive() bool {

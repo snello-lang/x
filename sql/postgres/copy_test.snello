@@ -7,7 +7,9 @@ package postgres
 import (
 	"bytes"
 	"expect"
+	"io"
 	"strings"
+	"task"
 	"time"
 
 	"sql"
@@ -107,4 +109,64 @@ func TestCopyText() {
 	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFromReader("COPY hosts TO STDOUT", mut wrongWay))
 	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyTo("SELECT 1", mut out))
 	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM hosts").One<i64>()), ref 2)
+}
+
+// A COPY cut short by its task's deadline, with the server's answer
+// still to come, does not hand the next statement that answer.
+func TestCopyCutShort() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = task.Within(100*time.Millisecond, func() {
+		var conn = db.Conn().Ok() ?? return
+		var raw = conn.Raw() ?? return
+		var out = bytes.NewBuffer([]byte{})
+		_ = raw.CopyTo("COPY (SELECT pg_sleep(1)) TO STDOUT", mut out)
+	})
+
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 7").One<i64>()), ref 7)
+}
+
+// An endlessReader gives rows without end.
+struct endlessReader impl io.Reader {}
+
+// Read fills buffer with rows of one digit.
+func (r mut endlessReader) Read(buffer mut []byte) Result<int, io.Error> {
+	for i := 0; i < len(buffer); i++ {
+		buffer[i] = if i%2 == 0 { '1' } else { '\n' }
+	}
+
+	return Ok(len(buffer) - len(buffer)%2)
+}
+
+// A COPY into a table cut short by its task's deadline, its data half
+// written, leaves the connection to no other statement.
+func TestCopyFromCutShort() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = task.Within(300*time.Millisecond, func() {
+		var conn = db.Conn().Ok() ?? return
+		_ = conn.Exec("CREATE TEMPORARY TABLE endless (n int8)").Run()
+		var raw = conn.Raw() ?? return
+		var reader = endlessReader{}
+		_ = raw.CopyFromReader("COPY endless FROM STDIN", mut reader)
+	})
+
+	answered := task.Within(10*time.Second, func() Result<i64, sql.Error> {
+		return db.Query("SELECT 7").One<i64>()
+	})
+
+	expect.Equal(ref expect.IsOk(expect.IsSome(answered)), ref 7)
+}
+
+// A text of two COPYs is refused once the first one's data ends, and
+// does not wait for data the second will not be given.
+func TestTwoCopies() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	ended := task.Within(5*time.Second, func() {
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE twice (n int8)").Run())
+		var reader = strings.NewReader("1\n")
+		_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFromReader("COPY twice FROM STDIN; COPY twice FROM STDIN", mut reader))
+		expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM twice").One<i64>()), ref 0)
+	})
+
+	expect.IsSome(ended)
 }

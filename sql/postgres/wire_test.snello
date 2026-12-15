@@ -38,7 +38,7 @@ func TestIntegers() {
 	var out = newOutgoing()
 	out.int16(-2)
 	out.int32(-1)
-	out.int64(1 << 40)
+	appendInt64(mut out.bytes, 1<<40)
 	expect.Equal(ref getInt16(ref out.bytes, 0), ref -2)
 	expect.Equal(ref getInt32(ref out.bytes, 2), ref -1)
 	expect.Equal(ref getInt64(ref out.bytes, 6), ref 1<<40)
@@ -68,4 +68,11 @@ func TestMessageReading() {
 	expect.Equal(ref m.readInt32(ref input), ref 1)
 	expect.Equal(ref m.readInt32(ref input), ref 0)
 	expect.Equal(ref m.at, ref m.end)
+}
+
+// A count has no sign: 65,535 is read as itself.
+func TestMessageCount() {
+	input := []byte{0xff, 0xff}
+	var m = message{kind: parameterDescriptionMessage, start: 0, end: len(input), at: 0}
+	expect.Equal(ref m.readCount(ref input), ref 65535)
 }

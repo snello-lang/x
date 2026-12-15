@@ -45,13 +45,13 @@ func (c mut Conn) WaitForNotification(timeout time.Duration) Result<Notification
 	}
 
 	c.idleFor("a notification is waited for")?
-	if timeout > 0 && c.socket.SetReadDeadline(time.Now().Add(timeout)).IsErr() {
-		return Err(c.loseWith(protocolError("the socket takes no deadline")))
+	if timeout > 0 {
+		c.setReadDeadline(time.Now().Add(timeout))?
 	}
 
 	outcome := c.awaitNotification()
 	if timeout > 0 {
-		_ = c.socket.SetReadDeadline(time.Time{})
+		c.setReadDeadline(time.Time{})?
 	}
 
 	return outcome

@@ -6,33 +6,17 @@ package postgres
 
 import (
 	"deque"
-	"io"
 	"net"
-	"time"
 
 	"log"
 	"sql"
 )
 
-// How long Alive gives its read. The read takes what has come at once,
-// and one whose deadline has passed takes nothing, so the deadline is
-// ahead, by less than a round trip to the server.
-const aliveWait = 100 * time.Microsecond
-
-// The statements a session's reset runs: what DISCARD ALL does, as
-// PostgreSQL's documentation lists it, but DEALLOCATE ALL and DISCARD
-// PLANS, which would throw away the cache of statements.
-const resetStatement = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
-
-// The statement that ends a transaction left open, which is also the
-// command tag the server answers a COMMIT with, and no error, when it
-// rolled back instead.
-const rollbackStatement = "ROLLBACK"
-
 // The messages of failures the driver meets outside the server.
 const lostMessage = "the connection was lost"
 const noStatementMessage = "no statement was begun"
 const tooLongMessage = "the statement and its arguments are longer than the 1 GiB PostgreSQL takes"
+const resetFailure = "postgres: the session could not be reset: "
 
 // A Conn is a connection to a PostgreSQL server, the driver's side of
 // sql.Connection: it runs the statements a pool gives it, and is reached
@@ -60,9 +44,8 @@ struct Conn impl sql.Connection, Drop {
 	queue         []queued
 	results       []queued
 	next          int                       // the result NextResult moves to
-	sentUpTo      int                       // the results whose statements were sent
 	inResult      bool                      // the current result's rows may follow
-	answers       int                       // simple queries ahead whose answers are dropped
+	answers       []deferredWork            // the deferred work sent whose answers are still to read, first first
 	syncs         int                       // ReadyForQuery messages still to read
 	aborted       bool                      // a statement failed: the pipeline's later ones did not run
 	affected      i64?
@@ -70,98 +53,13 @@ struct Conn impl sql.Connection, Drop {
 	cursor        cursor
 	lost          bool
 	notifications deque.Deque<Notification> // received and not yet taken
-	unlistening   bool                      // a reset is sent: what is received up to its answer is dropped
 }
 
 // Defer queues text to run before the next statement, as a simple query
-// in the same write, its answer read and dropped.
+// in the same write. Its answer is read and dropped, a failure written
+// to the notices' logger.
 func (c mut Conn) Defer(text ref string) {
 	c.deferred.Push(deferredText(text.Clone()))
-}
-
-// EndTransaction queues a ROLLBACK that is sent only if a transaction
-// is open once the results before it are read, which tell.
-func (c mut Conn) EndTransaction() {
-	if c.status == idleStatus && c.syncs == 0 && c.answers == 0 && len(c.deferred) == 0 {
-		return
-	}
-
-	c.deferred.Push(deferredRollback)
-}
-
-// Reset queues what DISCARD ALL does but drop the cache of statements:
-// cursors, the session's settings and authorization, listens, advisory
-// locks, temporary tables and sequences' state.
-func (c mut Conn) Reset() {
-	c.deferred.Push(deferredText(resetStatement))
-	c.notifications.Clear()
-}
-
-// Alive reads what the server has sent already, waiting aliveWait at
-// most, unless results are still to be read, which a statement reads:
-// nothing to read is alive; the
-// connection's end, or a FATAL error, is not; a notice or a setting is
-// read and the connection is alive.
-func (c mut Conn) Alive() bool {
-	if c.lost {
-		return false
-	}
-
-	if c.syncs > 0 || c.answers > 0 {
-		return true
-	}
-
-	c.compact()
-	if len(c.input)-c.filled < initialInput {
-		c.grow(c.filled + initialInput)
-	}
-
-	if c.socket.SetReadDeadline(time.Now().Add(aliveWait)).IsErr() {
-		return false
-	}
-
-	outcome := c.socket.Read(mut c.input[c.filled:])
-	_ = c.socket.SetReadDeadline(time.Time{})
-	match outcome {
-		Ok(0) => return false,
-		Ok(count) => {
-			c.filled += count
-			for c.messageBuffered() {
-				m := match c.readMessage() {
-					Ok(m) => m,
-					Err(_) => return false,
-				}
-
-				if m.kind == errorMessage {
-					c.lost = true
-					return false
-				}
-			}
-
-			return !c.lost
-		},
-		Err(e) => return e.Kind() == io.TimedOut || e.Kind() == io.Cancelled, // a task cancelled says nothing of the connection
-	}
-}
-
-// Cancel asks the server to stop the statement the connection runs: a
-// CancelRequest, with the key the server gave at the login, on a
-// connection of its own.
-func (c mut Conn) Cancel() {
-	var request = newOutgoing()
-	request.beginUntyped()
-	request.int32(i32(cancelRequestCode))
-	request.int32(c.processID)
-	request.int32(c.secretKey)
-	request.end()
-	var socket = match dial(ref c.target) {
-		Ok(s) => s,
-		Err(_) => return,
-	}
-
-	_ = socket.Write(ref request.bytes)
-	var sink = []byte{0}
-	_ = socket.Read(mut sink) // the server closes the connection once it has the request
 }
 
 // Drop says goodbye to the server and closes the socket.
@@ -184,6 +82,17 @@ func (c ref Conn) Parameter(name ref string) ref string? {
 	}
 
 	return None
+}
+
+// dropQueue drops the statements executed and not sent.
+func (c mut Conn) dropQueue() {
+	for i := 0; i < len(c.queue); i++ {
+		if slot := c.queue[i].slot {
+			c.cache.entries[slot].pins -= 1
+		}
+	}
+
+	c.queue.Clear()
 }
 
 // settle reads and drops what is left of the results of statements sent
@@ -214,19 +123,39 @@ func (c mut Conn) settle() Result<(), sql.Error> {
 	return Ok(())
 }
 
-// dropAnswers reads and drops the answers of the simple queries written
-// ahead of the statements, each to its ReadyForQuery.
+// dropAnswers reads the answers of the deferred work written ahead of
+// the statements, each to its ReadyForQuery, and drops them. What was
+// received before a reset's answer ends is the session's before it, and
+// is dropped too.
 func (c mut Conn) dropAnswers() Result<(), sql.Error> {
-	for c.answers > 0 {
+	for len(c.answers) > 0 {
 		m := c.readMessage()?
-		if m.kind == readyMessage {
-			c.answers -= 1
+		match {
+			m.kind == errorMessage => c.failDeferred(m)?,
+			m.kind == readyMessage => match c.answers.Remove(0) {
+				deferredReset => c.notifications.Clear(),
+				_ => {},
+			},
+			_ => {},
 		}
 	}
 
-	if c.unlistening {
-		c.notifications.Clear()
-		c.unlistening = false
+	return Ok(())
+}
+
+// failDeferred takes the ErrorResponse of the deferred work being
+// answered. One of a reset loses the connection, since the session is
+// still what its last user made it; any other is written to the
+// notices' logger, unless it ended the connection.
+func (c mut Conn) failDeferred(m message) Result<(), sql.Error> {
+	failure := c.answerFailure(m)?
+	match ref c.answers[0] {
+		deferredReset => return Err(c.loseWith(sql.NewError(sql.ConnectionLost, ref (resetFailure + failure.MessageText())))),
+		_ => {
+			if logger := ref c.notices {
+				logNotice(logger, ref c.input, m)
+			}
+		},
 	}
 
 	return Ok(())
@@ -280,31 +209,24 @@ func (c mut Conn) idleFor(work ref string) Result<(), sql.Error> {
 // queries deferred, and a Close for each prepared statement the cache
 // gave up.
 func (c mut Conn) writeAhead(out mut outgoing) {
-	for i := 0; i < len(c.deferred); i++ {
-		match ref c.deferred[i] {
+	for len(c.deferred) > 0 {
+		work := c.deferred.Remove(0)
+		match ref work {
 			deferredText(text) => {
-				if *text == resetStatement {
-					c.unlistening = true
-				} else {
-					c.status = unknownStatus
-				}
-
+				c.status = unknownStatus
 				writeQuery(out, text)
 			},
+			deferredReset => writeQuery(out, resetStatement),
 			deferredRollback => {
-				if c.status == idleStatus {
+				if !c.writeRollback(out) {
 					continue
 				}
-
-				c.status = idleStatus
-				writeQuery(out, rollbackStatement)
 			},
 		}
 
-		c.answers += 1
+		c.answers.Push(work)
 	}
 
-	c.deferred.Clear()
 	for i := 0; i < len(c.cache.closing); i++ {
 		out.begin(closeMessage)
 		out.byte(statementTarget)
@@ -318,7 +240,9 @@ func (c mut Conn) writeAhead(out mut outgoing) {
 // write writes messages to the socket. Messages one of which is too long
 // to send are not, and the connection is lost, since what was to go
 // before them did not either; a statement's own text and arguments are
-// refused before they come here.
+// refused before they come here. A write that fails loses the
+// connection, whatever stopped it, a cancelled task or a deadline among
+// them: the server may have half a message.
 func (c mut Conn) write(messages ref outgoing) Result<(), sql.Error> {
 	if messages.tooLong {
 		return Err(c.loseWith(sql.NewError(sql.ConnectionLost, tooLongMessage)))
@@ -326,7 +250,10 @@ func (c mut Conn) write(messages ref outgoing) Result<(), sql.Error> {
 
 	return match c.socket.Write(ref messages.bytes) {
 		Ok(_) => Ok(()),
-		Err(e) => Err(c.loseWith(ioFailure(ref e))),
+		Err(e) => {
+			c.lost = true
+			Err(ioFailure(ref e))
+		},
 	}
 }
 
@@ -356,6 +283,18 @@ func (c mut Conn) serverFailure(m message) sql.Error {
 	return reported.failure
 }
 
+// answerFailure returns the failure an ErrorResponse reports within an
+// answer that goes on to its ReadyForQuery, or fails with it when it is
+// a FATAL one, which nothing follows.
+func (c mut Conn) answerFailure(m message) Result<sql.Error, sql.Error> {
+	failure := c.serverFailure(m)
+	if c.lost {
+		return Err(failure)
+	}
+
+	return Ok(failure)
+}
+
 // loseWith marks the connection lost when failure says it is, and
 // returns failure.
 func (c mut Conn) loseWith(failure sql.Error) sql.Error {
@@ -366,19 +305,12 @@ func (c mut Conn) loseWith(failure sql.Error) sql.Error {
 	return failure
 }
 
-// A target is where the server is: a host and a port, or a Unix
-// socket's path; what Cancel dials again.
-struct target {
-	host    string
-	port    int
-	socket  string?
-	timeout time.Duration
-}
-
-// A deferredWork is what runs before the next statement: a text, or the
-// rollback of a transaction, should one be open by then.
+// A deferredWork is what runs before the next statement: a text, the
+// session's reset, or the rollback of a transaction, should one be open
+// by then.
 enum deferredWork {
 	deferredText(string)
+	deferredReset
 	deferredRollback
 }
 
@@ -387,27 +319,4 @@ func writeQuery(out mut outgoing, text ref string) {
 	out.begin(queryMessage)
 	out.cString(text)
 	out.end()
-}
-
-// dial opens a socket to the server: its Unix socket, or its host and
-// port, waiting at most the target's timeout when it has one.
-func dial(at ref target) Result<net.Conn, sql.Error> {
-	opened := match ref at.socket {
-		Some(path) => net.DialUnix(path),
-		None => dialHost(at),
-	}
-
-	return match opened {
-		Ok(socket) => Ok(socket),
-		Err(e) => Err(ioFailure(ref e)),
-	}
-}
-
-// dialHost dials the target's host and port, waiting at most its
-// timeout when it has one.
-func dialHost(at ref target) Result<net.Conn, io.Error> {
-	return match {
-		at.timeout > 0 => net.DialTimeout(ref at.host, at.port, at.timeout),
-		_ => net.Dial(ref at.host, at.port),
-	}
 }

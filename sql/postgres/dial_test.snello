@@ -1,0 +1,113 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"net"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"sql"
+)
+
+// connect_timeout bounds the whole connection, the login included, not
+// the dial alone.
+func TestConnectTimeoutCoversLogin() {
+	port := silentServer()
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app connect_timeout=1 port=" + strconv.Itoa(port))))
+	start := time.Now()
+	failure := expect.IsErr(connect(ref config))
+	expect.True(time.Since(start) < 5*time.Second)
+	expect.Equal(ref failure.Kind(), ref sql.TimedOut)
+	expect.Contains(failure.MessageText(), "connect_timeout of 1s")
+}
+
+// target_session_attrs takes a primary for read-write and primary, and
+// refuses it for read-only and standby.
+func TestTargetSessionAttrs() {
+	var config = testConfig() ?? return
+	for _, taken := range []string{"any", "read-write", "primary", "prefer-standby"} {
+		config.TargetSessionAttrs = taken
+		_ = expect.IsOk(connect(ref config))
+	}
+
+	for _, refused := range []string{"read-only", "standby"} {
+		config.TargetSessionAttrs = refused
+		_ = expect.IsErr(connect(ref config))
+	}
+}
+
+// When no server takes the connection, the failure tells of each.
+func TestEveryServersFailure() {
+	config := expect.IsOk(ParseConfig("host=nowhere.invalid,elsewhere.invalid user=app"))
+	failure := expect.IsErr(connect(ref config))
+	expect.Contains(failure.MessageText(), "nowhere.invalid")
+	expect.Contains(failure.MessageText(), "elsewhere.invalid")
+}
+
+// hostaddr is dialed in place of host, which names the server alone.
+func TestHostAddr() {
+	var config = testConfig() ?? return
+	config.HostAddr = config.Host.Clone()
+	config.Host = "nowhere.invalid"
+	_ = expect.IsOk(connect(ref config))
+}
+
+// A server that does not take the connection passes it to the next, and
+// one of the wrong kind does too; none of the kind asked for fails.
+func TestFallbacks() {
+	var config = testConfig() ?? return
+	reachable := FallbackConfig{Host: config.Host.Clone(), HostAddr: config.HostAddr.Clone(), Port: config.Port}
+	config.Host = "nowhere.invalid"
+	config.HostAddr = ""
+	config.Fallbacks = []FallbackConfig{reachable.Clone()}
+	_ = expect.IsOk(connect(ref config))
+
+	config.Fallbacks.Push(reachable)
+	config.TargetSessionAttrs = "standby"
+	_ = expect.IsErr(connect(ref config))
+	config.TargetSessionAttrs = "prefer-standby"
+	_ = expect.IsOk(connect(ref config))
+}
+
+// silentServer accepts a connection and answers nothing until the
+// client gives up.
+func silentServer() int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener) {
+		var connection = owned.Accept().Expect("a connection")
+		var buffer = make([]byte, 512)
+		for connection.Read(mut buffer).UnwrapOr(0) > 0 {
+		}
+	}(listener)
+
+	return port
+}
+
+// A Unix socket reaches the server, the test role logging in over it.
+func TestUnixSocket() {
+	directory := os.LookupEnv("POSTGRES_TEST_SOCKET") ?? {
+		testing.Skip("no socket to test: set POSTGRES_TEST_SOCKET to a server's socket directory")
+		return
+	}
+
+	var config = testConfig() ?? return
+	config.Host = directory
+	config.HostAddr = ""
+	db := sql.Open(config, sql.Settings{})
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 3").One<i64>()), ref 3)
+}
+
+// A setting of the startup message that holds a zero byte, which would
+// end it there and begin another, is refused before anything is sent.
+func TestSettingWithZeroByte() {
+	var config = expect.IsOk(ParseConfig("postgres://app%00options%00-csearch_path%3Devil@127.0.0.1:1/shop"))
+	failure := expect.IsErr(connect(ref config))
+	expect.Equal(ref failure.Kind(), ref sql.Data)
+}

@@ -263,6 +263,10 @@ func (c mut fixedConnection) EndTransaction() {}
 
 func (c mut fixedConnection) Reset() {}
 
+func (c ref fixedConnection) IsClosed() bool {
+	return false
+}
+
 func (c mut fixedConnection) Alive() bool {
 	return true
 }

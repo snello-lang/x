@@ -6,11 +6,13 @@ package postgres
 
 import (
 	"encoding/hex"
-	"math"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// The dimensions an array may have, PostgreSQL's MAXDIM.
+const mostDimensions = 6
 
 // The characters of an array's text: braces around each dimension's
 // elements, a comma between two, a quoted element and its escape, the
@@ -36,11 +38,6 @@ const clockLayout = "%H:%M:%S"
 const dateTimeLayout = "%Y-%m-%d %H:%M:%S"
 const utcOffset = "+00"
 
-// The exponent from which a float8's text is written with one, as the
-// server writes it: below it, its digits; and the mark of an exponent.
-const float8ExponentFrom = 15
-const exponentMark = "e+"
-
 // The mark between an array's bounds and its text, and between a lower
 // bound and an upper one.
 const boundsSeparator byte = ':'
@@ -50,43 +47,14 @@ const boundsClose byte = ']'
 // is read as its text.
 const textElement u32 = 0
 
-// The parts of a date's and a time's text in the ISO DateStyle: the
-// separators of a date, of a clock, of a second's fraction, the space
-// between a date and its time, the signs of a zone's offset, and the
-// mark of a year before Christ.
-const dateSeparator = "-"
-const clockSeparator = ":"
-const fractionMark = "."
-const dateTimeSeparator = " "
-const offsetSigns = "+-"
-const beforeChrist = " BC"
-const noFraction = ""
-const zeroDigit = "0"
-
-// The digits of a second's fraction PostgreSQL keeps, microseconds; the
-// units of the parts an offset's text may hold, hours, minutes and
-// seconds; and the signs of an offset and of an interval's parts.
-const fractionDigits = 6
-
-var offsetUnits = []i64{microsPerHour, microsPerMinute, microsPerSecond}
-
-const minusSign = "-"
-const plusSign = "+"
-
-// The words of an interval's text in the postgres IntervalStyle, by the
-// start each unit's word has, singular or plural.
-const yearWord = "year"
-const monthWord = "mon"
-const dayWord = "day"
-const wordSeparator = " "
-
-// The DateStyle whose text the driver reads, the first word of the
-// server's setting, and the setting's name.
-const isoDateStyle = "ISO"
-const dateStyleParameter = "DateStyle"
-
 // The start of bytea's text in its hex form.
 const hexPrefix = "\\x"
+
+// The bytes of an array's binary form before its dimensions, their
+// count, whether one is NULL and the elements' type, and of each
+// dimension, its length and its lower bound.
+const arrayHeaderLength = 12
+const dimensionLength = 8
 
 // arrayFromText writes the binary form of the array text names, as
 // PostgreSQL writes an array's text: braces around each dimension's
@@ -234,152 +202,6 @@ func readElement(text ref []byte, at int, elements mut []byte, hasNull mut bool)
 	return Some(next)
 }
 
-// dateFromText reads a date as the ISO DateStyle writes it, 2026-01-31,
-// with BC after a year before the first; an infinite date, or text of
-// another form, gives None.
-func dateFromText(text ref string) time.PlainDate? {
-	body, beforeFirst := cutBeforeChrist(text)
-	return dateOfText(body, beforeFirst)
-}
-
-// clockFromText reads a time of day as PostgreSQL writes it,
-// 13:45:30.25, into the microseconds since midnight.
-func clockFromText(text ref string) i64? {
-	hours, rest := text.SplitOnce(clockSeparator)?
-	minutes, seconds := rest.SplitOnce(clockSeparator)?
-	whole, fraction := seconds.SplitOnce(fractionMark) ?? (seconds, ref noFraction)
-	var micros = i64(strconv.Atoi(hours) ?? return None)*microsPerHour + i64(strconv.Atoi(minutes) ?? return None)*microsPerMinute
-	micros += i64(strconv.Atoi(whole) ?? return None) * microsPerSecond
-	return Some(micros + (fractionMicros(fraction) ?? return None))
-}
-
-// timestampFromText reads a timestamp as the ISO DateStyle writes it,
-// 2026-01-31 13:45:30.25, into the microseconds since PostgreSQL's
-// epoch; one with a zone's offset after its clock, +05:30, is moved to
-// UTC.
-func timestampFromText(text ref string) i64? {
-	body, beforeFirst := cutBeforeChrist(text)
-	dateText, clockText := body.SplitOnce(dateTimeSeparator)?
-	date := dateOfText(dateText, beforeFirst)?
-	var clock = clockText
-	var offset = i64(0)
-	if at := clockText.LastIndexAny(offsetSigns) {
-		clock = clockText[:at]
-		offset = offsetFromText(clockText[at:])?
-	}
-
-	return Some(i64(dateDays(date))*microsPerDay + clockFromText(clock)? - offset)
-}
-
-// intervalFromText reads an interval as the postgres IntervalStyle
-// writes it, 1 year 2 mons -3 days +04:05:06.5, or as iso_8601 writes
-// it, P1Y2M-3DT4H5M6.5S.
-func intervalFromText(text ref string) Interval? {
-	unsigned := text.TrimPrefix(minusSign)
-	if len(unsigned) > 0 && unsigned[0] == durationStart {
-		return parseDuration(text)
-	}
-
-	var interval = Interval{Months: 0, Days: 0, Microseconds: 0}
-	words := text.Split(wordSeparator)
-	var i = 0
-	for i < len(words) {
-		word := words[i]
-		if word.Contains(clockSeparator) {
-			negative := word.HasPrefix(minusSign)
-			micros := clockFromText(word.TrimPrefix(minusSign).TrimPrefix(plusSign))?
-			interval.Microseconds += if negative { -micros } else { micros }
-			i += 1
-			continue
-		}
-
-		if i+1 == len(words) {
-			return None
-		}
-
-		count := strconv.Atoi(word) ?? return None
-		unit := words[i+1]
-		match {
-			unit.HasPrefix(yearWord) => interval.Months += i32(count * monthsPerYear),
-			unit.HasPrefix(monthWord) => interval.Months += i32(count),
-			unit.HasPrefix(dayWord) => interval.Days += i32(count),
-			_ => return None,
-		}
-
-		i += 2
-	}
-
-	return Some(interval)
-}
-
-// cutBeforeChrist returns text without the BC that ends a date before
-// the first year, and whether it ended so.
-func cutBeforeChrist(keep text ref string) (ref string, bool) {
-	return match text.CutSuffix(beforeChrist) {
-		Some(body) => (body, true),
-		None => (text, false),
-	}
-}
-
-// dateOfText reads year-month-day, the year before the first when
-// beforeFirst: 1 BC is year 0.
-func dateOfText(text ref string, beforeFirst bool) time.PlainDate? {
-	yearText, rest := text.SplitOnce(dateSeparator)?
-	monthText, dayText := rest.SplitOnce(dateSeparator)?
-	var year = strconv.Atoi(yearText) ?? return None
-	month := strconv.Atoi(monthText) ?? return None
-	day := strconv.Atoi(dayText) ?? return None
-	if beforeFirst {
-		year = 1 - year
-	}
-
-	if month < 1 || month > monthsPerYear {
-		return None
-	}
-
-	first := time.PlainDate.Of(year, time.January, 1)?.AddDate(0, month-1, 0)
-	if day < 1 || day > first.DaysInMonth() {
-		return None
-	}
-
-	return Some(first.AddDays(day - 1))
-}
-
-// fractionMicros reads the digits of a second's fraction into
-// microseconds, the digits past the sixth dropped.
-func fractionMicros(digits ref string) i64? {
-	var micros = i64(0)
-	for i := 0; i < fractionDigits; i++ {
-		micros *= 10
-		if i < len(digits) {
-			if !isDigit(digits[i]) {
-				return None
-			}
-
-			micros += i64(digits[i] - '0')
-		}
-	}
-
-	return Some(micros)
-}
-
-// offsetFromText reads a zone's offset, +05, +05:30 or -03:30:15, into
-// microseconds east of UTC.
-func offsetFromText(text ref string) i64? {
-	negative := text.HasPrefix(minusSign)
-	parts := text[1:].Split(clockSeparator)
-	if len(parts) > len(offsetUnits) {
-		return None
-	}
-
-	var micros = i64(0)
-	for i, part := range parts {
-		micros += i64(strconv.Atoi(part) ?? return None) * offsetUnits[i]
-	}
-
-	return Some(if negative { -micros } else { micros })
-}
-
 // appendArrayText appends the text of the array whose binary form data
 // is, as the server writes an array's text: braces around each
 // dimension's elements, apart by commas, each element's text, quoted
@@ -394,24 +216,17 @@ func appendArrayText(out mut []byte, data ref []byte) bool {
 
 	dimensions := int(getInt32(data, 0))
 	element := u32(getInt32(data, 8))
-	if dimensions < 0 {
-		return false
-	}
-
-	if dimensions > 0 && dimensions <= mostDimensions && len(data) >= arrayHeaderLength+dimensionLength*dimensions {
-		appendBounds(out, data, dimensions)
-	}
-
 	if dimensions == 0 {
 		out.Push(arrayOpen)
 		out.Push(arrayClose)
 		return true
 	}
 
-	if dimensions > mostDimensions || len(data) < arrayHeaderLength+dimensionLength*dimensions {
+	if dimensions < 0 || dimensions > mostDimensions || len(data) < arrayHeaderLength+dimensionLength*dimensions {
 		return false
 	}
 
+	appendBounds(out, data, dimensions)
 	var spans [mostDimensions]int
 	var total = 1
 	for d := dimensions - 1; d >= 0; d-- {
@@ -587,63 +402,6 @@ func appendBounds(out mut []byte, data ref []byte, dimensions int) {
 	out.Push(boundsEnd)
 }
 
-// appendFloatText appends a float as the server writes it: NaN, Infinity
-// and -Infinity by name; a float4 in the shortest text of an f32; a
-// float8 in the shortest text of an f64, its digits written out where
-// that has an exponent below 15.
-func appendFloatText(out mut []byte, f f64, float4 bool) {
-	if math.IsNaN(f) {
-		out.Extend(nanText.Bytes())
-		return
-	}
-
-	if math.IsInf(f, 0) {
-		out.Extend((if f > 0 { infinityText } else { minusInfinityText }).Bytes())
-		return
-	}
-
-	if float4 {
-		strconv.AppendFloat32(out, f32(f), -1)
-		return
-	}
-
-	text := strconv.FormatFloat(f, -1)
-	mantissa, exponentText := text.SplitOnce(exponentMark) ?? {
-		out.Extend(text.Bytes())
-		return
-	}
-
-	exponent := strconv.Atoi(exponentText) ?? 0
-	if exponent >= float8ExponentFrom {
-		out.Extend(text.Bytes())
-		return
-	}
-
-	var digits = mantissa
-	if digits.HasPrefix(minusSign) {
-		out.Push(minusSign[0])
-		digits = digits[1:]
-	}
-
-	whole, fraction := digits.SplitOnce(fractionMark) ?? (digits, ref noFraction)
-	out.Extend(whole.Bytes())
-	for i := 0; i < exponent; i++ {
-		out.Push(if i < len(fraction) { fraction[i] } else { zeroDigit[0] })
-	}
-
-	if len(fraction) > exponent {
-		out.Push(fractionMark[0])
-		out.Extend(fraction[exponent:].Bytes())
-	}
-}
-
-// microsOfSecond returns the microseconds past the second of a time
-// micros after PostgreSQL's epoch, before it or after it.
-func microsOfSecond(micros i64) i64 {
-	part := micros % microsPerSecond
-	return if part < 0 { part + microsPerSecond } else { part }
-}
-
 // appendQuoted appends an element's text to an array's text, quoted
 // with its quotes and backslashes escaped where it must be.
 func appendQuoted(out mut []byte, text ref []byte) {
@@ -667,4 +425,19 @@ func appendQuoted(out mut []byte, text ref []byte) {
 	}
 
 	out.Push(elementQuote)
+}
+
+// appendArrayHeader appends the header of an array's binary form: its
+// dimensions, none when one of them is empty, whether an element is
+// NULL, the elements' type, and each dimension's length and its lower
+// bound, 1.
+func appendArrayHeader(out mut []byte, lengths ref []int, hasNull bool, element u32) {
+	dimensions := if lengths.Contains(0) { 0 } else { len(lengths) }
+	appendWord(out, u32(dimensions))
+	appendWord(out, if hasNull { 1 } else { 0 })
+	appendWord(out, element)
+	for d := 0; d < dimensions; d++ {
+		appendWord(out, u32(lengths[d]))
+		appendWord(out, 1)
+	}
 }

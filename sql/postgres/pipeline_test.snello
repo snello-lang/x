@@ -1,0 +1,348 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"net"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+
+	"sql"
+)
+
+// A batch whose results and whose statements are both larger than the
+// sockets hold is sent whole: what the server answers is read while the
+// batch is written, so that neither side waits for the other.
+func TestLargeBatch() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	argument := expect.IsSome(strings.Repeat("x", 10000))
+	done := task.Within(60*time.Second, func() int {
+		batch := sql.NewBatch()
+		for i := 0; i < 2000; i++ {
+			_ = batch.Queue("SELECT repeat(?, 10)").Bind(ref argument)
+		}
+
+		results := expect.IsOk(db.SendBatch(batch))
+		var read = 0
+		for i := 0; i < 2000; i++ {
+			read += len(expect.IsOk(results.One<string>()))
+		}
+
+		return read
+	})
+
+	expect.Equal(ref expect.IsSome(done), ref (2000 * 100000))
+}
+
+// A statement takes as many arguments as the protocol counts, 65,535.
+func TestMostArguments() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	count := 40000
+	text := "SELECT count(*) FROM (VALUES (?::int8)" + expect.IsSome(strings.Repeat(", (?::int8)", count-1)) + ") AS given (n)"
+	batch := sql.NewBatch()
+	{
+		var queued = batch.Queue(ref text)
+		for i := 0; i < count; i++ {
+			queued = queued.Bind(ref i)
+		}
+	}
+
+	results := expect.IsOk(db.SendBatch(batch))
+	expect.Equal(ref expect.IsOk(results.One<i64>()), ref i64(count))
+}
+
+// Every statement of a batch runs when it is sent, whether or not its
+// results are read: one of many bytes, and one whose statements the
+// connection has not met.
+func TestUnreadBatchRuns() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS unread").Run())
+	_ = expect.IsOk(db.Exec("CREATE TABLE unread (id int8, note text)").Run())
+	note := expect.IsSome(strings.Repeat("n", 1000))
+	{
+		batch := sql.NewBatch()
+		for i := 0; i < 500; i++ {
+			_ = batch.Queue("INSERT INTO unread VALUES (?, ?)").Bind(ref i).Bind(ref note)
+		}
+
+		_ = expect.IsOk(db.SendBatch(batch))
+	}
+
+	expect.Equal(ref expect.IsOk(db.Query("SELECT count(*) FROM unread").One<i64>()), ref 500)
+	{
+		batch := sql.NewBatch()
+		_ = batch.Queue("DELETE FROM unread")
+		_ = batch.Queue("INSERT INTO unread VALUES (1, 'a')")
+		_ = batch.Queue("INSERT INTO unread VALUES (2, 'b')")
+		_ = expect.IsOk(db.SendBatch(batch))
+	}
+
+	expect.Equal(ref expect.IsOk(db.Query("SELECT count(*) FROM unread").One<i64>()), ref 2)
+	_ = expect.IsOk(db.Exec("DROP TABLE unread").Run())
+}
+
+// The results of a batch of statements the connection has not met are
+// each statement's own, and a notification sent among them is kept.
+func TestUndescribedBatch() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	raw := expect.IsSome(conn.Raw())
+	_ = expect.IsOk(raw.Listen("undescribed"))
+	for i := 0; i < 5; i++ {
+		_ = expect.IsOk(raw.Statement(ref ("SELECT " + strconv.Itoa(i) + " FROM (SELECT pg_notify('undescribed', '" + strconv.Itoa(i) + "')) AS sent")))
+		_ = expect.IsOk(raw.Execute())
+	}
+
+	_ = expect.IsOk(raw.Send())
+	for i := 0; i < 5; i++ {
+		expect.True(expect.IsOk(raw.NextResult()))
+		expect.True(expect.IsOk(raw.NextRow()))
+		_ = expect.IsOk(raw.Column(0))
+		expect.Equal(ref expect.IsOk(raw.ReadBigInt()), ref i64(i))
+	}
+
+	for i := 0; i < 5; i++ {
+		expect.EqualText(ref expect.IsSome(expect.IsOk(raw.WaitForNotification(time.Second))).Payload, ref strconv.Itoa(i))
+	}
+}
+
+// A statement refused before it is sent, for its text or its argument,
+// fails at its own turn: those before it ran, and those after did not.
+func TestFailureAtItsTurn() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS turns").Run())
+	_ = expect.IsOk(db.Exec("CREATE TABLE turns (id int4)").Run())
+	{
+		batch := sql.NewBatch()
+		_ = batch.Queue("SELECT 1")
+		_ = batch.Queue("INSERT INTO turns VALUES (?)").Bind(ref 1)
+		_ = batch.Queue("INSERT INTO turns VALUES (?)").Bind(ref 99999999999)
+		_ = batch.Queue("INSERT INTO turns VALUES (?)").Bind(ref 3)
+		results := expect.IsOk(db.SendBatch(batch))
+		expect.Equal(ref expect.IsOk(results.One<i64>()), ref 1)
+		expect.Equal(ref expect.IsOk(results.Run()), ref 1)
+		expect.Equal(ref expect.IsErr(results.Run()).Kind(), ref sql.Data)
+		_ = expect.IsErr(results.Run())
+	}
+
+	{
+		batch := sql.NewBatch()
+		_ = batch.Queue("INSERT INTO turns VALUES (4)")
+		_ = batch.Queue("SELECT nothing FROM nowhere")
+		_ = batch.Queue("INSERT INTO turns VALUES (5)")
+		results := expect.IsOk(db.SendBatch(batch))
+		expect.Equal(ref expect.IsOk(results.Run()), ref 1)
+		expect.EqualText(expect.IsErr(results.Run()).Code(), "42P01")
+		_ = expect.IsErr(results.Run())
+	}
+
+	expect.EqualSlice(ref expect.IsOk(db.Query("SELECT id FROM turns ORDER BY id").All<i64>()), ref []i64{1, 4})
+	_ = expect.IsOk(db.Exec("DROP TABLE turns").Run())
+}
+
+// A batch of no statements lets go of the results before it.
+func TestEmptySend() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	_ = expect.IsOk(conn.Statement("SELECT 1"))
+	_ = expect.IsOk(conn.Execute())
+	_ = expect.IsOk(conn.Send())
+	_ = expect.IsOk(conn.Send())
+	expect.False(expect.IsOk(conn.NextResult()))
+	expect.Equal(ref conn.cache.entries[0].pins, ref 0)
+}
+
+// A description cut short loses the connection, since the next
+// statement would read its answer as its own.
+func TestDescriptionCutShort() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	conn.Defer("SELECT pg_sleep(0.4)")
+	_ = task.Within(50*time.Millisecond, func() {
+		_ = conn.Listen("cut_short")
+	})
+
+	expect.True(conn.IsClosed())
+}
+
+// Notifications among a batch's results are taken in the order they
+// came: one before a ReadyForQuery, one half of which comes with it, and
+// one after the next statement's description.
+func TestNotificationsBetweenPipelines() {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+		var ready = newOutgoing()
+		ready.begin(authenticationMessage)
+		ready.int32(authenticationOK)
+		ready.end()
+		playReady(mut ready)
+		_ = connection.Write(ref ready.bytes)
+
+		playDescription(mut connection, ref []byte{}, "")
+		skipFrames(mut connection)
+		var split = newOutgoing()
+		playNotification(mut split, "second")
+		var first = newOutgoing()
+		playResult(mut first)
+		playNotification(mut first, "first")
+		playReady(mut first)
+		first.raw(split.bytes[:3])
+		_ = connection.Write(ref first.bytes)
+
+		playDescription(mut connection, split.bytes[3:], "third")
+		skipFrames(mut connection)
+		var last = newOutgoing()
+		playResult(mut last)
+		playReady(mut last)
+		_ = connection.Write(ref last.bytes)
+		_ = readFrame(mut connection, true)
+	}(listener)
+
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app port=" + strconv.Itoa(port))))
+	ended := task.Within(5*time.Second, func() {
+		var conn = expect.IsOk(connect(ref config))
+		for _, text := range []string{"FIRST", "SECOND"} {
+			_ = expect.IsOk(conn.Statement(ref text))
+			_ = expect.IsOk(conn.Execute())
+		}
+
+		_ = expect.IsOk(conn.Send())
+		for i := 0; i < 2; i++ {
+			expect.True(expect.IsOk(conn.NextResult()))
+			expect.False(expect.IsOk(conn.NextRow()))
+		}
+
+		for _, payload := range []string{"first", "second", "third"} {
+			expect.EqualText(ref expect.IsSome(expect.IsOk(conn.WaitForNotification(time.Second))).Payload, ref payload)
+		}
+	})
+
+	expect.IsSome(ended)
+}
+
+// skipFrames reads the three messages the driver sends at each step: a
+// Parse, a Describe and a Sync, or a Bind, an Execute and a Sync.
+func skipFrames(connection mut net.Conn) {
+	for i := 0; i < 3; i++ {
+		_ = readFrame(connection, true)
+	}
+}
+
+// playDescription answers a statement's description, of no parameter
+// and no column, after the bytes before it, and then a notification when
+// payload is not empty.
+func playDescription(connection mut net.Conn, before ref []byte, payload ref string) {
+	skipFrames(connection)
+	var answer = newOutgoing()
+	answer.raw(before)
+	answer.begin(parseCompleteMessage)
+	answer.end()
+	answer.begin(parameterDescriptionMessage)
+	answer.int16(0)
+	answer.end()
+	answer.begin(noDataMessage)
+	answer.end()
+	playReady(mut answer)
+	if len(payload) > 0 {
+		playNotification(mut answer, payload)
+	}
+
+	_ = connection.Write(ref answer.bytes)
+}
+
+// playResult writes the result of a statement that gives no rows.
+func playResult(out mut outgoing) {
+	out.begin(bindCompleteMessage)
+	out.end()
+	out.begin(commandCompleteMessage)
+	out.cString("DONE")
+	out.end()
+}
+
+// playNotification writes a NotificationResponse of payload.
+func playNotification(out mut outgoing, payload ref string) {
+	out.begin(notificationMessage)
+	out.int32(1)
+	out.cString("channel")
+	out.cString(payload)
+	out.end()
+}
+
+// playReady writes the ReadyForQuery of a session in no transaction.
+func playReady(out mut outgoing) {
+	out.begin(readyMessage)
+	out.byte(idleStatus)
+	out.end()
+}
+
+// A result is read by the description its statement ran with, though a
+// later statement of the same text was described anew.
+func TestResultKeepsItsDescription() {
+	var config = testConfig() ?? return
+	config.StatementCache = DescribeExec
+	db := sql.Open(config, sql.Settings{MaxConns: 1})
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE kept (id int4)").Run())
+	_ = expect.IsOk(conn.Exec("INSERT INTO kept VALUES (1094861636)").Run())
+	raw := expect.IsSome(conn.Raw())
+	for _, text := range []string{"SELECT * FROM kept", "ALTER TABLE kept ALTER COLUMN id TYPE text", "SELECT * FROM kept"} {
+		_ = expect.IsOk(raw.Statement(ref text))
+		_ = expect.IsOk(raw.Execute())
+	}
+
+	_ = expect.IsOk(raw.Send())
+	expect.True(expect.IsOk(raw.NextResult()) && expect.IsOk(raw.NextRow()))
+	_ = expect.IsOk(raw.Column(0))
+	expect.Equal(ref expect.IsOk(raw.ReadBigInt()), ref 1094861636)
+	expect.True(expect.IsOk(raw.NextResult()) && expect.IsOk(raw.NextResult()) && expect.IsOk(raw.NextRow()))
+	_ = expect.IsOk(raw.Column(0))
+	expect.EqualText(expect.IsOk(raw.ReadVarChar()), "1094861636")
+}
+
+// Arguments too long to send are refused on a statement's first run, as
+// on its later ones, and the connection is kept.
+func TestTooLongOnFirstRun() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	_ = expect.IsOk(conn.Statement("SELECT ?::text"))
+	_ = expect.IsOk(conn.WriteVarChar("as if it were 1 GiB"))
+	_ = expect.IsOk(conn.Execute())
+	conn.output.tooLong = true
+	expect.Equal(ref expect.IsErr(conn.Send()).Kind(), ref sql.Data)
+	_ = expect.IsOk(conn.run("SELECT 1"))
+}
+
+// A COPY that waits for data, run as a statement before one the
+// connection has not met, is refused and not waited for.
+func TestCopyInABatch() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	ended := task.Within(5*time.Second, func() {
+		_ = expect.IsOk(db.Exec("CREATE TABLE IF NOT EXISTS copied (n int8)").Run())
+		batch := sql.NewBatch()
+		_ = batch.Queue("COPY copied FROM STDIN")
+		_ = batch.Queue("SELECT 'after the copy'")
+		expect.Contains(expect.IsErr(db.SendBatch(batch)).MessageText(), "CopyFromReader")
+		_ = expect.IsOk(db.Exec("DROP TABLE copied").Run())
+	})
+
+	expect.IsSome(ended)
+}
+
+// A FATAL error among a batch's results is Send's failure, not the
+// closed socket after it.
+func TestFatalBetweenPipelines() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	batch := sql.NewBatch()
+	_ = batch.Queue("SELECT 'before the end'")
+	_ = batch.Queue("SELECT pg_terminate_backend(pg_backend_pid())")
+	_ = batch.Queue("SELECT 'after the end'")
+	expect.EqualText(expect.IsErr(db.SendBatch(batch)).Code(), "57P01")
+}

@@ -1,0 +1,205 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"net"
+	"os"
+	"strconv"
+	"testing"
+
+	"sql"
+)
+
+// The salt of the MD5 request a server the tests play sends.
+var testSalt = []byte{1, 2, 3, 4}
+
+// A wrong password is refused as Authorization, with PostgreSQL's code.
+func TestWrongPassword() {
+	var config = testConfig() ?? return
+	config.Password = "wrong"
+	db := sql.Open(config, sql.Settings{})
+	failure := expect.IsErr(db.Ping())
+	expect.Equal(ref failure.Kind(), ref sql.Authorization)
+	expect.EqualText(failure.Code(), "28P01")
+}
+
+// An MD5 request is answered with md5 followed by the hexadecimal MD5
+// of the hexadecimal MD5 of the password then the user, then the salt.
+func TestMD5Login() {
+	seen := make(chan string, 1)
+	port := md5Server(seen.Clone())
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app password=secret port=" + strconv.Itoa(port))))
+	_ = expect.IsOk(connect(ref config))
+	answer := <-seen ?? ""
+	expect.EqualText(ref answer, "md5911f527656472583a006e7727877b33e")
+}
+
+// require_auth refuses a login it does not name before anything is sent
+// for it.
+func TestRequireAuthRefusesMD5() {
+	seen := make(chan string, 1)
+	port := md5Server(seen.Clone())
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app password=secret require_auth=scram-sha-256 port=" + strconv.Itoa(port))))
+	failure := expect.IsErr(connect(ref config))
+	expect.Equal(ref failure.Kind(), ref sql.Authorization)
+}
+
+// A server that begins SCRAM and takes the login before proving it
+// knows the password, with no SASLFinal, is refused.
+func TestSCRAMNeedsTheServersProof() {
+	port := impostorServer()
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app password=secret port=" + strconv.Itoa(port))))
+	failure := expect.IsErr(connect(ref config))
+	expect.Equal(ref failure.Kind(), ref sql.Authorization)
+}
+
+// A server that says it is ready before it took the login is refused.
+func TestReadyBeforeLogin() {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+		_ = connection.Write(ref []byte{readyMessage, 0, 0, 0, 5, idleStatus})
+		_ = readFrame(mut connection, true)
+	}(listener)
+
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app require_auth=scram-sha-256 port=" + strconv.Itoa(port))))
+	expect.Equal(ref expect.IsErr(connect(ref config)).Kind(), ref sql.ConnectionLost)
+}
+
+// A server that begins SCRAM a second time, to have its iterations
+// computed again, is refused.
+func TestSCRAMBegunTwice() {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+		var request = newOutgoing()
+		for i := 0; i < 2; i++ {
+			request.begin(authenticationMessage)
+			request.int32(authenticationSASL)
+			request.cString(scramMechanism)
+			request.byte(0)
+			request.end()
+		}
+
+		_ = connection.Write(ref request.bytes)
+		_ = readFrame(mut connection, true)
+		_ = readFrame(mut connection, true)
+	}(listener)
+
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app password=secret connect_timeout=2 port=" + strconv.Itoa(port))))
+	expect.Contains(expect.IsErr(connect(ref config)).MessageText(), "twice")
+}
+
+// require_auth takes the login the server asks for when it names it,
+// and refuses it when it does not or when it is refused with a !.
+func TestRequireAuth() {
+	var config = testConfig() ?? return
+	config.RequireAuth = []string{"scram-sha-256"}
+	_ = expect.IsOk(connect(ref config))
+	for _, refusing := range []string{"password", "!scram-sha-256", "none"} {
+		config.RequireAuth = []string{refusing}
+		failure := expect.IsErr(connect(ref config))
+		expect.Equal(ref failure.Kind(), ref sql.Authorization)
+	}
+}
+
+// Each login the server asks for, MD5, a cleartext password and none,
+// logs a role in that the server keeps for it, where the variable that
+// names it is set.
+func TestLogins() {
+	var tested = 0
+	for _, variable := range []string{"POSTGRES_TEST_MD5_DATABASE", "POSTGRES_TEST_PASSWORD_DATABASE", "POSTGRES_TEST_TRUST_DATABASE"} {
+		source := os.LookupEnv(ref variable) ?? continue
+		config := expect.IsOk(ParseConfig(ref source))
+		db := sql.Open(config, sql.Settings{})
+		expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+		tested += 1
+	}
+
+	if tested == 0 {
+		testing.Skip("no role for each login: set POSTGRES_TEST_MD5_DATABASE, POSTGRES_TEST_PASSWORD_DATABASE and POSTGRES_TEST_TRUST_DATABASE")
+	}
+}
+
+// md5Server plays a server that asks for an MD5 password: it sends the
+// client's answer on seen and logs the client in.
+func md5Server(seen chan<- string) int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener, sent chan<- string) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+
+		var request = newOutgoing()
+		request.begin(authenticationMessage)
+		request.int32(authenticationMD5)
+		request.raw(ref testSalt)
+		request.end()
+		_ = connection.Write(ref request.bytes)
+		answer := readFrame(mut connection, true) ?? return
+		if len(answer) == 0 {
+			return
+		}
+
+		sent <- string(answer[:len(answer)-1])
+		var done = newOutgoing()
+		done.begin(authenticationMessage)
+		done.int32(authenticationOK)
+		done.end()
+		done.begin(readyMessage)
+		done.byte(idleStatus)
+		done.end()
+		_ = connection.Write(ref done.bytes)
+		_ = readFrame(mut connection, true)
+	}(listener, seen)
+
+	return port
+}
+
+// impostorServer plays a server that does not know the password: it
+// begins SCRAM, answers the client's first message with a nonce that
+// extends the client's, and takes the login without a SASLFinal.
+func impostorServer() int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+		var request = newOutgoing()
+		request.begin(authenticationMessage)
+		request.int32(authenticationSASL)
+		request.cString(scramMechanism)
+		request.byte(0)
+		request.end()
+		_ = connection.Write(ref request.bytes)
+		first := readFrame(mut connection, true) ?? return
+		text := string(first)
+		at := text.Index("r=") ?? return
+		var challenge = newOutgoing()
+		challenge.begin(authenticationMessage)
+		challenge.int32(authenticationSASLContinue)
+		challenge.text(ref (text[at:] + "impostor,s=c2FsdA==,i=4096"))
+		challenge.end()
+		_ = connection.Write(ref challenge.bytes)
+		_ = readFrame(mut connection, true) ?? return
+		var done = newOutgoing()
+		done.begin(authenticationMessage)
+		done.int32(authenticationOK)
+		done.end()
+		done.begin(readyMessage)
+		done.byte(idleStatus)
+		done.end()
+		_ = connection.Write(ref done.bytes)
+		_ = readFrame(mut connection, true)
+	}(listener)
+
+	return port
+}

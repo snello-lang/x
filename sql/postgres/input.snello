@@ -6,13 +6,19 @@ package postgres
 
 import (
 	"io"
+	"time"
 
 	"sql"
 )
 
-// The bytes a connection reads into first; its input grows
-// to the largest message it reads.
+// The bytes a connection reads into first; its input grows to the
+// largest message it reads.
 const initialInput = 8192
+
+// How long a read of what has come already is given. It takes it at
+// once, and one whose deadline has passed takes nothing, so the deadline
+// is ahead, by less than a round trip to the server.
+const arrivalWait = 100 * time.Microsecond
 
 // readMessage reads the next message the server sends, reading the
 // socket as it must; a notice is written to the notices' logger, a
@@ -27,28 +33,50 @@ func (c mut Conn) readMessage() Result<message, sql.Error> {
 	}
 }
 
+// readAnswer reads a message of an answer that must be read to its end.
+// A read cut short, by a task cancelled or a deadline, loses the
+// connection, since the next statement would read what is left as its
+// own.
+func (c mut Conn) readAnswer() Result<message, sql.Error> {
+	return match c.readMessage() {
+		Ok(m) => Ok(m),
+		Err(e) => {
+			c.lost = true
+			Err(e)
+		},
+	}
+}
+
 // readWhole reads the next message whole, and keeps the transaction
 // status a ReadyForQuery gives.
 func (c mut Conn) readWhole() Result<message, sql.Error> {
 	c.fill(headerLength)?
 	kind := c.input[c.read]
-	length := int(getInt32(ref c.input, c.read+1))
-	if length < lengthBytes || length-lengthBytes > largestMessage {
-		return Err(c.loseWith(protocolError("a message's length is malformed")))
-	}
-
+	length := c.lengthAt(c.read)?
 	c.fill(1 + length)?
 	m := message{kind: kind, start: c.read + headerLength, end: c.read + 1 + length, at: c.read + headerLength}
 	c.read += 1 + length
-	if kind == readyMessage && m.start < m.end {
-		c.status = c.input[m.start]
+	if kind == readyMessage {
+		c.keepStatus(m)
 	}
 
 	return Ok(m)
 }
 
+// lengthAt returns the length the header of the message at at gives,
+// which counts itself and the body.
+func (c mut Conn) lengthAt(at int) Result<int, sql.Error> {
+	length := int(getInt32(ref c.input, at+1))
+	if length < lengthBytes || length-lengthBytes > largestMessage {
+		return Err(c.loseWith(protocolError("a message's length is malformed")))
+	}
+
+	return Ok(length)
+}
+
 // readAsync takes a message the server sends at any time, a notice, a
-// setting or a notification, and reports whether m was one.
+// setting or a notification, and reports whether m was one, or one
+// taken before.
 func (c mut Conn) readAsync(m message) bool {
 	match {
 		m.kind == noticeMessage => {
@@ -57,6 +85,7 @@ func (c mut Conn) readAsync(m message) bool {
 			}
 		},
 		m.kind == parameterStatusMessage => c.keepParameter(m),
+		m.kind == takenMessage => {},
 		m.kind == notificationMessage => {
 			var body = m
 			processID := body.readInt32(ref c.input)
@@ -70,18 +99,20 @@ func (c mut Conn) readAsync(m message) bool {
 	return true
 }
 
-// messageBuffered reports whether the next message is in the input
-// whole, so that reading it reads nothing from the socket.
-func (c ref Conn) messageBuffered() bool {
-	return c.filled-c.read >= headerLength && c.filled-c.read >= 1+int(getInt32(ref c.input, c.read+1))
+// setReadDeadline sets the deadline of the socket's reads, none for the
+// zero Time. A connection whose deadline cannot be set or cleared is
+// lost, since its later reads would end at the wrong time.
+func (c mut Conn) setReadDeadline(deadline time.Time) Result<(), sql.Error> {
+	return match c.socket.SetReadDeadline(deadline) {
+		Ok(_) => Ok(()),
+		Err(e) => Err(c.loseWith(sql.NewError(sql.ConnectionLost, ref (driverFailure + e.Error())))),
+	}
 }
 
 // fill reads the socket until count bytes from where the next message
 // begins are read, moving the unread bytes to the input's start, and
 // growing it, when they would not fit: by doubling, as the bytes come,
-// so that a length alone takes no memory. A read whose deadline passes
-// fails as TimedOut and leaves the connection as it was, the bytes read
-// kept, since a deadline is set only where a wait may end so.
+// so that a length alone takes no memory.
 func (c mut Conn) fill(count int) Result<(), sql.Error> {
 	for c.filled-c.read < count {
 		if len(c.input)-c.read < count {
@@ -92,20 +123,61 @@ func (c mut Conn) fill(count int) Result<(), sql.Error> {
 			c.grow(min(2*len(c.input), count))
 		}
 
-		match c.socket.Read(mut c.input[c.filled:]) {
-			Ok(0) => return Err(c.loseWith(sql.NewError(sql.ConnectionLost, "postgres: the server closed the connection"))),
-			Ok(read) => c.filled += read,
+		c.receive()?
+	}
+
+	return Ok(())
+}
+
+// receive reads the socket once, after the bytes read and not yet taken,
+// making room when there is none. A read whose deadline passes fails as
+// TimedOut and leaves the connection as it was, the bytes read kept,
+// since a deadline is set only where a wait may end so. A lost
+// connection is not read, since what it would wait for may never come.
+func (c mut Conn) receive() Result<(), sql.Error> {
+	if c.lost {
+		return Err(sql.NewError(sql.ConnectionLost, lostMessage))
+	}
+
+	if c.filled == len(c.input) {
+		c.grow(max(2*len(c.input), initialInput))
+	}
+
+	match c.socket.Read(mut c.input[c.filled:]) {
+		Ok(0) => return Err(c.loseWith(sql.NewError(sql.ConnectionLost, "postgres: the server closed the connection"))),
+		Ok(read) => c.filled += read,
+		Err(e) => {
+			if e.Kind() == io.TimedOut {
+				return Err(sql.NewError(sql.TimedOut, "postgres: the read's deadline passed"))
+			}
+
+			return Err(c.loseWith(ioFailure(ref e)))
+		},
+	}
+
+	return Ok(())
+}
+
+// receiveSent reads what the server has sent already, until none comes
+// within arrivalWait, and reports whether there was any.
+func (c mut Conn) receiveSent() Result<bool, sql.Error> {
+	var came = false
+	for {
+		c.setReadDeadline(time.Now().Add(arrivalWait))?
+		match c.receive() {
+			Ok(_) => came = true,
 			Err(e) => {
-				if e.Kind() == io.TimedOut {
-					return Err(sql.NewError(sql.TimedOut, "postgres: the read's deadline passed"))
+				if e.Kind() == sql.TimedOut {
+					break
 				}
 
-				return Err(c.loseWith(ioFailure(ref e)))
+				return Err(e)
 			},
 		}
 	}
 
-	return Ok(())
+	c.setReadDeadline(time.Time{})?
+	return Ok(came)
 }
 
 // compact moves the bytes not yet read to the input's start.

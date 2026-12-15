@@ -7,15 +7,157 @@ package postgres
 import (
 	"expect"
 	"io"
+	"net"
 	"os"
-	"sync"
 	"task"
 	"testing"
 	"time"
 
-	"log"
 	"sql"
+	"sql/sqltest"
 )
+
+// The variable that names the database the tests that need a server run
+// against; the tests that need a server skip without it.
+const testDatabaseVariable = "POSTGRES_TEST_DATABASE"
+
+// testConfig returns the configuration of the test database, or skips
+// the test where none is given.
+func testConfig() Config? {
+	source := os.LookupEnv(testDatabaseVariable) ?? {
+		testing.Skip("no PostgreSQL to test against: set POSTGRES_TEST_DATABASE to a connection string")
+		return None
+	}
+
+	return Some(expect.IsOk(ParseConfig(ref source)))
+}
+
+// A connection logs in with SCRAM-SHA-256, runs a statement and reads
+// the server's settings.
+func TestConnectAndQuery() {
+	config := testConfig() ?? return
+	db := sql.Open(config, sql.Settings{})
+	_ = expect.IsOk(db.Ping())
+	expect.Equal(ref expect.IsOk(db.Query("select 1 + 1").One<i64>()), ref 2)
+	var conn = expect.IsOk(db.Conn())
+	raw := expect.IsSome(conn.Raw())
+	expect.True(expect.IsSome(raw.Parameter("server_version")).Len() > 0)
+}
+
+// The driver passes the conformance suite of package sql.
+func TestConformance() {
+	config := testConfig() ?? return
+	failures := sqltest.TestDriver(config, sqltest.Dialect{BinaryType: "BYTEA", ArrayOfArrays: "BIGINT ARRAY"})
+	for _, failure := range ref failures {
+		testing.Log(ref failure)
+	}
+
+	expect.Empty(ref failures)
+}
+
+// rowServer plays a server that logs the client in, describes its first
+// statement as giving columns of int4[], and answers its run with one
+// row whose body is row.
+func rowServer(row []byte, columns int) int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener, body []byte, count int) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+		var login = newOutgoing()
+		login.begin(authenticationMessage)
+		login.int32(authenticationOK)
+		login.end()
+		login.begin(readyMessage)
+		login.byte(idleStatus)
+		login.end()
+		_ = connection.Write(ref login.bytes)
+		if !readToSync(mut connection) {
+			return
+		}
+
+		var described = newOutgoing()
+		described.begin(parseCompleteMessage)
+		described.end()
+		described.begin(parameterDescriptionMessage)
+		described.int16(0)
+		described.end()
+		described.begin(rowDescriptionMessage)
+		described.int16(i16(count))
+		for i := 0; i < count; i++ {
+			described.cString("numbers")
+			described.int32(0)
+			described.int16(0)
+			described.int32(i32(int4Array))
+			described.int16(-1)
+			described.int32(-1)
+			described.int16(0)
+		}
+
+		described.end()
+		described.begin(readyMessage)
+		described.byte(idleStatus)
+		described.end()
+		_ = connection.Write(ref described.bytes)
+		if !readToSync(mut connection) {
+			return
+		}
+
+		var answer = newOutgoing()
+		answer.begin(bindCompleteMessage)
+		answer.end()
+		answer.begin(dataRowMessage)
+		answer.raw(ref body)
+		answer.end()
+		answer.begin(commandCompleteMessage)
+		answer.cString("SELECT 1")
+		answer.end()
+		answer.begin(readyMessage)
+		answer.byte(idleStatus)
+		answer.end()
+		_ = connection.Write(ref answer.bytes)
+		_ = readFrame(mut connection, true)
+	}(listener, row, columns)
+
+	return port
+}
+
+// readToSync reads messages up to a Sync, or reports that the client is
+// gone.
+func readToSync(connection mut net.Conn) bool {
+	for {
+		var head = make([]byte, headerLength)
+		if io.ReadFull(mut connection, mut head).UnwrapOr(0) == 0 {
+			return false
+		}
+
+		var body = make([]byte, int(getInt32(ref head, 1))-lengthBytes)
+		if len(body) > 0 && io.ReadFull(mut connection, mut body).IsErr() {
+			return false
+		}
+
+		if head[0] == syncMessage {
+			return true
+		}
+	}
+}
+
+// readFrame reads a message and returns its body: a typed message has
+// its code before its length, the startup message has none.
+func readFrame(connection mut net.Conn, typed bool) ([]byte)? {
+	var head = make([]byte, if typed { 1 + lengthBytes } else { lengthBytes })
+	if io.ReadFull(mut connection, mut head).UnwrapOr(0) == 0 {
+		return None
+	}
+
+	length := int(getInt32(ref head, len(head)-lengthBytes))
+	var body = make([]byte, length-lengthBytes)
+	if io.ReadFull(mut connection, mut body).IsErr() {
+		return None
+	}
+
+	return Some(body)
+}
 
 // open returns a pool over the test database, or None when there is none.
 func openTest(settings sql.Settings) sql.DB<Conn>? {
@@ -23,200 +165,18 @@ func openTest(settings sql.Settings) sql.DB<Conn>? {
 	return Some(sql.Open(config, settings))
 }
 
-// A statement past its deadline returns at once, and the pool's task
-// cancels it on the server, which goes on serving.
-func TestCancelOnTheServer() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	started := time.Now()
-	outcome := task.Within(200*time.Millisecond, func() Result<i64, sql.Error> {
-		return db.Query("SELECT 1 FROM pg_sleep(30)").One<i64>()
+// A lost connection answers nothing and waits for nothing: its reads
+// fail at once.
+func TestLostConnectionIsNotRead() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	_ = expect.IsOk(conn.Statement("SELECT 1"))
+	_ = expect.IsOk(conn.Execute())
+	conn.lost = true
+	conn.answers.Push(deferredRollback)
+	read := task.Within(5*time.Second, func() Result<bool, sql.Error> {
+		return conn.NextResult()
 	})
 
-	expect.IsNone(outcome)
-	expect.True(time.Now().Sub(started) < 2*time.Second)
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 7").One<i64>()), ref 7)
-	expect.Equal(ref expect.IsOk(db.Query("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(30)%' AND state = 'active' AND pid <> pg_backend_pid()").One<i64>()), ref 0)
-}
-
-// A failure carries PostgreSQL's fields: its code, its table, its
-// constraint, and its detail after the message.
-func TestErrorFields() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var conn = expect.IsOk(db.Conn())
-	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE keyed (id INTEGER CONSTRAINT keyed_id PRIMARY KEY)").Run())
-	_ = expect.IsOk(conn.Exec("INSERT INTO keyed VALUES (1)").Run())
-	failure := expect.IsErr(conn.Exec("INSERT INTO keyed VALUES (1)").Run())
-	expect.Equal(ref failure.Kind(), ref sql.Integrity)
-	expect.EqualText(failure.Code(), "23505")
-	expect.EqualText(failure.Table(), "keyed")
-	expect.EqualText(failure.Constraint(), "keyed_id")
-	expect.Contains(failure.MessageText(), "\nDETAIL:  Key (id)=(1) already exists.")
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM keyed").One<i64>()), ref 1)
-}
-
-// A deadlock is a Serialization failure, a transaction to run again.
-func TestDeadlockKind() {
-	expect.Equal(ref kindOfCode("40P01", false), ref sql.Serialization)
-	expect.Equal(ref kindOfCode("57014", false), ref sql.Cancelled)
-	expect.Equal(ref kindOfCode("57P01", true), ref sql.ConnectionLost)
-}
-
-// A writer the tests read back, shared with a logger.
-struct sharedWriter impl io.Writer {
-	bytes sync.Arc<sync.Mutex<[]byte>>
-}
-
-func (w mut sharedWriter) Write(data ref []byte) Result<int, io.Error> {
-	guard := w.bytes.Get().Lock()
-	guard.Get().Extend(data)
-	return Ok(len(data))
-}
-
-// A notice the server raises is written to the notices' logger.
-func TestNotices() {
-	var config = testConfig() ?? return
-	written := sync.NewArc(sync.NewMutex([]byte{}))
-	config.Notices = Some(log.NewText(sharedWriter{bytes: written.Clone()}))
-	db := sql.Open(config, sql.Settings{})
-	_ = expect.IsOk(db.Exec("DO $$ BEGIN RAISE NOTICE 'hello from the server'; END $$").Run())
-	guard := written.Get().Lock()
-	expect.Contains(guard.Get().Text(), "hello from the server")
-}
-
-// A connection held with Conn is reset when it goes back: its temporary
-// tables and its settings are gone for the next task.
-func TestSessionReset() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	{
-		var conn = expect.IsOk(db.Conn())
-		_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE leftover (id INTEGER)").Run())
-		_ = expect.IsOk(conn.Exec("SET application_name = 'changed'").Run())
-	}
-
-	expect.Equal(ref expect.IsOk(db.Query("SELECT count(*) FROM pg_tables WHERE tablename = 'leftover'").One<i64>()), ref 0)
-	expect.True(expect.IsOk(db.Query("SELECT current_setting('application_name')").One<string>()) != "changed")
-}
-
-// A connection the server ends fails as ConnectionLost, and the pool
-// opens another.
-func TestTerminatedConnection() {
-	db := openTest(sql.Settings{MaxConns: 2}) ?? return
-	var victim = expect.IsOk(db.Conn())
-	pid := expect.IsOk(victim.Query("SELECT pg_backend_pid()").One<i64>())
-	_ = expect.IsOk(db.Query("SELECT pg_terminate_backend(CAST(? AS integer))").Bind(ref pid).One<bool>())
-	failure := expect.IsErr(victim.Query("SELECT 1").One<i64>())
-	expect.Equal(ref failure.Kind(), ref sql.ConnectionLost)
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 2").One<i64>()), ref 2)
-}
-
-// A connection a Conn gave back, whose session the server then ended,
-// is found dead when it is next taken, and another is opened.
-func TestResetConnectionFoundDead() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	other := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var session i64 = 0
-	{
-		var conn = expect.IsOk(db.Conn())
-		session = expect.IsOk(conn.Query("SELECT pg_backend_pid()").One<i64>())
-	}
-
-	expect.True(expect.IsOk(other.Query("SELECT pg_terminate_backend(CAST(? AS int4))").Bind(ref session).One<bool>()))
-	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
-}
-
-// A statement run in a cancelled task says nothing of the connections
-// it finds idle, which the pool keeps.
-func TestCancelledTaskKeepsIdleConnections() {
-	db := openTest(sql.Settings{MaxConns: 3}) ?? return
-	{
-		var first = expect.IsOk(db.Conn())
-		var second = expect.IsOk(db.Conn())
-		var third = expect.IsOk(db.Conn())
-		_ = expect.IsOk(first.Query("SELECT 1").One<i64>())
-		_ = expect.IsOk(second.Query("SELECT 1").One<i64>())
-		_ = expect.IsOk(third.Query("SELECT 1").One<i64>())
-	}
-
-	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
-	var group = task.NewGroup()
-	group.Add(spawn func(shared sql.DB<Conn>) {
-		time.Sleep(50 * time.Millisecond) // cut short, or past the cancel
-		_ = shared.Query("SELECT 1").One<i64>()
-	}(db.Clone()))
-
-	group.Cancel()
-	_ = group.Wait()
-	time.Sleep(200 * time.Millisecond)
-	expect.True(db.Stats().Open >= 2)
-}
-
-// A transaction a program leaves open ends with its hold on the
-// connection, however it was begun: on a connection of its own, by a
-// statement on the pool, or in a batch that failed before its COMMIT.
-// The next statement runs outside it, and is seen by another
-// connection.
-func TestTransactionLeftOpen() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	watcher := openTest(sql.Settings{MaxConns: 1}) ?? return
-	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS left_open").Run())
-	_ = expect.IsOk(db.Exec("CREATE TABLE left_open (id int8 PRIMARY KEY)").Run())
-	{
-		var conn = expect.IsOk(db.Conn())
-		_ = expect.IsOk(conn.Exec("BEGIN").Run())
-		_ = expect.IsOk(conn.Exec("INSERT INTO left_open VALUES (1)").Run())
-	}
-
-	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (2)").Run())
-	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2})
-
-	_ = expect.IsOk(db.Exec("BEGIN").Run())
-	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (3)").Run())
-	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2, 3})
-
-	{
-		batch := sql.NewBatch()
-		_ = batch.Queue("START TRANSACTION")
-		_ = batch.Queue("INSERT INTO left_open VALUES (4)")
-		_ = batch.Queue("INSERT INTO left_open VALUES (4)")
-		_ = batch.Queue("COMMIT")
-		results := expect.IsOk(db.SendBatch(batch))
-		_ = expect.IsOk(results.Run())
-		_ = expect.IsOk(results.Run())
-		expect.Equal(ref expect.IsErr(results.Run()).Kind(), ref sql.Integrity)
-	}
-
-	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (5)").Run())
-	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2, 3, 5})
-	_ = expect.IsOk(db.Exec("DROP TABLE left_open").Run())
-}
-
-// A transaction a deferred text began is rolled back too.
-func TestDeferredTransactionLeftOpen() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	watcher := openTest(sql.Settings{MaxConns: 1}) ?? return
-	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS deferred_open").Run())
-	_ = expect.IsOk(db.Exec("CREATE TABLE deferred_open (id int8)").Run())
-	{
-		var conn = expect.IsOk(db.Conn())
-		expect.IsSome(conn.Raw()).Defer("BEGIN")
-	}
-
-	_ = expect.IsOk(db.Exec("INSERT INTO deferred_open VALUES (1)").Run())
-	expect.Equal(ref expect.IsOk(watcher.Query("SELECT count(*) FROM deferred_open").One<i64>()), ref 1)
-	_ = expect.IsOk(db.Exec("DROP TABLE deferred_open").Run())
-}
-
-// A Unix socket reaches the server, the test role logging in over it.
-func TestUnixSocket() {
-	directory := os.LookupEnv("POSTGRES_TEST_SOCKET") ?? {
-		testing.Skip("no socket to test: set POSTGRES_TEST_SOCKET to a server's socket directory")
-		return
-	}
-
-	var config = testConfig() ?? return
-	config.Host = directory
-	config.HostAddr = ""
-	db := sql.Open(config, sql.Settings{})
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 3").One<i64>()), ref 3)
+	expect.Equal(ref expect.IsErr(expect.IsSome(read)).Kind(), ref sql.ConnectionLost)
 }

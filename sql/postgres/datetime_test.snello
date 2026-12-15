@@ -1,0 +1,53 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"time"
+)
+
+// Dates, times and timestamps count from 2000-01-01, before it and
+// after; infinity is None.
+func TestDatesAndTimes() {
+	day := time.PlainDate.Of(2026, time.March, 14) ?? return
+	expect.Equal(ref dateDays(epochDate()), ref 0)
+	expect.Equal(ref expect.IsSome(dateOf(dateDays(day))), ref day)
+	before := time.PlainDate.Of(1999, time.December, 31) ?? return
+	expect.Equal(ref dateDays(before), ref -1)
+	expect.IsNone(dateOf(dateInfinity))
+
+	clock := time.PlainTime.Of(23, 59, 58, 123456000) ?? return
+	expect.Equal(ref expect.IsSome(clockOf(clockMicros(clock))), ref clock)
+
+	moment := time.PlainDateTime.Of(1999, time.December, 31, 23, 0, 0, 0) ?? return
+	expect.Equal(ref timestampMicros(moment), ref -3600000000)
+	expect.Equal(ref expect.IsSome(timestampOf(timestampMicros(moment))), ref moment)
+	expect.IsNone(timestampOf(timestampInfinity))
+
+	instant := time.UnixMicro(1773480600123456)
+	expect.Equal(ref expect.IsSome(instantOf(instantMicros(instant))), ref instant)
+}
+
+// Dates, times and timestamps read as the ISO DateStyle writes them,
+// years before the first and zones' offsets included.
+func TestDateAndTimeText() {
+	date := expect.IsSome(dateFromText("2026-01-31"))
+	expect.Equal(ref date, ref expect.IsSome(time.PlainDate.Of(2026, time.January, 31)))
+	beforeChrist := expect.IsSome(dateFromText("0044-03-15 BC"))
+	expect.Equal(ref beforeChrist.Year(), ref -43)
+	expect.IsNone(dateFromText("2026-02-30"))
+	expect.IsNone(dateFromText("infinity"))
+
+	expect.Equal(ref expect.IsSome(clockFromText("13:45:30.25")), ref (13*microsPerHour + 45*microsPerMinute + 30*microsPerSecond + 250000))
+	expect.Equal(ref expect.IsSome(clockFromText("00:00:01.1234567")), ref (microsPerSecond + 123456))
+
+	plain := expect.IsSome(timestampFromText("2000-01-02 00:00:01"))
+	expect.Equal(ref plain, ref (microsPerDay + microsPerSecond))
+	east := expect.IsSome(timestampFromText("2000-01-01 05:30:00+05:30"))
+	expect.Equal(ref east, ref i64(0))
+	west := expect.IsSome(timestampFromText("1999-12-31 20:29:45-03:30:15"))
+	expect.Equal(ref west, ref i64(0))
+}

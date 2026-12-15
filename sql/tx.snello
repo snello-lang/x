@@ -122,38 +122,28 @@ func (tx mut Tx<C>) Begin() Result<Savepoint<C>, Error> {
 	return beginSavepoint(mut tx.lease, ref tx.tracer, 1)
 }
 
-// Commit ends the transaction and keeps what it did. When COMMIT fails,
-// whether the transaction ended is not known, so the connection is
-// closed, which ends it on the database, and none is given back with a
-// transaction open.
+// Commit ends the transaction and keeps what it did. A COMMIT the
+// database refuses, for another transaction's sake or a statement that
+// failed, kept nothing, and a transaction it left open is rolled back by
+// the drop. Whether one that fails as ConnectionLost, Cancelled or
+// TimedOut kept it is not known.
 func (tx Tx<C>) Commit() Result<(), Error> {
 	var ending = tx
-	return ending.end(commitStatement)
+	runText(mut ending.lease, commitStatement, ref ending.tracer)?
+	return Ok(())
 }
 
-// Rollback ends the transaction and undoes what it did; when ROLLBACK
-// fails, the connection is closed, as for Commit.
+// Rollback ends the transaction and undoes what it did.
 func (tx Tx<C>) Rollback() Result<(), Error> {
 	var ending = tx
-	return ending.end(rollbackStatement)
+	runText(mut ending.lease, rollbackStatement, ref ending.tracer)?
+	return Ok(())
 }
 
-// Drop gives the connection back to the pool, which rolls the
-// transaction back when it was neither committed nor rolled back.
+// Drop gives the connection back to the pool, which rolls back the
+// transaction when it is still open.
 func (tx mut Tx<C>) Drop() {
 	tx.pool.Get().giveBack(mut tx.lease, time.Now())
-}
-
-// end runs the statement that ends the transaction, and closes the
-// connection when it fails.
-func (tx mut Tx<C>) end(statement ref string) Result<(), Error> {
-	match runText(mut tx.lease, statement, ref tx.tracer) {
-		Ok(_) => return Ok(()),
-		Err(e) => {
-			tx.lease.lose()
-			return Err(e)
-		},
-	}
 }
 
 // A Savepoint is a transaction nested in another, which it borrows: the
@@ -250,22 +240,4 @@ func beginSavepoint<C: Connection>(keep lease mut poolLease<C>, tracer ref (sync
 	name := savepointPrefix + strconv.Itoa(depth)
 	runText(lease, ref (savepointStatement + name), tracer)?
 	return Ok(Savepoint<C>{lease: lease, tracer: cloneTracer(tracer), name: name, depth: depth, done: false})
-}
-
-// newSessionQuery begins a statement on a connection held across
-// statements.
-func newSessionQuery<C: Connection>(keep lease mut poolLease<C>, text ref string, tracer ref (sync.Arc<Tracer>?)) SessionQuery<C> {
-	trace := startTracing(tracer, text)
-	failure := begin(lease, text).Err()
-	return SessionQuery<C>{lease: lease, failure: failure, trace: trace}
-}
-
-// runText runs a statement with no arguments, traced, and returns the
-// rows it affected.
-func runText<C: Connection>(lease mut poolLease<C>, text ref string, tracer ref (sync.Arc<Tracer>?)) Result<i64, Error> {
-	trace := startTracing(tracer, text)
-	return match begin(lease, text) {
-		Ok(_) => runStatement<C>(Ok(lease), ref trace, true),
-		Err(e) => settle<i64, C>(lease, Err(e), ref trace, 0, false),
-	}
 }

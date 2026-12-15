@@ -7,6 +7,8 @@ package postgres
 import (
 	"expect"
 	"strconv"
+	"task"
+	"time"
 
 	"sql"
 )
@@ -102,12 +104,58 @@ func TestFailureAfterRows() {
 	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
 }
 
-// COMMIT of a transaction a statement failed in rolls it back, and says
-// so: the server answers it with no error.
-func TestCommitOfFailedTransaction() {
+// A FATAL error that answers a statement's description is the failure
+// returned, not the closed socket after it.
+func TestFatalWhileDescribed() {
+	db := openTest(sql.Settings{MaxConns: 2}) ?? return
+	var victim = expect.IsOk(db.Conn())
+	pid := expect.IsOk(victim.Query("SELECT pg_backend_pid()").One<i64>())
+	_ = expect.IsOk(db.Query("SELECT pg_terminate_backend(CAST(? AS integer))").Bind(ref pid).One<bool>())
+	time.Sleep(100 * time.Millisecond)
+	failure := expect.IsErr(victim.Query("SELECT 'never described'").One<string>())
+	expect.Equal(ref failure.Kind(), ref sql.ConnectionLost)
+	expect.EqualText(failure.Code(), "57P01")
+}
+
+// A result whose read ran out of time is read again by the next call,
+// and no other statement's result is taken for it.
+func TestResultReadAgain() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	for _, text := range []string{"SELECT 1 FROM pg_sleep(0.4)", "SELECT 2"} {
+		_ = expect.IsOk(conn.run(ref text))
+	}
+
+	for _, text := range []string{"SELECT 1 FROM pg_sleep(0.4)", "SELECT 2"} {
+		_ = expect.IsOk(conn.Statement(ref text))
+		_ = expect.IsOk(conn.Execute())
+	}
+
+	_ = expect.IsOk(conn.Send())
+	cut := task.Within(50*time.Millisecond, func() Result<bool, sql.Error> {
+		return conn.NextResult()
+	})
+
+	expect.True(cut.IsNone() || expect.IsSome(cut).IsErr())
+	for expected := i64(1); expected <= 2; expected++ {
+		expect.True(expect.IsOk(conn.NextResult()))
+		expect.True(expect.IsOk(conn.NextRow()))
+		_ = expect.IsOk(conn.Column(0))
+		expect.Equal(ref expect.IsOk(conn.ReadBigInt()), ref expected)
+	}
+}
+
+// A statement a program queued on the driver's connection and never
+// sent goes with its hold on the connection: the next statement's
+// result is its own.
+func TestQueuedStatementIsNotPassedOn() {
 	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var tx = expect.IsOk(db.Begin())
-	_ = expect.IsErr(tx.Query("SELECT 1 / 0").One<i64>())
-	expect.EqualText(expect.IsErr(tx.Commit()).Code(), "25P02")
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+	{
+		var conn = expect.IsOk(db.Conn())
+		raw := expect.IsSome(conn.Raw())
+		_ = expect.IsOk(raw.Statement("SELECT 'the last user'"))
+		_ = expect.IsOk(raw.Execute())
+	}
+
+	expect.EqualText(ref expect.IsOk(db.Query("SELECT 'mine'").One<string>()), "mine")
 }

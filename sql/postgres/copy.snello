@@ -151,7 +151,7 @@ func (c mut Conn) CopyTo<W: io.Writer>(statement ref string, writer mut W) Resul
 	c.beginCopy(statement, copyOutMessage)?
 	var failure sql.Error? = None
 	for {
-		m := c.readMessage()?
+		m := c.readAnswer()?
 		match {
 			m.kind == copyDataMessage => {
 				if failure.IsNone() {
@@ -179,22 +179,20 @@ func (c mut Conn) CopyTo<W: io.Writer>(statement ref string, writer mut W) Resul
 }
 
 // columnTypes returns the types of the columns of the query text,
-// parsed unnamed and described, with what the session deferred sent
-// ahead: a domain's column is given its base type.
+// parsed unnamed and described: a domain's column is given its base
+// type.
 func (c mut Conn) columnTypes(text ref string) Result<[]u32, sql.Error> {
 	var request = newOutgoing()
-	c.writeAhead(mut request)
 	writeDescribe(mut request, "", text)
 	c.write(ref request)?
-	c.dropAnswers()?
 	var types = []u32{}
 	var failure sql.Error? = None
 	for {
-		m := c.readMessage()?
+		m := c.readAnswer()?
 		match {
 			m.kind == rowDescriptionMessage => {
 				var body = m
-				count := int(body.readInt16(ref c.input))
+				count := body.readCount(ref c.input)
 				for i := 0; i < count; i++ {
 					_ = body.readCString(ref c.input)
 					body.at += columnTypeOffset
@@ -202,7 +200,7 @@ func (c mut Conn) columnTypes(text ref string) Result<[]u32, sql.Error> {
 					body.at += columnTail
 				}
 			},
-			m.kind == errorMessage => failure = Some(c.serverFailure(m)),
+			m.kind == errorMessage => failure = Some(c.answerFailure(m)?),
 			m.kind == readyMessage => break,
 			_ => {},
 		}
@@ -220,30 +218,30 @@ func (c mut Conn) columnTypes(text ref string) Result<[]u32, sql.Error> {
 // end and refused.
 func (c mut Conn) beginCopy(statement ref string, expected byte) Result<(), sql.Error> {
 	var request = newOutgoing()
-	c.writeAhead(mut request)
-	request.begin(queryMessage)
-	request.cString(statement)
-	request.end()
+	writeQuery(mut request, statement)
 	c.write(ref request)?
-	c.dropAnswers()?
 	var failure = sql.NewError(sql.Other, "postgres: the statement is no COPY of the data this call gives or takes")
 	for {
-		m := c.readMessage()?
+		m := c.readAnswer()?
 		match {
 			m.kind == expected => return Ok(()),
-			m.kind == copyInMessage || m.kind == copyOutMessage => {
-				var refusal = newOutgoing()
-				refusal.begin(copyFailMessage)
-				refusal.cString("the COPY is not of the direction asked for")
-				refusal.end()
-				c.write(ref refusal)?
-			},
-			m.kind == copyDataMessage || m.kind == copyDoneMessage => {},
-			m.kind == errorMessage => failure = c.serverFailure(m),
+			m.kind == copyInMessage => c.refuseCopy()?,
+			m.kind == errorMessage => failure = c.answerFailure(m)?,
 			m.kind == readyMessage => return Err(failure),
 			_ => {},
 		}
 	}
+}
+
+// refuseCopy answers the server that waits for the data of a COPY this
+// call gives none: one of the other direction, or a second one in the
+// statement's text.
+func (c mut Conn) refuseCopy() Result<(), sql.Error> {
+	var refusal = newOutgoing()
+	refusal.begin(copyFailMessage)
+	refusal.cString("the call gives this COPY no data")
+	refusal.end()
+	return c.write(ref refusal)
 }
 
 // endCopy reads the server's answer to the end of a COPY's data: the
@@ -252,10 +250,11 @@ func (c mut Conn) endCopy() Result<i64, sql.Error> {
 	var rows = i64(0)
 	var failure sql.Error? = None
 	for {
-		m := c.readMessage()?
+		m := c.readAnswer()?
 		match {
-			m.kind == commandCompleteMessage => rows = rowsInTag(ref c.input, m) ?? 0,
-			m.kind == errorMessage => failure = Some(c.serverFailure(m)),
+			m.kind == copyInMessage => c.refuseCopy()?,
+			m.kind == commandCompleteMessage => rows = rowsInTag(ref c.input, m) ?? return Err(c.loseWith(protocolError("a COPY ended with no count of its rows"))),
+			m.kind == errorMessage => failure = Some(c.answerFailure(m)?),
 			m.kind == readyMessage => break,
 			_ => {},
 		}
@@ -280,12 +279,12 @@ func (c mut Conn) failCopy(failure sql.Error) Result<i64, sql.Error> {
 	return Err(failure)
 }
 
-// writeOutput writes the output to the socket and clears it.
+// writeOutput writes the output to the socket and clears it, keeping its
+// room.
 func (c mut Conn) writeOutput() Result<(), sql.Error> {
-	outcome := c.socket.Write(ref c.output.bytes)
-	c.output.clear()
-	return match outcome {
-		Ok(_) => Ok(()),
-		Err(e) => Err(c.loseWith(ioFailure(ref e))),
-	}
+	var output = replace(mut c.output, newOutgoing())
+	outcome := c.write(ref output)
+	output.clear()
+	c.output = output
+	return outcome
 }

@@ -1,0 +1,180 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"encoding/hex"
+	"strconv"
+
+	"sql"
+)
+
+// The authentication requests a server sends, by their code: done, a
+// cleartext password, MD5, and the three steps of SASL.
+const authenticationOK i32 = 0
+const authenticationCleartext i32 = 3
+const authenticationMD5 i32 = 5
+const authenticationSASL i32 = 10
+const authenticationSASLContinue i32 = 11
+const authenticationSASLFinal i32 = 12
+
+// The bytes of an MD5 request's salt, and the text an MD5 answer begins
+// with.
+const md5SaltSize = 4
+const md5Prefix = "md5"
+
+// The logins require_auth names, and the mark that refuses one.
+const passwordLogin = "password"
+const md5Login = "md5"
+const gssLogin = "gss"
+const sspiLogin = "sspi"
+const scramLogin = "scram-sha-256"
+const oauthLogin = "oauth"
+const noLogin = "none"
+const refusedMark = "!"
+
+// login answers the server's authentication requests, then reads its
+// settings and its key, up to its ReadyForQuery. A server that began
+// SCRAM is taken only once its signature is checked, so one that does
+// not know the password cannot end the exchange early, by an
+// AuthenticationOk or by a ReadyForQuery with none before it.
+func login(conn mut Conn, config ref Config, server ref FallbackConfig) Result<(), sql.Error> {
+	var exchange scram? = None
+	var asked = false
+	var proven = false
+	var taken = false
+	for {
+		m := conn.readMessage()?
+		match {
+			m.kind == authenticationMessage => {
+				if taken {
+					return Err(protocolError("the server asked for a login it had taken"))
+				}
+
+				var body = m
+				code := body.readInt32(ref conn.input)
+				match {
+					code == authenticationOK => {
+						if !asked && !config.authenticationTaken(noLogin) {
+							return Err(refusedLogin(noLogin))
+						}
+
+						if exchange.IsSome() && !proven {
+							return Err(sql.NewError(sql.Authorization, "postgres: the server ended SCRAM without proving it knows the password"))
+						}
+
+						taken = true
+					},
+					code == authenticationCleartext => {
+						asked = true
+						if !config.authenticationTaken(passwordLogin) {
+							return Err(refusedLogin(passwordLogin))
+						}
+
+						sendPassword(mut conn, ref config.passwordFor(server)?)?
+					},
+					code == authenticationMD5 => {
+						asked = true
+						if !config.authenticationTaken(md5Login) {
+							return Err(refusedLogin(md5Login))
+						}
+
+						salt := body.readBytes(ref conn.input, md5SaltSize).Clone()
+						sendPassword(mut conn, ref md5Password(ref config.passwordFor(server)?, ref config.User, ref salt))?
+					},
+					code == authenticationSASL => {
+						asked = true
+						if !config.authenticationTaken(scramLogin) {
+							return Err(refusedLogin(scramLogin))
+						}
+
+						if exchange.IsSome() {
+							return Err(protocolError("SASL was begun twice"))
+						}
+
+						var offered = false
+						for body.at < body.end {
+							mechanism := body.readCString(ref conn.input)
+							if *mechanism == scramMechanism {
+								offered = true
+							}
+						}
+
+						if !offered {
+							return Err(sql.NewError(sql.Authorization, "postgres: the server offers no SASL mechanism this driver speaks, SCRAM-SHA-256"))
+						}
+
+						nonce := scramNonce()?
+						client := newSCRAM("", ref config.passwordFor(server)?, nonce)
+						first := client.firstMessage()
+						var reply = newOutgoing()
+						reply.begin(passwordMessage)
+						reply.cString(scramMechanism)
+						reply.int32(i32(len(first)))
+						reply.text(ref first)
+						reply.end()
+						conn.write(ref reply)?
+						exchange = Some(client)
+					},
+					code == authenticationSASLContinue => {
+						var client = take(mut exchange) ?? return Err(protocolError("a SASL continuation came before SASL began"))
+						serverFirst := body.rest(ref conn.input).Text().Clone()
+						final := client.finalMessage(ref serverFirst)?
+						var reply = newOutgoing()
+						reply.begin(passwordMessage)
+						reply.text(ref final)
+						reply.end()
+						conn.write(ref reply)?
+						exchange = Some(client)
+					},
+					code == authenticationSASLFinal => {
+						client := ref exchange ?? return Err(protocolError("a SASL final message came before SASL began"))
+						client.verify(body.rest(ref conn.input).Text())?
+						proven = true
+					},
+					_ => return Err(sql.NewError(sql.Authorization, ref ("postgres: the server asks for an authentication this driver does not speak, request " + strconv.Itoa(int(code)) + ": Kerberos, GSSAPI and SSPI are not taken"))),
+				}
+			},
+			m.kind == backendKeyMessage => {
+				var body = m
+				conn.processID = body.readInt32(ref conn.input)
+				conn.secretKey = body.readInt32(ref conn.input)
+			},
+			m.kind == readyMessage => return if taken { Ok(()) } else { Err(protocolError("the server was ready before it took the login")) },
+			m.kind == errorMessage => {
+				read := readServerError(ref conn.input, m)
+				conn.lost = true
+				return Err(read.failure)
+			},
+			m.kind == negotiateVersionMessage => return Err(sql.NewError(sql.ConnectionLost, "postgres: the server does not take protocol 3.0 as this driver asks it")),
+			_ => return Err(conn.loseWith(protocolError("an unexpected message during the login"))),
+		}
+	}
+}
+
+// sendPassword answers a password request with text.
+func sendPassword(conn mut Conn, text ref string) Result<(), sql.Error> {
+	var reply = newOutgoing()
+	reply.begin(passwordMessage)
+	reply.cString(text)
+	reply.end()
+	return conn.write(ref reply)
+}
+
+// md5Password returns the answer to an MD5 request: md5 followed by the
+// hexadecimal MD5 of the hexadecimal MD5 of the password then the user,
+// then the salt.
+func md5Password(password ref string, user ref string, salt ref []byte) string {
+	var inner = password.Bytes().Clone()
+	inner.Extend(user.Bytes())
+	var outer = hex.EncodeToString(ref md5Sum(ref inner)).Bytes().Clone()
+	outer.Extend(salt.Clone())
+	return md5Prefix + hex.EncodeToString(ref md5Sum(ref outer))
+}
+
+// refusedLogin returns the failure of a login require_auth does not take.
+func refusedLogin(method ref string) sql.Error {
+	return sql.NewError(sql.Authorization, ref ("postgres: the server asks for a login require_auth does not take: " + method))
+}

@@ -1,0 +1,52 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// A stream stopped early leaves its rows for the connection's next
+// statement to drop.
+func TestRowsStoppedEarly() {
+	script := sqltest.New()
+	script.On(selectItems, itemRows())
+	db := open(ref script)
+	var conn = expect.IsOk(db.Conn())
+	for row := range expect.IsOk(conn.Query(selectItems).Rows<Item>()) {
+		_ = expect.IsOk(row)
+		break
+	}
+
+	items := expect.IsOk(conn.Query(selectItems).All<Item>())
+	expect.Len(ref items, 2)
+}
+
+// A row of another shape fails as the stream's item, and ends the
+// stream.
+func TestRowsFailure() {
+	script := sqltest.New()
+	script.On(selectItems, sqltest.Rows([]string{"id", "name", "price"}, [][]sqltest.Cell{
+		{sqltest.Of(sql.VarChar("one")), sqltest.Of(sql.VarChar("lamp")), sqltest.Of(sql.Numeric("1"))},
+	}))
+
+	db := open(ref script)
+	var conn = expect.IsOk(db.Conn())
+	var failures = 0
+	for row := range expect.IsOk(conn.Query(selectItems).Rows<Item>()) {
+		match row {
+			Ok(_) => expect.Fail("a row of text read as a number"),
+			Err(e) => {
+				expect.Equal(ref e.Kind(), ref sql.Mapping)
+				failures += 1
+			},
+		}
+	}
+
+	expect.Equal(ref failures, ref 1)
+}

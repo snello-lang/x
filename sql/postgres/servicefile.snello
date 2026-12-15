@@ -1,0 +1,87 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"io"
+	"os"
+	"strconv"
+
+	"sql"
+)
+
+// The variables that name the user's service file, and the directory of
+// the system's.
+const serviceFileVariable = "PGSERVICEFILE"
+const systemConfigVariable = "PGSYSCONFDIR"
+
+// The file a service is read from in the user's home, and in the
+// system's configuration directory.
+const userServiceFile = "/.pg_service.conf"
+const systemServiceFile = "/pg_service.conf"
+const sectionStart byte = '['
+const sectionEnd byte = ']'
+
+// serviceSettings reads the keywords of service from the service file:
+// PGSERVICEFILE or ~/.pg_service.conf first, then pg_service.conf in
+// PGSYSCONFDIR. Each has a section for a service, its name in brackets,
+// of keyword=value lines, # a comment. A file that is not there is
+// passed over; one that cannot be read, or a line of the service that is
+// no keyword=value, is a failure, and a service no file holds is
+// refused.
+func serviceSettings(service ref string) Result<[]Parameter, sql.Error> {
+	files := []string{}
+	if file := os.LookupEnv(serviceFileVariable) {
+		files.Push(file)
+	} else if home := os.UserHomeDir().Ok() {
+		files.Push(home + userServiceFile)
+	}
+
+	if directory := os.LookupEnv(systemConfigVariable) {
+		files.Push(directory + systemServiceFile)
+	}
+
+	for _, file := range ref files {
+		content := match os.ReadFile(file) {
+			Ok(bytes) => string(bytes),
+			Err(e) => {
+				if e.Kind() == io.NotExist {
+					continue
+				}
+
+				return Err(configError(ref ("the service file cannot be read: " + e.Error())))
+			},
+		}
+
+		var inService = false
+		var found = false
+		settings := []Parameter{}
+		var number = 0
+		for _, line := range content.Lines() {
+			number += 1
+			trimmed := line.TrimSpace()
+			if len(trimmed) == 0 || trimmed[0] == commentStart {
+				continue
+			}
+
+			if trimmed[0] == sectionStart && trimmed[len(trimmed)-1] == sectionEnd {
+				inService = trimmed[1:len(trimmed)-1] == *service
+				found = found || inService
+				continue
+			}
+
+			if inService {
+				keyword, value := trimmed.SplitOnce("=") ?? return Err(configError(ref ("line " + strconv.Itoa(number) + " of the service file " + file + " is no keyword=value")))
+				settings.Push(Parameter{Name: keyword.TrimSpace().Clone(), Value: value.TrimSpace().Clone()})
+			}
+		}
+
+		if found {
+			return Ok(settings)
+		}
+	}
+
+	return Err(configError(ref ("no service file holds the service " + service)))
+}

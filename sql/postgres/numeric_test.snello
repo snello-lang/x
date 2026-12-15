@@ -1,0 +1,35 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "expect"
+
+// A numeric's text written in binary and read back is the same text, the
+// scale kept: zero, a fraction, a negative, many digits, the specials.
+func TestNumericRoundTrip() {
+	for _, text := range []string{"0", "12.50", "-0.0001", "123456789.987654321", "10000", "-12345678", "0.5", "NaN", "Infinity", "-Infinity", "100.000"} {
+		var binary = []byte{}
+		expect.True(appendNumeric(mut binary, ref text))
+		var back = []byte{}
+		expect.True(numericText(ref binary, mut back))
+		expect.EqualText(back.Text(), ref text)
+	}
+}
+
+// 12.50 is written as PostgreSQL writes it: two digits, 12 and 5000, of
+// weight 0 and scale 2.
+func TestNumericBinaryForm() {
+	var binary = []byte{}
+	expect.True(appendNumeric(mut binary, "12.50"))
+	expect.EqualSlice(ref binary, ref []byte{0, 2, 0, 0, 0, 0, 0, 2, 0, 12, 0x13, 0x88})
+}
+
+// Text that is no number is refused.
+func TestNumericRefusals() {
+	for _, text := range []string{"", "-", "1.2.3", "12a", "1e5", ".", " 1"} {
+		var binary = []byte{}
+		expect.False(appendNumeric(mut binary, ref text))
+	}
+}

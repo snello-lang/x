@@ -1,0 +1,117 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"os"
+	"sync"
+	"time"
+)
+
+// The fewest connections a pool allows by default, whatever the cores.
+const leastMaxConns = 4
+
+// Settings are a pool's limits, each with a default, so that
+// Settings{MaxConns: 16} writes only what differs.
+//
+// MaxConns bounds the connections open at once, idle or in use; 0 is the
+// larger of 4 and the machine's cores. MaxConnLifetime is how long a
+// connection is used before it is closed, each shortened by up to 2.5%
+// at random; MaxConnIdleTime how long it may wait unused. AcquireTimeout
+// bounds how long a statement waits for a connection when every one is
+// in use; 0 waits for as long as the task does.
+struct Settings {
+	MaxConns        int           = 0
+	MaxConnLifetime time.Duration = time.Hour
+	MaxConnIdleTime time.Duration = 30 * time.Minute
+	AcquireTimeout  time.Duration = 30 * time.Second
+}
+
+// A DB is a pool of connections of a driver, C its connection type. It
+// is a handle: a clone is the same pool, so every task holds its own and
+// they share the connections. The idle connections are closed when the
+// last handle is dropped, and the others as they come back. A handle
+// made by WithTracer tells its tracer of every statement run through it.
+struct DB<C: Connection> impl Clone {
+	pool   sync.Arc<pool<C>>
+	tracer sync.Arc<Tracer>?
+}
+
+// Open returns a pool of the connections connector opens, opening none
+// until a statement needs one. It starts the pool's own task, which
+// cancels on the database the statements whose tasks were cancelled;
+// that task is in the scope of the task that calls Open, so a pool is
+// opened where it will live, in main or a server's own task.
+//
+//	db := sql.Open(connector, sql.Settings{MaxConns: 16})
+func Open<C: Connection>(connector Connector<C>, settings Settings) DB<C> {
+	var limits = settings
+	if limits.MaxConns <= 0 {
+		limits.MaxConns = os.Cores()
+		if limits.MaxConns < leastMaxConns {
+			limits.MaxConns = leastMaxConns
+		}
+	}
+
+	cancels := make(chan *entry<C>, limits.MaxConns)
+	state := sync.NewArc(sync.NewMutex(poolState<C>{idle: []*entry<C>{}, open: 0, waiters: []waiter<C>{}, nextWaiter: 0}))
+	spawn cancelInterrupted<C>(cancels.Clone(), state.Clone())
+	return DB<C>{tracer: None, pool: sync.NewArc(pool<C>{
+		connector: connector,
+		settings: limits,
+		state: state,
+		waits: sync.NewCounter(0),
+		waited: sync.NewCounter(0),
+		cancels: cancels,
+	})}
+}
+
+// Clone returns another handle on the same pool, with the same tracer.
+func (db ref DB<C>) Clone() DB<C> {
+	return DB<C>{pool: db.pool.Clone(), tracer: cloneTracer(ref db.tracer)}
+}
+
+// Ping takes a connection, opening one if none is idle, and checks it is
+// alive, so that a program learns at its start that its database is
+// reachable.
+func (db ref DB<C>) Ping() Result<(), Error> {
+	shared := db.pool.Get()
+	var lease = shared.acquire()?
+	alive := match heldEntry(mut lease.entry) {
+		Ok(held) => held.connection.Alive(),
+		Err(_) => false,
+	}
+
+	if !alive {
+		lease.lose()
+	}
+
+	taken := lease.taken
+	shared.giveBack(mut lease, taken)
+	if !alive {
+		return Err(NewError(ConnectionLost, "the connection is not alive"))
+	}
+
+	return Ok(())
+}
+
+// Stats are a pool's connections and its waits: Open, the connections
+// open, Idle and InUse among them; Waits, the acquisitions that found
+// every connection in use, and WaitTime, how long they waited in all.
+struct Stats {
+	Open     int
+	Idle     int
+	InUse    int
+	Waits    int
+	WaitTime time.Duration
+}
+
+// Stats returns the pool's connections and its waits now.
+func (db ref DB<C>) Stats() Stats {
+	shared := db.pool.Get()
+	guard := shared.state.Get().Lock()
+	state := guard.Get()
+	return Stats{Open: state.open, Idle: len(state.idle), InUse: state.open - len(state.idle), Waits: shared.waits.Load(), WaitTime: time.Duration(shared.waited.Load())}
+}

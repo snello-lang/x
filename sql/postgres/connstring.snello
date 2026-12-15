@@ -1,0 +1,672 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"sql"
+	"url"
+)
+
+// The schemes of a connection URI.
+const postgresScheme = "postgres"
+const postgresqlScheme = "postgresql"
+
+// The keywords connection strings and a URI's query take, and the one
+// that chooses how statements are cached.
+const hostKeyword = "host"
+const portKeyword = "port"
+const databaseKeyword = "dbname"
+const userKeyword = "user"
+const passwordKeyword = "password"
+const applicationKeyword = "application_name"
+const timeoutKeyword = "connect_timeout"
+const sslModeKeyword = "sslmode"
+const passFileKeyword = "passfile"
+const cacheKeyword = "default_query_exec_mode"
+
+// The variables a user's login name is read from, and the one that
+// names a service.
+const loginVariable = "USER"
+const windowsLoginVariable = "USERNAME"
+const serviceVariable = "PGSERVICE"
+
+// The keywords the driver reads besides those above, by PostgreSQL's
+// names.
+const hostAddrKeyword = "hostaddr"
+const fallbackApplicationKeyword = "fallback_application_name"
+const encodingKeyword = "client_encoding"
+const optionsKeyword = "options"
+const keepAlivesKeyword = "keepalives"
+const keepAlivesIdleKeyword = "keepalives_idle"
+const requireAuthKeyword = "require_auth"
+const channelBindingKeyword = "channel_binding"
+const gssEncryptionKeyword = "gssencmode"
+const targetSessionKeyword = "target_session_attrs"
+const loadBalanceKeyword = "load_balance_hosts"
+const replicationKeyword = "replication"
+const requirePeerKeyword = "requirepeer"
+const requireSSLKeyword = "requiressl"
+const minimumProtocolKeyword = "min_protocol_version"
+const maximumProtocolKeyword = "max_protocol_version"
+const serviceKeyword = "service"
+
+// The connection keywords the driver reads and applies nothing for: those
+// of TLS, which apply only to a connection that asks for TLS, those of
+// GSSAPI, and the probes' timing beyond the first, which the system's
+// probe interval follows.
+var passedOverKeywords = []string{
+	"sslcert", "sslkey", "sslpassword", "sslcertmode", "sslrootcert", "sslcrl", "sslcrldir", "sslsni",
+	"sslcompression", "sslnegotiation", "ssl_min_protocol_version", "ssl_max_protocol_version",
+	"krbsrvname", "gsslib", "gssdelegation", "keepalives_interval", "keepalives_count", "tcp_user_timeout",
+}
+
+// The versions of the protocol a connection string may name; the driver
+// speaks the first.
+const protocolThree = "3.0"
+const protocolLatest = "latest"
+const protocolThreeTwo = "3.2"
+
+// The values of the modes that ask nothing of a connection without TLS
+// or GSSAPI, and of the encoding left to the driver.
+const disableMode = "disable"
+const preferMode = "prefer"
+const allowMode = "allow"
+const randomMode = "random"
+const autoEncoding = "auto"
+
+// The names of the one encoding the driver speaks, the values a switch
+// keyword takes for off and on, and those a boolean keyword takes for
+// false.
+var utf8Names = []string{utf8Encoding, "UTF-8"}
+
+const switchedOff = "0"
+const switchedOn = "1"
+
+var booleanFalse = []string{"false", "off", "no", "0"}
+
+// The idle time before a TCP connection's first probe when the string
+// sets none: a peer gone without a word is found within a minute, where
+// the system's own default waits two hours.
+const defaultKeepAlive = 15 * time.Second
+
+// The values of the cache's keyword.
+const cacheStatementName = "cache_statement"
+const cacheDescribeName = "cache_describe"
+const describeExecName = "describe_exec"
+
+// The directories a server's Unix socket is looked for in when no host
+// is given, before localhost is tried.
+var socketDirectories = []string{"/var/run/postgresql", "/private/tmp", "/tmp"}
+
+// The highest port, the separator of the entries of a list of hosts or
+// ports, and the marks of an IPv6 address in a URI and of the start of
+// its user, its path, its query and its fragment.
+const maximumPort = 65535
+const listSeparator = ","
+const addressStart byte = '['
+const addressEnd byte = ']'
+const portSeparator = ":"
+const userEnd byte = '@'
+const authorityEnds = "/?#"
+const schemeEnd = "://"
+
+// The characters of a keyword/value connection string.
+const keywordValueSeparator byte = '='
+const valueQuote byte = '\''
+const valueEscape byte = '\\'
+
+// ParseConfig reads a connection string in either of PostgreSQL's forms:
+// the URI, postgres://user:password@host:port/database?keyword=value, or
+// keywords and values, host=/var/run/postgresql dbname=shop. What it
+// leaves out is read from the service the string or PGSERVICE names,
+// then from the PG environment variables, then from the defaults: port
+// 5432, the user's login name for the user and the database, and a Unix
+// socket in /var/run/postgresql, /private/tmp or /tmp when one is there,
+// or localhost. A password it leaves out is read from the password file,
+// PGPASSFILE or ~/.pgpass, when a server asks for one.
+//
+// Every connection keyword PostgreSQL documents is read. Those of TLS
+// and of GSSAPI are passed over when the string asks for neither, and
+// one that asks for what the driver does not do, TLS, replication or a
+// peer's name, is refused by its name. Any other keyword is a setting
+// the server is given at the start, search_path=app.
+//
+//	config := postgres.ParseConfig("postgres://app@db1,db2/shop?connect_timeout=5")?
+func ParseConfig(source ref string) Result<Config, sql.Error> {
+	var settings = match source.HasPrefix(postgresScheme+schemeEnd) || source.HasPrefix(postgresqlScheme+schemeEnd) {
+		true => uriSettings(source)?,
+		false => keywordSettings(source)?,
+	}
+
+	var service = os.Getenv(serviceVariable)
+	for _, setting := range ref settings {
+		if setting.Name == serviceKeyword {
+			service = setting.Value.Clone()
+		}
+	}
+
+	if len(service) > 0 {
+		for _, setting := range serviceSettings(ref service)? {
+			if !isGiven(ref settings, ref setting.Name) {
+				settings.Push(setting)
+			}
+		}
+	}
+
+	for _, pair := range environmentKeywords() {
+		if !isGiven(ref settings, ref pair.Name) {
+			if value := os.LookupEnv(ref pair.Value) {
+				settings.Push(Parameter{Name: pair.Name.Clone(), Value: value})
+			}
+		}
+	}
+
+	var config = Config{
+		Host: "",
+		HostAddr: "",
+		Port: defaultPort,
+		Fallbacks: []FallbackConfig{},
+		LoadBalanceHosts: false,
+		Database: "",
+		User: "",
+		Password: "",
+		PassFile: "",
+		ApplicationName: "",
+		ConnectTimeout: 0,
+		KeepAlive: Some(defaultKeepAlive),
+		RequireAuth: []string{},
+		TargetSessionAttrs: anySession,
+		StatementCache: CacheStatement,
+		RuntimeParams: []Parameter{},
+		Notices: None,
+	}
+
+	var held = heldSettings{fallbackApplication: "", ports: ""}
+	for _, setting := range ref settings {
+		applySetting(mut config, setting, mut held)?
+	}
+
+	if len(config.ApplicationName) == 0 {
+		config.ApplicationName = held.fallbackApplication.Clone()
+	}
+
+	if len(config.User) == 0 {
+		config.User = loginName() ?? return Err(configError("no user is given, and the login name is not known"))
+	}
+
+	if len(config.Database) == 0 {
+		config.Database = config.User.Clone()
+	}
+
+	servers := serverList(ref config.Host, ref config.HostAddr, ref held.ports)?
+	config.Host = servers[0].Host.Clone()
+	config.HostAddr = servers[0].HostAddr.Clone()
+	config.Port = servers[0].Port
+	config.Fallbacks = servers[1:].Clone()
+	return Ok(config)
+}
+
+// A heldSettings is what ParseConfig holds until every keyword is read:
+// the application name taken when none is given, and the ports, which
+// pair with the hosts.
+struct heldSettings {
+	fallbackApplication string
+	ports               string
+}
+
+// serverList returns the servers the host, hostaddr and port lists
+// name, each entry paired with the entries of the others at its place:
+// one port serves every host, an empty entry takes the default, and a
+// server with neither host nor address is the default host.
+func serverList(hosts ref string, addresses ref string, ports ref string) Result<[]FallbackConfig, sql.Error> {
+	hostList := splitList(hosts)
+	addressList := splitList(addresses)
+	portList := splitList(ports)
+	if len(hostList) > 0 && len(addressList) > 0 && len(hostList) != len(addressList) {
+		return Err(configError("host and hostaddr name different numbers of servers"))
+	}
+
+	count := max(1, max(len(hostList), len(addressList)))
+	if len(portList) > 1 && len(portList) != count {
+		return Err(configError("port names a different number of servers than host"))
+	}
+
+	servers := []FallbackConfig{}
+	for i := 0; i < count; i++ {
+		portText := match {
+			len(portList) == 0 => "",
+			len(portList) == 1 => portList[0].Clone(),
+			_ => portList[i].Clone(),
+		}
+
+		port := match len(portText) == 0 {
+			true => defaultPort,
+			false => parsePort(ref portText)?,
+		}
+
+		var host = if i < len(hostList) { hostList[i].Clone() } else { "" }
+		address := if i < len(addressList) { addressList[i].Clone() } else { "" }
+		if len(host) == 0 && len(address) == 0 {
+			host = defaultHost(port)
+		}
+
+		servers.Push(FallbackConfig{Host: host, HostAddr: address, Port: port})
+	}
+
+	return Ok(servers)
+}
+
+// splitList returns the entries of a list apart by commas, none for an
+// empty text.
+func splitList(text ref string) []string {
+	entries := []string{}
+	if len(text) == 0 {
+		return entries
+	}
+
+	for _, entry := range text.Split(listSeparator) {
+		entries.Push(entry.TrimSpace().Clone())
+	}
+
+	return entries
+}
+
+// uriSettings reads the URI form into its keywords and values: the
+// user, the password, the host, the port and the database from their
+// places, then every keyword of the query.
+func uriSettings(source ref string) Result<[]Parameter, sql.Error> {
+	start := (source.Index(schemeEnd) ?? 0) + len(schemeEnd)
+	rest := source[start:]
+	authorityLength := rest.IndexAny(authorityEnds) ?? len(rest)
+	authority := rest[:authorityLength]
+	hostsStart := match authority.LastIndexByte(userEnd) {
+		Some(at) => at + 1,
+		None => 0,
+	}
+
+	stripped := source[:start+hostsStart] + rest[authorityLength:]
+	parsed := match url.Parse(ref stripped) {
+		Ok(u) => u,
+		Err(e) => return Err(uriError(e)),
+	}
+
+	settings := []Parameter{}
+	if user := parsed.Username() {
+		settings.Push(Parameter{Name: userKeyword, Value: user.Clone()})
+	}
+
+	if password := parsed.Password() {
+		settings.Push(Parameter{Name: passwordKeyword, Value: password.Clone()})
+	}
+
+	hosts, ports := uriHosts(ref authority[hostsStart:].Clone())?
+	if len(hosts) > 0 {
+		settings.Push(Parameter{Name: hostKeyword, Value: hosts})
+	}
+
+	if len(ports) > 0 {
+		settings.Push(Parameter{Name: portKeyword, Value: ports})
+	}
+
+	database := parsed.Path().TrimPrefix("/")
+	if len(database) > 0 {
+		settings.Push(Parameter{Name: databaseKeyword, Value: database.Clone()})
+	}
+
+	query := parsed.Query()
+	for _, keyword := range query.Keys() {
+		value := query.Get(keyword) ?? continue
+		settings.Push(Parameter{Name: keyword.Clone(), Value: value.Clone()})
+	}
+
+	return Ok(settings)
+}
+
+// uriError returns the failure of a malformed URI: what is wrong with
+// it, and no part of it, since it may hold a password.
+func uriError(refused url.Error) sql.Error {
+	reason := match refused.Kind {
+		InvalidEscape => "a % is not followed by two hexadecimal digits",
+		InvalidUserinfo => "its user or its password holds a character that must be percent-encoded",
+		InvalidPort => "a port is not digits",
+		InvalidAddress | MissingBracket => "an address in brackets is no IPv6 address",
+		InvalidHostCharacter => "a host holds a character no host does",
+		ControlCharacter => "it holds a control character",
+		_ => "it is no connection URI",
+	}
+
+	return configError(ref ("the URI is malformed: " + reason))
+}
+
+// uriHosts reads a URI's hosts, host:port apart by commas, an IPv6
+// address in brackets and a socket's directory percent-encoded, into
+// the lists the host and port keywords take; the ports are none when no
+// host gives one.
+func uriHosts(list ref string) Result<(string, string), sql.Error> {
+	if len(list) == 0 {
+		return Ok(("", ""))
+	}
+
+	hosts := []string{}
+	ports := []string{}
+	var anyPort = false
+	for _, entry := range list.Split(listSeparator) {
+		var host = entry.Clone()
+		var port = ""
+		if len(entry) > 0 && entry[0] == addressStart {
+			end := entry.IndexByte(addressEnd) ?? return Err(configError("an IPv6 address in the URI is not closed"))
+			host = entry[1:end].Clone()
+			port = entry[end+1:].TrimPrefix(portSeparator).Clone()
+		} else if at := entry.LastIndex(portSeparator) {
+			host = entry[:at].Clone()
+			port = entry[at+1:].Clone()
+		}
+
+		hosts.Push(url.PathUnescape(ref host).MapErr(uriError)?)
+		anyPort = anyPort || len(port) > 0
+		ports.Push(port)
+	}
+
+	if !anyPort {
+		return Ok((strings.Join(ref hosts, listSeparator), ""))
+	}
+
+	return Ok((strings.Join(ref hosts, listSeparator), strings.Join(ref ports, listSeparator)))
+}
+
+// keywordSettings reads the keyword/value form: keyword = value
+// pairs apart by spaces, a value written bare or in single quotes, a
+// backslash escaping the character after it in either.
+func keywordSettings(source ref string) Result<[]Parameter, sql.Error> {
+	settings := []Parameter{}
+	var at = skipSpaces(source, 0)
+	for at < len(source) {
+		start := at
+		for at < len(source) && source[at] != keywordValueSeparator && !isSpace(source[at]) {
+			at += 1
+		}
+
+		keyword := source[start:at]
+		at = skipSpaces(source, at)
+		if at >= len(source) || source[at] != keywordValueSeparator {
+			return Err(configError(ref ("the keyword " + keyword + " has no value")))
+		}
+
+		at = skipSpaces(source, at+1)
+		var value = []byte{}
+		if at < len(source) && source[at] == valueQuote {
+			at += 1
+			for at < len(source) && source[at] != valueQuote {
+				if source[at] == valueEscape && at+1 < len(source) {
+					at += 1
+				}
+
+				value.Push(source[at])
+				at += 1
+			}
+
+			if at >= len(source) {
+				return Err(configError(ref ("the value of " + keyword + " is not closed")))
+			}
+
+			at += 1
+		} else {
+			for at < len(source) && !isSpace(source[at]) {
+				if source[at] == valueEscape && at+1 < len(source) {
+					at += 1
+				}
+
+				value.Push(source[at])
+				at += 1
+			}
+		}
+
+		settings.Push(Parameter{Name: keyword.Clone(), Value: string(value)})
+		at = skipSpaces(source, at)
+	}
+
+	return Ok(settings)
+}
+
+// applySetting applies one keyword of a connection string to config:
+// a keyword the driver reads sets its field; one of TLS or GSSAPI is
+// passed over unless it asks for what the driver does not do; any other
+// is a setting the server is given.
+func applySetting(config mut Config, setting ref Parameter, held mut heldSettings) Result<(), sql.Error> {
+	name := ref setting.Name
+	value := ref setting.Value
+	match {
+		*name == hostKeyword => config.Host = value.Clone(),
+		*name == hostAddrKeyword => config.HostAddr = value.Clone(),
+		*name == portKeyword => held.ports = value.Clone(),
+		*name == databaseKeyword => config.Database = value.Clone(),
+		*name == userKeyword => config.User = value.Clone(),
+		*name == passwordKeyword => config.Password = value.Clone(),
+		*name == passFileKeyword => config.PassFile = value.Clone(),
+		*name == applicationKeyword => config.ApplicationName = value.Clone(),
+		*name == fallbackApplicationKeyword => held.fallbackApplication = value.Clone(),
+		*name == timeoutKeyword => config.ConnectTimeout = parseTimeout(value)?,
+		*name == cacheKeyword => config.StatementCache = parseCache(value)?,
+		*name == optionsKeyword => config.RuntimeParams.Push(setting.Clone()),
+		*name == serviceKeyword => {},
+		*name == keepAlivesKeyword => {
+			if *value == switchedOff {
+				config.KeepAlive = None
+			}
+		},
+		*name == keepAlivesIdleKeyword => {
+			seconds := strconv.Atoi(value) ?? return Err(configError(ref ("keepalives_idle " + value + " is no number")))
+			if seconds > 0 && config.KeepAlive.IsSome() {
+				config.KeepAlive = Some(time.Duration(seconds) * time.Second)
+			}
+		},
+		*name == encodingKeyword => {
+			if !utf8Names.Contains(value.ToUpper()) && *value != autoEncoding {
+				return Err(configError(ref ("client_encoding " + value + ": the driver speaks UTF8 alone")))
+			}
+		},
+		*name == sslModeKeyword => {
+			if *value != disableMode && *value != allowMode && *value != preferMode {
+				return Err(configError(ref ("sslmode " + value + " asks for TLS, which is not built yet")))
+			}
+		},
+		*name == requireSSLKeyword => {
+			if *value == switchedOn {
+				return Err(configError("requiressl asks for TLS, which is not built yet"))
+			}
+		},
+		*name == channelBindingKeyword => {
+			if *value != disableMode && *value != preferMode {
+				return Err(configError(ref ("channel_binding " + value + " asks for TLS, which is not built yet")))
+			}
+		},
+		*name == gssEncryptionKeyword => {
+			if *value != disableMode && *value != preferMode && *value != allowMode {
+				return Err(configError(ref ("gssencmode " + value + " asks for GSSAPI, which is not built")))
+			}
+		},
+		*name == requireAuthKeyword => config.RequireAuth = parseRequireAuth(value)?,
+		*name == targetSessionKeyword => {
+			if *value != anySession && *value != readWriteSession && *value != readOnlySession && *value != primarySession && *value != standbySession && *value != preferStandbySession {
+				return Err(configError(ref ("target_session_attrs " + value + " is no kind of server")))
+			}
+
+			config.TargetSessionAttrs = value.Clone()
+		},
+		*name == loadBalanceKeyword => {
+			if *value != disableMode && *value != randomMode {
+				return Err(configError(ref ("load_balance_hosts " + value + " is neither disable nor random")))
+			}
+
+			config.LoadBalanceHosts = *value == randomMode
+		},
+		*name == replicationKeyword => {
+			if !booleanFalse.Contains(*value) {
+				return Err(configError("replication is not built"))
+			}
+		},
+		*name == requirePeerKeyword => return Err(configError("requirepeer is not built: the socket's peer is not read")),
+		*name == minimumProtocolKeyword => {
+			if *value != protocolThree {
+				return Err(configError(ref ("min_protocol_version " + value + ": the driver speaks protocol 3.0")))
+			}
+		},
+		*name == maximumProtocolKeyword => {
+			if *value != protocolThree && *value != protocolLatest && *value != protocolThreeTwo {
+				return Err(configError(ref ("max_protocol_version " + value + ": the driver speaks protocol 3.0")))
+			}
+		},
+		passedOverKeywords.Contains(*name) => {},
+		_ => config.RuntimeParams.Push(setting.Clone()),
+	}
+
+	return Ok(())
+}
+
+// parseRequireAuth reads require_auth: logins taken, separated by
+// commas, or each refused with a !. A list that mixes the two is
+// refused.
+func parseRequireAuth(value ref string) Result<[]string, sql.Error> {
+	methods := []string{}
+	var refused = 0
+	for _, method := range value.Split(listSeparator) {
+		trimmed := method.TrimSpace()
+		if trimmed.HasPrefix(refusedMark) {
+			refused += 1
+		}
+
+		if !knownAuthentication(ref trimmed.TrimPrefix(refusedMark).Clone()) {
+			return Err(configError(ref ("require_auth names no login: " + trimmed)))
+		}
+
+		methods.Push(trimmed.Clone())
+	}
+
+	if refused > 0 && refused != len(methods) {
+		return Err(configError("require_auth mixes logins taken and refused"))
+	}
+
+	return Ok(methods)
+}
+
+// knownAuthentication reports whether method is one of the logins
+// require_auth names.
+func knownAuthentication(method ref string) bool {
+	return *method == passwordLogin || *method == md5Login || *method == gssLogin || *method == sspiLogin || *method == scramLogin || *method == oauthLogin || *method == noLogin
+}
+
+// environmentKeywords returns the PG environment variables, each with
+// the keyword it gives a value for.
+func environmentKeywords() []Parameter {
+	return []Parameter{
+		Parameter{Name: hostKeyword, Value: "PGHOST"},
+		Parameter{Name: hostAddrKeyword, Value: "PGHOSTADDR"},
+		Parameter{Name: portKeyword, Value: "PGPORT"},
+		Parameter{Name: databaseKeyword, Value: "PGDATABASE"},
+		Parameter{Name: userKeyword, Value: "PGUSER"},
+		Parameter{Name: passwordKeyword, Value: "PGPASSWORD"},
+		Parameter{Name: passFileKeyword, Value: "PGPASSFILE"},
+		Parameter{Name: applicationKeyword, Value: "PGAPPNAME"},
+		Parameter{Name: timeoutKeyword, Value: "PGCONNECT_TIMEOUT"},
+		Parameter{Name: sslModeKeyword, Value: "PGSSLMODE"},
+		Parameter{Name: requireSSLKeyword, Value: "PGREQUIRESSL"},
+		Parameter{Name: optionsKeyword, Value: "PGOPTIONS"},
+		Parameter{Name: encodingKeyword, Value: "PGCLIENTENCODING"},
+		Parameter{Name: requireAuthKeyword, Value: "PGREQUIREAUTH"},
+		Parameter{Name: channelBindingKeyword, Value: "PGCHANNELBINDING"},
+		Parameter{Name: gssEncryptionKeyword, Value: "PGGSSENCMODE"},
+		Parameter{Name: targetSessionKeyword, Value: "PGTARGETSESSIONATTRS"},
+		Parameter{Name: loadBalanceKeyword, Value: "PGLOADBALANCEHOSTS"},
+		Parameter{Name: minimumProtocolKeyword, Value: "PGMINPROTOCOLVERSION"},
+		Parameter{Name: maximumProtocolKeyword, Value: "PGMAXPROTOCOLVERSION"},
+	}
+}
+
+// isGiven reports whether settings give keyword a value.
+func isGiven(settings ref []Parameter, keyword ref string) bool {
+	for _, setting := range settings {
+		if setting.Name == *keyword {
+			return true
+		}
+	}
+
+	return false
+}
+
+// defaultHost returns the directory of a server's socket, when one of
+// these directories holds one for port, or localhost.
+func defaultHost(port int) string {
+	for _, directory := range ref socketDirectories {
+		path := socketPath(directory, port) ?? continue
+		if os.Stat(ref path).IsOk() {
+			return directory.Clone()
+		}
+	}
+
+	return localhost
+}
+
+// loginName returns the user's login name, from the environment.
+func loginName() string? {
+	for _, variable := range []string{loginVariable, windowsLoginVariable} {
+		if name := os.LookupEnv(ref variable) {
+			if len(name) > 0 {
+				return Some(name)
+			}
+		}
+	}
+
+	return None
+}
+
+// parsePort reads a port, from 1 to 65535.
+func parsePort(text ref string) Result<int, sql.Error> {
+	port := strconv.Atoi(text) ?? return Err(configError(ref ("the port " + text + " is no number")))
+	if port < 1 || port > maximumPort {
+		return Err(configError(ref ("the port " + text + " is out of range")))
+	}
+
+	return Ok(port)
+}
+
+// parseTimeout reads connect_timeout, whole seconds, 0 for none.
+func parseTimeout(text ref string) Result<time.Duration, sql.Error> {
+	seconds := strconv.Atoi(text) ?? return Err(configError(ref ("the connect_timeout " + text + " is no number")))
+	if seconds < 0 {
+		return Err(configError(ref ("the connect_timeout " + text + " is negative")))
+	}
+
+	return Ok(time.Duration(seconds) * time.Second)
+}
+
+// parseCache reads default_query_exec_mode's value.
+func parseCache(text ref string) Result<StatementCache, sql.Error> {
+	return match {
+		*text == cacheStatementName => Ok(CacheStatement),
+		*text == cacheDescribeName => Ok(CacheDescribe),
+		*text == describeExecName => Ok(DescribeExec),
+		_ => Err(configError(ref ("default_query_exec_mode " + text + " is none of cache_statement, cache_describe and describe_exec"))),
+	}
+}
+
+// skipSpaces returns the first index from at that holds no space.
+func skipSpaces(text ref string, at int) int {
+	var i = at
+	for i < len(text) && isSpace(text[i]) {
+		i += 1
+	}
+
+	return i
+}
+
+// isSpace reports whether c is a space, a tab or a line's end.
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}

@@ -1,0 +1,84 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"strings"
+	"unicode/norm"
+)
+
+// The code point of a space, which SASLprep maps the other spaces to.
+const space rune = ' '
+
+// saslPrep prepares a password as SASLprep, RFC 4013, prepares it: the spaces of other scripts mapped to a space and the
+// characters of RFC 3454's table B.1 left out, then NFKC; a password
+// that holds a character the RFC prohibits is used as it is given, as
+// PostgreSQL uses it. The bidirectional rule and the check for
+// code points Unicode 3.2 leaves unassigned are not applied: both sides
+// fall back to the password as given when a check fails, so the two
+// differ only for a password NFKC changes that only those two checks
+// would refuse.
+func saslPrep(password ref string) string {
+	if isPlainASCII(password) {
+		return password.Clone()
+	}
+
+	var mapped = strings.Builder{}
+	for _, r := range password {
+		match {
+			isNonASCIISpace(r) => mapped.WriteRune(space),
+			isMappedToNothing(r) => {},
+			_ => mapped.WriteRune(r),
+		}
+	}
+
+	prepared := norm.String(norm.NFKC, ref mapped.String())
+	for _, r := range prepared {
+		if isProhibited(r) {
+			return password.Clone()
+		}
+	}
+
+	return prepared
+}
+
+// isPlainASCII reports whether text is printable ASCII, which SASLprep
+// leaves as it is.
+func isPlainASCII(text ref string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] < 0x20 || text[i] > 0x7e {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isNonASCIISpace reports whether r is in RFC 3454's table C.1.2.
+func isNonASCIISpace(r rune) bool {
+	return r == 0x00a0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200b) || r == 0x202f || r == 0x205f || r == 0x3000
+}
+
+// isMappedToNothing reports whether r is in RFC 3454's table B.1.
+func isMappedToNothing(r rune) bool {
+	return r == 0x00ad || r == 0x034f || r == 0x1806 || (r >= 0x180b && r <= 0x180d) || (r >= 0x200b && r <= 0x200d) || r == 0x2060 || (r >= 0xfe00 && r <= 0xfe0f) || r == 0xfeff
+}
+
+// isProhibited reports whether r is in one of the tables RFC 4013
+// section 2.3 prohibits: C.1.2, C.2.1, C.2.2, C.3, C.4, C.5, C.6, C.7,
+// C.8 and C.9 of RFC 3454.
+func isProhibited(r rune) bool {
+	return isNonASCIISpace(r) ||
+		r < 0x20 || r == 0x7f ||
+		(r >= 0x80 && r <= 0x9f) || r == 0x06dd || r == 0x070f || r == 0x180e || r == 0x200c || r == 0x200d || r == 0x2028 || r == 0x2029 ||
+		(r >= 0x2060 && r <= 0x2063) || (r >= 0x206a && r <= 0x206f) || r == 0xfeff || (r >= 0xfff9 && r <= 0xfffc) || (r >= 0x1d173 && r <= 0x1d17a) ||
+		(r >= 0xe000 && r <= 0xf8ff) || (r >= 0xf0000 && r <= 0xffffd) || (r >= 0x100000 && r <= 0x10fffd) ||
+		(r >= 0xfdd0 && r <= 0xfdef) || (r&0xfffe) == 0xfffe ||
+		(r >= 0xd800 && r <= 0xdfff) ||
+		r == 0xfffd ||
+		(r >= 0x2ff0 && r <= 0x2ffb) ||
+		r == 0x0340 || r == 0x0341 || r == 0x200e || r == 0x200f || (r >= 0x202a && r <= 0x202e) ||
+		r == 0xe0001 || (r >= 0xe0020 && r <= 0xe007f)
+}

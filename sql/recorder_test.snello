@@ -1,0 +1,27 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"math"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// An argument the package cannot write fails the batch when it is sent,
+// before any statement goes.
+func TestBatchRefusedArgument() {
+	script := sqltest.New()
+	script.On(insertItem, sqltest.Affected(1))
+	db := open(ref script)
+	var batch = sql.NewBatch()
+	var huge u64 = math.MaxUint64
+	batch.Queue(insertItem).Bind(ref huge)
+	failure := expect.IsErr(db.SendBatch(batch))
+	expect.Equal(ref failure.Kind(), ref sql.Data)
+	expect.Len(ref script.Ran(), 0)
+}

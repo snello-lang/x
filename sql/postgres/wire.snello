@@ -44,6 +44,11 @@ const portalSuspendedMessage byte = 's'
 const readyMessage byte = 'Z'
 const rowDescriptionMessage byte = 'T'
 
+// The type the driver gives a message among results it has taken before
+// they are read, which is passed over then. No message of the server's
+// has it.
+const takenMessage byte = 0
+
 // What Describe and Close name: a prepared statement.
 const statementTarget byte = 'S'
 
@@ -52,6 +57,9 @@ const statementTarget byte = 'S'
 const protocolVersion u32 = 196608
 const cancelRequestCode u32 = 80877102
 
+// The byte a C string ends with.
+const terminator byte = 0
+
 // The length of a message's header, its type and its length, and of the
 // length alone, which counts itself.
 const headerLength = 5
@@ -59,19 +67,6 @@ const lengthBytes = 4
 
 // The length a NULL value is written with.
 const nullLength = -1
-
-// The bytes of an array's binary form before its dimensions, their
-// count, whether one is NULL and the elements' type, and of each
-// dimension, its length and its lower bound.
-const arrayHeaderLength = 12
-const dimensionLength = 8
-
-// The formats a value is written and read in.
-const textFormat i16 = 0
-const binaryFormat i16 = 1
-
-// The byte a C string ends with.
-const terminator byte = 0
 
 // The largest length a message is sent with, and body one is read with:
 // 1 GiB less two bytes, the most PostgreSQL takes and sends. A length
@@ -82,12 +77,6 @@ const largestMessage = 0x3ffffffe
 // The longest text of a statement taken, with room in its message for
 // its name and its parameters' types.
 const longestText = largestMessage - 1024
-
-// The status a ReadyForQuery gives a session in no transaction; any
-// other is in one, or in one that failed. unknownStatus is the
-// driver's own, of a session whose deferred texts are yet to run.
-const idleStatus byte = 'I'
-const unknownStatus byte = '?'
 
 // An outgoing is the bytes a connection will write, whole messages one
 // after another: each begun with its type, its body appended, and its
@@ -147,11 +136,6 @@ func (o mut outgoing) int32(n i32) {
 	appendWord(mut o.bytes, u32(n))
 }
 
-// int64 appends n, most significant byte first.
-func (o mut outgoing) int64(n i64) {
-	appendInt64(mut o.bytes, n)
-}
-
 // text appends a string's bytes.
 func (o mut outgoing) text(s ref string) {
 	o.bytes.Extend(s.Bytes())
@@ -192,9 +176,15 @@ func (m mut message) readInt16(input ref []byte) i16 {
 		return 0
 	}
 
-	n := i16(u16(input[m.at])<<8 | u16(input[m.at+1]))
+	n := getInt16(input, m.at)
 	m.at += 2
 	return n
+}
+
+// readCount reads a 16-bit count at the cursor, which has no sign: a
+// statement may have 65,535 parameters.
+func (m mut message) readCount(input ref []byte) int {
+	return int(u16(m.readInt16(input)))
 }
 
 // readInt32 reads a 32-bit integer at the cursor and moves past it, or
@@ -275,19 +265,4 @@ func appendWord(out mut []byte, word u32) {
 func appendInt64(out mut []byte, n i64) {
 	appendWord(out, u32(u64(n)>>32))
 	appendWord(out, u32(n))
-}
-
-// appendArrayHeader appends the header of an array's binary form: its
-// dimensions, none when one of them is empty, whether an element is
-// NULL, the elements' type, and each dimension's length and its lower
-// bound, 1.
-func appendArrayHeader(out mut []byte, lengths ref []int, hasNull bool, element u32) {
-	dimensions := if lengths.Contains(0) { 0 } else { len(lengths) }
-	appendWord(out, u32(dimensions))
-	appendWord(out, if hasNull { 1 } else { 0 })
-	appendWord(out, element)
-	for d := 0; d < dimensions; d++ {
-		appendWord(out, u32(lengths[d]))
-		appendWord(out, 1)
-	}
 }

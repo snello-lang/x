@@ -1,0 +1,346 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"io"
+	"time"
+
+	"sql"
+)
+
+// The most bytes of a pipeline written without reading what the server
+// answers: no more than the smallest room a system gives a socket.
+const writtenBlind = 8192
+
+// How long a pipeline's write may stall before what the server answered
+// is read: the first time, and at most, each stall that brings nothing
+// doubling it, so that a server slow to take a pipeline costs few reads.
+const shortestStall = time.Millisecond
+const longestStall = 50 * time.Millisecond
+
+// The message of a COPY FROM STDIN run as a statement, which has no data
+// to give it.
+const copyStatementMessage = "postgres: a COPY FROM STDIN is run by CopyFrom or CopyFromReader, which give it its data, and not as a statement"
+
+// Send sends every queued statement, so that all of them run whether or
+// not their results are read. Statements already described go in one
+// write, a pipeline, and one round trip. One not yet described ends the
+// pipeline before it: it is described once the statements before it
+// have run, so that it may use a table an earlier one made, and their
+// results are kept in memory until they are read. Send fails
+// when nothing was sent; a later statement that cannot be, for its text
+// or an argument, fails at its own turn, and those after it do not run.
+func (c mut Conn) Send() Result<(), sql.Error> {
+	c.settle()?
+	if len(c.queue) == 0 {
+		return Ok(())
+	}
+
+	var spare = replace(mut c.results, []queued{})
+	spare.Clear()
+	c.results = replace(mut c.queue, spare)
+	var pipeline = replace(mut c.pipeline, newOutgoing())
+	pipeline.clear()
+	outcome := c.sendResults(mut pipeline)
+	c.pipeline = pipeline
+	c.aborted = outcome.IsErr() // none of the results will come
+	return outcome
+}
+
+// sendResults sends the statements of the results: each found in the
+// cache, or described when it is not there, its arguments encoded once
+// its parameters' types are known.
+func (c mut Conn) sendResults(pipeline mut outgoing) Result<(), sql.Error> {
+	c.writeAhead(pipeline)
+	var statements = 0
+	var received = 0
+	for at := 0; at < len(c.results); at++ {
+		if !c.findDescribed(at) {
+			if statements > 0 {
+				c.sendPipeline(pipeline, statements)?
+				statements = 0
+				if c.receiveResults(mut received)? {
+					return Ok(()) // a statement failed, so the ones after it do not run
+				}
+			}
+
+			if failure := c.describe(at, pipeline, received).Err() {
+				return c.failUnsent(at, failure)
+			}
+		}
+
+		if c.results[at].start == c.results[at].end {
+			if failure := c.encodeRecorded(at).Err() {
+				if statements > 0 {
+					c.sendPipeline(pipeline, statements)?
+				}
+
+				return c.failUnsent(at, failure)
+			}
+		}
+
+		slot := c.results[at].slot ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+		if !c.cache.entries[slot].description.prepared {
+			writeParse(pipeline, "", ref c.cache.entries[slot].description.text)
+		}
+
+		pipeline.raw(c.output.bytes[c.results[at].start:c.results[at].end])
+		statements += 1
+	}
+
+	return c.sendPipeline(pipeline, statements)
+}
+
+// findDescribed reports whether the statement at at is described: by
+// Statement, or by one of the same text sent since.
+func (c mut Conn) findDescribed(at int) bool {
+	if c.results[at].slot.IsNone() && c.mode != DescribeExec {
+		if slot := c.cache.find(ref c.results[at].key) {
+			c.cache.entries[slot].pins += 1
+			c.results[at].slot = Some(slot)
+		}
+	}
+
+	return c.results[at].slot.IsSome()
+}
+
+// failUnsent keeps failure, why the statement at at could not be sent,
+// for its turn. It returns it when it is Send's own: nothing was sent
+// before the statement, or the connection was lost.
+func (c mut Conn) failUnsent(at int, failure sql.Error) Result<(), sql.Error> {
+	if at == 0 || c.lost {
+		return Err(failure)
+	}
+
+	c.results[at].failure = Some(failure)
+	return Ok(())
+}
+
+// sendPipeline ends the pipeline of that many statements with a Sync,
+// and writes it.
+func (c mut Conn) sendPipeline(pipeline mut outgoing, statements int) Result<(), sql.Error> {
+	pipeline.begin(syncMessage)
+	pipeline.end()
+	if statements > 1 && len(pipeline.bytes) > writtenBlind {
+		c.writeReading(pipeline)?
+	} else {
+		c.write(pipeline)?
+	}
+
+	pipeline.clear()
+	c.syncs += 1
+	return Ok(())
+}
+
+// writeReading writes messages, and reads what the server answers each
+// time the write stalls, kept in the input until it is asked for. A
+// server whose results are not read stops reading the statements after
+// them, so a long pipeline only written would wait for the server, and
+// the server for it. As in write, any failure loses the connection.
+func (c mut Conn) writeReading(messages ref outgoing) Result<(), sql.Error> {
+	outcome := c.writeInStalls(messages)
+	c.lost = c.lost || outcome.IsErr()
+	return outcome
+}
+
+// writeInStalls is writeReading's work, which a failure leaves half
+// done.
+func (c mut Conn) writeInStalls(messages ref outgoing) Result<(), sql.Error> {
+	if messages.tooLong {
+		return Err(sql.NewError(sql.ConnectionLost, tooLongMessage))
+	}
+
+	var written = 0
+	var stall = shortestStall
+	for written < len(messages.bytes) {
+		until := time.Now().Add(stall)
+		c.socket.SetWriteDeadline(until).MapErr(socketFailure)?
+		match c.socket.Write(messages.bytes[written:]) {
+			Ok(count) => written += count,
+			Err(e) => {
+				if e.Kind() != io.TimedOut || time.Now().Before(until) { // a deadline earlier than this one is the task's
+					return Err(ioFailure(ref e))
+				}
+
+				written += e.Written()
+				stall = if c.receiveSent()? { shortestStall } else { min(2*stall, longestStall) }
+			},
+		}
+	}
+
+	return c.socket.SetWriteDeadline(time.Time{}).MapErr(socketFailure)
+}
+
+// receiveResults reads the results of the last pipeline sent to their
+// ReadyForQuery, from received on in the input, moved past them, and
+// reports whether one of its statements failed. They are kept in the
+// input until they are asked for; a notice, a setting or a notification
+// among them is taken now, so that it comes before those sent later.
+func (c mut Conn) receiveResults(received mut int) Result<bool, sql.Error> {
+	c.dropAnswers()?
+	var at = max(*received, c.read)
+	var failure message? = None
+	for {
+		m := match c.receiveMessage(at) {
+			Ok(m) => m,
+			Err(e) => return Err(c.endedBy(failure, e)),
+		}
+
+		at = m.end
+		match {
+			m.kind == readyMessage => {
+				*received = at
+				return Ok(failure.IsSome())
+			},
+			m.kind == errorMessage => failure = Some(m),
+			m.kind == copyInMessage => return Err(c.loseWith(sql.NewError(sql.ConnectionLost, copyStatementMessage))),
+			c.readAsync(m) => c.input[m.start-headerLength] = takenMessage,
+			_ => {},
+		}
+	}
+}
+
+// receiveMessage returns the message at at in the input, read whole, and
+// takes nothing.
+func (c mut Conn) receiveMessage(at int) Result<message, sql.Error> {
+	for c.filled-at < headerLength {
+		c.receive()?
+	}
+
+	length := c.lengthAt(at)?
+	for c.filled-at < 1+length {
+		c.receive()?
+	}
+
+	return Ok(message{kind: c.input[at], start: at + headerLength, end: at + 1 + length, at: at + headerLength})
+}
+
+// endedBy returns why a read of results failed: reported, the last
+// ErrorResponse among them, when it is a FATAL one, which the end of the
+// connection follows, or ended, the read's own failure.
+func (c mut Conn) endedBy(reported message?, ended sql.Error) sql.Error {
+	m := reported ?? return ended
+	last := readServerError(ref c.input, m)
+	return if last.fatal { last.failure } else { ended }
+}
+
+// describe describes the statement at at in the results: its Parse,
+// under a name when statements are kept, its Describe and a Sync, sent
+// after what the pipeline holds, and the answer read. Results received
+// before it and not yet read, up to received in the input, are put aside
+// while it is. A failure to
+// read the answers before it loses the connection, since its own would
+// be read as the next statement's.
+func (c mut Conn) describe(at int, pipeline mut outgoing, received int) Result<(), sql.Error> {
+	name := if c.mode == CacheStatement { c.cache.newName() } else { "" }
+	writeDescribe(pipeline, ref name, ref c.results[at].text)
+	c.write(pipeline)?
+	pipeline.clear()
+	if failure := c.dropAnswers().Err() {
+		c.lost = true
+		return Err(failure)
+	}
+
+	if c.syncs == 0 {
+		return c.readDescription(at, ref name)
+	}
+
+	var later = c.input[received:c.filled].Clone()
+	c.filled = len(later)
+	later.Extend(make([]byte, initialInput))
+	var results = replace(mut c.input, later)
+	results.Truncate(received)
+	resultsAt := c.read
+	c.read = 0
+	outcome := c.readDescription(at, ref name)
+	results.Extend(c.input[c.read:c.filled])
+	c.input = results
+	c.read = resultsAt
+	c.filled = len(c.input)
+	c.grow(initialInput)
+	return outcome
+}
+
+// readDescription reads the answer to a statement's Parse, Describe and
+// Sync, and keeps its description in the cache, the statement pointed
+// at it.
+func (c mut Conn) readDescription(at int, name ref string) Result<(), sql.Error> {
+	var parameters = []u32{}
+	var columns = []column{}
+	var failure sql.Error? = None
+	for {
+		m := c.readAnswer()?
+		match {
+			m.kind == parseCompleteMessage || m.kind == closeCompleteMessage || m.kind == noDataMessage => {},
+			m.kind == parameterDescriptionMessage => parameters = c.parameterTypesOf(m),
+			m.kind == rowDescriptionMessage => {
+				var body = m
+				count := body.readCount(ref c.input)
+				for i := 0; i < count; i++ {
+					columnName := body.readCString(ref c.input).Clone()
+					_ = body.readInt32(ref c.input)
+					_ = body.readInt16(ref c.input)
+					oid := u32(body.readInt32(ref c.input))
+					_ = body.readInt16(ref c.input)
+					_ = body.readInt32(ref c.input)
+					_ = body.readInt16(ref c.input)
+					columns.Push(column{name: columnName, oid: oid, format: formatOf(oid), typeName: typeName(oid)})
+				}
+			},
+			m.kind == errorMessage => {
+				failure = Some(c.answerFailure(m)?)
+			},
+			m.kind == readyMessage => break,
+			_ => return Err(c.loseWith(protocolError("a statement's description held an unexpected message"))),
+		}
+	}
+
+	if failure := failure {
+		return Err(failure)
+	}
+
+	description := description{text: c.results[at].text.Clone(), name: name.Clone(), parameters: parameters, columns: columns, prepared: c.mode == CacheStatement}
+	slot := c.cache.add(ref c.results[at].key, description)
+	c.cache.entries[slot].pins += 1
+	c.cache.entries[slot].stale = c.mode == DescribeExec
+	c.results[at].slot = Some(slot)
+	return Ok(())
+}
+
+// parameterTypesOf reads the types a ParameterDescription gives.
+func (c ref Conn) parameterTypesOf(m message) []u32 {
+	var body = m
+	count := body.readCount(ref c.input)
+	types := []u32{}
+	for i := 0; i < count; i++ {
+		types.Push(u32(body.readInt32(ref c.input)))
+	}
+
+	return types
+}
+
+// writeParse writes the Parse of text under name, the unnamed statement
+// for an empty name, its parameters' types left to the server.
+func writeParse(out mut outgoing, name ref string, text ref string) {
+	out.begin(parseMessage)
+	out.cString(name)
+	out.cString(text)
+	out.int16(0)
+	out.end()
+}
+
+// writeDescribe writes the Parse of text under name, the Describe of
+// the statement, and a Sync, which describe a statement in one round
+// trip.
+func writeDescribe(out mut outgoing, name ref string, text ref string) {
+	writeParse(out, name, text)
+	out.begin(describeMessage)
+	out.byte(statementTarget)
+	out.cString(name)
+	out.end()
+	out.begin(syncMessage)
+	out.end()
+}

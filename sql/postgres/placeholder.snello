@@ -22,46 +22,14 @@ const star byte = '*'
 const newline byte = '\n'
 const underscore byte = '_'
 
-// An identifier's quote, the two that write one inside it, and the dot
-// between a schema's name and a table's.
-const identifierQuote = "\""
-const doubledQuote = "\"\""
-const nameSeparator = "."
-
 // The prefix of a positional parameter, PostgreSQL's form of a marker.
 const positional = "$"
 
-// quoteIdentifier returns name quoted as an identifier, in double
-// quotes, each double quote in it doubled, so that it names what it
-// says and nothing else: orders is "orders", a"b is "a""b".
-func quoteIdentifier(name ref string) string {
-	return identifierQuote + name.ReplaceAll(identifierQuote, doubledQuote) + identifierQuote
-}
-
-// qualifiedName returns a table's name, or schema.name, each name
-// folded to lower case, as PostgreSQL folds a name written bare, and
-// quoted as an identifier.
-func qualifiedName(name ref string) string {
-	parts := []string{}
-	for _, part := range name.Split(nameSeparator) {
-		parts.Push(foldedIdentifier(part))
-	}
-
-	return strings.Join(ref parts, nameSeparator)
-}
-
-// foldedIdentifier returns name folded to lower case, as PostgreSQL
-// folds a name written bare, and quoted as an identifier.
-func foldedIdentifier(name ref string) string {
-	return quoteIdentifier(ref name.ToLower())
-}
-
 // translate returns text with each standard parameter marker, ?, made
-// PostgreSQL's positional one, $1, $2 and on, and how many there are. A
-// ? is a marker outside a string, a quoted identifier, a dollar-quoted
-// string and a comment; ?? is a ? written, for the
-// operators of jsonb.
-func translate(text ref string) (string, int) {
+// PostgreSQL's positional one, $1, $2 and on. A ? is a marker outside a
+// string, a quoted identifier, a dollar-quoted string and a comment; ??
+// is a ? written, for the operators of jsonb.
+func translate(text ref string) string {
 	var out = strings.Builder{}
 	var count = 0
 	var at = 0
@@ -111,7 +79,7 @@ func translate(text ref string) (string, int) {
 		}
 	}
 
-	return (out.String(), count)
+	return out.String()
 }
 
 // isEscapeString reports whether the string that starts at at is an

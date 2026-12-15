@@ -19,7 +19,7 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 - **A package of a program's own.** Snello alone, no C, no function without a body, nothing the standard library is privileged to. A gap in the core is reported to the owner, to be closed in Snello's repository.
 - **Never a panic** on a caller's input, and no recursion on a path a task runs, since one recursive function gives every task a large stack: walk a tree with a stack of indices.
 - **Measured** against the reference implementation and Go before any claim of speed, the machine named.
-- **Layout.** Constants at the top of a file, then each struct followed directly by its methods, exported first, then the free functions. A struct whose methods do several jobs, as `sql/postgres`'s `Conn` does, has a file for each job, the struct in the one of its own name. Full words for names. A test file beside every implementation file. `snello fmt` on every file touched.
+- **Layout.** Constants at the top of a file, then each struct followed directly by its methods, exported first, then the free functions. One concept to a file, named for it. A struct whose methods do several jobs, as `sql/postgres`'s `Conn` does, has a file for each job, the struct in the one of its own name. Full words for names. A test file beside every implementation file. `snello fmt` on every file touched.
 - **Do not commit or push**, and do not open an issue or a pull request, without the owner's word for that step.
 
 ## Commands

@@ -1,0 +1,49 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"os"
+	"testing"
+)
+
+// A service's keywords come from the service file the string or
+// PGSERVICE names, below what the string gives; a service no file holds
+// is refused.
+func TestServiceFile() {
+	user := expect.IsOk(testing.Setenv("USER", "carol"))
+	scratch := testing.TempDir()
+	path := scratch.Join("pg_service.conf")
+	lines := "# services\n[other]\nhost=elsewhere\n\n[shop]\nhost = db.example\nport=5433\ndbname=shop\n"
+	_ = expect.IsOk(os.WriteFile(ref path, ref lines.Bytes(), 0o600))
+	file := expect.IsOk(testing.Setenv("PGSERVICEFILE", ref path))
+
+	config := expect.IsOk(ParseConfig("service=shop port=6000"))
+	expect.EqualText(ref config.Host, "db.example")
+	expect.Equal(ref config.Port, ref 6000)
+	expect.EqualText(ref config.Database, "shop")
+	_ = expect.IsErr(ParseConfig("service=missing"))
+
+	service := expect.IsOk(testing.Setenv("PGSERVICE", "other"))
+	fromVariable := expect.IsOk(ParseConfig(""))
+	expect.EqualText(ref fromVariable.Host, "elsewhere")
+
+	unreadable := expect.IsOk(testing.Setenv("PGSERVICEFILE", ref scratch.Join(".")))
+	expect.Contains(expect.IsErr(ParseConfig("service=shop")).MessageText(), "cannot be read") // a directory is no file to read
+	_ = (user, file, service, unreadable)
+}
+
+// A line of the service asked for that is no keyword=value is refused,
+// by its number, since it may hold a password.
+func TestMalformedServiceLine() {
+	user := expect.IsOk(testing.Setenv("USER", "carol"))
+	scratch := testing.TempDir()
+	path := scratch.Join("pg_service.conf")
+	_ = expect.IsOk(os.WriteFile(ref path, ref "[shop]\nhost db.example\n".Bytes(), 0o600))
+	file := expect.IsOk(testing.Setenv("PGSERVICEFILE", ref path))
+	expect.Contains(expect.IsErr(ParseConfig("service=shop")).MessageText(), "line 2")
+	_ = (user, file)
+}

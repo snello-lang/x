@@ -1,0 +1,51 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"sync"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// The events a tracer saw, shared with the test.
+struct recordingTracer impl sql.Tracer {
+	events sync.Arc<sync.Mutex<[]string>>
+}
+
+func (t ref recordingTracer) StatementStart(text ref string) u64 {
+	guard := t.events.Get().Lock()
+	guard.Get().Push("start " + text)
+	return 7
+}
+
+func (t ref recordingTracer) StatementEnd(span u64, trace ref sql.Trace) {
+	guard := t.events.Get().Lock()
+	ended := match ref trace.Failure {
+		Some(_) => "failed",
+		None => "ended",
+	}
+
+	guard.Get().Push(ended)
+	expect.Equal(ref span, ref 7)
+}
+
+// A handle made by WithTracer tells its tracer of each statement's start
+// and end; the handle it was made from tells nothing.
+func TestTracer() {
+	script := sqltest.New()
+	script.On(selectNumber, numberRows())
+	db := open(ref script)
+	events := sync.NewArc(sync.NewMutex([]string{}))
+	traced := db.WithTracer(recordingTracer{events: events.Clone()})
+	_ = expect.IsOk(traced.Query(selectNumber).One<i64>())
+	_ = expect.IsErr(traced.Query("select nothing").One<i64>())
+	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
+
+	guard := events.Get().Lock()
+	expect.EqualSlice(guard.Get(), ref []string{"start select 1", "ended", "start select nothing", "failed"})
+}

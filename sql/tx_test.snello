@@ -174,9 +174,8 @@ func TestBeginFuncRetries() {
 	expect.Equal(ref tries, ref 1)
 }
 
-// A COMMIT that fails leaves no transaction open on a pooled connection:
-// the connection is closed.
-func TestCommitFailureClosesTheConnection() {
+// A COMMIT whose connection is lost closes it.
+func TestLostCommitClosesTheConnection() {
 	script := scriptTransactions()
 	script.On("COMMIT", sqltest.Fail(sql.DatabaseError("08006", "connection failure")))
 	db := open(ref script)
@@ -184,6 +183,21 @@ func TestCommitFailureClosesTheConnection() {
 	_ = expect.IsErr(tx.Commit())
 	expect.Equal(ref script.Closed(), ref 1)
 	expect.Equal(ref db.Stats().Open, ref 0)
+}
+
+// A COMMIT the database refuses, a serialization failure, leaves the
+// connection to the next statement, with a ROLLBACK queued ahead of it,
+// so that running the transaction again opens none.
+func TestRefusedCommitKeepsTheConnection() {
+	script := scriptTransactions()
+	script.On("COMMIT", sqltest.Fail(sql.DatabaseError("40001", "could not serialize access")))
+	db := open(ref script)
+	tx := expect.IsOk(db.Begin())
+	expect.Equal(ref expect.IsErr(tx.Commit()).Kind(), ref sql.Serialization)
+	expect.Equal(ref script.Closed(), ref 0)
+	expect.Equal(ref db.Stats().Idle, ref 1)
+	_ = expect.IsOk(db.Exec("START TRANSACTION").Run())
+	expect.EqualSlice(ref script.Deferred(), ref []string{"ROLLBACK"})
 }
 
 // After a statement of a transaction is interrupted, the transaction

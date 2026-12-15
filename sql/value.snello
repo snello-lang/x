@@ -1,0 +1,81 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import "time"
+
+// Column names the column a field is read from, in place of the name it
+// is declared with: Created time.Time @sql.Column("created_at").
+type Column string impl FieldAttribute
+
+// A Decimal is an exact number, the SQL standard's NUMERIC and DECIMAL,
+// kept as its text, "12.50", since a float would lose its digits.
+type Decimal string
+
+// A Value is one value as the SQL standard's predefined types hold it,
+// or NULL: what a type of the program's own becomes through Encode and
+// is made from through Decode. An interval is an INTERVAL YEAR TO MONTH
+// of months, or an INTERVAL DAY TO SECOND of a Duration. A driver gives a
+// column of a type the standard does not define as its VarChar text.
+enum Value impl Clone {
+	Null
+	Boolean(bool)
+	BigInt(i64)
+	Double(f64)
+	Numeric(string)
+	VarChar(string)
+	VarBinary([]byte)
+	Date(time.PlainDate)
+	Time(time.PlainTime)
+	Timestamp(time.PlainDateTime)
+	TimestampWithTimeZone(time.Time)
+	IntervalYearToMonth(i64)
+	IntervalDayToSecond(time.Duration)
+}
+
+// Clone returns a copy of the value, its text and bytes copied.
+func (v ref Value) Clone() Value {
+	return match v {
+		Null => Null,
+		Boolean(b) => Boolean(*b),
+		BigInt(n) => BigInt(*n),
+		Double(f) => Double(*f),
+		Numeric(text) => Numeric(text.Clone()),
+		VarChar(text) => VarChar(text.Clone()),
+		VarBinary(bytes) => VarBinary(bytes.Clone()),
+		Date(d) => Date(*d),
+		Time(t) => Time(*t),
+		Timestamp(t) => Timestamp(*t),
+		TimestampWithTimeZone(t) => TimestampWithTimeZone(*t),
+		IntervalYearToMonth(months) => IntervalYearToMonth(*months),
+		IntervalDayToSecond(d) => IntervalDayToSecond(*d),
+	}
+}
+
+// Encode is a type of the program's own that a statement takes as an
+// argument: EncodeSQL gives the value it stands for.
+//
+//	func (e ref Email) EncodeSQL() Result<sql.Value, sql.Error> { return Ok(sql.VarChar(e.text.Clone())) }
+trait Encode { func (v ref Self) EncodeSQL() Result<Value, Error> }
+
+// Decode is a type of the program's own that a column is read into:
+// DecodeSQL makes it from the column's value, which is never Null, NULL
+// being read into an option of the type as None.
+//
+//	func Email.DecodeSQL(value sql.Value) Result<Email, sql.Error> {
+//		return match value {
+//			sql.VarChar(text) => Ok(Email{text: text}),
+//			_ => Err(sql.MappingError("an email is text")),
+//		}
+//	}
+trait Decode { func DecodeSQL(value Value) Result<Self, Error> }
+
+// A JSON is a value of T kept in a column as its JSON text, RFC 8259,
+// written and read through encoding/json.
+//
+//	struct Order { id i64; lines sql.JSON<[]Line> }
+struct JSON<T> impl Encode, Decode {
+	Value T
+}

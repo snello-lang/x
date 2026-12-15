@@ -8,44 +8,35 @@ import "expect"
 
 // A statement and what translate makes of it.
 struct translated {
-	text   string
-	want   string
-	params int
+	text string
+	want string
 }
 
 // Each ? is a parameter outside strings, identifiers, dollar quotes and
 // comments, and ?? is a ? written.
 func TestTranslate() {
 	cases := []translated{
-		{text: "select 1", want: "select 1", params: 0},
-		{text: "select * from t where a = ? and b = ?", want: "select * from t where a = $1 and b = $2", params: 2},
-		{text: "select '?' , ?", want: "select '?' , $1", params: 1},
-		{text: "select 'it''s ?', ?", want: "select 'it''s ?', $1", params: 1},
-		{text: "select E'\\' ?', ?", want: "select E'\\' ?', $1", params: 1},
-		{text: "select 'a\\', ?", want: "select 'a\\', $1", params: 1},
-		{text: "select \"col?\" from t where x = ?", want: "select \"col?\" from t where x = $1", params: 1},
-		{text: "select $$ ? $$, ?", want: "select $$ ? $$, $1", params: 1},
-		{text: "select $tag$ ? $x$ ? $tag$, ?", want: "select $tag$ ? $x$ ? $tag$, $1", params: 1},
-		{text: "select a$b, ?", want: "select a$b, $1", params: 1},
-		{text: "select $1, ?", want: "select $1, $1", params: 1},
-		{text: "select ? -- a comment?\n, ?", want: "select $1 -- a comment?\n, $2", params: 2},
-		{text: "select /* a /* nested ? */ comment ? */ ?", want: "select /* a /* nested ? */ comment ? */ $1", params: 1},
-		{text: "select data ?? 'key', data ??| array['a'] where id = ?", want: "select data ? 'key', data ?| array['a'] where id = $1", params: 1},
-		{text: "select 'unclosed ?", want: "select 'unclosed ?", params: 0},
-		{text: "select e'\\'', ?", want: "select e'\\'', $1", params: 1},
-		{text: "select note'?'", want: "select note'?'", params: 0},
+		{text: "select 1", want: "select 1"},
+		{text: "select * from t where a = ? and b = ?", want: "select * from t where a = $1 and b = $2"},
+		{text: "select '?' , ?", want: "select '?' , $1"},
+		{text: "select 'it''s ?', ?", want: "select 'it''s ?', $1"},
+		{text: "select E'\\' ?', ?", want: "select E'\\' ?', $1"},
+		{text: "select 'a\\', ?", want: "select 'a\\', $1"},
+		{text: "select \"col?\" from t where x = ?", want: "select \"col?\" from t where x = $1"},
+		{text: "select $$ ? $$, ?", want: "select $$ ? $$, $1"},
+		{text: "select $tag$ ? $x$ ? $tag$, ?", want: "select $tag$ ? $x$ ? $tag$, $1"},
+		{text: "select a$b, ?", want: "select a$b, $1"},
+		{text: "select $1, ?", want: "select $1, $1"},
+		{text: "select ? -- a comment?\n, ?", want: "select $1 -- a comment?\n, $2"},
+		{text: "select /* a /* nested ? */ comment ? */ ?", want: "select /* a /* nested ? */ comment ? */ $1"},
+		{text: "select data ?? 'key', data ??| array['a'] where id = ?", want: "select data ? 'key', data ?| array['a'] where id = $1"},
+		{text: "select 'unclosed ?", want: "select 'unclosed ?"},
+		{text: "select e'\\'', ?", want: "select e'\\'', $1"},
+		{text: "select note'?'", want: "select note'?'"},
 	}
 
 	for _, each := range cases {
-		got, params := translate(ref each.text)
+		got := translate(ref each.text)
 		expect.EqualText(ref got, ref each.want)
-		expect.Equal(ref params, ref each.params)
 	}
-}
-
-// A name quoted as an identifier is in double quotes, each one inside
-// it doubled.
-func TestQuoteIdentifier() {
-	expect.EqualText(ref quoteIdentifier("orders"), "\"orders\"")
-	expect.EqualText(ref quoteIdentifier("a\"b; DROP TABLE t"), "\"a\"\"b; DROP TABLE t\"")
 }

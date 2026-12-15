@@ -1,0 +1,68 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+// The bytes and the text of a UUID, and where its text puts hyphens.
+const uuidBytes = 16
+const hexDigits = "0123456789abcdef"
+
+// uuidText writes a UUID's 16 bytes as its text, 8-4-4-4-12 hexadecimal
+// digits, into out.
+func uuidText(data ref []byte, out mut []byte) bool {
+	if len(data) != uuidBytes {
+		return false
+	}
+
+	for i := 0; i < uuidBytes; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			out.Push('-')
+		}
+
+		out.Push(hexDigits[data[i]>>4])
+		out.Push(hexDigits[data[i]&0x0f])
+	}
+
+	return true
+}
+
+// appendUUID appends the 16 bytes of a UUID's text, with or without its
+// hyphens, or says the text is no UUID.
+func appendUUID(out mut []byte, text ref string) bool {
+	var nibbles = 0
+	var high byte = 0
+	start := len(out)
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c == '-' {
+			continue
+		}
+
+		value := hexValue(c) ?? return false
+		if nibbles%2 == 0 {
+			high = value
+		} else {
+			out.Push(high<<4 | value)
+		}
+
+		nibbles += 1
+	}
+
+	if nibbles != 2*uuidBytes {
+		out.Truncate(start)
+		return false
+	}
+
+	return true
+}
+
+// hexValue returns the value of a hexadecimal digit.
+func hexValue(c byte) byte? {
+	return match {
+		c >= '0' && c <= '9' => Some(c - '0'),
+		c >= 'a' && c <= 'f' => Some(c - 'a' + 10),
+		c >= 'A' && c <= 'F' => Some(c - 'A' + 10),
+		_ => None,
+	}
+}

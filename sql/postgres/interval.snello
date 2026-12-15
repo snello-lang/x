@@ -12,6 +12,13 @@ import (
 	"sql"
 )
 
+// The words of an interval's text in the postgres IntervalStyle, by the
+// start each unit's word has, singular or plural.
+const yearWord = "year"
+const monthWord = "mon"
+const dayWord = "day"
+const wordSeparator = " "
+
 // The designators of an ISO 8601 duration, P1Y2M3DT4H5M6.5S.
 const durationStart byte = 'P'
 const timeStart byte = 'T'
@@ -141,6 +148,131 @@ func parseDuration(text ref string) Interval? {
 
 	if negative {
 		interval = Interval{Months: -interval.Months, Days: -interval.Days, Microseconds: -interval.Microseconds}
+	}
+
+	return Some(interval)
+}
+
+// durationOf returns days and micros as a Duration, a day 24 hours.
+func durationOf(days i64, micros i64) time.Duration {
+	return time.Duration((days*microsPerDay + micros) * i64(nanosPerMicro))
+}
+
+// daysAndMicros splits a Duration into whole days of 24 hours and the
+// microseconds left, as an interval keeps them.
+func daysAndMicros(d time.Duration) (i64, i64) {
+	micros := i64(d) / i64(nanosPerMicro)
+	return (micros/microsPerDay, micros%microsPerDay)
+}
+
+// appendInterval appends an interval's binary form: its microseconds,
+// its days and its months.
+func appendInterval(out mut []byte, micros i64, days i32, months i32) {
+	appendInt64(out, micros)
+	appendWord(out, u32(days))
+	appendWord(out, u32(months))
+}
+
+// readInterval reads an interval's microseconds, days and months.
+func readInterval(data ref []byte) (i64, i32, i32)? {
+	if len(data) != 16 {
+		return None
+	}
+
+	return Some((getInt64(data, 0), getInt32(data, 8), getInt32(data, 12)))
+}
+
+// intervalText returns an interval as ISO 8601 writes a duration,
+// P1Y2M3DT4H5M6.5S, PostgreSQL's iso_8601 style.
+func intervalText(micros i64, days i32, months i32) string {
+	var out = []byte{}
+	appendIntervalText(mut out, micros, days, months)
+	return string(out)
+}
+
+// appendIntervalText appends an interval as ISO 8601 writes a duration:
+// each part that is not zero, and PT0S for an interval of none.
+func appendIntervalText(out mut []byte, micros i64, days i32, months i32) {
+	start := len(out)
+	out.Push(durationStart)
+	appendPart(out, i64(months/i32(monthsPerYear)), yearDesignator)
+	appendPart(out, i64(months%i32(monthsPerYear)), monthDesignator)
+	appendPart(out, i64(days), dayDesignator)
+	if micros != 0 {
+		out.Push(timeStart)
+		appendPart(out, micros/microsPerHour, hourDesignator)
+		appendPart(out, (micros%microsPerHour)/microsPerMinute, minuteDesignator)
+		seconds := micros % microsPerMinute
+		if seconds != 0 {
+			appendSeconds(out, seconds)
+			out.Push(secondDesignator)
+		}
+	}
+
+	if len(out) == start+1 {
+		out.Push(timeStart)
+		out.Push(zeroDigit[0])
+		out.Push(secondDesignator)
+	}
+}
+
+// appendSeconds appends micros as seconds, their fraction written to
+// the last digit that is not zero, never in an exponent's form.
+func appendSeconds(out mut []byte, micros i64) {
+	var value = micros
+	if value < 0 {
+		out.Push(minusSign[0])
+		value = -value
+	}
+
+	_ = strconv.AppendInt(out, int(value/microsPerSecond), 10)
+	appendFraction(out, value%microsPerSecond)
+}
+
+// appendPart appends count and its designator, or nothing for none.
+func appendPart(out mut []byte, count i64, designator byte) {
+	if count != 0 {
+		_ = strconv.AppendInt(out, int(count), 10)
+		out.Push(designator)
+	}
+}
+
+// intervalFromText reads an interval as the postgres IntervalStyle
+// writes it, 1 year 2 mons -3 days +04:05:06.5, or as iso_8601 writes
+// it, P1Y2M-3DT4H5M6.5S.
+func intervalFromText(text ref string) Interval? {
+	unsigned := text.TrimPrefix(minusSign)
+	if len(unsigned) > 0 && unsigned[0] == durationStart {
+		return parseDuration(text)
+	}
+
+	var interval = Interval{Months: 0, Days: 0, Microseconds: 0}
+	words := text.Split(wordSeparator)
+	var i = 0
+	for i < len(words) {
+		word := words[i]
+		if word.Contains(clockSeparator) {
+			negative := word.HasPrefix(minusSign)
+			micros := clockFromText(word.TrimPrefix(minusSign).TrimPrefix(plusSign))?
+			interval.Microseconds += if negative { -micros } else { micros }
+			i += 1
+			continue
+		}
+
+		if i+1 == len(words) {
+			return None
+		}
+
+		count := strconv.Atoi(word) ?? return None
+		unit := words[i+1]
+		match {
+			unit.HasPrefix(yearWord) => interval.Months += i32(count * monthsPerYear),
+			unit.HasPrefix(monthWord) => interval.Months += i32(count),
+			unit.HasPrefix(dayWord) => interval.Days += i32(count),
+			_ => return None,
+		}
+
+		i += 2
 	}
 
 	return Some(interval)

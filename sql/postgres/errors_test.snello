@@ -7,7 +7,9 @@ package postgres
 import (
 	"expect"
 	"io"
+	"sync"
 
+	"log"
 	"sql"
 )
 
@@ -49,4 +51,49 @@ func TestIOFailure() {
 	expect.Equal(ref ioFailure(ref io.NewError("read", "socket", "cancelled", io.Cancelled)).Kind(), ref sql.Cancelled)
 	expect.Equal(ref ioFailure(ref io.NewError("read", "socket", "deadline", io.TimedOut)).Kind(), ref sql.TimedOut)
 	expect.Equal(ref ioFailure(ref io.NewError("read", "socket", "reset", io.Other)).Kind(), ref sql.ConnectionLost)
+}
+
+// A failure carries PostgreSQL's fields: its code, its table, its
+// constraint, and its detail after the message.
+func TestErrorFields() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE keyed (id INTEGER CONSTRAINT keyed_id PRIMARY KEY)").Run())
+	_ = expect.IsOk(conn.Exec("INSERT INTO keyed VALUES (1)").Run())
+	failure := expect.IsErr(conn.Exec("INSERT INTO keyed VALUES (1)").Run())
+	expect.Equal(ref failure.Kind(), ref sql.Integrity)
+	expect.EqualText(failure.Code(), "23505")
+	expect.EqualText(failure.Table(), "keyed")
+	expect.EqualText(failure.Constraint(), "keyed_id")
+	expect.Contains(failure.MessageText(), "\nDETAIL:  Key (id)=(1) already exists.")
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM keyed").One<i64>()), ref 1)
+}
+
+// A deadlock is a Serialization failure, a transaction to run again.
+func TestDeadlockKind() {
+	expect.Equal(ref kindOfCode("40P01", false), ref sql.Serialization)
+	expect.Equal(ref kindOfCode("57014", false), ref sql.Cancelled)
+	expect.Equal(ref kindOfCode("57P01", true), ref sql.ConnectionLost)
+}
+
+// A writer the tests read back, shared with a logger.
+struct sharedWriter impl io.Writer {
+	bytes sync.Arc<sync.Mutex<[]byte>>
+}
+
+func (w mut sharedWriter) Write(data ref []byte) Result<int, io.Error> {
+	guard := w.bytes.Get().Lock()
+	guard.Get().Extend(data)
+	return Ok(len(data))
+}
+
+// A notice the server raises is written to the notices' logger.
+func TestNotices() {
+	var config = testConfig() ?? return
+	written := sync.NewArc(sync.NewMutex([]byte{}))
+	config.Notices = Some(log.NewText(sharedWriter{bytes: written.Clone()}))
+	db := sql.Open(config, sql.Settings{})
+	_ = expect.IsOk(db.Exec("DO $$ BEGIN RAISE NOTICE 'hello from the server'; END $$").Run())
+	guard := written.Get().Lock()
+	expect.Contains(guard.Get().Text(), "hello from the server")
 }

@@ -1,0 +1,39 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "expect"
+
+// An array's text becomes the binary form its reads walk: its
+// dimensions and lengths, then each element's text, quoted or bare,
+// escapes undone, a bare NULL as NULL.
+func TestArrayFromText() {
+	var out = []byte{}
+	expect.True(arrayFromText(ref "{{1,\"a b\"},{NULL,\"c\\\"d\"}}".Bytes(), mut out))
+	expect.Equal(ref getInt32(ref out, 0), ref i32(2))
+	expect.Equal(ref getInt32(ref out, 4), ref i32(1))
+	expect.Equal(ref getInt32(ref out, 12), ref i32(2))
+	expect.Equal(ref getInt32(ref out, 20), ref i32(2))
+	var at = 28
+	for _, want := range []string{"1", "a b"} {
+		length := int(getInt32(ref out, at))
+		expect.EqualText(out[at+4:at+4+length].Text(), ref want)
+		at += 4 + length
+	}
+
+	expect.Equal(ref getInt32(ref out, at), ref i32(nullLength))
+	at += 4
+	expect.EqualText(out[at+4:].Text(), "c\"d")
+
+	expect.True(arrayFromText(ref "{}".Bytes(), mut out))
+	expect.Equal(ref getInt32(ref out, 0), ref i32(0))
+	expect.True(arrayFromText(ref "[0:1]={ x , y }".Bytes(), mut out))
+	expect.Equal(ref getInt32(ref out, 12), ref i32(2))
+	expect.EqualText(out[24:25].Text(), "x")
+
+	for _, malformed := range []string{"{1,{2}}", "{{1},{2,3}}", "{\"open}", "{1", "1}", "{{{{{{{1}}}}}}}"} {
+		expect.False(arrayFromText(ref malformed.Bytes(), mut out))
+	}
+}
