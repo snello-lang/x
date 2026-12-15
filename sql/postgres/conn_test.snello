@@ -5,12 +5,9 @@
 package postgres
 
 import (
-	"bytes"
 	"expect"
 	"io"
 	"os"
-	"strconv"
-	"strings"
 	"sync"
 	"task"
 	"testing"
@@ -18,120 +15,12 @@ import (
 
 	"log"
 	"sql"
-	"uuid"
 )
-
-// A product with PostgreSQL's own types: a uuid, a jsonb document, and
-// an array of numerics.
-struct Product {
-	ID      uuid.UUID
-	Details sql.JSON<Details>
-	Prices  []sql.Decimal
-}
-
-// The document a product's details are.
-struct Details {
-	Color string
-	Sizes []int
-}
 
 // open returns a pool over the test database, or None when there is none.
 func openTest(settings sql.Settings) sql.DB<Conn>? {
 	config := testConfig() ?? return None
 	return Some(sql.Open(config, settings))
-}
-
-// uuid, jsonb, numeric arrays, an unknown type as text, and an interval
-// PostgreSQL's way, each written and read back.
-func TestPostgresTypes() {
-	db := openTest(sql.Settings{}) ?? return
-	id := expect.IsOk(uuid.Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
-	details := sql.JSON<Details>{Value: Details{Color: "blue", Sizes: []int{38, 40}}}
-	prices := []sql.Decimal{sql.Decimal("12.50"), sql.Decimal("-0.001")}
-	product := expect.IsOk(db.Query("SELECT CAST(? AS uuid) AS id, CAST(? AS jsonb) AS details, CAST(? AS numeric[]) AS prices").Bind(ref id).Bind(ref details).Bind(ref prices).One<Product>())
-	expect.Equal(ref product.ID, ref id)
-	expect.EqualText(ref product.Details.Value.Color, "blue")
-	expect.Len(ref product.Prices, 2)
-	expect.EqualText(string(ref product.Prices[1]), "-0.001")
-
-	address := expect.IsOk(db.Query("SELECT CAST(? AS inet)").Bind("192.168.0.1/24").One<string>())
-	expect.EqualText(ref address, "192.168.0.1/24")
-
-	every := Interval{Months: 1, Days: 2, Microseconds: 3500000}
-	back := expect.IsOk(db.Query("SELECT CAST(? AS interval)").Bind(ref every).One<Interval>())
-	expect.Equal(ref back, ref every)
-	expect.EqualText(ref expect.IsOk(db.Query("SELECT interval '1 month 2 days 00:00:03.5'").One<string>()), "P1M2DT3.5S")
-	for _, kept := range []Interval{Interval{Months: 0, Days: 0, Microseconds: 36 * microsPerHour}, Interval{Months: 0, Days: 1, Microseconds: -microsPerHour}, Interval{Months: 0, Days: 2, Microseconds: 0}} {
-		expect.Equal(ref expect.IsOk(db.Query("SELECT CAST(? AS interval)").Bind(ref kept).One<Interval>()), ref kept)
-	}
-
-	expect.Equal(ref expect.IsOk(db.Query("SELECT CAST(? AS interval) = interval '90 minutes'").Bind("1 hour 30 minutes").One<bool>()), ref true)
-
-	periods := []Interval{Interval{Months: 1, Days: 2, Microseconds: 3}, Interval{Months: 0, Days: 0, Microseconds: microsPerHour}}
-	backs := expect.IsOk(db.Query("SELECT CAST(? AS interval[])").Bind(ref periods).One<[]Interval>())
-	expect.EqualSlice(ref backs, ref periods)
-}
-
-// ?? is a ? written, so jsonb's operators are reached.
-func TestQuestionMarkOperator() {
-	db := openTest(sql.Settings{}) ?? return
-	has := expect.IsOk(db.Query("SELECT CAST(? AS jsonb) ?? 'a'").Bind("{\"a\":1}").One<bool>())
-	expect.True(has)
-}
-
-// A statement is prepared once per connection and kept; past 512, the
-// least recently used is closed on the server.
-func TestStatementCache() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var conn = expect.IsOk(db.Conn())
-	for i := 0; i < 3; i++ {
-		_ = expect.IsOk(conn.Query("SELECT 41 + ?").Bind(ref i).One<i64>())
-	}
-
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT 41%'").One<i64>()), ref 1)
-	for i := 0; i < 600; i++ {
-		text := "SELECT " + strconv.Itoa(i) + " + ?"
-		_ = expect.IsOk(conn.Query(ref text).Bind(ref i).One<i64>())
-	}
-
-	prepared := expect.IsOk(conn.Query("SELECT count(*) FROM pg_prepared_statements").One<i64>())
-	expect.True(prepared <= 513)
-}
-
-// The other two modes keep no prepared statement on the server.
-func TestCacheModes() {
-	var config = testConfig() ?? return
-	for _, mode := range []StatementCache{CacheDescribe, DescribeExec} {
-		config.StatementCache = mode
-		db := sql.Open(config.Clone(), sql.Settings{MaxConns: 1})
-		var conn = expect.IsOk(db.Conn())
-		for i := 0; i < 3; i++ {
-			expect.Equal(ref expect.IsOk(conn.Query("SELECT 1 + ?").Bind(ref i).One<i64>()), ref 1+i64(i))
-		}
-
-		expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM pg_prepared_statements").One<i64>()), ref 0)
-	}
-}
-
-// A batch's statements run in one round trip; one that fails leaves the
-// statements after it unrun.
-func TestBatches() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var batch = sql.NewBatch()
-	batch.Queue("CREATE TEMPORARY TABLE batched (id INTEGER PRIMARY KEY)")
-	for i := 1; i <= 3; i++ {
-		id := i
-		batch.Queue("INSERT INTO batched VALUES (?)").Bind(ref id)
-	}
-
-	batch.Queue("SELECT count(*) FROM batched")
-	var results = expect.IsOk(db.SendBatch(batch))
-	_ = expect.IsOk(results.Run())
-	for i := 0; i < 3; i++ {
-		expect.Equal(ref expect.IsOk(results.Run()), ref 1)
-	}
-
-	expect.Equal(ref expect.IsOk(results.One<i64>()), ref 3)
 }
 
 // A statement past its deadline returns at once, and the pool's task
@@ -220,287 +109,46 @@ func TestTerminatedConnection() {
 	expect.Equal(ref expect.IsOk(db.Query("SELECT 2").One<i64>()), ref 2)
 }
 
-// Rows read lent: a text column's bytes straight from the connection.
-func TestEachRowLent() {
-	db := openTest(sql.Settings{}) ?? return
-	var total = 0
-	_ = expect.IsOk(db.Query("SELECT 'row ' || n FROM generate_series(1, 1000) AS n").EachRow(func(row mut sql.Row<Conn>) Result<(), sql.Error> {
-		total += len(row.VarChar(0)?)
-		return Ok(())
-	}))
-
-	expect.Equal(ref total, ref 6893)
-}
-
-// An instant written and read back is the same instant whatever the
-// session's time zone.
-func TestTimeZoneIndependent() {
-	var config = testConfig() ?? return
-	config.RuntimeParams.Push(Parameter{Name: "TimeZone", Value: "Asia/Tokyo"})
-	db := sql.Open(config, sql.Settings{})
-	instant := time.UnixMicro(1773480615250000)
-	expect.Equal(ref expect.IsOk(db.Query("SELECT CAST(? AS timestamptz)").Bind(ref instant).One<time.Time>()), ref instant)
-}
-
-// A Unix socket reaches the server, the test role logging in over it.
-func TestUnixSocket() {
-	directory := os.LookupEnv("POSTGRES_TEST_SOCKET") ?? {
-		testing.Skip("no socket to test: set POSTGRES_TEST_SOCKET to a server's socket directory")
-		return
-	}
-
-	var config = testConfig() ?? return
-	config.Host = directory
-	config.HostAddr = ""
-	db := sql.Open(config, sql.Settings{})
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 3").One<i64>()), ref 3)
-}
-
-// A row of a domain over each type the driver reads.
-struct Domains {
-	Count   i64
-	Ratio   f64
-	Yes     bool
-	Day     time.PlainDate
-	At      time.Time
-	Bytes   []byte
-	Moods   []string
-	Classes []string
-	Counts  []i64
-	Nested  [][]string?
-}
-
-// A domain's value travels as its base type; a type the driver knows
-// only by its own identifier, an enum or regclass, and an array of a
-// domain or of such a type travel as text and are read as the types
-// the program asks for: the oid types in binary, the catalog's names
-// as their names.
-func TestTextForms() {
+// A connection a Conn gave back, whose session the server then ended,
+// is found dead when it is next taken, and another is opened.
+func TestResetConnectionFoundDead() {
 	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var conn = expect.IsOk(db.Conn())
-	for _, statement := range []string{
-		"CREATE DOMAIN pg_temp.count4 AS int4 CHECK (VALUE >= 0)",
-		"CREATE DOMAIN pg_temp.ratio AS float8",
-		"CREATE DOMAIN pg_temp.yes AS bool",
-		"CREATE DOMAIN pg_temp.day AS date",
-		"CREATE DOMAIN pg_temp.moment AS timestamptz",
-		"CREATE DOMAIN pg_temp.blob AS bytea",
-		"CREATE DOMAIN pg_temp.label AS text",
-		"CREATE TYPE pg_temp.mood AS ENUM ('calm', 'glad')",
-	} {
-		_ = expect.IsOk(conn.Exec(ref statement).Run())
-	}
-
-	row := expect.IsOk(conn.Query("SELECT 7::pg_temp.count4 AS count, 0.5::pg_temp.ratio AS ratio, true::pg_temp.yes AS yes, '2026-01-31'::pg_temp.day AS day, '2000-01-01 05:30:00+05:30'::pg_temp.moment AS at, '\\x0102'::pg_temp.blob AS bytes, ARRAY['calm', 'glad']::pg_temp.mood[] AS moods, ARRAY['pg_class'::regclass, 'pg_type'::regclass] AS classes, ARRAY[1, 2]::pg_temp.count4[] AS counts, ARRAY[['a b', 'c\"d'], [NULL, '{e}']]::pg_temp.label[] AS nested").One<Domains>())
-	expect.Equal(ref row.Count, ref 7)
-	expect.Equal(ref row.Ratio, ref 0.5)
-	expect.True(row.Yes)
-	expect.Equal(ref row.Day, ref expect.IsSome(time.PlainDate.Of(2026, time.January, 31)))
-	expect.Equal(ref row.At.UnixMicro(), ref epochUnixMicros)
-	expect.EqualSlice(ref row.Bytes, ref []byte{1, 2})
-	expect.EqualSlice(ref row.Moods, ref []string{"calm", "glad"})
-	expect.EqualSlice(ref row.Classes, ref []string{"pg_class", "pg_type"})
-	expect.EqualSlice(ref row.Counts, ref []i64{1, 2})
-	expect.Len(ref row.Nested, 2)
-	expect.EqualSlice(ref row.Nested[0], ref []string?{Some("a b"), Some("c\"d")})
-	expect.EqualSlice(ref row.Nested[1], ref []string?{None, Some("{e}")})
-
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT 'pg_class'::regclass::oid").One<i64>()), ref 1259)
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT oid FROM pg_class WHERE oid = ?").Bind(1259).One<i64>()), ref 1259)
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT ?::regclass::text").Bind("pg_class").One<string>()), ref "pg_class")
-	_ = expect.IsOk(conn.Query("SELECT xmin FROM pg_class WHERE oid = 1259").One<i64>())
-	_ = expect.IsOk(conn.Query("SELECT cmin FROM pg_class WHERE oid = 1259").One<i64>())
-	expect.True(expect.IsOk(conn.Query("SELECT pg_current_xact_id()").One<i64>()) > 0)
-	_ = expect.IsErr(conn.Query("SELECT 'pg_class'::regclass").One<i64>())
-}
-
-// A NULL element is read as None and moved past, the first element of a
-// sub-array included, which leaves the sub-array itself no NULL.
-func TestArrayNulls() {
-	db := openTest(sql.Settings{}) ?? return
-	grid := expect.IsOk(db.Query("SELECT ARRAY[[NULL, 1], [2, NULL]]::int8[]").One<[][]i64?>())
-	expect.EqualSlice(ref grid[0], ref []i64?{None, Some(1)})
-	expect.EqualSlice(ref grid[1], ref []i64?{Some(2), None})
-	_ = expect.IsErr(db.Query("SELECT ARRAY[[1, 2], [3, 4]]::int8[]").One<[]i64>())
-	values := expect.IsOk(db.Query("SELECT ARRAY[NULL, 'a']::text[]").One<[]sql.Value>())
-	expect.Len(ref values, 2)
-	expect.True(match values[0] {
-		sql.Null() => true,
-		_ => false,
-	})
-}
-
-// A notification is received while waiting, or during a statement and
-// kept for the next wait; a wait that runs out returns None and leaves
-// the connection usable; a channel is quoted as an identifier; and a
-// connection given back to the pool listens no more.
-func TestListenNotify() {
-	db := openTest(sql.Settings{MaxConns: 2}) ?? return
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var session i64 = 0
 	{
 		var conn = expect.IsOk(db.Conn())
-		var raw = expect.IsSome(conn.Raw())
-		_ = expect.IsOk(raw.Listen("orders"))
-		_ = expect.IsOk(raw.Listen("odd\" name"))
-		_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind("first").Run())
-		first := expect.IsSome(expect.IsOk(raw.WaitForNotification(5 * time.Second)))
-		expect.EqualText(ref first.Channel, "orders")
-		expect.EqualText(ref first.Payload, "first")
-		expect.True(first.ProcessID != 0)
-
-		expect.IsNone(expect.IsOk(raw.WaitForNotification(100 * time.Millisecond)))
-		expect.Equal(ref expect.IsOk(conn.Query("SELECT 1").One<i64>()), ref 1)
-
-		_ = expect.IsOk(conn.Exec("SELECT pg_notify('odd\" name', 'during')").Run())
-		during := expect.IsSome(expect.IsOk(expect.IsSome(conn.Raw()).WaitForNotification(0)))
-		expect.EqualText(ref during.Channel, "odd\" name")
-		expect.EqualText(ref during.Payload, "during")
-
-		var again = expect.IsSome(conn.Raw())
-		_ = expect.IsOk(again.Unlisten("odd\" name"))
-		_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("odd\" name").Bind("unheard").Run())
-		expect.IsNone(expect.IsOk(again.WaitForNotification(100 * time.Millisecond)))
-		_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind("left").Run())
-		_ = expect.IsOk(conn.Query("SELECT 1").One<i64>())
+		session = expect.IsOk(conn.Query("SELECT pg_backend_pid()").One<i64>())
 	}
 
-	var next = expect.IsOk(db.Conn())
-	_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind("after").Run())
-	expect.IsNone(expect.IsOk(expect.IsSome(next.Raw()).WaitForNotification(100 * time.Millisecond)))
-}
-
-// A row COPY loads: a field whose name differs from its column only in
-// case, PostgreSQL's types, an array, and NULL.
-struct Stocked {
-	ID    i64
-	Name  string
-	Price sql.Decimal
-	Tags  []string
-	Made  time.Time
-	Note  string?     @sql.Column("remark")
-}
-
-// CopyFrom loads typed rows in binary, many messages of them, into the
-// columns their fields name; a row the server or the mapping refuses
-// leaves the table as it was, and the connection usable; a column of a
-// type with no binary form is refused before anything is sent.
-func TestCopyFrom() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var conn = expect.IsOk(db.Conn())
-	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE stocked (id int8 CHECK (id > 0), name text, price numeric, tags text[], made timestamptz, remark text)").Run())
-	made := time.UnixMicro(1700000000000000)
-	rows := []Stocked{
-		Stocked{ID: 1, Name: "lamp", Price: sql.Decimal("12.50"), Tags: []string{"home", "light"}, Made: made, Note: Some("first")},
-		Stocked{ID: 2, Name: "desk", Price: sql.Decimal("-0.001"), Tags: []string{}, Made: made, Note: None},
-	}
-
-	var raw = expect.IsSome(conn.Raw())
-	expect.Equal(ref expect.IsOk(raw.CopyFrom("pg_temp.stocked", ref rows)), ref 2)
-	back := expect.IsOk(conn.Query("SELECT * FROM stocked ORDER BY id").All<Stocked>())
-	expect.Len(ref back, 2)
-	expect.EqualText(ref back[0].Name, "lamp")
-	expect.EqualText(string(ref back[0].Price), "12.50")
-	expect.EqualSlice(ref back[0].Tags, ref []string{"home", "light"})
-	expect.Equal(ref back[0].Made.UnixMicro(), ref made.UnixMicro())
-	expect.True(back[0].Note == Some("first"))
-	expect.True(back[1].Note == None)
-
-	refused := []Stocked{Stocked{ID: 3, Name: "ok", Price: sql.Decimal("1"), Tags: []string{}, Made: made, Note: None}, Stocked{ID: -1, Name: "bad", Price: sql.Decimal("1"), Tags: []string{}, Made: made, Note: None}}
-	failure := expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("stocked", ref refused))
-	expect.Equal(ref failure.Kind(), ref sql.Integrity)
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM stocked").One<i64>()), ref 2)
-
-	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE counts (n int8)").Run())
-	numbers := []i64{}
-	for i := 1; i <= 20000; i++ {
-		numbers.Push(i64(i))
-	}
-
-	expect.Equal(ref expect.IsOk(expect.IsSome(conn.Raw()).CopyFrom("counts", ref numbers)), ref 20000)
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT sum(n) FROM counts").One<i64>()), ref 200010000)
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT avg(n) FROM counts").One<f64>()), ref 10000.5)
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT 12.00::numeric(10, 2)").One<i64>()), ref 12)
-	_ = expect.IsErr(conn.Query("SELECT 12.50::numeric(10, 2)").One<i64>())
-	_ = expect.IsErr(conn.Query("SELECT avg(n) FROM counts").One<i64>())
-	_ = expect.IsErr(conn.Query("SELECT 99999999999999999999::numeric").One<i64>())
-
-	var huge u64 = 18446744073709551615
-	tooLarge := expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("counts", ref []u64{1, huge}))
-	expect.Equal(ref tooLarge.Kind(), ref sql.Data)
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM counts").One<i64>()), ref 20000)
-
-	_ = expect.IsOk(conn.Exec("CREATE DOMAIN pg_temp.positive AS int8 CHECK (VALUE > 0)").Run())
-	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE positives (n pg_temp.positive)").Run())
-	expect.Equal(ref expect.IsOk(expect.IsSome(conn.Raw()).CopyFrom("positives", ref []i64{1, 2})), ref 2)
-
-	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE hosts (address inet)").Run())
-	unknown := expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("hosts", ref []string{"10.0.0.1"}))
-	expect.Equal(ref unknown.Kind(), ref sql.Data)
-	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("missing", ref numbers))
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT 1").One<i64>()), ref 1)
-}
-
-// CopyFromReader loads the data of a reader in the format its statement
-// names, CopyTo writes a table's in it; a statement that is no COPY of
-// that direction, or a malformed line, is refused and the connection
-// stays usable.
-func TestCopyText() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var conn = expect.IsOk(db.Conn())
-	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE hosts (id int8, address inet)").Run())
-	var reader = strings.NewReader("id,address\n1,10.0.0.1\n2,\"::1\"\n")
-	loaded := expect.IsOk(expect.IsSome(conn.Raw()).CopyFromReader("COPY hosts FROM STDIN (FORMAT csv, HEADER)", mut reader))
-	expect.Equal(ref loaded, ref 2)
-
-	var out = bytes.NewBuffer([]byte{})
-	written := expect.IsOk(expect.IsSome(conn.Raw()).CopyTo("COPY (SELECT * FROM hosts ORDER BY id) TO STDOUT (FORMAT csv)", mut out))
-	expect.Equal(ref written, ref 2)
-	expect.EqualText(ref out.String(), "1,10.0.0.1\n2,::1\n")
-
-	var malformed = strings.NewReader("3,not an address\n")
-	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFromReader("COPY hosts FROM STDIN (FORMAT csv)", mut malformed))
-	var wrongWay = strings.NewReader("")
-	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFromReader("COPY hosts TO STDOUT", mut wrongWay))
-	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyTo("SELECT 1", mut out))
-	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM hosts").One<i64>()), ref 2)
-}
-
-// A statement that fails after rows were sent fails One, which reads
-// the result to its end, and NextResult moving past it.
-func TestFailureAfterRows() {
-	db := openTest(sql.Settings{}) ?? return
-	failure := expect.IsErr(db.Query("SELECT 1 / (3 - x) FROM generate_series(1, 5) AS x").One<i64>())
-	expect.Equal(ref failure.Kind(), ref sql.Data)
+	expect.True(expect.IsOk(other.Query("SELECT pg_terminate_backend(CAST(? AS int4))").Bind(ref session).One<bool>()))
+	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
 	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
 }
 
-// An array of a type the driver knows, read as a Value, is its text as
-// the server writes it, element by element and quoted alike.
-func TestArrayAsValue() {
-	db := openTest(sql.Settings{}) ?? return
-	for _, array := range []string{
-		"ARRAY[[1, 2], [3, NULL]]::int4[]",
-		"ARRAY[1.5, 'Infinity', -0.25]::float8[]",
-		"ARRAY[true, false]",
-		"ARRAY[12.50, -0.001]::numeric[]",
-		"ARRAY['a b', '', 'x', 'null', 'c\"d', 'e\\f', '{g}']::text[]",
-		"ARRAY['\\x0102'::bytea]",
-		"ARRAY['f81d4fae-7dec-11d0-a765-00a0c91e6bf6'::uuid]",
-		"ARRAY['2026-01-31'::date, 'infinity']",
-		"'{}'::int8[]",
-		"ARRAY[0.1, 1.5e-7]::float4[]",
-		"ARRAY[1e6, 123456.5e3, 1e15, -2.5e14, 1e-5]::float8[]",
-		"'[0:1]={1,2}'::int4[]",
-		"ARRAY['2000-01-01 05:30:00.25+05:30'::timestamptz, '1999-12-31 23:59:59.000001+00']",
-		"ARRAY['2026-01-31 13:45:30.5'::timestamp, '1999-12-31 23:59:59.999']",
-		"ARRAY['13:45:30.125'::time, '00:00:00']",
-	} {
-		value := expect.IsOk(db.Query(ref ("SELECT " + array)).One<sql.Value>())
-		server := expect.IsOk(db.Query(ref ("SELECT (" + array + ")::text")).One<string>())
-		match value {
-			sql.VarChar(text) => expect.EqualText(ref text, ref server),
-			_ => expect.Fail(ref ("an array was not read as its text: " + array)),
-		}
+// A statement run in a cancelled task says nothing of the connections
+// it finds idle, which the pool keeps.
+func TestCancelledTaskKeepsIdleConnections() {
+	db := openTest(sql.Settings{MaxConns: 3}) ?? return
+	{
+		var first = expect.IsOk(db.Conn())
+		var second = expect.IsOk(db.Conn())
+		var third = expect.IsOk(db.Conn())
+		_ = expect.IsOk(first.Query("SELECT 1").One<i64>())
+		_ = expect.IsOk(second.Query("SELECT 1").One<i64>())
+		_ = expect.IsOk(third.Query("SELECT 1").One<i64>())
 	}
+
+	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
+	var group = task.NewGroup()
+	group.Add(spawn func(shared sql.DB<Conn>) {
+		time.Sleep(50 * time.Millisecond) // cut short, or past the cancel
+		_ = shared.Query("SELECT 1").One<i64>()
+	}(db.Clone()))
+
+	group.Cancel()
+	_ = group.Wait()
+	time.Sleep(200 * time.Millisecond)
+	expect.True(db.Stats().Open >= 2)
 }
 
 // A transaction a program leaves open ends with its hold on the
@@ -543,137 +191,6 @@ func TestTransactionLeftOpen() {
 	_ = expect.IsOk(db.Exec("DROP TABLE left_open").Run())
 }
 
-// COMMIT of a transaction a statement failed in rolls it back, and says
-// so: the server answers it with no error.
-func TestCommitOfFailedTransaction() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var tx = expect.IsOk(db.Begin())
-	_ = expect.IsErr(tx.Query("SELECT 1 / 0").One<i64>())
-	expect.EqualText(expect.IsErr(tx.Commit()).Code(), "25P02")
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
-}
-
-// A connection a Conn gave back, whose session the server then ended,
-// is found dead when it is next taken, and another is opened.
-func TestResetConnectionFoundDead() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	other := openTest(sql.Settings{MaxConns: 1}) ?? return
-	var session i64 = 0
-	{
-		var conn = expect.IsOk(db.Conn())
-		session = expect.IsOk(conn.Query("SELECT pg_backend_pid()").One<i64>())
-	}
-
-	expect.True(expect.IsOk(other.Query("SELECT pg_terminate_backend(CAST(? AS int4))").Bind(ref session).One<bool>()))
-	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
-	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
-}
-
-// What a server sends malformed is a failure and never stops the
-// program: a row of more values than its columns, a value of a negative
-// length, an array of more dimensions than PostgreSQL has or than its
-// bytes hold, and an element that runs past its array.
-func TestMalformedRows() {
-	array := []byte{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 1}
-	var manyDimensions = array.Clone()
-	manyDimensions[0] = 127
-	var missingDimensions = array.Clone()
-	missingDimensions[3] = 6
-	var longElement = array.Clone()
-	longElement.Extend([]byte{127, 0, 0, 0, 0, 0, 0, 1})
-	var negativeElement = array.Clone()
-	negativeElement.Extend([]byte{255, 255, 255, 0, 0, 0, 0, 1})
-	for _, value := range ref [][]byte{manyDimensions, missingDimensions, longElement, negativeElement} {
-		var row = newOutgoing()
-		row.int16(1)
-		row.int32(i32(len(value)))
-		row.raw(value)
-		_ = expect.IsErr(readPlayedRow(row.bytes))
-	}
-
-	var extra = newOutgoing()
-	extra.int16(2)
-	extra.int32(0)
-	extra.int32(0)
-	_ = expect.IsErr(readPlayedRow(extra.bytes))
-
-	var negative = newOutgoing()
-	negative.int16(1)
-	negative.int32(-5)
-	_ = expect.IsErr(readPlayedRow(negative.bytes))
-
-	var pastEnd = newOutgoing()
-	pastEnd.int16(2)
-	pastEnd.int32(1000000)
-	pastEnd.int16(0)
-	_ = expect.IsErr(playedServer(pastEnd.bytes, 2).Query("SELECT numbers").EachRow(func(row mut sql.Row<Conn>) Result<(), sql.Error> {
-		_ = row.VarBinary(0)?
-		return Ok(())
-	}))
-
-	var emptyInner = array[:arrayHeaderLength].Clone()
-	emptyInner[3] = 2
-	emptyInner.Extend([]byte{2, 250, 240, 128, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1})
-	_ = expect.IsErr(playedServer(rowOf(emptyInner), 1).Query("SELECT numbers").One<[][]i32>())
-
-	var negativeDimensions = array[:arrayHeaderLength].Clone()
-	for i := 0; i < lengthBytes; i++ {
-		negativeDimensions[i] = 255
-	}
-
-	_ = expect.IsErr(playedServer(rowOf(negativeDimensions), 1).Query("SELECT numbers").One<sql.Value>())
-}
-
-// rowOf returns the body of a row of one value.
-func rowOf(value []byte) []byte {
-	var row = newOutgoing()
-	row.int16(1)
-	row.int32(i32(len(value)))
-	row.raw(ref value)
-	return row.bytes
-}
-
-// playedServer returns a pool over a server the test plays, which
-// answers one statement with a row whose body is row, of columns
-// arrays.
-func playedServer(row []byte, columns int) sql.DB<Conn> {
-	port := rowServer(row, columns)
-	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app port=" + strconv.Itoa(port))))
-	return sql.Open(config, sql.Settings{MaxConns: 1})
-}
-
-// readPlayedRow reads the array of a row whose body is row, from a
-// server the test plays.
-func readPlayedRow(row []byte) Result<[]i32, sql.Error> {
-	return playedServer(row, 1).Query("SELECT numbers").One<[]i32>()
-}
-
-// A statement run in a cancelled task says nothing of the connections
-// it finds idle, which the pool keeps.
-func TestCancelledTaskKeepsIdleConnections() {
-	db := openTest(sql.Settings{MaxConns: 3}) ?? return
-	{
-		var first = expect.IsOk(db.Conn())
-		var second = expect.IsOk(db.Conn())
-		var third = expect.IsOk(db.Conn())
-		_ = expect.IsOk(first.Query("SELECT 1").One<i64>())
-		_ = expect.IsOk(second.Query("SELECT 1").One<i64>())
-		_ = expect.IsOk(third.Query("SELECT 1").One<i64>())
-	}
-
-	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
-	var group = task.NewGroup()
-	group.Add(spawn func(shared sql.DB<Conn>) {
-		time.Sleep(50 * time.Millisecond) // cut short, or past the cancel
-		_ = shared.Query("SELECT 1").One<i64>()
-	}(db.Clone()))
-
-	group.Cancel()
-	_ = group.Wait()
-	time.Sleep(200 * time.Millisecond)
-	expect.True(db.Stats().Open >= 2)
-}
-
 // A transaction a deferred text began is rolled back too.
 func TestDeferredTransactionLeftOpen() {
 	db := openTest(sql.Settings{MaxConns: 1}) ?? return
@@ -690,41 +207,16 @@ func TestDeferredTransactionLeftOpen() {
 	_ = expect.IsOk(db.Exec("DROP TABLE deferred_open").Run())
 }
 
-// With descriptions alone kept, a statement whose table gained a column
-// fails once, with the code the server gives a plan that changed, and
-// runs the next time; the connection is kept.
-func TestDescriptionOfChangedTable() {
-	var config = testConfig() ?? return
-	config.StatementCache = CacheDescribe
-	db := sql.Open(config, sql.Settings{MaxConns: 1})
-	other := openTest(sql.Settings{MaxConns: 1}) ?? return
-	_ = expect.IsOk(other.Exec("DROP TABLE IF EXISTS widened").Run())
-	_ = expect.IsOk(other.Exec("CREATE TABLE widened (id int8)").Run())
-	_ = expect.IsOk(other.Exec("INSERT INTO widened VALUES (7)").Run())
-	session := expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>())
-	expect.Equal(ref expect.IsOk(db.Query("SELECT * FROM widened").One<i64>()), ref 7)
-	_ = expect.IsOk(other.Exec("ALTER TABLE widened ADD COLUMN more int8 DEFAULT 8").Run())
-	expect.EqualText(expect.IsErr(db.Query("SELECT * FROM widened").One<i64>()).Code(), "0A000")
-	expect.Equal(ref expect.IsErr(db.Query("SELECT * FROM widened").One<i64>()).Kind(), ref sql.Mapping) // two columns now, read into one value
-	expect.Equal(ref expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>()), ref session)
-	_ = expect.IsOk(other.Exec("DROP TABLE widened").Run())
-}
+// A Unix socket reaches the server, the test role logging in over it.
+func TestUnixSocket() {
+	directory := os.LookupEnv("POSTGRES_TEST_SOCKET") ?? {
+		testing.Skip("no socket to test: set POSTGRES_TEST_SOCKET to a server's socket directory")
+		return
+	}
 
-// A statement the cache gave up is closed before a wait for a
-// notification, not during it.
-func TestWaitAfterStaleStatement() {
-	db := openTest(sql.Settings{MaxConns: 1}) ?? return
-	other := openTest(sql.Settings{MaxConns: 1}) ?? return
-	_ = expect.IsOk(other.Exec("DROP TABLE IF EXISTS stale").Run())
-	_ = expect.IsOk(other.Exec("CREATE TABLE stale (id int8)").Run())
-	var conn = expect.IsOk(db.Conn())
-	_ = expect.IsOk(expect.IsSome(conn.Raw()).Listen("stale_orders"))
-	_ = expect.IsOk(conn.Query("SELECT * FROM stale").Optional<i64>())
-	_ = expect.IsOk(other.Exec("ALTER TABLE stale ADD COLUMN more int8").Run())
-	_ = expect.IsErr(conn.Query("SELECT * FROM stale").Optional<i64>())
-	var raw = expect.IsSome(conn.Raw())
-	expect.IsNone(expect.IsOk(raw.WaitForNotification(50 * time.Millisecond)))
-	_ = expect.IsOk(other.Exec("SELECT pg_notify('stale_orders', 'new')").Run())
-	expect.EqualText(ref expect.IsSome(expect.IsOk(raw.WaitForNotification(5*time.Second))).Payload, "new")
-	_ = expect.IsOk(other.Exec("DROP TABLE stale").Run())
+	var config = testConfig() ?? return
+	config.Host = directory
+	config.HostAddr = ""
+	db := sql.Open(config, sql.Settings{})
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 3").One<i64>()), ref 3)
 }

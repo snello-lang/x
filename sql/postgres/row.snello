@@ -1,0 +1,566 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"encoding/hex"
+	"strconv"
+	"time"
+
+	"sql"
+)
+
+// The messages of a read that finds no value, or none it can give.
+const noColumnMessage = "no such column in the row"
+const noValueMessage = "no value to read here"
+const notArrayMessage = "the value is not an array"
+const deeperArrayMessage = "the array has more dimensions than what it is read into"
+
+// Column moves the reads to column index of the row.
+func (c mut Conn) Column(index int) Result<(), sql.Error> {
+	if index < 0 || index >= len(c.values) {
+		return Err(sql.NewError(sql.Other, noColumnMessage))
+	}
+
+	c.cursor.column = index
+	c.cursor.inArray = false
+	c.cursor.dimensions.Clear()
+	c.cursor.depth = 0
+	c.cursor.advance = false
+	return Ok(())
+}
+
+// IsNull reports whether the value the reads are at is NULL.
+func (c mut Conn) IsNull() bool {
+	if c.atSubArray() {
+		return false
+	}
+
+	return match c.peek() {
+		Some(span) => span.length == nullLength,
+		None => true,
+	}
+}
+
+func (c mut Conn) ReadBoolean() Result<bool, sql.Error> {
+	data, oid := c.take()?
+	if oid == boolType && data.length == 1 {
+		return Ok(c.input[data.start] != 0)
+	}
+
+	value := c.valueAt(data).Text()
+	return match {
+		formatOf(oid) == textFormat && *value == trueText => Ok(true),
+		formatOf(oid) == textFormat && *value == falseText => Ok(false),
+		_ => Err(mismatch(oid, "BOOLEAN")),
+	}
+}
+
+func (c mut Conn) ReadBigInt() Result<i64, sql.Error> {
+	data, oid := c.take()?
+	if n := readInteger(c.valueAt(data), oid) {
+		return Ok(n)
+	}
+
+	return match {
+		oid == numericType => {
+			c.numericToScratch(data)?
+			text := c.scratch.Text()
+			whole, fraction := text.SplitOnce(fractionMark) ?? (text, ref noFraction)
+			if len(fraction.TrimRight(zeroDigit)) > 0 {
+				return Err(sql.MappingError(ref ("the numeric " + text + " has a fraction, which a BIGINT has not")))
+			}
+
+			match strconv.ParseInt(whole, 10) {
+				Ok(n) => Ok(i64(n)),
+				Err(_) => Err(sql.MappingError(ref ("the numeric " + text + " has no BIGINT value: it is too large, or not a number"))),
+			}
+		},
+		formatOf(oid) == textFormat => match strconv.ParseInt(c.valueAt(data).Text(), 10) {
+			Ok(n) => Ok(i64(n)),
+			Err(_) => Err(mismatch(oid, "BIGINT")),
+		},
+		_ => Err(mismatch(oid, "BIGINT")),
+	}
+}
+
+func (c mut Conn) ReadDouble() Result<f64, sql.Error> {
+	data, oid := c.take()?
+	if f := readFloat(c.valueAt(data), oid) {
+		return Ok(f)
+	}
+
+	if oid == numericType {
+		c.numericToScratch(data)?
+		return match strconv.ParseFloat(c.scratch.Text()) {
+			Ok(f) => Ok(f),
+			Err(_) => Err(mismatch(oid, "DOUBLE PRECISION")),
+		}
+	}
+
+	if formatOf(oid) == textFormat {
+		return match strconv.ParseFloat(c.valueAt(data).Text()) {
+			Ok(f) => Ok(f),
+			Err(_) => Err(mismatch(oid, "DOUBLE PRECISION")),
+		}
+	}
+
+	return Err(mismatch(oid, "DOUBLE PRECISION"))
+}
+
+func (c mut Conn) ReadNumeric() Result<ref string, sql.Error> {
+	data, oid := c.take()?
+	match {
+		oid == numericType => c.numericToScratch(data)?,
+		isIntegerType(oid) => {
+			n := readInteger(c.valueAt(data), oid) ?? return Err(mismatch(oid, "NUMERIC"))
+			c.scratch.Clear()
+			_ = strconv.AppendInt(mut c.scratch, int(n), 10)
+		},
+		formatOf(oid) == textFormat => return Ok(c.valueAt(data).Text()),
+		_ => return Err(mismatch(oid, "NUMERIC")),
+	}
+
+	return Ok(c.scratch.Text())
+}
+
+func (c mut Conn) ReadVarChar() Result<ref string, sql.Error> {
+	data, oid := c.take()?
+	match {
+		isTextType(oid) || formatOf(oid) == textFormat => return Ok(c.valueAt(data).Text()),
+		oid == jsonbType && data.length >= 1 => return Ok(c.input[data.start+1 : data.start+data.length].Text()),
+		oid == uuidType => {
+			c.scratch.Clear()
+			if !uuidText(c.input[data.start:data.start+data.length], mut c.scratch) {
+				return Err(protocolError("a uuid's binary form is malformed"))
+			}
+
+			return Ok(c.scratch.Text())
+		},
+		oid == intervalType => {
+			micros, days, months := readInterval(c.valueAt(data)) ?? return Err(protocolError("an interval's binary form is malformed"))
+			c.scratch.Clear()
+			appendIntervalText(mut c.scratch, micros, days, months)
+			return Ok(c.scratch.Text())
+		},
+		_ => return Err(mismatch(oid, "VARCHAR")),
+	}
+}
+
+func (c mut Conn) ReadVarBinary() Result<ref []byte, sql.Error> {
+	data, oid := c.take()?
+	if oid == byteaType {
+		return Ok(c.valueAt(data))
+	}
+
+	if formatOf(oid) != textFormat {
+		return Err(mismatch(oid, "VARBINARY"))
+	}
+
+	hexadecimal := c.input[data.start : data.start+data.length].Text().CutPrefix(hexPrefix) ?? return Err(mismatch(oid, "VARBINARY"))
+	c.scratch.Clear()
+	if hex.AppendDecode(mut c.scratch, hexadecimal.Bytes()).IsErr() {
+		return Err(mismatch(oid, "VARBINARY"))
+	}
+
+	return Ok(ref c.scratch)
+}
+
+func (c mut Conn) ReadDate() Result<time.PlainDate, sql.Error> {
+	data, oid := c.take()?
+	if oid == dateType && data.length == 4 {
+		date := dateOf(getInt32(ref c.input, data.start)) ?? return Err(sql.MappingError("an infinite date has no value of package time"))
+		return Ok(date)
+	}
+
+	if formatOf(oid) != textFormat {
+		return Err(mismatch(oid, "DATE"))
+	}
+
+	c.datesInISO()?
+	date := dateFromText(c.valueAt(data).Text()) ?? return Err(mismatch(oid, "DATE"))
+	return Ok(date)
+}
+
+func (c mut Conn) ReadTime() Result<time.PlainTime, sql.Error> {
+	data, oid := c.take()?
+	micros := match {
+		oid == timeType && data.length == 8 => getInt64(ref c.input, data.start),
+		formatOf(oid) == textFormat => clockFromText(c.valueAt(data).Text()) ?? return Err(mismatch(oid, "TIME")),
+		_ => return Err(mismatch(oid, "TIME")),
+	}
+
+	clock := clockOf(micros) ?? return Err(sql.MappingError("a time of day is out of its range"))
+	return Ok(clock)
+}
+
+func (c mut Conn) ReadTimestamp() Result<time.PlainDateTime, sql.Error> {
+	data, oid := c.take()?
+	micros := c.timestampAt(data, oid, timestampType, "TIMESTAMP")?
+	moment := timestampOf(micros) ?? return Err(sql.MappingError("an infinite timestamp has no value of package time"))
+	return Ok(moment)
+}
+
+func (c mut Conn) ReadTimestampWithTimeZone() Result<time.Time, sql.Error> {
+	data, oid := c.take()?
+	micros := c.timestampAt(data, oid, timestamptzType, "TIMESTAMP WITH TIME ZONE")?
+	instant := instantOf(micros) ?? return Err(sql.MappingError("an infinite timestamp has no value of package time"))
+	return Ok(instant)
+}
+
+func (c mut Conn) ReadIntervalYearToMonth() Result<i64, sql.Error> {
+	data, oid := c.take()?
+	micros, days, months := c.intervalAt(data, oid, "INTERVAL YEAR TO MONTH")?
+	if micros != 0 || days != 0 {
+		return Err(sql.MappingError("the interval holds days or time, which an INTERVAL YEAR TO MONTH has none of"))
+	}
+
+	return Ok(i64(months))
+}
+
+func (c mut Conn) ReadIntervalDayToSecond() Result<time.Duration, sql.Error> {
+	data, oid := c.take()?
+	micros, days, months := c.intervalAt(data, oid, "INTERVAL DAY TO SECOND")?
+	if months != 0 {
+		return Err(sql.MappingError("the interval holds months, which an INTERVAL DAY TO SECOND has none of"))
+	}
+
+	return Ok(durationOf(i64(days), micros))
+}
+
+// ReadValue reads the value the reads are at in the form of sql.Value
+// its type has; a type the standard does not define, a uuid, a json, an
+// interval with both months and time, as its VarChar text.
+func (c mut Conn) ReadValue() Result<sql.Value, sql.Error> {
+	if c.atSubArray() {
+		return Err(sql.MappingError(deeperArrayMessage))
+	}
+
+	span := c.peek() ?? return Err(sql.NewError(sql.Other, noValueMessage))
+	if span.length == nullLength {
+		if c.cursor.inArray {
+			c.cursor.advance = true
+		}
+
+		return Ok(sql.Null)
+	}
+
+	oid := c.currentType()
+	return match {
+		oid == boolType => Ok(sql.Boolean(c.ReadBoolean()?)),
+		isIntegerType(oid) => Ok(sql.BigInt(c.ReadBigInt()?)),
+		oid == float4Type || oid == float8Type => Ok(sql.Double(c.ReadDouble()?)),
+		oid == numericType => Ok(sql.Numeric(c.ReadNumeric()?.Clone())),
+		oid == byteaType => Ok(sql.VarBinary(c.ReadVarBinary()?.Clone())),
+		oid == dateType => Ok(sql.Date(c.ReadDate()?)),
+		oid == timeType => Ok(sql.Time(c.ReadTime()?)),
+		oid == timestampType => Ok(sql.Timestamp(c.ReadTimestamp()?)),
+		oid == timestamptzType => Ok(sql.TimestampWithTimeZone(c.ReadTimestampWithTimeZone()?)),
+		oid == intervalType => c.readIntervalValue(),
+		elementType(oid).IsSome() => {
+			data, _ := c.take()?
+			var text = []byte{}
+			if !appendArrayText(mut text, c.valueAt(data)) {
+				return Err(protocolError("an array's binary form is malformed"))
+			}
+
+			Ok(sql.VarChar(string(text)))
+		},
+		_ => Ok(sql.VarChar(c.ReadVarChar()?.Clone())),
+	}
+}
+
+// ReadArray moves the reads into the array they are at, before its first
+// element, and returns its length.
+func (c mut Conn) ReadArray() Result<int, sql.Error> {
+	if !c.cursor.inArray {
+		var span = c.peek() ?? return Err(sql.NewError(sql.Other, noValueMessage))
+		oid := c.columnType()
+		var element = elementType(oid) ?? textElement
+		if element == textElement && span.length != nullLength {
+			span = c.arrayOfText(span)?
+		}
+
+		if span.length < arrayHeaderLength {
+			return Err(protocolError("an array's binary form is malformed"))
+		}
+
+		dimensions := int(getInt32(ref c.input, span.start))
+		if dimensions < 0 || dimensions > mostDimensions || span.length < arrayHeaderLength+dimensionLength*dimensions {
+			return Err(protocolError("an array's binary form is malformed"))
+		}
+
+		c.cursor.inArray = true
+		c.cursor.array = span
+		c.cursor.element = element
+		c.cursor.dimensions.Clear()
+		c.cursor.at = span.start + arrayHeaderLength + dimensionLength*dimensions
+		var elements = 1
+		for d := 0; d < dimensions; d++ {
+			length := int(getInt32(ref c.input, span.start+arrayHeaderLength+dimensionLength*d))
+			elements *= length
+			if length < 1 || elements > span.length {
+				c.cursor.inArray = false
+				return Err(protocolError("an array's binary form is malformed"))
+			}
+
+			c.cursor.dimensions.Push(length)
+		}
+
+		c.cursor.depth = 1
+		c.cursor.advance = false
+		return Ok(if dimensions == 0 { 0 } else { c.cursor.dimensions[0] })
+	}
+
+	if c.cursor.depth >= len(c.cursor.dimensions) {
+		return Err(sql.MappingError("the array has no more dimensions"))
+	}
+
+	c.cursor.depth += 1
+	return Ok(c.cursor.dimensions[c.cursor.depth-1])
+}
+
+// ReadArrayEnd moves the reads out of the array they are in.
+func (c mut Conn) ReadArrayEnd() Result<(), sql.Error> {
+	if !c.cursor.inArray || c.cursor.depth == 0 {
+		return Err(sql.NewError(sql.Other, "the reads are in no array"))
+	}
+
+	c.cursor.depth -= 1
+	if c.cursor.depth == 0 {
+		c.cursor.inArray = false
+	}
+
+	return Ok(())
+}
+
+// readRow reads a DataRow: where each value lies.
+func (c mut Conn) readRow(m message) Result<(), sql.Error> {
+	var body = m
+	count := int(body.readInt16(ref c.input))
+	c.values.Clear()
+	if count != c.Columns() {
+		if slot := c.currentSlot() {
+			c.cache.forget(slot)
+		}
+
+		return Err(sql.DatabaseError(planChangedCode, "the statement's columns have changed since it was described"))
+	}
+
+	for i := 0; i < count; i++ {
+		if body.at+lengthBytes > body.end {
+			return Err(c.loseWith(protocolError("a row's values run past its end")))
+		}
+
+		length := int(body.readInt32(ref c.input))
+		if length < nullLength || length > body.end-body.at {
+			return Err(c.loseWith(protocolError("a value's length is malformed")))
+		}
+
+		c.values.Push(valueSpan{start: body.at, length: length})
+		body.at += max(length, 0)
+	}
+
+	c.cursor.column = 0
+	c.cursor.inArray = false
+	c.cursor.depth = 0
+	c.cursor.advance = false
+	return Ok(())
+}
+
+// peek returns where the value the reads are at lies, the column's or
+// the array's next element, without moving past it, or None past the
+// last and for an element whose length is malformed.
+func (c mut Conn) peek() valueSpan? {
+	if !c.cursor.inArray {
+		if c.cursor.column < 0 || c.cursor.column >= len(c.values) {
+			return None
+		}
+
+		return Some(c.values[c.cursor.column])
+	}
+
+	end := c.cursor.array.start + c.cursor.array.length
+	if c.cursor.advance {
+		length := int(getInt32(ref c.input, c.cursor.at))
+		c.cursor.at += lengthBytes + max(length, 0)
+		c.cursor.advance = false
+	}
+
+	start := c.cursor.at + lengthBytes
+	if start > end {
+		return None
+	}
+
+	length := int(getInt32(ref c.input, c.cursor.at))
+	if length < nullLength || start+length > end {
+		return None
+	}
+
+	return Some(valueSpan{start: start, length: length})
+}
+
+// take returns where the value the reads are at lies, and its type, and
+// moves past it when it is an array's element; NULL is refused.
+func (c mut Conn) take() Result<(valueSpan, u32), sql.Error> {
+	if c.atSubArray() {
+		return Err(sql.MappingError(deeperArrayMessage))
+	}
+
+	span := c.peek() ?? return Err(sql.NewError(sql.Other, noValueMessage))
+	if span.length == nullLength {
+		return Err(sql.MappingError("NULL read as a value"))
+	}
+
+	if c.cursor.inArray {
+		c.cursor.advance = true
+	}
+
+	return Ok((span, c.currentType()))
+}
+
+// atSubArray reports whether the reads are at an array within the array
+// they are in, which is never NULL and is no value to read.
+func (c ref Conn) atSubArray() bool {
+	return c.cursor.inArray && c.cursor.depth < len(c.cursor.dimensions)
+}
+
+// currentType returns the type of the value the reads are at.
+func (c ref Conn) currentType() u32 {
+	if c.cursor.inArray {
+		return c.cursor.element
+	}
+
+	return c.columnType()
+}
+
+// columnType returns the type of the column the reads are at.
+func (c ref Conn) columnType() u32 {
+	return match c.currentSlot() {
+		Some(slot) => c.cache.entries[slot].description.columns[c.cursor.column].oid,
+		None => 0,
+	}
+}
+
+// valueAt returns the bytes of the value at data, lent from the input.
+func (keep c ref Conn) valueAt(data valueSpan) ref []byte {
+	return c.input[data.start : data.start+data.length]
+}
+
+// numericToScratch writes the text of the numeric at data, in binary,
+// into the scratch buffer.
+func (c mut Conn) numericToScratch(data valueSpan) Result<(), sql.Error> {
+	c.scratch.Clear()
+	if !numericText(c.input[data.start:data.start+data.length], mut c.scratch) {
+		return Err(protocolError("a numeric's binary form is malformed"))
+	}
+
+	return Ok(())
+}
+
+// timestampAt reads the timestamp at data, of type oid, in the binary
+// form of binaryType or as its text in the ISO DateStyle, as the
+// microseconds since PostgreSQL's epoch.
+func (c ref Conn) timestampAt(data valueSpan, oid u32, binaryType u32, wanted ref string) Result<i64, sql.Error> {
+	if oid == binaryType && data.length == 8 {
+		return Ok(getInt64(ref c.input, data.start))
+	}
+
+	if formatOf(oid) != textFormat {
+		return Err(mismatch(oid, wanted))
+	}
+
+	c.datesInISO()?
+	micros := timestampFromText(c.valueAt(data).Text()) ?? return Err(mismatch(oid, wanted))
+	return Ok(micros)
+}
+
+// intervalAt reads the interval at data, of type oid, in binary or as
+// its text, as the microseconds, the days and the months it holds.
+func (c ref Conn) intervalAt(data valueSpan, oid u32, wanted ref string) Result<(i64, i32, i32), sql.Error> {
+	value := c.input[data.start : data.start+data.length]
+	if formatOf(oid) == textFormat {
+		interval := intervalFromText(value.Text()) ?? return Err(mismatch(oid, wanted))
+		return Ok((interval.Microseconds, interval.Days, interval.Months))
+	}
+
+	if oid != intervalType {
+		return Err(mismatch(oid, wanted))
+	}
+
+	return match readInterval(value) {
+		Some(value) => Ok(value),
+		None => Err(protocolError("an interval's binary form is malformed")),
+	}
+}
+
+// readIntervalValue reads an interval as the standard's interval it is,
+// months alone or time alone, or as its ISO 8601 text when it holds
+// days, which a Duration cannot tell from 24 hours, or months and time.
+func (c mut Conn) readIntervalValue() Result<sql.Value, sql.Error> {
+	data, _ := c.take()?
+	micros, days, months := readInterval(c.input[data.start : data.start+data.length]) ?? return Err(protocolError("an interval's binary form is malformed"))
+	return match {
+		days == 0 && micros == 0 => Ok(sql.IntervalYearToMonth(i64(months))),
+		months == 0 && days == 0 => Ok(sql.IntervalDayToSecond(durationOf(0, micros))),
+		_ => Ok(sql.VarChar(intervalText(micros, days, months))),
+	}
+}
+
+// arrayOfText turns the text of the array at span, of a type the driver
+// does not know, into the binary form the array's reads walk, written
+// past the bytes read, where only the next message's read reaches; it
+// returns where that form lies, which the cursor walks.
+func (c mut Conn) arrayOfText(span valueSpan) Result<valueSpan, sql.Error> {
+	if !arrayFromText(c.input[span.start:span.start+span.length], mut c.arrayText) {
+		return Err(sql.MappingError(notArrayMessage))
+	}
+
+	start := c.filled
+	length := len(c.arrayText)
+	c.grow(start + length)
+	for i := 0; i < length; i++ {
+		c.input[start+i] = c.arrayText[i]
+	}
+
+	return Ok(valueSpan{start: start, length: length})
+}
+
+// datesInISO checks the server writes the text of dates and times in
+// the ISO DateStyle, the one whose text the driver reads.
+func (c ref Conn) datesInISO() Result<(), sql.Error> {
+	style := c.Parameter(dateStyleParameter) ?? return Ok(())
+	if style.HasPrefix(isoDateStyle) {
+		return Ok(())
+	}
+
+	return Err(sql.MappingError(ref ("the server writes dates in the DateStyle " + style + ", and the driver reads their text in ISO alone")))
+}
+
+// A valueSpan is where a value of a row lies in the input, and its
+// length, nullLength for NULL.
+struct valueSpan {
+	start  int
+	length int
+}
+
+// A cursor is where reads are: a column of the row, and within an
+// array, its element type, the lengths of its dimensions, how deep the
+// reads are in it, and where its next element lies.
+struct cursor {
+	column     int
+	inArray    bool
+	array      valueSpan // the binary form of the array the reads are in
+	element    u32
+	dimensions []int
+	depth      int
+	at         int
+	advance    bool
+}
+
+// mismatch returns the failure of a read of a column of another type.
+func mismatch(oid u32, wanted ref string) sql.Error {
+	return sql.MappingError(ref ("a value of type " + typeName(oid) + " read as " + wanted))
+}

@@ -1,0 +1,88 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"time"
+
+	"sql"
+)
+
+// A Notification is what a NOTIFY sent on a channel the connection
+// listens on: the server process that sent it, the channel, and the
+// payload, empty when none was given.
+struct Notification impl Clone {
+	ProcessID i32
+	Channel   string
+	Payload   string
+}
+
+// Listen asks the server for the notifications of channel, which is
+// quoted as an identifier: Listen("orders") listens on orders, as
+// LISTEN orders does. NOTIFY is a statement like any other:
+//
+//	db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind(ref payload).Run()?
+func (c mut Conn) Listen(channel ref string) Result<(), sql.Error> {
+	return c.run(ref ("LISTEN " + quoteIdentifier(channel)))
+}
+
+// Unlisten stops the notifications of channel.
+func (c mut Conn) Unlisten(channel ref string) Result<(), sql.Error> {
+	return c.run(ref ("UNLISTEN " + quoteIdentifier(channel)))
+}
+
+// WaitForNotification returns the next notification of a channel the
+// connection listens on: one received already, during a statement or an
+// earlier wait, or the next the server sends, waiting at most timeout,
+// and as long as the task does for a timeout of 0. It returns None when
+// the time passes first, and the connection is still usable. What is
+// left of the results of the statements sent is read and dropped first.
+func (c mut Conn) WaitForNotification(timeout time.Duration) Result<Notification?, sql.Error> {
+	if notification := c.notifications.PopFront() {
+		return Ok(Some(notification))
+	}
+
+	c.idleFor("a notification is waited for")?
+	if timeout > 0 && c.socket.SetReadDeadline(time.Now().Add(timeout)).IsErr() {
+		return Err(c.loseWith(protocolError("the socket takes no deadline")))
+	}
+
+	outcome := c.awaitNotification()
+	if timeout > 0 {
+		_ = c.socket.SetReadDeadline(time.Time{})
+	}
+
+	return outcome
+}
+
+// awaitNotification reads what the server sends while the connection
+// is idle until a notification comes, or None when the read deadline
+// passes; a FATAL error ends the connection.
+func (c mut Conn) awaitNotification() Result<Notification?, sql.Error> {
+	for c.notifications.Len() == 0 {
+		m := match c.readWhole() {
+			Ok(m) => m,
+			Err(e) => {
+				if e.Kind() == sql.TimedOut && !c.lost {
+					return Ok(None)
+				}
+
+				return Err(e)
+			},
+		}
+
+		if c.readAsync(m) {
+			continue
+		}
+
+		if m.kind == errorMessage {
+			return Err(c.serverFailure(m))
+		}
+
+		return Err(c.loseWith(protocolError("a message came while the connection waited for a notification")))
+	}
+
+	return Ok(c.notifications.PopFront())
+}

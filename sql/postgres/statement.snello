@@ -1,0 +1,503 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"strconv"
+
+	"sql"
+)
+
+// The other statement the tag of a ROLLBACK is expected of, and the code
+// of a statement in a transaction that failed.
+const abortStatement = "ABORT"
+const failedTransactionCode = "25P02"
+
+// The messages of a statement that cannot run, or did not.
+const abortedMessage = "an earlier statement of the pipeline failed"
+const rolledBackMessage = "the transaction was rolled back: a statement in it had failed"
+const tooFewArguments = "fewer arguments than the statement has parameters"
+
+// Statement begins a statement: what is left of the results before it
+// is read and dropped, and the statement is found in the cache, or kept
+// to be described before it is sent.
+func (c mut Conn) Statement(text ref string) Result<(), sql.Error> {
+	c.settle()?
+	if c.building.IsSome() {
+		c.building = None
+	}
+
+	start := len(c.output.bytes)
+	if c.mode != DescribeExec {
+		if slot := c.cache.find(text) {
+			c.cache.entries[slot].pins += 1
+			c.building = Some(building{slot: Some(slot), key: "", text: "", recorded: []argument{}, start: start, formatsAt: 0, param: 0, array: None, copying: None})
+			c.beginBind(slot)
+			return Ok(())
+		}
+	}
+
+	translated, _ := translate(text)
+	if len(translated) > longestText {
+		return Err(sql.NewError(sql.Data, tooLongMessage))
+	}
+
+	c.building = Some(building{slot: None, key: text.Clone(), text: translated, recorded: []argument{}, start: start, formatsAt: 0, param: 0, array: None, copying: None})
+	return Ok(())
+}
+
+// Execute queues the statement begun.
+func (c mut Conn) Execute() Result<(), sql.Error> {
+	var built = take(mut c.building) ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	match built.slot {
+		Some(slot) => {
+			if built.param != len(c.cache.entries[slot].description.parameters) {
+				c.cache.entries[slot].pins -= 1
+				c.output.bytes.Truncate(built.start)
+				return Err(sql.NewError(sql.Data, tooFewArguments))
+			}
+
+			c.endBind(slot)
+			if c.output.tooLong {
+				c.cache.entries[slot].pins -= 1
+				c.output.bytes.Truncate(built.start)
+				c.output.tooLong = false
+				return Err(sql.NewError(sql.Data, tooLongMessage))
+			}
+
+			c.queue.Push(queued{slot: Some(slot), key: "", text: "", recorded: []argument{}, start: built.start, end: len(c.output.bytes)})
+		},
+		None => c.queue.Push(queued{slot: None, key: built.key, text: built.text, recorded: built.recorded, start: built.start, end: built.start}),
+	}
+
+	return Ok(())
+}
+
+// Send sends the queued statements, as far as it can in one write: up
+// to the first statement not yet described after the first one, which
+// is described when its turn comes, once the statements before it have
+// run, so that a statement may use a table an earlier one made. A
+// batch of statements already described is one write and one round
+// trip.
+func (c mut Conn) Send() Result<(), sql.Error> {
+	var spare = replace(mut c.results, []queued{})
+	spare.Clear()
+	c.results = replace(mut c.queue, spare)
+	c.next = 0
+	c.sentUpTo = 0
+	c.inResult = false
+	c.aborted = false
+	return c.sendSegment()
+}
+
+// NextResult moves to the next statement's result, failing with that
+// statement's failure, or false when every statement's result was read.
+func (c mut Conn) NextResult() Result<bool, sql.Error> {
+	c.dropAnswers()?
+	if c.inResult {
+		c.skipRows()?
+	}
+
+	if c.next >= len(c.results) {
+		c.finishPipeline()?
+		return Ok(false)
+	}
+
+	at := c.next
+	c.next += 1
+	if c.aborted {
+		return Err(sql.NewError(sql.Other, abortedMessage))
+	}
+
+	if at >= c.sentUpTo {
+		c.readReady()?
+		match c.sendSegment() {
+			Ok(_) => {},
+			Err(e) => {
+				c.aborted = true
+				return Err(e)
+			},
+		}
+	}
+
+	for {
+		m := c.readMessage()?
+		match {
+			m.kind == parseCompleteMessage || m.kind == closeCompleteMessage => continue,
+			m.kind == bindCompleteMessage => {
+				c.inResult = true
+				c.affected = None
+				c.values.Clear()
+				return Ok(true)
+			},
+			m.kind == errorMessage => return Err(c.failStatement(m, at)),
+			_ => return Err(c.loseWith(protocolError("a statement's result began with no BindComplete"))),
+		}
+	}
+}
+
+// Columns returns the number of the current result's columns.
+func (c ref Conn) Columns() int {
+	return match c.currentSlot() {
+		Some(slot) => len(c.cache.entries[slot].description.columns),
+		None => 0,
+	}
+}
+
+// ColumnName returns the name of column index of the current result.
+func (c ref Conn) ColumnName(index int) ref string {
+	return match c.currentSlot() {
+		Some(slot) => ref c.cache.entries[slot].description.columns[index].name,
+		None => c.scratch[0:0].Text(),
+	}
+}
+
+// ColumnTypeName returns the name PostgreSQL gives the type of column
+// index.
+func (c ref Conn) ColumnTypeName(index int) ref string {
+	return match c.currentSlot() {
+		Some(slot) => ref c.cache.entries[slot].description.columns[index].typeName,
+		None => c.scratch[0:0].Text(),
+	}
+}
+
+// NextRow moves to the current result's next row, or says it has no
+// more; its end gives the rows it affected.
+func (c mut Conn) NextRow() Result<bool, sql.Error> {
+	if !c.inResult {
+		return Ok(false)
+	}
+
+	m := c.readMessage()?
+	match {
+		m.kind == dataRowMessage => {
+			c.readRow(m)?
+			return Ok(true)
+		},
+		m.kind == commandCompleteMessage => {
+			c.affected = rowsInTag(ref c.input, m)
+			refused := c.refusedCommit(m)
+			c.endResult()?
+			if failure := refused {
+				return Err(failure)
+			}
+
+			return Ok(false)
+		},
+		m.kind == emptyQueryMessage || m.kind == portalSuspendedMessage => {
+			c.endResult()?
+			return Ok(false)
+		},
+		m.kind == errorMessage => return Err(c.failStatement(m, c.next-1)),
+		_ => return Err(c.loseWith(protocolError("a row was expected"))),
+	}
+}
+
+// RowsAffected returns the rows the current result affected, from its
+// command tag.
+func (c ref Conn) RowsAffected() i64? {
+	return c.affected
+}
+
+// sendSegment sends the statements from sentUpTo on: each found in the
+// cache, or described now when it is the segment's first, its arguments
+// encoded once its parameters' types are known; the segment ends before
+// the next statement not yet described, with one Sync.
+func (c mut Conn) sendSegment() Result<(), sql.Error> {
+	var pipeline = replace(mut c.pipeline, newOutgoing())
+	pipeline.clear()
+	c.writeAhead(mut pipeline)
+	var first = true
+	for c.sentUpTo < len(c.results) {
+		at := c.sentUpTo
+		if c.results[at].slot.IsNone() && c.mode != DescribeExec {
+			if slot := c.cache.find(ref c.results[at].key) {
+				c.cache.entries[slot].pins += 1
+				c.results[at].slot = Some(slot)
+			}
+		}
+
+		if c.results[at].slot.IsNone() {
+			if !first {
+				break
+			}
+
+			c.write(ref pipeline)?
+			pipeline.clear()
+			c.describe(at)?
+		}
+
+		if c.results[at].start == c.results[at].end {
+			c.encodeRecorded(at)?
+			if c.output.tooLong {
+				return Err(sql.NewError(sql.Data, tooLongMessage))
+			}
+		}
+
+		slot := c.results[at].slot ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+		if !c.cache.entries[slot].description.prepared {
+			writeParse(mut pipeline, "", ref c.cache.entries[slot].description.text)
+		}
+
+		pipeline.raw(c.output.bytes[c.results[at].start:c.results[at].end])
+		c.sentUpTo += 1
+		first = false
+	}
+
+	pipeline.begin(syncMessage)
+	pipeline.end()
+	outcome := c.write(ref pipeline)
+	c.pipeline = pipeline
+	outcome?
+	c.syncs += 1
+	return Ok(())
+}
+
+// describe describes the statement at at in the results: its Parse,
+// under a name when statements are kept, its Describe and a Sync, and
+// the answer read.
+func (c mut Conn) describe(at int) Result<(), sql.Error> {
+	name := if c.mode == CacheStatement { c.cache.newName() } else { "" }
+	var request = newOutgoing()
+	writeDescribe(mut request, ref name, ref c.results[at].text)
+	c.write(ref request)?
+	c.dropAnswers()?
+	return c.readDescription(at, ref name)
+}
+
+// readDescription reads the answer to a statement's Parse, Describe and
+// Sync, and keeps its description in the cache, the statement pointed
+// at it.
+func (c mut Conn) readDescription(at int, name ref string) Result<(), sql.Error> {
+	var parameters = []u32{}
+	var columns = []column{}
+	var failure sql.Error? = None
+	for {
+		m := c.readMessage()?
+		match {
+			m.kind == parseCompleteMessage || m.kind == closeCompleteMessage || m.kind == noDataMessage => {},
+			m.kind == parameterDescriptionMessage => parameters = c.parameterTypesOf(m),
+			m.kind == rowDescriptionMessage => {
+				var body = m
+				count := int(body.readInt16(ref c.input))
+				for i := 0; i < count; i++ {
+					columnName := body.readCString(ref c.input).Clone()
+					_ = body.readInt32(ref c.input)
+					_ = body.readInt16(ref c.input)
+					oid := u32(body.readInt32(ref c.input))
+					_ = body.readInt16(ref c.input)
+					_ = body.readInt32(ref c.input)
+					_ = body.readInt16(ref c.input)
+					columns.Push(column{name: columnName, oid: oid, format: formatOf(oid), typeName: typeName(oid)})
+				}
+			},
+			m.kind == errorMessage => {
+				failure = Some(c.serverFailure(m))
+			},
+			m.kind == readyMessage => break,
+			_ => return Err(c.loseWith(protocolError("a statement's description held an unexpected message"))),
+		}
+	}
+
+	if failure := failure {
+		return Err(failure)
+	}
+
+	description := description{text: c.results[at].text.Clone(), name: name.Clone(), parameters: parameters, columns: columns, prepared: c.mode == CacheStatement}
+	slot := c.cache.add(ref c.results[at].key, description)
+	c.cache.entries[slot].pins += 1
+	c.cache.entries[slot].stale = c.mode == DescribeExec
+	c.results[at].slot = Some(slot)
+	return Ok(())
+}
+
+// parameterTypesOf reads the types a ParameterDescription gives.
+func (c ref Conn) parameterTypesOf(m message) []u32 {
+	var body = m
+	count := int(body.readInt16(ref c.input))
+	types := []u32{}
+	for i := 0; i < count; i++ {
+		types.Push(u32(body.readInt32(ref c.input)))
+	}
+
+	return types
+}
+
+// readReady reads the ReadyForQuery of every Sync sent.
+func (c mut Conn) readReady() Result<(), sql.Error> {
+	for c.syncs > 0 {
+		m := c.readMessage()?
+		if m.kind == readyMessage {
+			c.syncs -= 1
+		}
+	}
+
+	return Ok(())
+}
+
+// refusedCommit returns the failure of a COMMIT the server answered by
+// rolling back, as it answers one of a transaction a statement failed
+// in: a ROLLBACK's tag for a text that asks for none. It returns None
+// for every other answer.
+func (c ref Conn) refusedCommit(m message) sql.Error? {
+	var body = m
+	if *body.readCString(ref c.input) != rollbackStatement {
+		return None
+	}
+
+	slot := c.currentSlot()?
+	text := c.cache.entries[slot].description.text.ToUpper()
+	if text.Contains(rollbackStatement) || text.Contains(abortStatement) {
+		return None
+	}
+
+	return Some(sql.DatabaseError(failedTransactionCode, rolledBackMessage))
+}
+
+// skipRows reads and drops the rest of the current result's rows.
+func (c mut Conn) skipRows() Result<(), sql.Error> {
+	for c.inResult {
+		m := c.readMessage()?
+		match {
+			m.kind == dataRowMessage => {},
+			m.kind == commandCompleteMessage => {
+				c.inResult = false
+				if failure := c.refusedCommit(m) {
+					return Err(failure)
+				}
+			},
+			m.kind == emptyQueryMessage || m.kind == portalSuspendedMessage => c.inResult = false,
+			m.kind == errorMessage => return Err(c.failStatement(m, c.next-1)),
+			_ => return Err(c.loseWith(protocolError("a row was expected"))),
+		}
+	}
+
+	return Ok(())
+}
+
+// endResult ends the current result, and the pipeline after its last.
+func (c mut Conn) endResult() Result<(), sql.Error> {
+	c.inResult = false
+	if c.next >= len(c.results) {
+		c.finishPipeline()?
+	}
+
+	return Ok(())
+}
+
+// finishPipeline reads the pipeline's ReadyForQuery, so that the
+// connection is ready for its next statement.
+func (c mut Conn) finishPipeline() Result<(), sql.Error> {
+	c.readReady()?
+
+	c.unpinResults()
+	return Ok(())
+}
+
+// failStatement reads a statement's ErrorResponse: the pipeline's later
+// statements did not run; a statement the server no longer takes, or
+// any that fails while only descriptions are kept, whose description a
+// changed schema may have made stale, is forgotten by the cache, to be
+// described again; a fatal one loses the connection.
+func (c mut Conn) failStatement(m message, at int) sql.Error {
+	failure := c.serverFailure(m)
+	c.inResult = false
+	c.aborted = true
+	code := failure.Code()
+	if c.mode == CacheDescribe || *code == planChangedCode || *code == statementGoneCode {
+		if at >= 0 && at < len(c.results) {
+			if slot := c.results[at].slot {
+				c.cache.forget(slot)
+			}
+		}
+	}
+
+	return failure
+}
+
+// unpinResults lets the cache give up the entries of statements whose
+// results are read, and forgets them.
+func (c mut Conn) unpinResults() {
+	for i := 0; i < len(c.results); i++ {
+		if slot := c.results[i].slot {
+			c.cache.entries[slot].pins -= 1
+		}
+	}
+
+	c.results.Clear()
+	c.next = 0
+}
+
+// currentSlot returns the cache entry of the result being read.
+func (c ref Conn) currentSlot() int? {
+	if c.next == 0 || c.next > len(c.results) {
+		return None
+	}
+
+	return c.results[c.next-1].slot
+}
+
+// A building is the statement being given its arguments: its entry in
+// the cache when it is described, or its text and its arguments kept
+// until it is, and where its Bind message is in the output.
+struct building {
+	slot      int?
+	key       string
+	text      string
+	recorded  []argument
+	start     int
+	formatsAt int
+	param     int
+	array     arrayWriter?
+	copying   ([]u32)?     // the column types of a COPY row being written
+}
+
+// A queued is a statement executed: its entry, or its text and its
+// arguments while it is not described, and where its messages are in
+// the output.
+struct queued {
+	slot     int?
+	key      string
+	text     string
+	recorded []argument
+	start    int
+	end      int
+}
+
+// writeParse writes the Parse of text under name, the unnamed statement
+// for an empty name, its parameters' types left to the server.
+func writeParse(out mut outgoing, name ref string, text ref string) {
+	out.begin(parseMessage)
+	out.cString(name)
+	out.cString(text)
+	out.int16(0)
+	out.end()
+}
+
+// writeDescribe writes the Parse of text under name, the Describe of
+// the statement, and a Sync, which describe a statement in one round
+// trip.
+func writeDescribe(out mut outgoing, name ref string, text ref string) {
+	writeParse(out, name, text)
+	out.begin(describeMessage)
+	out.byte(statementTarget)
+	out.cString(name)
+	out.end()
+	out.begin(syncMessage)
+	out.end()
+}
+
+// rowsInTag returns the rows a command tag counts, its last word, as
+// INSERT 0 5, UPDATE 3 and SELECT 2 write it, or None for a tag that
+// counts none.
+func rowsInTag(input ref []byte, m message) i64? {
+	var body = m
+	tag := body.readCString(input)
+	space := tag.LastIndex(" ") ?? return None
+	return match strconv.ParseInt(tag[space+1:], 10) {
+		Ok(n) => Some(i64(n)),
+		Err(_) => None,
+	}
+}

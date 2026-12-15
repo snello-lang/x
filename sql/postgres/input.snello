@@ -1,0 +1,127 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"io"
+
+	"sql"
+)
+
+// The bytes a connection reads into first; its input grows
+// to the largest message it reads.
+const initialInput = 8192
+
+// readMessage reads the next message the server sends, reading the
+// socket as it must; a notice is written to the notices' logger, a
+// setting the server reports is kept, and a notification is queued for
+// WaitForNotification, kept until it is taken or the session is reset.
+func (c mut Conn) readMessage() Result<message, sql.Error> {
+	for {
+		m := c.readWhole()?
+		if !c.readAsync(m) {
+			return Ok(m)
+		}
+	}
+}
+
+// readWhole reads the next message whole, and keeps the transaction
+// status a ReadyForQuery gives.
+func (c mut Conn) readWhole() Result<message, sql.Error> {
+	c.fill(headerLength)?
+	kind := c.input[c.read]
+	length := int(getInt32(ref c.input, c.read+1))
+	if length < lengthBytes || length-lengthBytes > largestMessage {
+		return Err(c.loseWith(protocolError("a message's length is malformed")))
+	}
+
+	c.fill(1 + length)?
+	m := message{kind: kind, start: c.read + headerLength, end: c.read + 1 + length, at: c.read + headerLength}
+	c.read += 1 + length
+	if kind == readyMessage && m.start < m.end {
+		c.status = c.input[m.start]
+	}
+
+	return Ok(m)
+}
+
+// readAsync takes a message the server sends at any time, a notice, a
+// setting or a notification, and reports whether m was one.
+func (c mut Conn) readAsync(m message) bool {
+	match {
+		m.kind == noticeMessage => {
+			if logger := ref c.notices {
+				logNotice(logger, ref c.input, m)
+			}
+		},
+		m.kind == parameterStatusMessage => c.keepParameter(m),
+		m.kind == notificationMessage => {
+			var body = m
+			processID := body.readInt32(ref c.input)
+			channel := body.readCString(ref c.input).Clone()
+			payload := body.readCString(ref c.input).Clone()
+			c.notifications.PushBack(Notification{ProcessID: processID, Channel: channel, Payload: payload})
+		},
+		_ => return false,
+	}
+
+	return true
+}
+
+// messageBuffered reports whether the next message is in the input
+// whole, so that reading it reads nothing from the socket.
+func (c ref Conn) messageBuffered() bool {
+	return c.filled-c.read >= headerLength && c.filled-c.read >= 1+int(getInt32(ref c.input, c.read+1))
+}
+
+// fill reads the socket until count bytes from where the next message
+// begins are read, moving the unread bytes to the input's start, and
+// growing it, when they would not fit: by doubling, as the bytes come,
+// so that a length alone takes no memory. A read whose deadline passes
+// fails as TimedOut and leaves the connection as it was, the bytes read
+// kept, since a deadline is set only where a wait may end so.
+func (c mut Conn) fill(count int) Result<(), sql.Error> {
+	for c.filled-c.read < count {
+		if len(c.input)-c.read < count {
+			c.compact()
+		}
+
+		if c.filled == len(c.input) {
+			c.grow(min(2*len(c.input), count))
+		}
+
+		match c.socket.Read(mut c.input[c.filled:]) {
+			Ok(0) => return Err(c.loseWith(sql.NewError(sql.ConnectionLost, "postgres: the server closed the connection"))),
+			Ok(read) => c.filled += read,
+			Err(e) => {
+				if e.Kind() == io.TimedOut {
+					return Err(sql.NewError(sql.TimedOut, "postgres: the read's deadline passed"))
+				}
+
+				return Err(c.loseWith(ioFailure(ref e)))
+			},
+		}
+	}
+
+	return Ok(())
+}
+
+// compact moves the bytes not yet read to the input's start.
+func (c mut Conn) compact() {
+	if c.read == 0 {
+		return
+	}
+
+	c.input.CopyWithin(c.read, c.filled)
+	c.filled -= c.read
+	c.read = 0
+}
+
+// grow makes the input at least size bytes.
+func (c mut Conn) grow(size int) {
+	if len(c.input) < size {
+		c.input.Extend(ref make([]byte, size-len(c.input)))
+	}
+}

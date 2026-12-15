@@ -1,0 +1,218 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"strconv"
+	"time"
+
+	"sql"
+)
+
+// A row of a domain over each type the driver reads.
+struct Domains {
+	Count   i64
+	Ratio   f64
+	Yes     bool
+	Day     time.PlainDate
+	At      time.Time
+	Bytes   []byte
+	Moods   []string
+	Classes []string
+	Counts  []i64
+	Nested  [][]string?
+}
+
+// Rows read lent: a text column's bytes straight from the connection.
+func TestEachRowLent() {
+	db := openTest(sql.Settings{}) ?? return
+	var total = 0
+	_ = expect.IsOk(db.Query("SELECT 'row ' || n FROM generate_series(1, 1000) AS n").EachRow(func(row mut sql.Row<Conn>) Result<(), sql.Error> {
+		total += len(row.VarChar(0)?)
+		return Ok(())
+	}))
+
+	expect.Equal(ref total, ref 6893)
+}
+
+// An instant written and read back is the same instant whatever the
+// session's time zone.
+func TestTimeZoneIndependent() {
+	var config = testConfig() ?? return
+	config.RuntimeParams.Push(Parameter{Name: "TimeZone", Value: "Asia/Tokyo"})
+	db := sql.Open(config, sql.Settings{})
+	instant := time.UnixMicro(1773480615250000)
+	expect.Equal(ref expect.IsOk(db.Query("SELECT CAST(? AS timestamptz)").Bind(ref instant).One<time.Time>()), ref instant)
+}
+
+// A domain's value travels as its base type; a type the driver knows
+// only by its own identifier, an enum or regclass, and an array of a
+// domain or of such a type travel as text and are read as the types
+// the program asks for: the oid types in binary, the catalog's names
+// as their names.
+func TestTextForms() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	for _, statement := range []string{
+		"CREATE DOMAIN pg_temp.count4 AS int4 CHECK (VALUE >= 0)",
+		"CREATE DOMAIN pg_temp.ratio AS float8",
+		"CREATE DOMAIN pg_temp.yes AS bool",
+		"CREATE DOMAIN pg_temp.day AS date",
+		"CREATE DOMAIN pg_temp.moment AS timestamptz",
+		"CREATE DOMAIN pg_temp.blob AS bytea",
+		"CREATE DOMAIN pg_temp.label AS text",
+		"CREATE TYPE pg_temp.mood AS ENUM ('calm', 'glad')",
+	} {
+		_ = expect.IsOk(conn.Exec(ref statement).Run())
+	}
+
+	row := expect.IsOk(conn.Query("SELECT 7::pg_temp.count4 AS count, 0.5::pg_temp.ratio AS ratio, true::pg_temp.yes AS yes, '2026-01-31'::pg_temp.day AS day, '2000-01-01 05:30:00+05:30'::pg_temp.moment AS at, '\\x0102'::pg_temp.blob AS bytes, ARRAY['calm', 'glad']::pg_temp.mood[] AS moods, ARRAY['pg_class'::regclass, 'pg_type'::regclass] AS classes, ARRAY[1, 2]::pg_temp.count4[] AS counts, ARRAY[['a b', 'c\"d'], [NULL, '{e}']]::pg_temp.label[] AS nested").One<Domains>())
+	expect.Equal(ref row.Count, ref 7)
+	expect.Equal(ref row.Ratio, ref 0.5)
+	expect.True(row.Yes)
+	expect.Equal(ref row.Day, ref expect.IsSome(time.PlainDate.Of(2026, time.January, 31)))
+	expect.Equal(ref row.At.UnixMicro(), ref epochUnixMicros)
+	expect.EqualSlice(ref row.Bytes, ref []byte{1, 2})
+	expect.EqualSlice(ref row.Moods, ref []string{"calm", "glad"})
+	expect.EqualSlice(ref row.Classes, ref []string{"pg_class", "pg_type"})
+	expect.EqualSlice(ref row.Counts, ref []i64{1, 2})
+	expect.Len(ref row.Nested, 2)
+	expect.EqualSlice(ref row.Nested[0], ref []string?{Some("a b"), Some("c\"d")})
+	expect.EqualSlice(ref row.Nested[1], ref []string?{None, Some("{e}")})
+
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT 'pg_class'::regclass::oid").One<i64>()), ref 1259)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT oid FROM pg_class WHERE oid = ?").Bind(1259).One<i64>()), ref 1259)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT ?::regclass::text").Bind("pg_class").One<string>()), ref "pg_class")
+	_ = expect.IsOk(conn.Query("SELECT xmin FROM pg_class WHERE oid = 1259").One<i64>())
+	_ = expect.IsOk(conn.Query("SELECT cmin FROM pg_class WHERE oid = 1259").One<i64>())
+	expect.True(expect.IsOk(conn.Query("SELECT pg_current_xact_id()").One<i64>()) > 0)
+	_ = expect.IsErr(conn.Query("SELECT 'pg_class'::regclass").One<i64>())
+}
+
+// A NULL element is read as None and moved past, the first element of a
+// sub-array included, which leaves the sub-array itself no NULL.
+func TestArrayNulls() {
+	db := openTest(sql.Settings{}) ?? return
+	grid := expect.IsOk(db.Query("SELECT ARRAY[[NULL, 1], [2, NULL]]::int8[]").One<[][]i64?>())
+	expect.EqualSlice(ref grid[0], ref []i64?{None, Some(1)})
+	expect.EqualSlice(ref grid[1], ref []i64?{Some(2), None})
+	_ = expect.IsErr(db.Query("SELECT ARRAY[[1, 2], [3, 4]]::int8[]").One<[]i64>())
+	values := expect.IsOk(db.Query("SELECT ARRAY[NULL, 'a']::text[]").One<[]sql.Value>())
+	expect.Len(ref values, 2)
+	expect.True(match values[0] {
+		sql.Null() => true,
+		_ => false,
+	})
+}
+
+// An array of a type the driver knows, read as a Value, is its text as
+// the server writes it, element by element and quoted alike.
+func TestArrayAsValue() {
+	db := openTest(sql.Settings{}) ?? return
+	for _, array := range []string{
+		"ARRAY[[1, 2], [3, NULL]]::int4[]",
+		"ARRAY[1.5, 'Infinity', -0.25]::float8[]",
+		"ARRAY[true, false]",
+		"ARRAY[12.50, -0.001]::numeric[]",
+		"ARRAY['a b', '', 'x', 'null', 'c\"d', 'e\\f', '{g}']::text[]",
+		"ARRAY['\\x0102'::bytea]",
+		"ARRAY['f81d4fae-7dec-11d0-a765-00a0c91e6bf6'::uuid]",
+		"ARRAY['2026-01-31'::date, 'infinity']",
+		"'{}'::int8[]",
+		"ARRAY[0.1, 1.5e-7]::float4[]",
+		"ARRAY[1e6, 123456.5e3, 1e15, -2.5e14, 1e-5]::float8[]",
+		"'[0:1]={1,2}'::int4[]",
+		"ARRAY['2000-01-01 05:30:00.25+05:30'::timestamptz, '1999-12-31 23:59:59.000001+00']",
+		"ARRAY['2026-01-31 13:45:30.5'::timestamp, '1999-12-31 23:59:59.999']",
+		"ARRAY['13:45:30.125'::time, '00:00:00']",
+	} {
+		value := expect.IsOk(db.Query(ref ("SELECT " + array)).One<sql.Value>())
+		server := expect.IsOk(db.Query(ref ("SELECT (" + array + ")::text")).One<string>())
+		match value {
+			sql.VarChar(text) => expect.EqualText(ref text, ref server),
+			_ => expect.Fail(ref ("an array was not read as its text: " + array)),
+		}
+	}
+}
+
+// What a server sends malformed is a failure and never stops the
+// program: a row of more values than its columns, a value of a negative
+// length, an array of more dimensions than PostgreSQL has or than its
+// bytes hold, and an element that runs past its array.
+func TestMalformedRows() {
+	array := []byte{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 1}
+	var manyDimensions = array.Clone()
+	manyDimensions[0] = 127
+	var missingDimensions = array.Clone()
+	missingDimensions[3] = 6
+	var longElement = array.Clone()
+	longElement.Extend([]byte{127, 0, 0, 0, 0, 0, 0, 1})
+	var negativeElement = array.Clone()
+	negativeElement.Extend([]byte{255, 255, 255, 0, 0, 0, 0, 1})
+	for _, value := range ref [][]byte{manyDimensions, missingDimensions, longElement, negativeElement} {
+		var row = newOutgoing()
+		row.int16(1)
+		row.int32(i32(len(value)))
+		row.raw(value)
+		_ = expect.IsErr(readPlayedRow(row.bytes))
+	}
+
+	var extra = newOutgoing()
+	extra.int16(2)
+	extra.int32(0)
+	extra.int32(0)
+	_ = expect.IsErr(readPlayedRow(extra.bytes))
+
+	var negative = newOutgoing()
+	negative.int16(1)
+	negative.int32(-5)
+	_ = expect.IsErr(readPlayedRow(negative.bytes))
+
+	var pastEnd = newOutgoing()
+	pastEnd.int16(2)
+	pastEnd.int32(1000000)
+	pastEnd.int16(0)
+	_ = expect.IsErr(playedServer(pastEnd.bytes, 2).Query("SELECT numbers").EachRow(func(row mut sql.Row<Conn>) Result<(), sql.Error> {
+		_ = row.VarBinary(0)?
+		return Ok(())
+	}))
+
+	var emptyInner = array[:arrayHeaderLength].Clone()
+	emptyInner[3] = 2
+	emptyInner.Extend([]byte{2, 250, 240, 128, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1})
+	_ = expect.IsErr(playedServer(rowOf(emptyInner), 1).Query("SELECT numbers").One<[][]i32>())
+
+	var negativeDimensions = array[:arrayHeaderLength].Clone()
+	for i := 0; i < lengthBytes; i++ {
+		negativeDimensions[i] = 255
+	}
+
+	_ = expect.IsErr(playedServer(rowOf(negativeDimensions), 1).Query("SELECT numbers").One<sql.Value>())
+}
+
+// rowOf returns the body of a row of one value.
+func rowOf(value []byte) []byte {
+	var row = newOutgoing()
+	row.int16(1)
+	row.int32(i32(len(value)))
+	row.raw(ref value)
+	return row.bytes
+}
+
+// playedServer returns a pool over a server the test plays, which
+// answers one statement with a row whose body is row, of columns
+// arrays.
+func playedServer(row []byte, columns int) sql.DB<Conn> {
+	port := rowServer(row, columns)
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app port=" + strconv.Itoa(port))))
+	return sql.Open(config, sql.Settings{MaxConns: 1})
+}
+
+// readPlayedRow reads the array of a row whose body is row, from a
+// server the test plays.
+func readPlayedRow(row []byte) Result<[]i32, sql.Error> {
+	return playedServer(row, 1).Query("SELECT numbers").One<[]i32>()
+}

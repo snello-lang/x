@@ -1,0 +1,113 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"strconv"
+
+	"sql"
+)
+
+// ?? is a ? written, so jsonb's operators are reached.
+func TestQuestionMarkOperator() {
+	db := openTest(sql.Settings{}) ?? return
+	has := expect.IsOk(db.Query("SELECT CAST(? AS jsonb) ?? 'a'").Bind("{\"a\":1}").One<bool>())
+	expect.True(has)
+}
+
+// A statement is prepared once per connection and kept; past 512, the
+// least recently used is closed on the server.
+func TestStatementCache() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	for i := 0; i < 3; i++ {
+		_ = expect.IsOk(conn.Query("SELECT 41 + ?").Bind(ref i).One<i64>())
+	}
+
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE 'SELECT 41%'").One<i64>()), ref 1)
+	for i := 0; i < 600; i++ {
+		text := "SELECT " + strconv.Itoa(i) + " + ?"
+		_ = expect.IsOk(conn.Query(ref text).Bind(ref i).One<i64>())
+	}
+
+	prepared := expect.IsOk(conn.Query("SELECT count(*) FROM pg_prepared_statements").One<i64>())
+	expect.True(prepared <= 513)
+}
+
+// The other two modes keep no prepared statement on the server.
+func TestCacheModes() {
+	var config = testConfig() ?? return
+	for _, mode := range []StatementCache{CacheDescribe, DescribeExec} {
+		config.StatementCache = mode
+		db := sql.Open(config.Clone(), sql.Settings{MaxConns: 1})
+		var conn = expect.IsOk(db.Conn())
+		for i := 0; i < 3; i++ {
+			expect.Equal(ref expect.IsOk(conn.Query("SELECT 1 + ?").Bind(ref i).One<i64>()), ref 1+i64(i))
+		}
+
+		expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM pg_prepared_statements").One<i64>()), ref 0)
+	}
+}
+
+// With descriptions alone kept, a statement whose table gained a column
+// fails once, with the code the server gives a plan that changed, and
+// runs the next time; the connection is kept.
+func TestDescriptionOfChangedTable() {
+	var config = testConfig() ?? return
+	config.StatementCache = CacheDescribe
+	db := sql.Open(config, sql.Settings{MaxConns: 1})
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(other.Exec("DROP TABLE IF EXISTS widened").Run())
+	_ = expect.IsOk(other.Exec("CREATE TABLE widened (id int8)").Run())
+	_ = expect.IsOk(other.Exec("INSERT INTO widened VALUES (7)").Run())
+	session := expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>())
+	expect.Equal(ref expect.IsOk(db.Query("SELECT * FROM widened").One<i64>()), ref 7)
+	_ = expect.IsOk(other.Exec("ALTER TABLE widened ADD COLUMN more int8 DEFAULT 8").Run())
+	expect.EqualText(expect.IsErr(db.Query("SELECT * FROM widened").One<i64>()).Code(), "0A000")
+	expect.Equal(ref expect.IsErr(db.Query("SELECT * FROM widened").One<i64>()).Kind(), ref sql.Mapping) // two columns now, read into one value
+	expect.Equal(ref expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>()), ref session)
+	_ = expect.IsOk(other.Exec("DROP TABLE widened").Run())
+}
+
+// A batch's statements run in one round trip; one that fails leaves the
+// statements after it unrun.
+func TestBatches() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var batch = sql.NewBatch()
+	batch.Queue("CREATE TEMPORARY TABLE batched (id INTEGER PRIMARY KEY)")
+	for i := 1; i <= 3; i++ {
+		id := i
+		batch.Queue("INSERT INTO batched VALUES (?)").Bind(ref id)
+	}
+
+	batch.Queue("SELECT count(*) FROM batched")
+	var results = expect.IsOk(db.SendBatch(batch))
+	_ = expect.IsOk(results.Run())
+	for i := 0; i < 3; i++ {
+		expect.Equal(ref expect.IsOk(results.Run()), ref 1)
+	}
+
+	expect.Equal(ref expect.IsOk(results.One<i64>()), ref 3)
+}
+
+// A statement that fails after rows were sent fails One, which reads
+// the result to its end, and NextResult moving past it.
+func TestFailureAfterRows() {
+	db := openTest(sql.Settings{}) ?? return
+	failure := expect.IsErr(db.Query("SELECT 1 / (3 - x) FROM generate_series(1, 5) AS x").One<i64>())
+	expect.Equal(ref failure.Kind(), ref sql.Data)
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+}
+
+// COMMIT of a transaction a statement failed in rolls it back, and says
+// so: the server answers it with no error.
+func TestCommitOfFailedTransaction() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var tx = expect.IsOk(db.Begin())
+	_ = expect.IsErr(tx.Query("SELECT 1 / 0").One<i64>())
+	expect.EqualText(expect.IsErr(tx.Commit()).Code(), "25P02")
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+}

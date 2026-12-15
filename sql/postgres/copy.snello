@@ -1,0 +1,291 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"io"
+	"strconv"
+	"strings"
+
+	"sql"
+)
+
+// The signature binary COPY data begins with, then its flags and the
+// length of its header's extension, none; the field count that ends
+// the data; and the bytes of data sent in each message.
+var copySignature = []byte{'P', 'G', 'C', 'O', 'P', 'Y', '\n', 0xff, '\r', '\n', 0}
+
+const copyTrailer i16 = -1
+const copyChunk = 65536
+
+// The bytes of a RowDescription's field between its name and its type,
+// the table's identifier and the column's number, and after its type,
+// its size, its modifier and its format.
+const columnTypeOffset = 6
+const columnTail = 8
+
+// CopyFrom loads rows into table with COPY in binary and returns the
+// rows loaded: each row's fields go to the columns sql.Columns names,
+// each as Bind gives a value. The rows travel as one stream, with no
+// statement for each, the fastest way into a table, and as one
+// statement: a row that fails leaves the table as it was. table is a
+// name, or schema.name; each name, of the table and of its columns, is
+// folded to lower case, as PostgreSQL folds a name written bare, and
+// quoted. A column of a type the driver has no binary form for is
+// refused before anything is loaded: CopyFromReader loads it from text.
+//
+//	loaded := raw.CopyFrom("items", ref items)?
+func (c mut Conn) CopyFrom<T>(table ref string, rows ref []T) Result<i64, sql.Error> {
+	c.idleFor("a COPY is begun")?
+	columns := sql.Columns<T>()
+	if len(columns) == 0 {
+		return Err(sql.NewError(sql.Data, "postgres: a row of no fields fills no column"))
+	}
+
+	tableName := qualifiedName(table)
+	var selected = "*"
+	var target = tableName.Clone()
+	if len(columns[0]) > 0 {
+		names := []string{}
+		for i := 0; i < len(columns); i++ {
+			names.Push(foldedIdentifier(ref columns[i]))
+		}
+
+		selected = strings.Join(ref names, ", ")
+		target = tableName + " (" + selected + ")"
+	}
+
+	types := c.columnTypes(ref ("SELECT " + selected + " FROM " + tableName))?
+	if len(types) != len(columns) {
+		return Err(sql.NewError(sql.Data, ref ("the table has " + strconv.Itoa(len(types)) + " columns where a row fills " + strconv.Itoa(len(columns)))))
+	}
+
+	for i := 0; i < len(types); i++ {
+		if !isBinaryType(types[i]) && elementType(types[i]).IsNone() {
+			return Err(sql.NewError(sql.Data, ref ("COPY in binary has no form for the column " + columns[i] + " of type " + typeName(types[i]) + ": CopyFromReader loads it from text")))
+		}
+	}
+
+	c.beginCopy(ref ("COPY " + target + " FROM STDIN (FORMAT binary)"), copyInMessage)?
+	c.output.clear()
+	c.output.begin(copyDataMessage)
+	c.output.raw(ref copySignature)
+	c.output.int32(0)
+	c.output.int32(0)
+	fieldCount := i16(len(types))
+	c.building = Some(building{slot: None, key: "", text: "", recorded: []argument{}, start: 0, formatsAt: 0, param: 0, array: None, copying: Some(types)})
+	for i := 0; i < len(rows); i++ {
+		if built := mut c.building {
+			built.param = 0
+		}
+
+		c.output.int16(fieldCount)
+		match sql.WriteRow(c, ref rows[i]) {
+			Ok(_) => {},
+			Err(failure) => return c.failCopy(failure),
+		}
+
+		if len(c.output.bytes) > largestMessage {
+			return c.failCopy(sql.NewError(sql.Data, "a row is longer than the 1 GiB PostgreSQL takes"))
+		}
+
+		if len(c.output.bytes) >= copyChunk {
+			c.output.end()
+			c.writeOutput()?
+			c.output.begin(copyDataMessage)
+		}
+	}
+
+	c.building = None
+	c.output.int16(copyTrailer)
+	c.output.end()
+	c.output.begin(copyDoneMessage)
+	c.output.end()
+	c.writeOutput()?
+	return c.endCopy()
+}
+
+// CopyFromReader runs statement, a COPY ... FROM STDIN, and gives the
+// server what reader holds as its data, in the format the statement
+// names, text, csv or binary, and returns the rows loaded. A failure of
+// the reader ends the COPY, and the table is as it was.
+//
+//	loaded := raw.CopyFromReader("COPY items FROM STDIN (FORMAT csv, HEADER)", mut file)?
+func (c mut Conn) CopyFromReader<R: io.Reader>(statement ref string, reader mut R) Result<i64, sql.Error> {
+	c.idleFor("a COPY is begun")?
+	c.beginCopy(statement, copyInMessage)?
+	var buffer = make([]byte, copyChunk)
+	for {
+		count := match reader.Read(mut buffer) {
+			Ok(n) => n,
+			Err(e) => return c.failCopy(sql.NewError(sql.Other, ref ("postgres: the COPY's data could not be read: " + e.Error()))),
+		}
+
+		if count == 0 {
+			break
+		}
+
+		c.output.clear()
+		c.output.begin(copyDataMessage)
+		c.output.raw(buffer[:count])
+		c.output.end()
+		c.writeOutput()?
+	}
+
+	c.output.begin(copyDoneMessage)
+	c.output.end()
+	c.writeOutput()?
+	return c.endCopy()
+}
+
+// CopyTo runs statement, a COPY ... TO STDOUT, writes the data the
+// server sends to writer, in the format the statement names, and
+// returns the rows written. A failure of the writer is returned once
+// the server has sent the rest, which is dropped.
+//
+//	written := raw.CopyTo("COPY items TO STDOUT (FORMAT csv, HEADER)", mut file)?
+func (c mut Conn) CopyTo<W: io.Writer>(statement ref string, writer mut W) Result<i64, sql.Error> {
+	c.idleFor("a COPY is begun")?
+	c.beginCopy(statement, copyOutMessage)?
+	var failure sql.Error? = None
+	for {
+		m := c.readMessage()?
+		match {
+			m.kind == copyDataMessage => {
+				if failure.IsNone() {
+					match writer.Write(c.input[m.start:m.end]) {
+						Ok(_) => {},
+						Err(e) => failure = Some(sql.NewError(sql.Other, ref ("postgres: the COPY's data could not be written: " + e.Error()))),
+					}
+				}
+			},
+			m.kind == copyDoneMessage => break,
+			m.kind == errorMessage => {
+				refused := c.serverFailure(m)
+				_ = c.endCopy()
+				return Err(refused)
+			},
+			_ => return Err(c.loseWith(protocolError("a message came that a COPY's data does not hold"))),
+		}
+	}
+
+	rows := c.endCopy()?
+	return match failure {
+		Some(e) => Err(e),
+		None => Ok(rows),
+	}
+}
+
+// columnTypes returns the types of the columns of the query text,
+// parsed unnamed and described, with what the session deferred sent
+// ahead: a domain's column is given its base type.
+func (c mut Conn) columnTypes(text ref string) Result<[]u32, sql.Error> {
+	var request = newOutgoing()
+	c.writeAhead(mut request)
+	writeDescribe(mut request, "", text)
+	c.write(ref request)?
+	c.dropAnswers()?
+	var types = []u32{}
+	var failure sql.Error? = None
+	for {
+		m := c.readMessage()?
+		match {
+			m.kind == rowDescriptionMessage => {
+				var body = m
+				count := int(body.readInt16(ref c.input))
+				for i := 0; i < count; i++ {
+					_ = body.readCString(ref c.input)
+					body.at += columnTypeOffset
+					types.Push(u32(body.readInt32(ref c.input)))
+					body.at += columnTail
+				}
+			},
+			m.kind == errorMessage => failure = Some(c.serverFailure(m)),
+			m.kind == readyMessage => break,
+			_ => {},
+		}
+	}
+
+	return match failure {
+		Some(e) => Err(e),
+		None => Ok(types),
+	}
+}
+
+// beginCopy sends statement as a simple query and reads the server's
+// answer up to the start of the COPY, whose kind expected is; a
+// statement that fails, or is no COPY of that direction, is read to its
+// end and refused.
+func (c mut Conn) beginCopy(statement ref string, expected byte) Result<(), sql.Error> {
+	var request = newOutgoing()
+	c.writeAhead(mut request)
+	request.begin(queryMessage)
+	request.cString(statement)
+	request.end()
+	c.write(ref request)?
+	c.dropAnswers()?
+	var failure = sql.NewError(sql.Other, "postgres: the statement is no COPY of the data this call gives or takes")
+	for {
+		m := c.readMessage()?
+		match {
+			m.kind == expected => return Ok(()),
+			m.kind == copyInMessage || m.kind == copyOutMessage => {
+				var refusal = newOutgoing()
+				refusal.begin(copyFailMessage)
+				refusal.cString("the COPY is not of the direction asked for")
+				refusal.end()
+				c.write(ref refusal)?
+			},
+			m.kind == copyDataMessage || m.kind == copyDoneMessage => {},
+			m.kind == errorMessage => failure = c.serverFailure(m),
+			m.kind == readyMessage => return Err(failure),
+			_ => {},
+		}
+	}
+}
+
+// endCopy reads the server's answer to the end of a COPY's data: the
+// rows it loaded, or its failure.
+func (c mut Conn) endCopy() Result<i64, sql.Error> {
+	var rows = i64(0)
+	var failure sql.Error? = None
+	for {
+		m := c.readMessage()?
+		match {
+			m.kind == commandCompleteMessage => rows = rowsInTag(ref c.input, m) ?? 0,
+			m.kind == errorMessage => failure = Some(c.serverFailure(m)),
+			m.kind == readyMessage => break,
+			_ => {},
+		}
+	}
+
+	return match failure {
+		Some(e) => Err(e),
+		None => Ok(rows),
+	}
+}
+
+// failCopy ends a COPY's data with CopyFail, reads the server's answer,
+// and returns failure, why the data ended.
+func (c mut Conn) failCopy(failure sql.Error) Result<i64, sql.Error> {
+	c.building = None
+	c.output.clear()
+	c.output.begin(copyFailMessage)
+	c.output.cString(ref failure.Error())
+	c.output.end()
+	c.writeOutput()?
+	_ = c.endCopy()
+	return Err(failure)
+}
+
+// writeOutput writes the output to the socket and clears it.
+func (c mut Conn) writeOutput() Result<(), sql.Error> {
+	outcome := c.socket.Write(ref c.output.bytes)
+	c.output.clear()
+	return match outcome {
+		Ok(_) => Ok(()),
+		Err(e) => Err(c.loseWith(ioFailure(ref e))),
+	}
+}

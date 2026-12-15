@@ -1,0 +1,110 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"bytes"
+	"expect"
+	"strings"
+	"time"
+
+	"sql"
+)
+
+// A row COPY loads: a field whose name differs from its column only in
+// case, PostgreSQL's types, an array, and NULL.
+struct Stocked {
+	ID    i64
+	Name  string
+	Price sql.Decimal
+	Tags  []string
+	Made  time.Time
+	Note  string?     @sql.Column("remark")
+}
+
+// CopyFrom loads typed rows in binary, many messages of them, into the
+// columns their fields name; a row the server or the mapping refuses
+// leaves the table as it was, and the connection usable; a column of a
+// type with no binary form is refused before anything is sent.
+func TestCopyFrom() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE stocked (id int8 CHECK (id > 0), name text, price numeric, tags text[], made timestamptz, remark text)").Run())
+	made := time.UnixMicro(1700000000000000)
+	rows := []Stocked{
+		Stocked{ID: 1, Name: "lamp", Price: sql.Decimal("12.50"), Tags: []string{"home", "light"}, Made: made, Note: Some("first")},
+		Stocked{ID: 2, Name: "desk", Price: sql.Decimal("-0.001"), Tags: []string{}, Made: made, Note: None},
+	}
+
+	var raw = expect.IsSome(conn.Raw())
+	expect.Equal(ref expect.IsOk(raw.CopyFrom("pg_temp.stocked", ref rows)), ref 2)
+	back := expect.IsOk(conn.Query("SELECT * FROM stocked ORDER BY id").All<Stocked>())
+	expect.Len(ref back, 2)
+	expect.EqualText(ref back[0].Name, "lamp")
+	expect.EqualText(string(ref back[0].Price), "12.50")
+	expect.EqualSlice(ref back[0].Tags, ref []string{"home", "light"})
+	expect.Equal(ref back[0].Made.UnixMicro(), ref made.UnixMicro())
+	expect.True(back[0].Note == Some("first"))
+	expect.True(back[1].Note == None)
+
+	refused := []Stocked{Stocked{ID: 3, Name: "ok", Price: sql.Decimal("1"), Tags: []string{}, Made: made, Note: None}, Stocked{ID: -1, Name: "bad", Price: sql.Decimal("1"), Tags: []string{}, Made: made, Note: None}}
+	failure := expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("stocked", ref refused))
+	expect.Equal(ref failure.Kind(), ref sql.Integrity)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM stocked").One<i64>()), ref 2)
+
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE counts (n int8)").Run())
+	numbers := []i64{}
+	for i := 1; i <= 20000; i++ {
+		numbers.Push(i64(i))
+	}
+
+	expect.Equal(ref expect.IsOk(expect.IsSome(conn.Raw()).CopyFrom("counts", ref numbers)), ref 20000)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT sum(n) FROM counts").One<i64>()), ref 200010000)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT avg(n) FROM counts").One<f64>()), ref 10000.5)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT 12.00::numeric(10, 2)").One<i64>()), ref 12)
+	_ = expect.IsErr(conn.Query("SELECT 12.50::numeric(10, 2)").One<i64>())
+	_ = expect.IsErr(conn.Query("SELECT avg(n) FROM counts").One<i64>())
+	_ = expect.IsErr(conn.Query("SELECT 99999999999999999999::numeric").One<i64>())
+
+	var huge u64 = 18446744073709551615
+	tooLarge := expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("counts", ref []u64{1, huge}))
+	expect.Equal(ref tooLarge.Kind(), ref sql.Data)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM counts").One<i64>()), ref 20000)
+
+	_ = expect.IsOk(conn.Exec("CREATE DOMAIN pg_temp.positive AS int8 CHECK (VALUE > 0)").Run())
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE positives (n pg_temp.positive)").Run())
+	expect.Equal(ref expect.IsOk(expect.IsSome(conn.Raw()).CopyFrom("positives", ref []i64{1, 2})), ref 2)
+
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE hosts (address inet)").Run())
+	unknown := expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("hosts", ref []string{"10.0.0.1"}))
+	expect.Equal(ref unknown.Kind(), ref sql.Data)
+	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFrom("missing", ref numbers))
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT 1").One<i64>()), ref 1)
+}
+
+// CopyFromReader loads the data of a reader in the format its statement
+// names, CopyTo writes a table's in it; a statement that is no COPY of
+// that direction, or a malformed line, is refused and the connection
+// stays usable.
+func TestCopyText() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE hosts (id int8, address inet)").Run())
+	var reader = strings.NewReader("id,address\n1,10.0.0.1\n2,\"::1\"\n")
+	loaded := expect.IsOk(expect.IsSome(conn.Raw()).CopyFromReader("COPY hosts FROM STDIN (FORMAT csv, HEADER)", mut reader))
+	expect.Equal(ref loaded, ref 2)
+
+	var out = bytes.NewBuffer([]byte{})
+	written := expect.IsOk(expect.IsSome(conn.Raw()).CopyTo("COPY (SELECT * FROM hosts ORDER BY id) TO STDOUT (FORMAT csv)", mut out))
+	expect.Equal(ref written, ref 2)
+	expect.EqualText(ref out.String(), "1,10.0.0.1\n2,::1\n")
+
+	var malformed = strings.NewReader("3,not an address\n")
+	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFromReader("COPY hosts FROM STDIN (FORMAT csv)", mut malformed))
+	var wrongWay = strings.NewReader("")
+	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyFromReader("COPY hosts TO STDOUT", mut wrongWay))
+	_ = expect.IsErr(expect.IsSome(conn.Raw()).CopyTo("SELECT 1", mut out))
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM hosts").One<i64>()), ref 2)
+}
