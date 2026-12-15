@@ -31,7 +31,8 @@
 // A Conn, reached through sql.Conn's Raw, gives what PostgreSQL alone
 // has: CopyFrom, CopyFromReader and CopyTo load and read a table in one
 // stream, Listen and WaitForNotification take what NOTIFY sends, and
-// Parameter gives a setting the server reports.
+// Parameter gives a setting the server reports. ExecuteScript runs the
+// statements of a file, a migration's, in one transaction.
 //
 //	var conn = db.Conn()?
 //	if raw := conn.Raw() {

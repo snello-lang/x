@@ -1,0 +1,88 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+
+	"sql"
+)
+
+// A script of every place a semicolon is no statement's end: a string, a
+// quoted name, a comment of each kind and the body of a function.
+const semicolons = `
+-- a comment; with one
+CREATE TEMPORARY TABLE "odd;name" (id int8, note text);
+INSERT INTO "odd;name" VALUES (1, 'one; two'), (2, $$three; four$$);
+/* another; */
+CREATE FUNCTION pg_temp.doubled(n int8) RETURNS int8 LANGUAGE plpgsql AS $body$
+BEGIN
+	n := n * 2;
+	RETURN n;
+END;
+$body$;
+UPDATE "odd;name" SET note = note || ';' WHERE id = pg_temp.doubled(1);
+SELECT * FROM "odd;name"`
+
+// Every statement of a script runs, and its count is returned in order;
+// the connection then takes statements as before.
+func TestExecuteScript() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	affected := expect.IsOk(expect.IsSome(conn.Raw()).ExecuteScript(semicolons))
+	expect.EqualSlice(ref affected, ref []i64{0, 2, 0, 1, 2})
+	expect.EqualText(ref expect.IsOk(conn.Query("SELECT note FROM \"odd;name\" WHERE id = ?").Bind(ref 2).One<string>()), "three; four;")
+	for _, empty := range []string{"", " ; ", "-- nothing"} {
+		expect.Empty(ref expect.IsOk(expect.IsSome(conn.Raw()).ExecuteScript(empty)))
+	}
+}
+
+// A statement that fails undoes those before it and is returned with its
+// code; those after it do not run.
+func TestExecuteScriptFails() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE kept (n int8 UNIQUE)").Run())
+	failure := expect.IsErr(expect.IsSome(conn.Raw()).ExecuteScript("INSERT INTO kept VALUES (1); INSERT INTO kept VALUES (1); INSERT INTO kept VALUES (2)"))
+	expect.EqualText(failure.Code(), "23505")
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM kept").One<i64>()), ref 0)
+
+	_ = expect.IsErr(expect.IsSome(conn.Raw()).ExecuteScript("BEGIN; INSERT INTO kept VALUES (3); COMMIT; SELECT no_such_column"))
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM kept").One<i64>()), ref 1)
+}
+
+// A transaction a script leaves open is ended as the connection goes
+// back to its pool.
+func TestExecuteScriptLeavesTransaction() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	{
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE opened (n int8)").Run())
+		_ = expect.IsOk(expect.IsSome(conn.Raw()).ExecuteScript("BEGIN; INSERT INTO opened VALUES (1)"))
+	}
+
+	expect.True(expect.IsOk(db.Query("SELECT pg_current_xact_id_if_assigned() IS NULL").One<bool>()))
+}
+
+// A COPY from the program fails the script, and one to the program has
+// its data dropped; the connection is usable after either.
+func TestExecuteScriptCopies() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE copied (n int8)").Run())
+	_ = expect.IsErr(expect.IsSome(conn.Raw()).ExecuteScript("INSERT INTO copied VALUES (1); COPY copied FROM STDIN"))
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT count(*) FROM copied").One<i64>()), ref 0)
+	affected := expect.IsOk(expect.IsSome(conn.Raw()).ExecuteScript("INSERT INTO copied VALUES (1), (2); COPY copied TO STDOUT"))
+	expect.EqualSlice(ref affected, ref []i64{2, 2})
+}
+
+// A script with a zero byte is refused before it is sent, since the
+// server would read its text as ended there.
+func TestExecuteScriptZeroByte() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	expect.Equal(ref expect.IsErr(expect.IsSome(conn.Raw()).ExecuteScript("SELECT 1\x00; SELECT 2")).Kind(), ref sql.Data)
+	expect.Equal(ref expect.IsOk(conn.Query("SELECT 1").One<i64>()), ref 1)
+}
