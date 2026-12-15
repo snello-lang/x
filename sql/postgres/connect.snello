@@ -113,7 +113,8 @@ func connectTo(config ref Config, server ref FallbackConfig, kind ref string) Re
 		arrayText: []byte{},
 		notifications: deque.New<Notification>(),
 		unlistening: false,
-		deferred: []string{},
+		deferred: []deferredWork{},
+		status: idleStatus,
 		cache: newStatementCache(),
 		building: None,
 		queue: []queued{},
@@ -145,7 +146,7 @@ func connectTo(config ref Config, server ref FallbackConfig, kind ref string) Re
 
 	startup.byte(terminator)
 	startup.end()
-	conn.write(ref startup.bytes)?
+	conn.write(ref startup)?
 	login(mut conn, config, ref config.passwordFor(server))?
 	checkSession(mut conn, kind)?
 	if config.ConnectTimeout > 0 {
@@ -223,7 +224,7 @@ func login(conn mut Conn, config ref Config, password ref string) Result<(), sql
 						reply.int32(i32(len(first)))
 						reply.text(ref first)
 						reply.end()
-						conn.write(ref reply.bytes)?
+						conn.write(ref reply)?
 						exchange = Some(client)
 					},
 					code == authenticationSASLContinue => {
@@ -234,7 +235,7 @@ func login(conn mut Conn, config ref Config, password ref string) Result<(), sql
 						reply.begin(passwordMessage)
 						reply.text(ref final)
 						reply.end()
-						conn.write(ref reply.bytes)?
+						conn.write(ref reply)?
 						exchange = Some(client)
 					},
 					code == authenticationSASLFinal => {
@@ -289,7 +290,7 @@ func checkSession(conn mut Conn, wanted ref string) Result<(), sql.Error> {
 	for conn.NextRow()? {
 	}
 
-	_ = conn.NextResult()
+	_ = conn.NextResult()?
 	taken := match {
 		*wanted == readWriteSession || *wanted == primarySession => !value,
 		_ => value,
@@ -318,7 +319,7 @@ func sendPassword(conn mut Conn, text ref string) Result<(), sql.Error> {
 	reply.begin(passwordMessage)
 	reply.cString(text)
 	reply.end()
-	return conn.write(ref reply.bytes)
+	return conn.write(ref reply)
 }
 
 // md5Password returns the answer to an MD5 request: md5 followed by the

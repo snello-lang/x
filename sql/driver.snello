@@ -61,9 +61,15 @@ trait Writer: Send {
 // answers without moving: NULL is read, and moved past, with ReadValue,
 // which gives Null.
 //
-// Defer and Reset queue work that runs before the next statement: they
-// do no I/O, so a value dropped in a cancelled task may call them. Alive
-// answers without waiting. Cancel asks the database to stop the
+// Defer, EndTransaction and Reset queue work that runs before the next
+// statement, in the order they were called: they do no I/O, so a value
+// dropped in a cancelled task may call them. EndTransaction rolls back
+// the transaction the session is in, however it was begun, and does
+// nothing in a session that is in none; a driver that learns which only
+// once the results before it are read decides it then. The pool calls
+// it for each connection given back, so that no statement runs in a
+// transaction another left open. Alive answers from what the database
+// has sent already, and asks it nothing. Cancel asks the database to stop the
 // statement the connection is running, by whatever way the database has
 // for it, and is called by the pool's own task, never by the task the
 // statement was cancelled in.
@@ -98,6 +104,7 @@ trait Connection: Writer {
 	func (c mut Self) ReadArrayEnd() Result<(), Error>
 
 	func (c mut Self) Defer(text ref string)
+	func (c mut Self) EndTransaction()
 	func (c mut Self) Reset()
 	func (c mut Self) Alive() bool
 	func (c mut Self) Cancel()

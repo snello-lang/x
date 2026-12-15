@@ -314,7 +314,9 @@ func (p ref pool<C>) release(back *entry<C>, returned time.Time) {
 }
 
 // giveBack gives the lease's connection back as its state says: to the
-// pool when it is healthy, as idle since returned; to the pool's task
+// pool when it is healthy, as idle since returned, with a transaction
+// left open on it to be rolled back before its next statement; to the
+// pool's task
 // when its statement was interrupted, which cancels it on the database,
 // closes it and then frees its slot; and its slot freed when it was
 // lost. A lease is given back once; a second time does nothing.
@@ -323,6 +325,10 @@ func (p ref pool<C>) giveBack(lease mut poolLease<C>, returned time.Time) {
 	lease.state = givenBack
 	match state {
 		healthy => {
+			if held := mut lease.entry {
+				held.connection.EndTransaction()
+			}
+
 			if back := take(mut lease.entry) {
 				p.release(back, returned)
 			}

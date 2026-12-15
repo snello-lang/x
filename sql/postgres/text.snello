@@ -394,6 +394,10 @@ func appendArrayText(out mut []byte, data ref []byte) bool {
 
 	dimensions := int(getInt32(data, 0))
 	element := u32(getInt32(data, 8))
+	if dimensions < 0 {
+		return false
+	}
+
 	if dimensions > 0 && dimensions <= mostDimensions && len(data) >= arrayHeaderLength+dimensionLength*dimensions {
 		appendBounds(out, data, dimensions)
 	}
@@ -411,7 +415,12 @@ func appendArrayText(out mut []byte, data ref []byte) bool {
 	var spans [mostDimensions]int
 	var total = 1
 	for d := dimensions - 1; d >= 0; d-- {
-		total *= int(getInt32(data, arrayHeaderLength+dimensionLength*d))
+		length := int(getInt32(data, arrayHeaderLength+dimensionLength*d))
+		total *= length
+		if length < 0 || total > len(data) {
+			return false
+		}
+
 		spans[d] = total
 	}
 
@@ -448,7 +457,7 @@ func appendArrayText(out mut []byte, data ref []byte) bool {
 			continue
 		}
 
-		if at+length > len(data) {
+		if length < 0 || at+length > len(data) {
 			return false
 		}
 

@@ -17,7 +17,9 @@ const noStatementMessage = "the batch has no more statements"
 // database allows it. It keeps each argument with its type as it is
 // built, so no connection is held until it is sent. Whether its
 // statements run as one transaction is the database's: a batch that
-// must be one queues START TRANSACTION first and COMMIT last.
+// must be one queues START TRANSACTION first and COMMIT last, and one
+// that fails before its COMMIT is rolled back when its results are
+// dropped.
 //
 //	batch := sql.NewBatch()
 //	for item := range items {

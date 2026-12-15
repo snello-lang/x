@@ -35,6 +35,10 @@ const mandatoryAttribute byte = 'm'
 const clientKeyText = "Client Key"
 const serverKeyText = "Server Key"
 
+// The most iterations taken from a server, 10 million where PostgreSQL
+// asks for 4,096: the count is the server's, and the work the client's.
+const mostIterations = 10000000
+
 // The random bytes of a client's nonce.
 const nonceBytes = 18
 
@@ -77,9 +81,14 @@ func (s ref scram) firstMessage() string {
 
 // finalMessage reads the server's first message, its nonce, salt and
 // iteration count, and returns the client's final message, with its
-// proof; a server's nonce that does not extend the client's, or a
-// mandatory extension, is refused.
+// proof; a server's nonce that does not extend the client's, a
+// mandatory extension, or a second first message, each of which would
+// cost its iterations, is refused.
 func (s mut scram) finalMessage(serverFirst ref string) Result<string, sql.Error> {
+	if len(s.serverSignature) > 0 {
+		return Err(scramError("the server sent its first message twice"))
+	}
+
 	var nonce = ""
 	var salt = ""
 	var iterations = 0
@@ -102,8 +111,8 @@ func (s mut scram) finalMessage(serverFirst ref string) Result<string, sql.Error
 		return Err(scramError("the server's nonce does not extend the client's"))
 	}
 
-	if iterations <= 0 {
-		return Err(scramError("the iteration count is not positive"))
+	if iterations <= 0 || iterations > mostIterations {
+		return Err(scramError(ref ("the iteration count is not from 1 to " + strconv.Itoa(mostIterations))))
 	}
 
 	saltBytes := match base64.Std.DecodeString(ref salt) {

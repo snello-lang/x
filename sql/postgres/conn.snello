@@ -22,10 +22,23 @@ import (
 // to the largest message it reads.
 const initialInput = 8192
 
+// How long Alive gives its read. The read takes what has come at once,
+// and one whose deadline has passed takes nothing, so the deadline is
+// ahead, by less than a round trip to the server.
+const aliveWait = 100 * time.Microsecond
+
 // The statements a session's reset runs: what DISCARD ALL does, as
 // PostgreSQL's documentation lists it, but DEALLOCATE ALL and DISCARD
 // PLANS, which would throw away the cache of statements.
 const resetStatement = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
+
+// The statement that ends a transaction left open, which is also the
+// command tag the server answers a COMMIT with, and no error, when it
+// rolled back instead; the other statement that tag is expected of; and
+// the code of a statement in a transaction that failed.
+const rollbackStatement = "ROLLBACK"
+const abortStatement = "ABORT"
+const failedTransactionCode = "25P02"
 
 // The messages of failures the driver meets outside the server.
 const abortedMessage = "an earlier statement of the pipeline failed"
@@ -38,6 +51,8 @@ const noValueMessage = "no value to read here"
 const notArrayMessage = "the value is not an array"
 const unevenArrayMessage = "an array's arrays must all have one length"
 const deepArrayMessage = "an array of more dimensions than PostgreSQL takes"
+const tooLongMessage = "the statement and its arguments are longer than the 1 GiB PostgreSQL takes"
+const rolledBackMessage = "the transaction was rolled back: a statement in it had failed"
 const deeperArrayMessage = "the array has more dimensions than what it is read into"
 
 // The signature binary COPY data begins with, then its flags and the
@@ -87,7 +102,8 @@ struct Conn impl sql.Connection, Drop {
 	encoding      []byte                    // a value being encoded
 	scratch       []byte                    // a value's text the driver writes, lent to a read
 	arrayText     []byte                    // an array's text turned into its binary form
-	deferred      []string
+	deferred      []deferredWork
+	status        byte                      // the transaction status of the last ReadyForQuery read
 	cache         statementCache
 	building      building?
 	queue         []queued
@@ -126,6 +142,10 @@ func (c mut Conn) Statement(text ref string) Result<(), sql.Error> {
 	}
 
 	translated, _ := translate(text)
+	if len(translated) > longestText {
+		return Err(sql.NewError(sql.Data, tooLongMessage))
+	}
+
 	c.building = Some(building{slot: None, key: text.Clone(), text: translated, recorded: []argument{}, start: start, formatsAt: 0, param: 0, array: None, copying: None})
 	return Ok(())
 }
@@ -142,6 +162,13 @@ func (c mut Conn) Execute() Result<(), sql.Error> {
 			}
 
 			c.endBind(slot)
+			if c.output.tooLong {
+				c.cache.entries[slot].pins -= 1
+				c.output.bytes.Truncate(built.start)
+				c.output.tooLong = false
+				return Err(sql.NewError(sql.Data, tooLongMessage))
+			}
+
 			c.queue.Push(queued{slot: Some(slot), key: "", text: "", recorded: []argument{}, start: built.start, end: len(c.output.bytes)})
 		},
 		None => c.queue.Push(queued{slot: None, key: built.key, text: built.text, recorded: built.recorded, start: built.start, end: built.start}),
@@ -253,7 +280,12 @@ func (c mut Conn) NextRow() Result<bool, sql.Error> {
 		},
 		m.kind == commandCompleteMessage => {
 			c.affected = rowsInTag(ref c.input, m)
+			refused := c.refusedCommit(m)
 			c.endResult()?
+			if failure := refused {
+				return Err(failure)
+			}
+
 			return Ok(false)
 		},
 		m.kind == emptyQueryMessage || m.kind == portalSuspendedMessage => {
@@ -541,13 +573,25 @@ func (c mut Conn) ReadArray() Result<int, sql.Error> {
 		}
 
 		dimensions := int(getInt32(ref c.input, span.start))
+		if dimensions < 0 || dimensions > mostDimensions || span.length < arrayHeaderLength+dimensionLength*dimensions {
+			return Err(protocolError("an array's binary form is malformed"))
+		}
+
 		c.cursor.inArray = true
 		c.cursor.array = span
 		c.cursor.element = element
 		c.cursor.dimensions.Clear()
 		c.cursor.at = span.start + arrayHeaderLength + dimensionLength*dimensions
+		var elements = 1
 		for d := 0; d < dimensions; d++ {
-			c.cursor.dimensions.Push(int(getInt32(ref c.input, span.start+arrayHeaderLength+dimensionLength*d)))
+			length := int(getInt32(ref c.input, span.start+arrayHeaderLength+dimensionLength*d))
+			elements *= length
+			if length < 1 || elements > span.length {
+				c.cursor.inArray = false
+				return Err(protocolError("an array's binary form is malformed"))
+			}
+
+			c.cursor.dimensions.Push(length)
 		}
 
 		c.cursor.depth = 1
@@ -1004,6 +1048,10 @@ func (c mut Conn) CopyFrom<T>(table ref string, rows ref []T) Result<i64, sql.Er
 			Err(failure) => return c.failCopy(failure),
 		}
 
+		if len(c.output.bytes) > largestMessage {
+			return c.failCopy(sql.NewError(sql.Data, "a row is longer than the 1 GiB PostgreSQL takes"))
+		}
+
 		if len(c.output.bytes) >= copyChunk {
 			c.output.end()
 			c.writeOutput()?
@@ -1094,18 +1142,30 @@ func (c mut Conn) CopyTo<W: io.Writer>(statement ref string, writer mut W) Resul
 // Defer queues text to run before the next statement, as a simple query
 // in the same write, its answer read and dropped.
 func (c mut Conn) Defer(text ref string) {
-	c.deferred.Push(text.Clone())
+	c.deferred.Push(deferredText(text.Clone()))
+}
+
+// EndTransaction queues a ROLLBACK that is sent only if a transaction
+// is open once the results before it are read, which tell.
+func (c mut Conn) EndTransaction() {
+	if c.status == idleStatus && c.syncs == 0 && c.answers == 0 && len(c.deferred) == 0 {
+		return
+	}
+
+	c.deferred.Push(deferredRollback)
 }
 
 // Reset queues what DISCARD ALL does but drop the cache of statements:
 // cursors, the session's settings and authorization, listens, advisory
 // locks, temporary tables and sequences' state.
 func (c mut Conn) Reset() {
-	c.deferred.Push(resetStatement)
+	c.deferred.Push(deferredText(resetStatement))
 	c.notifications.Clear()
 }
 
-// Alive reads the socket without waiting: nothing to read is alive; the
+// Alive reads what the server has sent already, waiting aliveWait at
+// most, unless results are still to be read, which a statement reads:
+// nothing to read is alive; the
 // connection's end, or a FATAL error, is not; a notice or a setting is
 // read and the connection is alive.
 func (c mut Conn) Alive() bool {
@@ -1113,17 +1173,17 @@ func (c mut Conn) Alive() bool {
 		return false
 	}
 
-	if c.syncs > 0 || c.answers > 0 || len(c.deferred) > 0 {
+	if c.syncs > 0 || c.answers > 0 {
 		return true
-	}
-
-	if c.socket.SetReadDeadline(time.Unix(1, 0)).IsErr() {
-		return false
 	}
 
 	c.compact()
 	if len(c.input)-c.filled < initialInput {
-		c.grow(initialInput)
+		c.grow(c.filled + initialInput)
+	}
+
+	if c.socket.SetReadDeadline(time.Now().Add(aliveWait)).IsErr() {
+		return false
 	}
 
 	outcome := c.socket.Read(mut c.input[c.filled:])
@@ -1146,7 +1206,7 @@ func (c mut Conn) Alive() bool {
 
 			return !c.lost
 		},
-		Err(e) => return e.Kind() == io.TimedOut,
+		Err(e) => return e.Kind() == io.TimedOut || e.Kind() == io.Cancelled, // a task cancelled says nothing of the connection
 	}
 }
 
@@ -1275,9 +1335,20 @@ func (c mut Conn) idleFor(work ref string) Result<(), sql.Error> {
 	c.settle()?
 	if len(c.deferred) > 0 || len(c.cache.closing) > 0 {
 		var request = newOutgoing()
+		closing := len(c.cache.closing) > 0
 		c.writeAhead(mut request)
-		c.write(ref request.bytes)?
+		if closing {
+			request.begin(syncMessage)
+			request.end()
+			c.syncs += 1
+		}
+
+		if len(request.bytes) > 0 {
+			c.write(ref request)?
+		}
+
 		c.dropAnswers()?
+		c.readReady()?
 	}
 
 	return Ok(())
@@ -1290,7 +1361,7 @@ func (c mut Conn) columnTypes(text ref string) Result<[]u32, sql.Error> {
 	var request = newOutgoing()
 	c.writeAhead(mut request)
 	writeDescribe(mut request, "", text)
-	c.write(ref request.bytes)?
+	c.write(ref request)?
 	c.dropAnswers()?
 	var types = []u32{}
 	var failure sql.Error? = None
@@ -1329,7 +1400,7 @@ func (c mut Conn) beginCopy(statement ref string, expected byte) Result<(), sql.
 	request.begin(queryMessage)
 	request.cString(statement)
 	request.end()
-	c.write(ref request.bytes)?
+	c.write(ref request)?
 	c.dropAnswers()?
 	var failure = sql.NewError(sql.Other, "postgres: the statement is no COPY of the data this call gives or takes")
 	for {
@@ -1341,7 +1412,7 @@ func (c mut Conn) beginCopy(statement ref string, expected byte) Result<(), sql.
 				refusal.begin(copyFailMessage)
 				refusal.cString("the COPY is not of the direction asked for")
 				refusal.end()
-				c.write(ref refusal.bytes)?
+				c.write(ref refusal)?
 			},
 			m.kind == copyDataMessage || m.kind == copyDoneMessage => {},
 			m.kind == errorMessage => failure = c.serverFailure(m),
@@ -1441,11 +1512,27 @@ func (c mut Conn) awaitNotification() Result<Notification?, sql.Error> {
 // gave up.
 func (c mut Conn) writeAhead(out mut outgoing) {
 	for i := 0; i < len(c.deferred); i++ {
-		out.begin(queryMessage)
-		out.cString(ref c.deferred[i])
-		out.end()
+		match ref c.deferred[i] {
+			deferredText(text) => {
+				if *text == resetStatement {
+					c.unlistening = true
+				} else {
+					c.status = unknownStatus
+				}
+
+				writeQuery(out, text)
+			},
+			deferredRollback => {
+				if c.status == idleStatus {
+					continue
+				}
+
+				c.status = idleStatus
+				writeQuery(out, rollbackStatement)
+			},
+		}
+
 		c.answers += 1
-		c.unlistening = c.unlistening || c.deferred[i] == resetStatement
 	}
 
 	c.deferred.Clear()
@@ -1482,13 +1569,16 @@ func (c mut Conn) sendSegment() Result<(), sql.Error> {
 				break
 			}
 
-			c.write(ref pipeline.bytes)?
+			c.write(ref pipeline)?
 			pipeline.clear()
 			c.describe(at)?
 		}
 
 		if c.results[at].start == c.results[at].end {
 			c.encodeRecorded(at)?
+			if c.output.tooLong {
+				return Err(sql.NewError(sql.Data, tooLongMessage))
+			}
 		}
 
 		slot := c.results[at].slot ?? return Err(sql.NewError(sql.Other, noStatementMessage))
@@ -1503,7 +1593,7 @@ func (c mut Conn) sendSegment() Result<(), sql.Error> {
 
 	pipeline.begin(syncMessage)
 	pipeline.end()
-	outcome := c.write(ref pipeline.bytes)
+	outcome := c.write(ref pipeline)
 	c.pipeline = pipeline
 	outcome?
 	c.syncs += 1
@@ -1517,7 +1607,7 @@ func (c mut Conn) describe(at int) Result<(), sql.Error> {
 	name := if c.mode == CacheStatement { c.cache.newName() } else { "" }
 	var request = newOutgoing()
 	writeDescribe(mut request, ref name, ref c.results[at].text)
-	c.write(ref request.bytes)?
+	c.write(ref request)?
 	c.dropAnswers()?
 	return c.readDescription(at, ref name)
 }
@@ -1811,18 +1901,23 @@ func (c mut Conn) readMessage() Result<message, sql.Error> {
 	}
 }
 
-// readWhole reads the next message whole.
+// readWhole reads the next message whole, and keeps the transaction
+// status a ReadyForQuery gives.
 func (c mut Conn) readWhole() Result<message, sql.Error> {
 	c.fill(headerLength)?
 	kind := c.input[c.read]
 	length := int(getInt32(ref c.input, c.read+1))
-	if length < lengthBytes {
+	if length < lengthBytes || length-lengthBytes > largestMessage {
 		return Err(c.loseWith(protocolError("a message's length is malformed")))
 	}
 
 	c.fill(1 + length)?
 	m := message{kind: kind, start: c.read + headerLength, end: c.read + 1 + length, at: c.read + headerLength}
 	c.read += 1 + length
+	if kind == readyMessage && m.start < m.end {
+		c.status = c.input[m.start]
+	}
+
 	return Ok(m)
 }
 
@@ -1857,20 +1952,18 @@ func (c ref Conn) messageBuffered() bool {
 
 // fill reads the socket until count bytes from where the next message
 // begins are read, moving the unread bytes to the input's start, and
-// growing it, when they would not fit. A read whose deadline passes
+// growing it, when they would not fit: by doubling, as the bytes come,
+// so that a length alone takes no memory. A read whose deadline passes
 // fails as TimedOut and leaves the connection as it was, the bytes read
 // kept, since a deadline is set only where a wait may end so.
 func (c mut Conn) fill(count int) Result<(), sql.Error> {
 	for c.filled-c.read < count {
 		if len(c.input)-c.read < count {
 			c.compact()
-			if len(c.input) < count {
-				c.grow(count)
-			}
 		}
 
 		if c.filled == len(c.input) {
-			c.grow(2 * len(c.input))
+			c.grow(min(2*len(c.input), count))
 		}
 
 		match c.socket.Read(mut c.input[c.filled:]) {
@@ -1907,9 +2000,16 @@ func (c mut Conn) grow(size int) {
 	}
 }
 
-// write writes bytes to the socket.
-func (c mut Conn) write(bytes ref []byte) Result<(), sql.Error> {
-	return match c.socket.Write(bytes) {
+// write writes messages to the socket. Messages one of which is too long
+// to send are not, and the connection is lost, since what was to go
+// before them did not either; a statement's own text and arguments are
+// refused before they come here.
+func (c mut Conn) write(messages ref outgoing) Result<(), sql.Error> {
+	if messages.tooLong {
+		return Err(c.loseWith(sql.NewError(sql.ConnectionLost, tooLongMessage)))
+	}
+
+	return match c.socket.Write(ref messages.bytes) {
 		Ok(_) => Ok(()),
 		Err(e) => Err(c.loseWith(ioFailure(ref e))),
 	}
@@ -1930,13 +2030,38 @@ func (c mut Conn) keepParameter(m message) {
 	c.parameters.Push(Parameter{Name: name, Value: value})
 }
 
+// refusedCommit returns the failure of a COMMIT the server answered by
+// rolling back, as it answers one of a transaction a statement failed
+// in: a ROLLBACK's tag for a text that asks for none. It returns None
+// for every other answer.
+func (c ref Conn) refusedCommit(m message) sql.Error? {
+	var body = m
+	if *body.readCString(ref c.input) != rollbackStatement {
+		return None
+	}
+
+	slot := c.currentSlot()?
+	text := c.cache.entries[slot].description.text.ToUpper()
+	if text.Contains(rollbackStatement) || text.Contains(abortStatement) {
+		return None
+	}
+
+	return Some(sql.DatabaseError(failedTransactionCode, rolledBackMessage))
+}
+
 // skipRows reads and drops the rest of the current result's rows.
 func (c mut Conn) skipRows() Result<(), sql.Error> {
 	for c.inResult {
 		m := c.readMessage()?
 		match {
 			m.kind == dataRowMessage => {},
-			m.kind == commandCompleteMessage || m.kind == emptyQueryMessage || m.kind == portalSuspendedMessage => c.inResult = false,
+			m.kind == commandCompleteMessage => {
+				c.inResult = false
+				if failure := c.refusedCommit(m) {
+					return Err(failure)
+				}
+			},
+			m.kind == emptyQueryMessage || m.kind == portalSuspendedMessage => c.inResult = false,
 			m.kind == errorMessage => return Err(c.failStatement(m, c.next-1)),
 			_ => return Err(c.loseWith(protocolError("a row was expected"))),
 		}
@@ -2022,16 +2147,26 @@ func (c mut Conn) readRow(m message) Result<(), sql.Error> {
 	var body = m
 	count := int(body.readInt16(ref c.input))
 	c.values.Clear()
-	for i := 0; i < count; i++ {
-		length := int(body.readInt32(ref c.input))
-		c.values.Push(valueSpan{start: body.at, length: length})
-		if length > 0 {
-			body.at += length
+	if count != c.Columns() {
+		if slot := c.currentSlot() {
+			c.cache.forget(slot)
 		}
+
+		return Err(sql.DatabaseError(planChangedCode, "the statement's columns have changed since it was described"))
 	}
 
-	if body.at > body.end {
-		return Err(c.loseWith(protocolError("a row's values run past its end")))
+	for i := 0; i < count; i++ {
+		if body.at+lengthBytes > body.end {
+			return Err(c.loseWith(protocolError("a row's values run past its end")))
+		}
+
+		length := int(body.readInt32(ref c.input))
+		if length < nullLength || length > body.end-body.at {
+			return Err(c.loseWith(protocolError("a value's length is malformed")))
+		}
+
+		c.values.Push(valueSpan{start: body.at, length: length})
+		body.at += max(length, 0)
 	}
 
 	c.cursor.column = 0
@@ -2042,7 +2177,8 @@ func (c mut Conn) readRow(m message) Result<(), sql.Error> {
 }
 
 // peek returns where the value the reads are at lies, the column's or
-// the array's next element, without moving past it.
+// the array's next element, without moving past it, or None past the
+// last and for an element whose length is malformed.
 func (c mut Conn) peek() valueSpan? {
 	if !c.cursor.inArray {
 		if c.cursor.column < 0 || c.cursor.column >= len(c.values) {
@@ -2059,11 +2195,17 @@ func (c mut Conn) peek() valueSpan? {
 		c.cursor.advance = false
 	}
 
-	if c.cursor.at+lengthBytes > end {
+	start := c.cursor.at + lengthBytes
+	if start > end {
 		return None
 	}
 
-	return Some(valueSpan{start: c.cursor.at + lengthBytes, length: int(getInt32(ref c.input, c.cursor.at))})
+	length := int(getInt32(ref c.input, c.cursor.at))
+	if length < nullLength || start+length > end {
+		return None
+	}
+
+	return Some(valueSpan{start: start, length: length})
 }
 
 // take returns where the value the reads are at lies, and its type, and
@@ -2212,6 +2354,13 @@ struct target {
 	timeout time.Duration
 }
 
+// A deferredWork is what runs before the next statement: a text, or the
+// rollback of a transaction, should one be open by then.
+enum deferredWork {
+	deferredText(string)
+	deferredRollback
+}
+
 // A valueSpan is where a value of a row lies in the input, and its
 // length, nullLength for NULL.
 struct valueSpan {
@@ -2277,6 +2426,13 @@ struct arrayWriter {
 	depth      int
 	body       []byte
 	hasNull    bool
+}
+
+// writeQuery writes text as a simple query.
+func writeQuery(out mut outgoing, text ref string) {
+	out.begin(queryMessage)
+	out.cString(text)
+	out.end()
 }
 
 // writeParse writes the Parse of text under name, the unnamed statement

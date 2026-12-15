@@ -502,3 +502,229 @@ func TestArrayAsValue() {
 		}
 	}
 }
+
+// A transaction a program leaves open ends with its hold on the
+// connection, however it was begun: on a connection of its own, by a
+// statement on the pool, or in a batch that failed before its COMMIT.
+// The next statement runs outside it, and is seen by another
+// connection.
+func TestTransactionLeftOpen() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	watcher := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS left_open").Run())
+	_ = expect.IsOk(db.Exec("CREATE TABLE left_open (id int8 PRIMARY KEY)").Run())
+	{
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec("BEGIN").Run())
+		_ = expect.IsOk(conn.Exec("INSERT INTO left_open VALUES (1)").Run())
+	}
+
+	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (2)").Run())
+	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2})
+
+	_ = expect.IsOk(db.Exec("BEGIN").Run())
+	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (3)").Run())
+	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2, 3})
+
+	{
+		batch := sql.NewBatch()
+		_ = batch.Queue("START TRANSACTION")
+		_ = batch.Queue("INSERT INTO left_open VALUES (4)")
+		_ = batch.Queue("INSERT INTO left_open VALUES (4)")
+		_ = batch.Queue("COMMIT")
+		results := expect.IsOk(db.SendBatch(batch))
+		_ = expect.IsOk(results.Run())
+		_ = expect.IsOk(results.Run())
+		expect.Equal(ref expect.IsErr(results.Run()).Kind(), ref sql.Integrity)
+	}
+
+	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (5)").Run())
+	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2, 3, 5})
+	_ = expect.IsOk(db.Exec("DROP TABLE left_open").Run())
+}
+
+// COMMIT of a transaction a statement failed in rolls it back, and says
+// so: the server answers it with no error.
+func TestCommitOfFailedTransaction() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var tx = expect.IsOk(db.Begin())
+	_ = expect.IsErr(tx.Query("SELECT 1 / 0").One<i64>())
+	expect.EqualText(expect.IsErr(tx.Commit()).Code(), "25P02")
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+}
+
+// A connection a Conn gave back, whose session the server then ended,
+// is found dead when it is next taken, and another is opened.
+func TestResetConnectionFoundDead() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var session i64 = 0
+	{
+		var conn = expect.IsOk(db.Conn())
+		session = expect.IsOk(conn.Query("SELECT pg_backend_pid()").One<i64>())
+	}
+
+	expect.True(expect.IsOk(other.Query("SELECT pg_terminate_backend(CAST(? AS int4))").Bind(ref session).One<bool>()))
+	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+}
+
+// What a server sends malformed is a failure and never stops the
+// program: a row of more values than its columns, a value of a negative
+// length, an array of more dimensions than PostgreSQL has or than its
+// bytes hold, and an element that runs past its array.
+func TestMalformedRows() {
+	array := []byte{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 1}
+	var manyDimensions = array.Clone()
+	manyDimensions[0] = 127
+	var missingDimensions = array.Clone()
+	missingDimensions[3] = 6
+	var longElement = array.Clone()
+	longElement.Extend([]byte{127, 0, 0, 0, 0, 0, 0, 1})
+	var negativeElement = array.Clone()
+	negativeElement.Extend([]byte{255, 255, 255, 0, 0, 0, 0, 1})
+	for _, value := range ref [][]byte{manyDimensions, missingDimensions, longElement, negativeElement} {
+		var row = newOutgoing()
+		row.int16(1)
+		row.int32(i32(len(value)))
+		row.raw(value)
+		_ = expect.IsErr(readPlayedRow(row.bytes))
+	}
+
+	var extra = newOutgoing()
+	extra.int16(2)
+	extra.int32(0)
+	extra.int32(0)
+	_ = expect.IsErr(readPlayedRow(extra.bytes))
+
+	var negative = newOutgoing()
+	negative.int16(1)
+	negative.int32(-5)
+	_ = expect.IsErr(readPlayedRow(negative.bytes))
+
+	var pastEnd = newOutgoing()
+	pastEnd.int16(2)
+	pastEnd.int32(1000000)
+	pastEnd.int16(0)
+	_ = expect.IsErr(playedServer(pastEnd.bytes, 2).Query("SELECT numbers").EachRow(func(row mut sql.Row<Conn>) Result<(), sql.Error> {
+		_ = row.VarBinary(0)?
+		return Ok(())
+	}))
+
+	var emptyInner = array[:arrayHeaderLength].Clone()
+	emptyInner[3] = 2
+	emptyInner.Extend([]byte{2, 250, 240, 128, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1})
+	_ = expect.IsErr(playedServer(rowOf(emptyInner), 1).Query("SELECT numbers").One<[][]i32>())
+
+	var negativeDimensions = array[:arrayHeaderLength].Clone()
+	for i := 0; i < lengthBytes; i++ {
+		negativeDimensions[i] = 255
+	}
+
+	_ = expect.IsErr(playedServer(rowOf(negativeDimensions), 1).Query("SELECT numbers").One<sql.Value>())
+}
+
+// rowOf returns the body of a row of one value.
+func rowOf(value []byte) []byte {
+	var row = newOutgoing()
+	row.int16(1)
+	row.int32(i32(len(value)))
+	row.raw(ref value)
+	return row.bytes
+}
+
+// playedServer returns a pool over a server the test plays, which
+// answers one statement with a row whose body is row, of columns
+// arrays.
+func playedServer(row []byte, columns int) sql.DB<Conn> {
+	port := rowServer(row, columns)
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app port=" + strconv.Itoa(port))))
+	return sql.Open(config, sql.Settings{MaxConns: 1})
+}
+
+// readPlayedRow reads the array of a row whose body is row, from a
+// server the test plays.
+func readPlayedRow(row []byte) Result<[]i32, sql.Error> {
+	return playedServer(row, 1).Query("SELECT numbers").One<[]i32>()
+}
+
+// A statement run in a cancelled task says nothing of the connections
+// it finds idle, which the pool keeps.
+func TestCancelledTaskKeepsIdleConnections() {
+	db := openTest(sql.Settings{MaxConns: 3}) ?? return
+	{
+		var first = expect.IsOk(db.Conn())
+		var second = expect.IsOk(db.Conn())
+		var third = expect.IsOk(db.Conn())
+		_ = expect.IsOk(first.Query("SELECT 1").One<i64>())
+		_ = expect.IsOk(second.Query("SELECT 1").One<i64>())
+		_ = expect.IsOk(third.Query("SELECT 1").One<i64>())
+	}
+
+	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
+	var group = task.NewGroup()
+	group.Add(spawn func(shared sql.DB<Conn>) {
+		time.Sleep(50 * time.Millisecond) // cut short, or past the cancel
+		_ = shared.Query("SELECT 1").One<i64>()
+	}(db.Clone()))
+
+	group.Cancel()
+	_ = group.Wait()
+	time.Sleep(200 * time.Millisecond)
+	expect.True(db.Stats().Open >= 2)
+}
+
+// A transaction a deferred text began is rolled back too.
+func TestDeferredTransactionLeftOpen() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	watcher := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS deferred_open").Run())
+	_ = expect.IsOk(db.Exec("CREATE TABLE deferred_open (id int8)").Run())
+	{
+		var conn = expect.IsOk(db.Conn())
+		expect.IsSome(conn.Raw()).Defer("BEGIN")
+	}
+
+	_ = expect.IsOk(db.Exec("INSERT INTO deferred_open VALUES (1)").Run())
+	expect.Equal(ref expect.IsOk(watcher.Query("SELECT count(*) FROM deferred_open").One<i64>()), ref 1)
+	_ = expect.IsOk(db.Exec("DROP TABLE deferred_open").Run())
+}
+
+// With descriptions alone kept, a statement whose table gained a column
+// fails once, with the code the server gives a plan that changed, and
+// runs the next time; the connection is kept.
+func TestDescriptionOfChangedTable() {
+	var config = testConfig() ?? return
+	config.StatementCache = CacheDescribe
+	db := sql.Open(config, sql.Settings{MaxConns: 1})
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(other.Exec("DROP TABLE IF EXISTS widened").Run())
+	_ = expect.IsOk(other.Exec("CREATE TABLE widened (id int8)").Run())
+	_ = expect.IsOk(other.Exec("INSERT INTO widened VALUES (7)").Run())
+	session := expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>())
+	expect.Equal(ref expect.IsOk(db.Query("SELECT * FROM widened").One<i64>()), ref 7)
+	_ = expect.IsOk(other.Exec("ALTER TABLE widened ADD COLUMN more int8 DEFAULT 8").Run())
+	expect.EqualText(expect.IsErr(db.Query("SELECT * FROM widened").One<i64>()).Code(), "0A000")
+	expect.Equal(ref expect.IsErr(db.Query("SELECT * FROM widened").One<i64>()).Kind(), ref sql.Mapping) // two columns now, read into one value
+	expect.Equal(ref expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>()), ref session)
+	_ = expect.IsOk(other.Exec("DROP TABLE widened").Run())
+}
+
+// A statement the cache gave up is closed before a wait for a
+// notification, not during it.
+func TestWaitAfterStaleStatement() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(other.Exec("DROP TABLE IF EXISTS stale").Run())
+	_ = expect.IsOk(other.Exec("CREATE TABLE stale (id int8)").Run())
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(expect.IsSome(conn.Raw()).Listen("stale_orders"))
+	_ = expect.IsOk(conn.Query("SELECT * FROM stale").Optional<i64>())
+	_ = expect.IsOk(other.Exec("ALTER TABLE stale ADD COLUMN more int8").Run())
+	_ = expect.IsErr(conn.Query("SELECT * FROM stale").Optional<i64>())
+	var raw = expect.IsSome(conn.Raw())
+	expect.IsNone(expect.IsOk(raw.WaitForNotification(50 * time.Millisecond)))
+	_ = expect.IsOk(other.Exec("SELECT pg_notify('stale_orders', 'new')").Run())
+	expect.EqualText(ref expect.IsSome(expect.IsOk(raw.WaitForNotification(5*time.Second))).Payload, "new")
+	_ = expect.IsOk(other.Exec("DROP TABLE stale").Run())
+}

@@ -73,17 +73,35 @@ const binaryFormat i16 = 1
 // The byte a C string ends with.
 const terminator byte = 0
 
+// The largest length a message is sent with, and body one is read with:
+// 1 GiB less two bytes, the most PostgreSQL takes and sends. A length
+// past 32 bits would be written short, and what follows it read by the
+// server as messages of their own.
+const largestMessage = 0x3ffffffe
+
+// The longest text of a statement taken, with room in its message for
+// its name and its parameters' types.
+const longestText = largestMessage - 1024
+
+// The status a ReadyForQuery gives a session in no transaction; any
+// other is in one, or in one that failed. unknownStatus is the
+// driver's own, of a session whose deferred texts are yet to run.
+const idleStatus byte = 'I'
+const unknownStatus byte = '?'
+
 // An outgoing is the bytes a connection will write, whole messages one
 // after another: each begun with its type, its body appended, and its
-// length written in when it ends.
+// length written in when it ends. One that holds a message larger than
+// largestMessage is never sent.
 struct outgoing {
-	bytes []byte
-	start int    // where the message being written began
+	bytes   []byte
+	start   int    // where the message being written began
+	tooLong bool   // a message ended longer than largestMessage
 }
 
 // newOutgoing returns an empty buffer.
 func newOutgoing() outgoing {
-	return outgoing{bytes: []byte{}, start: 0}
+	return outgoing{bytes: []byte{}, start: 0, tooLong: false}
 }
 
 // begin begins a message of type kind.
@@ -100,11 +118,17 @@ func (o mut outgoing) beginUntyped() {
 	o.int32(0)
 }
 
-// end writes the message's length, which counts itself and its body.
+// end writes the message's length, which counts itself and its body, or
+// marks the buffer as holding a message too long to send.
 func (o mut outgoing) end() {
-	length := i32(len(o.bytes) - o.start)
+	length := len(o.bytes) - o.start
+	if length > largestMessage {
+		o.tooLong = true
+		return
+	}
+
 	start := o.start
-	putInt32(mut o.bytes, start, length)
+	putInt32(mut o.bytes, start, i32(length))
 }
 
 // byte appends one byte.
@@ -144,24 +168,11 @@ func (o mut outgoing) raw(b ref []byte) {
 	o.bytes.Extend(b)
 }
 
-// reserveLength appends a length to write later, and returns where it
-// is.
-func (o mut outgoing) reserveLength() int {
-	at := len(o.bytes)
-	o.int32(0)
-	return at
-}
-
-// fillLength writes, at at, the length of what was appended after it.
-func (o mut outgoing) fillLength(at int) {
-	length := i32(len(o.bytes) - at - lengthBytes)
-	putInt32(mut o.bytes, at, length)
-}
-
 // clear empties the buffer, keeping its room.
 func (o mut outgoing) clear() {
 	o.bytes.Clear()
 	o.start = 0
+	o.tooLong = false
 }
 
 // A message is a message read from the server: its type, and where its

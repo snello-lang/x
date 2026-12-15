@@ -50,11 +50,13 @@ func (c mut Conn<C>) Raw() mut C? {
 	}
 }
 
-// Drop queues the driver's Reset, which undoes the session's state
-// before the connection's next statement, and gives the connection back
-// to the pool.
+// Drop queues the rollback of a transaction left open and then the
+// driver's Reset, which undoes the session's state before the
+// connection's next statement, and gives the connection back to the
+// pool.
 func (c mut Conn<C>) Drop() {
 	if held := mut c.lease.entry {
+		held.connection.EndTransaction()
 		held.connection.Reset()
 	}
 

@@ -50,8 +50,8 @@ struct TxOptions impl Copy, Clone {
 
 // A Tx is a transaction, which holds one connection from Begin to its
 // Commit or Rollback. One dropped without either is rolled back: the
-// drop queues a ROLLBACK on its connection, which runs before the
-// connection's next statement, so a drop does no I/O.
+// connection given back has a ROLLBACK queued, which runs before its
+// next statement, so a drop does no I/O.
 //
 //	tx := db.Begin()?
 //	tx.Exec("update stock set count = count - 1 where item = ?").Bind(ref item).Run()?
@@ -60,7 +60,6 @@ struct Tx<C: Connection> impl Drop {
 	pool   sync.Arc<pool<C>>
 	lease  poolLease<C>
 	tracer sync.Arc<Tracer>?
-	done   bool
 }
 
 // Begin starts a transaction with the database's own isolation level.
@@ -71,14 +70,9 @@ func (db ref DB<C>) Begin() Result<Tx<C>, Error> {
 // BeginWith starts a transaction as options say, with the SQL standard's
 // START TRANSACTION.
 func (db ref DB<C>) BeginWith(options TxOptions) Result<Tx<C>, Error> {
-	var tx = Tx<C>{pool: db.pool.Clone(), lease: db.pool.Get().acquire()?, tracer: cloneTracer(ref db.tracer), done: false}
-	match runText(mut tx.lease, ref startText(options), ref tx.tracer) {
-		Ok(_) => return Ok(tx),
-		Err(e) => {
-			tx.done = true
-			return Err(e)
-		},
-	}
+	var tx = Tx<C>{pool: db.pool.Clone(), lease: db.pool.Get().acquire()?, tracer: cloneTracer(ref db.tracer)}
+	runText(mut tx.lease, ref startText(options), ref tx.tracer)?
+	return Ok(tx)
 }
 
 // BeginFunc runs body in a transaction, commits it when body returns Ok
@@ -144,22 +138,15 @@ func (tx Tx<C>) Rollback() Result<(), Error> {
 	return ending.end(rollbackStatement)
 }
 
-// Drop queues a ROLLBACK when the transaction was neither committed nor
-// rolled back, and gives the connection back to the pool.
+// Drop gives the connection back to the pool, which rolls the
+// transaction back when it was neither committed nor rolled back.
 func (tx mut Tx<C>) Drop() {
-	if !tx.done {
-		if held := mut tx.lease.entry {
-			held.connection.Defer(rollbackStatement)
-		}
-	}
-
 	tx.pool.Get().giveBack(mut tx.lease, time.Now())
 }
 
 // end runs the statement that ends the transaction, and closes the
 // connection when it fails.
 func (tx mut Tx<C>) end(statement ref string) Result<(), Error> {
-	tx.done = true
 	match runText(mut tx.lease, statement, ref tx.tracer) {
 		Ok(_) => return Ok(()),
 		Err(e) => {

@@ -18,6 +18,13 @@ const waitStep = time.Millisecond
 // The row a result is at before its first NextRow.
 const beforeFirstRow = -1
 
+// The standard's statements that begin and end a transaction, and the
+// one that begins as the last does and ends none.
+const startStatement = "START TRANSACTION"
+const commitStatement = "COMMIT"
+const rollbackStatement = "ROLLBACK"
+const rollbackToStatement = "ROLLBACK TO"
+
 // A Connector opens the connections of a script, the connector sql.Open
 // takes.
 struct Connector impl sql.Connector<Connection> {
@@ -49,6 +56,7 @@ func (c ref Connector) Connect() Result<Connection, sql.Error> {
 		path: []int{},
 		advance: false,
 		deferred: []string{},
+		open: false,
 		empty: "",
 	})
 }
@@ -70,6 +78,7 @@ struct Connection impl sql.Connection, Drop {
 	path      []int                             // where in the row the reader is: a column, then an element of each array
 	advance   bool                              // whether the next read moves to the next element first
 	deferred  []string                          // the statements to run before the next one
+	open      bool                              // whether a statement began a transaction none has ended
 	empty     string                            // what an absent name is lent from
 }
 
@@ -104,15 +113,26 @@ func (c mut Connection) Execute() Result<(), sql.Error> {
 }
 
 // Send records the queued statements as ran and readies their
-// responses.
+// responses. The statements after one that fails do not run, and fail.
 func (c mut Connection) Send() Result<(), sql.Error> {
 	guard := c.state.Get().Lock()
 	state := guard.Get()
+	var failed = false
 	for i := 0; i < len(c.queue); i++ {
+		if failed {
+			c.results.Push(Fail(sql.NewError(sql.Other, "an earlier statement sent with it failed")))
+			continue
+		}
+
 		state.ran.Push(c.queue[i].Clone())
 		response := match responseOf(ref state.responses, ref c.queue[i].Text) {
 			Some(r) => r.Clone(),
 			None => Fail(sql.NewError(sql.Syntax, ref ("no response is scripted for: " + c.queue[i].Text))),
+		}
+
+		failed = response.failure.IsSome()
+		if !failed {
+			c.open = leavesOpen(ref c.queue[i].Text, c.open)
 		}
 
 		c.results.Push(response)
@@ -464,6 +484,14 @@ func (c mut Connection) Defer(text ref string) {
 	c.deferred.Push(text.Clone())
 }
 
+// EndTransaction queues a ROLLBACK when a transaction is open.
+func (c mut Connection) EndTransaction() {
+	if c.open {
+		c.open = false
+		c.deferred.Push(rollbackStatement)
+	}
+}
+
 // Reset counts a reset of the session.
 func (c mut Connection) Reset() {
 	guard := c.state.Get().Lock()
@@ -594,4 +622,16 @@ func responseOf(keep responses ref []scripted, text ref string) ref Response? {
 // mismatch returns the failure of a read of a value of another type.
 func mismatch(wanted ref string) sql.Error {
 	return sql.MappingError(ref ("the value is not of type " + wanted))
+}
+
+// leavesOpen reports whether a transaction is open once text ran, open
+// saying whether one was before it.
+func leavesOpen(text ref string, open bool) bool {
+	statement := text.TrimSpace().ToUpper()
+	return match {
+		statement.HasPrefix(startStatement) => true,
+		statement.HasPrefix(rollbackToStatement) => open,
+		statement.HasPrefix(commitStatement) || statement.HasPrefix(rollbackStatement) => false,
+		_ => open,
+	}
 }

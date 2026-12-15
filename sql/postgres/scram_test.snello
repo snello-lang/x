@@ -38,9 +38,14 @@ func TestSCRAMRefusals() {
 	early := newSCRAM("user", "pencil", exampleNonce)
 	expect.Equal(ref expect.IsErr(early.verify("v=")).Kind(), ref sql.Authorization)
 
+	var twice = newSCRAM("user", "pencil", exampleNonce)
+	_ = expect.IsOk(twice.finalMessage(exampleServerFirst))
+	_ = expect.IsErr(twice.finalMessage(exampleServerFirst))
+
 	var other = newSCRAM("user", "pencil", exampleNonce)
 	_ = expect.IsErr(other.finalMessage("r=someoneElse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
 	_ = expect.IsErr(other.finalMessage("r=rOprNGfwEbeRWgbNEkqOmore,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0"))
+	_ = expect.IsErr(other.finalMessage("r=rOprNGfwEbeRWgbNEkqOmore,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=10000001"))
 	_ = expect.IsErr(other.finalMessage("m=ext,r=rOprNGfwEbeRWgbNEkqOmore,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
 }
 

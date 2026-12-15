@@ -33,7 +33,7 @@ func TestStartupLayout() {
 }
 
 // Integers are written and read most significant byte first, negative
-// ones too; a length reserved is filled once its contents are written.
+// ones too.
 func TestIntegers() {
 	var out = newOutgoing()
 	out.int16(-2)
@@ -42,12 +42,21 @@ func TestIntegers() {
 	expect.Equal(ref getInt16(ref out.bytes, 0), ref -2)
 	expect.Equal(ref getInt32(ref out.bytes, 2), ref -1)
 	expect.Equal(ref getInt64(ref out.bytes, 6), ref 1<<40)
+}
 
-	var framed = newOutgoing()
-	at := framed.reserveLength()
-	framed.text("abc")
-	framed.fillLength(at)
-	expect.Equal(ref getInt32(ref framed.bytes, 0), ref 3)
+// A message of the largest length is sent; one a byte longer marks its
+// buffer as not to be sent, until it is cleared.
+func TestLargestMessage() {
+	var fits = outgoing{bytes: []byte{0, 0, 0, 0}, start: 0, tooLong: false}
+	fits.end()
+	expect.False(fits.tooLong)
+	expect.Equal(ref getInt32(ref fits.bytes, 0), ref 4)
+
+	var long = outgoing{bytes: []byte{0, 0, 0, 0}, start: lengthBytes - largestMessage - 1, tooLong: false}
+	long.end()
+	expect.True(long.tooLong)
+	long.clear()
+	expect.False(long.tooLong)
 }
 
 // A message's body is read with a cursor that never passes its end.

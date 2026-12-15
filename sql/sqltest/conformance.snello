@@ -222,6 +222,28 @@ func checkTransactions<C: sql.Connection>(db ref sql.DB<C>, failures mut []strin
 	}
 
 	_ = run(tx.Rollback(), "ROLLBACK", failures)
+	checkLeftOpen(db, failures)
+}
+
+// checkLeftOpen checks that a transaction a batch began, and left open
+// by failing before its COMMIT, takes no part in the statement after it.
+func checkLeftOpen<C: sql.Connection>(db ref sql.DB<C>, failures mut []string) {
+	{
+		batch := sql.NewBatch()
+		_ = batch.Queue("START TRANSACTION")
+		_ = batch.Queue("SELECT 1 / CAST(0 AS INTEGER)")
+		_ = batch.Queue("COMMIT")
+		match db.SendBatch(batch) {
+			Ok(sent) => {
+				var results = sent
+				_ = run(results.Run(), "START TRANSACTION in a batch", failures)
+				expectKind(results.One<i64>(), sql.Data, "a batch's division by zero", failures)
+			},
+			Err(e) => failures.Push("a batch that begins a transaction: " + e.Error()),
+		}
+	}
+
+	_ = run(db.Query("SELECT 1").One<i64>(), "a statement after a transaction left open", failures)
 }
 
 // checkFailures checks each kind a failure is classified as.

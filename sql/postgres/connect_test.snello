@@ -21,11 +21,8 @@ import (
 // against; the tests that need a server skip without it.
 const testDatabaseVariable = "POSTGRES_TEST_DATABASE"
 
-// What the servers the tests play send: the salt of an MD5 request, the
-// status of a session not in a transaction.
+// The salt of the MD5 request a server the tests play sends.
 var testSalt = []byte{1, 2, 3, 4}
-
-const idleStatus byte = 'I'
 
 // testConfig returns the configuration of the test database, or skips
 // the test where none is given.
@@ -222,6 +219,93 @@ func impostorServer() int {
 	return port
 }
 
+// rowServer plays a server that logs the client in, describes its first
+// statement as giving columns of int4[], and answers its run with one
+// row whose body is row.
+func rowServer(row []byte, columns int) int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener, body []byte, count int) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+		var login = newOutgoing()
+		login.begin(authenticationMessage)
+		login.int32(authenticationOK)
+		login.end()
+		login.begin(readyMessage)
+		login.byte(idleStatus)
+		login.end()
+		_ = connection.Write(ref login.bytes)
+		if !readToSync(mut connection) {
+			return
+		}
+
+		var described = newOutgoing()
+		described.begin(parseCompleteMessage)
+		described.end()
+		described.begin(parameterDescriptionMessage)
+		described.int16(0)
+		described.end()
+		described.begin(rowDescriptionMessage)
+		described.int16(i16(count))
+		for i := 0; i < count; i++ {
+			described.cString("numbers")
+			described.int32(0)
+			described.int16(0)
+			described.int32(i32(int4Array))
+			described.int16(-1)
+			described.int32(-1)
+			described.int16(0)
+		}
+
+		described.end()
+		described.begin(readyMessage)
+		described.byte(idleStatus)
+		described.end()
+		_ = connection.Write(ref described.bytes)
+		if !readToSync(mut connection) {
+			return
+		}
+
+		var answer = newOutgoing()
+		answer.begin(bindCompleteMessage)
+		answer.end()
+		answer.begin(dataRowMessage)
+		answer.raw(ref body)
+		answer.end()
+		answer.begin(commandCompleteMessage)
+		answer.cString("SELECT 1")
+		answer.end()
+		answer.begin(readyMessage)
+		answer.byte(idleStatus)
+		answer.end()
+		_ = connection.Write(ref answer.bytes)
+		_ = readFrame(mut connection, true)
+	}(listener, row, columns)
+
+	return port
+}
+
+// readToSync reads messages up to a Sync, or reports that the client is
+// gone.
+func readToSync(connection mut net.Conn) bool {
+	for {
+		var head = make([]byte, headerLength)
+		if io.ReadFull(mut connection, mut head).UnwrapOr(0) == 0 {
+			return false
+		}
+
+		var body = make([]byte, int(getInt32(ref head, 1))-lengthBytes)
+		if len(body) > 0 && io.ReadFull(mut connection, mut body).IsErr() {
+			return false
+		}
+
+		if head[0] == syncMessage {
+			return true
+		}
+	}
+}
+
 // silentServer accepts a connection and answers nothing until the
 // client gives up.
 func silentServer() int {
@@ -241,7 +325,7 @@ func silentServer() int {
 // its code before its length, the startup message has none.
 func readFrame(connection mut net.Conn, typed bool) ([]byte)? {
 	var head = make([]byte, if typed { 1 + lengthBytes } else { lengthBytes })
-	if io.ReadFull(mut connection, mut head).IsErr() {
+	if io.ReadFull(mut connection, mut head).UnwrapOr(0) == 0 {
 		return None
 	}
 
