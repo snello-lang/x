@@ -1,0 +1,89 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import "encoding/json"
+
+// What an error says the JSON of a Decimal should have been.
+const decimalForm = "a decimal is a number, or a string of one, \"12.50\""
+
+// The quotation mark a JSON string begins with, and the bytes a number
+// is written with beside its digits.
+const quotationMark byte = '"'
+const decimalPoint byte = '.'
+const minusSign byte = '-'
+const plusSign byte = '+'
+
+// A Decimal is an exact number, the SQL standard's NUMERIC and DECIMAL,
+// as its text, "12.50": a price, which a float would round. It is
+// written as JSON as a string, since a reader that takes a JSON number
+// for a float, as a browser does, loses digits of it; it is read from a
+// string or from a number, whose digits are kept as they are written.
+// Text that is no number is refused both ways.
+type Decimal string impl json.Marshaler, json.Unmarshaler
+
+// MarshalJSON writes the number as a JSON string.
+func (d ref Decimal) MarshalJSON() Result<string, json.Error> {
+	if !isNumber(string(d)) {
+		return Err(json.Error.At(-1, decimalForm))
+	}
+
+	return Ok("\"" + string(d) + "\"")
+}
+
+// Decimal.UnmarshalJSON reads a JSON number, or a JSON string of one.
+func Decimal.UnmarshalJSON(text ref string) Result<Decimal, json.Error> {
+	number := if len(text) > 0 && text[0] == quotationMark { json.Unmarshal<string>(text)? } else { text.Clone() }
+	if !isNumber(ref number) {
+		return Err(json.Error.At(0, decimalForm))
+	}
+
+	return Ok(Decimal(number))
+}
+
+// isNumber reports whether text is a decimal number: a minus sign or
+// none, digits, a point with digits after it or none, and an exponent
+// or none.
+func isNumber(text ref string) bool {
+	bytes := text.Bytes()
+	start := if len(bytes) > 0 && bytes[0] == minusSign { 1 } else { 0 }
+	whole := digitsFrom(bytes, start)
+	if whole == start {
+		return false
+	}
+
+	var end = whole
+	if end < len(bytes) && bytes[end] == decimalPoint {
+		fraction := digitsFrom(bytes, end+1)
+		if fraction == end+1 {
+			return false
+		}
+
+		end = fraction
+	}
+
+	if end < len(bytes) && (bytes[end] == 'e' || bytes[end] == 'E') {
+		signed := end+1 < len(bytes) && (bytes[end+1] == minusSign || bytes[end+1] == plusSign)
+		first := if signed { end + 2 } else { end + 1 }
+		exponent := digitsFrom(bytes, first)
+		if exponent == first {
+			return false
+		}
+
+		end = exponent
+	}
+
+	return end == len(bytes)
+}
+
+// digitsFrom returns where the decimal digits that start at from end.
+func digitsFrom(bytes ref []byte, from int) int {
+	var at = from
+	for at < len(bytes) && bytes[at] >= '0' && bytes[at] <= '9' {
+		at++
+	}
+
+	return at
+}

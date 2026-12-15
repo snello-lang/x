@@ -107,7 +107,7 @@ for row := range conn.Query("select id, name, price from items").Rows<Item>()? {
 | `BOOLEAN` | `bool` | |
 | `SMALLINT`, `INTEGER`, `BIGINT` | `i8`, `i16`, `i32`, `i64`, `int`, and the unsigned ones | as `BIGINT`, above |
 | `REAL`, `DOUBLE PRECISION`, `FLOAT` | `f32`, `f64` | as `DOUBLE PRECISION`; a value too large for an `f32` is an error of kind `Mapping` |
-| `NUMERIC`, `DECIMAL` | `sql.Decimal` | its exact text; Snello has no decimal type, and a float would lose digits |
+| `NUMERIC`, `DECIMAL` | `sql.Decimal` | its exact text; Snello has no decimal type, and a float would lose digits. In JSON it is a string, as RFC 7493 section 2.2 asks of a number of more precision than a double's, and is read from a string or a number |
 | `CHARACTER VARYING`, `CHARACTER` | `string` | |
 | `BINARY VARYING`, `BINARY` | `[]byte` | |
 | `DATE`, `TIME`, `TIMESTAMP` | `time.PlainDate`, `time.PlainTime`, `time.PlainDateTime` | no zone, as the types have none |

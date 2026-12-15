@@ -1,0 +1,40 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"encoding/json"
+	"expect"
+
+	"sql"
+)
+
+// A priced row, as a service answers it.
+struct priced impl Reflect {
+	price    sql.Decimal
+	discount sql.Decimal?
+}
+
+func TestDecimalJSON() {
+	text := json.Marshal(ref priced{price: sql.Decimal("12345678901234567890.10"), discount: None}).Expect("JSON")
+	expect.EqualText(ref text, `{"price":"12345678901234567890.10","discount":null}`)
+	back := json.Unmarshal<priced>(ref text).Expect("a row")
+	expect.EqualText(ref string(back.price), "12345678901234567890.10")
+
+	for _, read := range []string{`"-0.5"`, `-0.5`} {
+		expect.EqualText(ref string(json.Unmarshal<sql.Decimal>(read).Expect("a decimal")), "-0.5")
+	}
+
+	expect.EqualText(ref string(json.Unmarshal<sql.Decimal>("1.50e+3").Expect("a decimal")), "1.50e+3")
+}
+
+func TestDecimalJSONRefused() {
+	for _, text := range []string{`""`, `"-"`, `"1."`, `".5"`, `"1e"`, `"1e+"`, `"NaN"`, `"12 "`, `"1,5"`, `null`, `true`, `[1]`} {
+		expect.True(json.Unmarshal<sql.Decimal>(text).IsErr())
+	}
+
+	expect.True(json.Marshal(ref sql.Decimal("NaN")).IsErr())
+	expect.True(json.Marshal(ref sql.Decimal("1\",\"admin\":\"1")).IsErr())
+}
