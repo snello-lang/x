@@ -6,7 +6,6 @@ package sql_test
 
 import (
 	"expect"
-	"sync"
 	"task"
 	"time"
 
@@ -116,20 +115,6 @@ func TestDeadConnectionReplaced() {
 	expect.Equal(ref script.Closed(), ref 1)
 }
 
-// Ping opens a connection and checks it; a connector that fails is told.
-func TestPing() {
-	script := sqltest.New()
-	db := open(ref script)
-	_ = expect.IsOk(db.Ping())
-	expect.Equal(ref script.Opened(), ref 1)
-
-	script.Refuse(Some(sql.NewError(sql.Authorization, "password refused")))
-	script.Kill()
-	time.Sleep(600 * time.Millisecond)
-	failure := expect.IsErr(db.Ping())
-	expect.Equal(ref failure.Kind(), ref sql.Authorization)
-}
-
 // A statement whose task is cancelled, or whose deadline passes, returns
 // at once; its connection goes to the pool's task, which cancels it on
 // the database and closes it.
@@ -146,44 +131,6 @@ func TestCancellation() {
 	expect.True(waitFor(func() bool { return script.Cancels() == 1 }))
 	expect.True(waitFor(func() bool { return script.Closed() == 1 }))
 	expect.Equal(ref db.Stats().Open, ref 0)
-}
-
-// The events a tracer saw, shared with the test.
-struct recordingTracer impl sql.Tracer {
-	events sync.Arc<sync.Mutex<[]string>>
-}
-
-func (t ref recordingTracer) StatementStart(text ref string) u64 {
-	guard := t.events.Get().Lock()
-	guard.Get().Push("start " + text)
-	return 7
-}
-
-func (t ref recordingTracer) StatementEnd(span u64, trace ref sql.Trace) {
-	guard := t.events.Get().Lock()
-	ended := match ref trace.Failure {
-		Some(_) => "failed",
-		None => "ended",
-	}
-
-	guard.Get().Push(ended)
-	expect.Equal(ref span, ref 7)
-}
-
-// A handle made by WithTracer tells its tracer of each statement's start
-// and end; the handle it was made from tells nothing.
-func TestTracer() {
-	script := sqltest.New()
-	script.On(selectNumber, numberRows())
-	db := open(ref script)
-	events := sync.NewArc(sync.NewMutex([]string{}))
-	traced := db.WithTracer(recordingTracer{events: events.Clone()})
-	_ = expect.IsOk(traced.Query(selectNumber).One<i64>())
-	_ = expect.IsErr(traced.Query("select nothing").One<i64>())
-	_ = expect.IsOk(db.Query(selectNumber).One<i64>())
-
-	guard := events.Get().Lock()
-	expect.EqualSlice(guard.Get(), ref []string{"start select 1", "ended", "start select nothing", "failed"})
 }
 
 // waitFor reports whether done comes true within patience.

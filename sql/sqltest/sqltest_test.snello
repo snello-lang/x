@@ -92,3 +92,50 @@ func TestDeferredAndResets() {
 	_ = expect.IsOk(db.Exec(selectName).Run())
 	expect.EqualSlice(ref script.Deferred(), ref []string{"ROLLBACK"})
 }
+
+// A batch's statements after one that failed do not run, its COMMIT
+// among them, so the transaction it began is rolled back.
+func TestBatchFailsBeforeCommit() {
+	script := sqltest.New()
+	script.On(selectName, sqltest.Affected(0))
+	script.On("START TRANSACTION", sqltest.Affected(0))
+	script.On("INSERT", sqltest.Fail(sql.NewError(sql.Integrity, "a duplicate")))
+	script.On("COMMIT", sqltest.Affected(0))
+	db := open(ref script)
+	{
+		batch := sql.NewBatch()
+		_ = batch.Queue("START TRANSACTION")
+		_ = batch.Queue("INSERT")
+		_ = batch.Queue("COMMIT")
+		var results = expect.IsOk(db.SendBatch(batch))
+		_ = expect.IsOk(results.Run())
+		expect.Equal(ref expect.IsErr(results.Run()).Kind(), ref sql.Integrity)
+		_ = expect.IsErr(results.Run())
+	}
+
+	expect.Len(ref script.Ran(), 2)
+	_ = expect.IsOk(db.Exec(selectName).Run())
+	expect.EqualSlice(ref script.Deferred(), ref []string{"ROLLBACK"})
+}
+
+// A transaction a statement began and none ended is rolled back before
+// the connection's next statement; one that was ended is not.
+func TestTransactionLeftOpen() {
+	script := sqltest.New()
+	script.On(selectName, sqltest.Affected(0))
+	script.On("start transaction", sqltest.Affected(0))
+	script.On("commit", sqltest.Affected(0))
+	db := open(ref script)
+	{
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec("start transaction").Run())
+		_ = expect.IsOk(conn.Exec("commit").Run())
+	}
+
+	_ = expect.IsOk(db.Exec(selectName).Run())
+	expect.Empty(ref script.Deferred())
+
+	_ = expect.IsOk(db.Exec("start transaction").Run())
+	_ = expect.IsOk(db.Exec(selectName).Run())
+	expect.EqualSlice(ref script.Deferred(), ref []string{"ROLLBACK"})
+}

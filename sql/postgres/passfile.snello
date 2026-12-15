@@ -1,0 +1,114 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"io"
+	"os"
+	"strconv"
+
+	"sql"
+)
+
+// The password file in the user's home, a field of it that matches any
+// value, its separator and its escape, and the permissions beyond the
+// owner's that make the driver refuse it.
+const passFileName = "/.pgpass"
+const anyValue = "*"
+const passFileSeparator byte = ':'
+const passFileEscape byte = '\\'
+const commentStart byte = '#'
+const othersPermissions = 0o077
+const passFileFields = 5
+
+// passwordFromFile returns the password of the first line of the
+// password file that matches the host, the port, the database and the
+// user, * matching any, or None when no line does or there is no file.
+// A file that others may read or write, or that cannot be read, is a
+// failure, which says why its password is not used. A host that is a
+// socket's directory matches localhost.
+func passwordFromFile(path ref string, server ref FallbackConfig, database ref string, user ref string) Result<string?, sql.Error> {
+	var file = path.Clone()
+	if len(file) == 0 {
+		home := match os.UserHomeDir() {
+			Ok(h) => h,
+			Err(_) => return Ok(None),
+		}
+
+		file = home + passFileName
+	}
+
+	info := match os.Stat(ref file) {
+		Ok(i) => i,
+		Err(e) => return if e.Kind() == io.NotExist { Ok(None) } else { Err(configError(ref ("the password file cannot be read: " + e.Error()))) },
+	}
+
+	if int(info.Mode().Perm())&othersPermissions != 0 {
+		return Err(configError(ref ("the password file " + file + " may be read or written by others, so it is not used: make it 0600")))
+	}
+
+	content := match os.ReadFile(ref file) {
+		Ok(bytes) => string(bytes),
+		Err(e) => return Err(configError(ref ("the password file cannot be read: " + e.Error()))),
+	}
+
+	host := match {
+		server.Host.HasPrefix(directoryStart) => localhost,
+		len(server.Host) == 0 => server.HostAddr.Clone(),
+		_ => server.Host.Clone(),
+	}
+
+	port := strconv.Itoa(server.Port)
+	for _, trimmed := range content.Lines() {
+		if len(trimmed) == 0 || trimmed[0] == commentStart {
+			continue
+		}
+
+		fields := passFileLine(trimmed)
+		if len(fields) != passFileFields {
+			continue
+		}
+
+		if fieldMatches(ref fields[0], ref host) && fieldMatches(ref fields[1], ref port) && fieldMatches(ref fields[2], database) && fieldMatches(ref fields[3], user) {
+			return Ok(Some(fields[4].Clone()))
+		}
+	}
+
+	return Ok(None)
+}
+
+// passFileLine splits a line of the password file at its colons, a
+// backslash escaping a colon or a backslash.
+func passFileLine(line ref string) []string {
+	fields := []string{}
+	var field = []byte{}
+	var at = 0
+	for at < len(line) {
+		c := line[at]
+		match {
+			c == passFileEscape && at+1 < len(line) => {
+				field.Push(line[at+1])
+				at += 2
+			},
+			c == passFileSeparator => {
+				fields.Push(string(replace(mut field, []byte{})))
+				at += 1
+			},
+			_ => {
+				field.Push(c)
+				at += 1
+			},
+		}
+	}
+
+	fields.Push(string(field))
+	return fields
+}
+
+// fieldMatches reports whether a field of the password file matches
+// value: it is * or the value.
+func fieldMatches(field ref string, value ref string) bool {
+	return *field == anyValue || *field == *value
+}

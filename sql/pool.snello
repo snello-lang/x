@@ -6,14 +6,10 @@ package sql
 
 import (
 	"math/rand"
-	"os"
 	"sync"
 	"task"
 	"time"
 )
-
-// The fewest connections a pool allows by default, whatever the cores.
-const leastMaxConns = 4
 
 // The share of MaxConnLifetime a connection's lifetime is shortened by
 // at most, at random, so that the connections opened together do not
@@ -27,133 +23,6 @@ const aliveWindow = 500 * time.Millisecond
 // The room of the channel a waiting statement is handed its connection
 // on: one, so that the hand-off never waits.
 const handoffRoom = 1
-
-// Settings are a pool's limits, each with a default, so that
-// Settings{MaxConns: 16} writes only what differs.
-//
-// MaxConns bounds the connections open at once, idle or in use; 0 is the
-// larger of 4 and the machine's cores. MaxConnLifetime is how long a
-// connection is used before it is closed, each shortened by up to 2.5%
-// at random; MaxConnIdleTime how long it may wait unused. AcquireTimeout
-// bounds how long a statement waits for a connection when every one is
-// in use; 0 waits for as long as the task does.
-struct Settings {
-	MaxConns        int           = 0
-	MaxConnLifetime time.Duration = time.Hour
-	MaxConnIdleTime time.Duration = 30 * time.Minute
-	AcquireTimeout  time.Duration = 30 * time.Second
-}
-
-// A Tracer is told of each statement a pool runs: StatementStart with
-// its text when it is sent, returning a number the tracer chooses to
-// know it by, and StatementEnd with that number and how it ended. A
-// program logs through it, or records spans for OpenTelemetry.
-trait Tracer: Send {
-	func (t ref Self) StatementStart(text ref string) u64
-	func (t ref Self) StatementEnd(span u64, trace ref Trace)
-}
-
-// A Trace is how a statement ended: how long it took from its start to
-// the end of its results, the rows it read or affected, and its failure.
-struct Trace {
-	Elapsed time.Duration
-	Rows    i64
-	Failure Error?
-}
-
-// Stats are a pool's connections and its waits: Open, the connections
-// open, Idle and InUse among them; Waits, the acquisitions that found
-// every connection in use, and WaitTime, how long they waited in all.
-struct Stats {
-	Open     int
-	Idle     int
-	InUse    int
-	Waits    int
-	WaitTime time.Duration
-}
-
-// A DB is a pool of connections of a driver, C its connection type. It
-// is a handle: a clone is the same pool, so every task holds its own and
-// they share the connections. The idle connections are closed when the
-// last handle is dropped, and the others as they come back. A handle
-// made by WithTracer tells its tracer of every statement run through it.
-struct DB<C: Connection> impl Clone {
-	pool   sync.Arc<pool<C>>
-	tracer sync.Arc<Tracer>?
-}
-
-// Open returns a pool of the connections connector opens, opening none
-// until a statement needs one. It starts the pool's own task, which
-// cancels on the database the statements whose tasks were cancelled;
-// that task is in the scope of the task that calls Open, so a pool is
-// opened where it will live, in main or a server's own task.
-//
-//	db := sql.Open(connector, sql.Settings{MaxConns: 16})
-func Open<C: Connection>(connector Connector<C>, settings Settings) DB<C> {
-	var limits = settings
-	if limits.MaxConns <= 0 {
-		limits.MaxConns = os.Cores()
-		if limits.MaxConns < leastMaxConns {
-			limits.MaxConns = leastMaxConns
-		}
-	}
-
-	cancels := make(chan *entry<C>, limits.MaxConns)
-	state := sync.NewArc(sync.NewMutex(poolState<C>{idle: []*entry<C>{}, open: 0, waiters: []waiter<C>{}, nextWaiter: 0}))
-	spawn cancelInterrupted<C>(cancels.Clone(), state.Clone())
-	return DB<C>{tracer: None, pool: sync.NewArc(pool<C>{
-		connector: connector,
-		settings: limits,
-		state: state,
-		waits: sync.NewCounter(0),
-		waited: sync.NewCounter(0),
-		cancels: cancels,
-	})}
-}
-
-// Clone returns another handle on the same pool, with the same tracer.
-func (db ref DB<C>) Clone() DB<C> {
-	return DB<C>{pool: db.pool.Clone(), tracer: cloneTracer(ref db.tracer)}
-}
-
-// WithTracer returns a handle on the same pool that tells tracer of every
-// statement run through it, and through the transactions, connections
-// and batches it gives.
-func (db ref DB<C>) WithTracer(tracer Tracer) DB<C> {
-	return DB<C>{pool: db.pool.Clone(), tracer: Some(sync.NewArc(tracer))}
-}
-
-// Ping takes a connection, opening one if none is idle, and checks it is
-// alive, so that a program learns at its start that its database is
-// reachable.
-func (db ref DB<C>) Ping() Result<(), Error> {
-	shared := db.pool.Get()
-	var lease = shared.acquire()?
-	alive := match heldEntry(mut lease.entry) {
-		Ok(held) => held.connection.Alive(),
-		Err(_) => false,
-	}
-
-	if !alive {
-		lease.lose()
-	}
-
-	taken := lease.taken
-	shared.giveBack(mut lease, taken)
-	if !alive {
-		return Err(NewError(ConnectionLost, "the connection is not alive"))
-	}
-
-	return Ok(())
-}
-
-// Stats returns the pool's connections and its waits now.
-func (db ref DB<C>) Stats() Stats {
-	shared := db.pool.Get()
-	guard := shared.state.Get().Lock()
-	state := guard.Get()
-	return Stats{Open: state.open, Idle: len(state.idle), InUse: state.open - len(state.idle), Waits: shared.waits.Load(), WaitTime: time.Duration(shared.waited.Load())}
-}
 
 // A pool is what a DB's handles share: the driver's connector, the
 // settings, the state its lock guards, which the task that cancels
@@ -314,7 +183,9 @@ func (p ref pool<C>) release(back *entry<C>, returned time.Time) {
 }
 
 // giveBack gives the lease's connection back as its state says: to the
-// pool when it is healthy, as idle since returned; to the pool's task
+// pool when it is healthy, as idle since returned, with a transaction
+// left open on it to be rolled back before its next statement, or its
+// slot freed when its driver knows it is closed; to the pool's task
 // when its statement was interrupted, which cancels it on the database,
 // closes it and then frees its slot; and its slot freed when it was
 // lost. A lease is given back once; a second time does nothing.
@@ -323,9 +194,14 @@ func (p ref pool<C>) giveBack(lease mut poolLease<C>, returned time.Time) {
 	lease.state = givenBack
 	match state {
 		healthy => {
-			if back := take(mut lease.entry) {
-				p.release(back, returned)
+			var back = take(mut lease.entry) ?? return
+			if back.connection.IsClosed() {
+				freeSlot(p.state.Get())
+				return
 			}
+
+			back.connection.EndTransaction()
+			p.release(back, returned)
 		},
 		interrupted => {
 			if back := take(mut lease.entry) {
@@ -459,14 +335,6 @@ func heldEntry<C: Connection>(keep held mut (*entry<C>?)) Result<mut entry<C>, E
 	return match held {
 		Some(boxed) => Ok(mut **boxed),
 		None => Err(NewError(ConnectionLost, lostMessage)),
-	}
-}
-
-// cloneTracer returns another handle on tracer, when there is one.
-func cloneTracer(tracer ref (sync.Arc<Tracer>?)) sync.Arc<Tracer>? {
-	return match tracer {
-		Some(t) => Some(t.Clone()),
-		None => None,
 	}
 }
 

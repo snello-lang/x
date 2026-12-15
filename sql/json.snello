@@ -1,0 +1,28 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import "encoding/json"
+
+// EncodeSQL writes the value as its JSON text.
+func (j ref JSON<T>) EncodeSQL() Result<Value, Error> {
+	return match json.Marshal(ref j.Value) {
+		Ok(text) => Ok(VarChar(text)),
+		Err(e) => Err(MappingError("the value has no JSON text: " + e.Error())),
+	}
+}
+
+// DecodeSQL reads the value from a column's JSON text.
+func JSON<T>.DecodeSQL(value Value) Result<JSON<T>, Error> {
+	text := match value {
+		VarChar(text) => text,
+		_ => return Err(MappingError("a JSON value is read from its text")),
+	}
+
+	return match json.Unmarshal<T>(ref text) {
+		Ok(v) => Ok(JSON<T>{Value: v}),
+		Err(e) => Err(MappingError("the column holds no JSON of the field's type: " + e.Error())),
+	}
+}

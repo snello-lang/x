@@ -6,7 +6,6 @@ package sql_test
 
 import (
 	"expect"
-	"math"
 
 	"sql"
 	"sql/sqltest"
@@ -44,20 +43,6 @@ func TestBatch() {
 	expect.Len(ref ran, 3)
 	expect.Len(ref ran[1].Arguments, 2)
 	expectVarChar(ref ran[1].Arguments[1], "desk")
-}
-
-// An argument the package cannot write fails the batch when it is sent,
-// before any statement goes.
-func TestBatchRefusedArgument() {
-	script := sqltest.New()
-	script.On(insertItem, sqltest.Affected(1))
-	db := open(ref script)
-	var batch = sql.NewBatch()
-	var huge u64 = math.MaxUint64
-	batch.Queue(insertItem).Bind(ref huge)
-	failure := expect.IsErr(db.SendBatch(batch))
-	expect.Equal(ref failure.Kind(), ref sql.Data)
-	expect.Len(ref script.Ran(), 0)
 }
 
 // A batch that fails part way leaves none of its statements to run on

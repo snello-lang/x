@@ -45,6 +45,22 @@ func TestCacheEviction() {
 	expect.IsNone(cache.find("SELECT 2"))
 }
 
+// A description added while a statement in flight uses the old one takes
+// a slot of its own, and the old slot, given up later, takes nothing of
+// the new one's with it.
+func TestCacheKeepsAPinnedDescription() {
+	var cache = newStatementCache()
+	old := cache.add("SELECT 1", described("s1"))
+	cache.entries[old].pins = 1
+	new := cache.add("SELECT 1", described("s2"))
+	expect.True(new != old)
+	expect.EqualText(ref cache.entries[old].description.name, "s1")
+	expect.Equal(ref expect.IsSome(cache.find("SELECT 1")), ref new)
+	cache.entries[old].pins = 0
+	cache.unlist(old)
+	expect.Equal(ref expect.IsSome(cache.find("SELECT 1")), ref new)
+}
+
 // Each name is new.
 func TestCacheNames() {
 	var cache = newStatementCache()

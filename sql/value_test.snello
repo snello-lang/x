@@ -11,12 +11,6 @@ import (
 	"sql/sqltest"
 )
 
-// The statements the tests of the package's types script.
-const selectCustomer = "select id, email, created_at from customers"
-const insertCustomer = "insert into customers (email) values (?)"
-const selectOrder = "select id, lines from orders"
-const insertOrder = "insert into orders (lines) values (?)"
-
 // An email kept as text, which maps itself through Encode and Decode.
 struct Email impl sql.Encode, sql.Decode {
 	text string
@@ -72,40 +66,6 @@ func TestEncodeDecodeAndColumn() {
 	customer := expect.IsOk(db.Query(selectCustomer).One<Customer>())
 	expect.EqualText(ref customer.Address.text, "ada@example.org")
 	expect.EqualText(ref customer.Created, "today")
-}
-
-// A JSON value is written as its JSON text and read back from it.
-func TestJSON() {
-	script := sqltest.New()
-	script.On(insertOrder, sqltest.Affected(1))
-	script.On(selectOrder, sqltest.Rows([]string{"id", "lines"}, [][]sqltest.Cell{
-		{sqltest.Of(sql.BigInt(9)), sqltest.Of(sql.VarChar("[{\"Item\":\"lamp\",\"Quantity\":2}]"))},
-	}))
-
-	db := open(ref script)
-
-	lines := sql.JSON<[]Line>{Value: []Line{{Item: "desk", Quantity: 1}}}
-	_ = expect.IsOk(db.Exec(insertOrder).Bind(ref lines).Run())
-	expectVarChar(ref script.Ran()[0].Arguments[0], "[{\"Item\":\"desk\",\"Quantity\":1}]")
-
-	order := expect.IsOk(db.Query(selectOrder).One<Order>())
-	expect.Len(ref order.Lines.Value, 1)
-	expect.EqualText(ref order.Lines.Value[0].Item, "lamp")
-	expect.Equal(ref order.Lines.Value[0].Quantity, ref 2)
-}
-
-// A JSON column that holds no JSON of the field's type is a Mapping
-// failure.
-func TestJSONRefused() {
-	script := sqltest.New()
-	script.On(selectOrder, sqltest.Rows([]string{"id", "lines"}, [][]sqltest.Cell{
-		{sqltest.Of(sql.BigInt(9)), sqltest.Of(sql.VarChar("not json"))},
-	}))
-
-	db := open(ref script)
-	failure := expect.IsErr(db.Query(selectOrder).One<Order>())
-	expect.Equal(ref failure.Kind(), ref sql.Mapping)
-	expect.EqualText(failure.Column(), "lines")
 }
 
 // A Value's clone holds the same value, its text copied.

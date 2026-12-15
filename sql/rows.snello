@@ -1,0 +1,156 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+// Rows is a stream of a statement's rows, each read into a T as it is
+// asked for: Next gives Some(Ok(row)), Some(Err(e)) for a row that
+// failed, after which it ends, and None at the end.
+struct Rows<C: Connection, T> {
+	lease mut poolLease<C>
+	trace tracing
+	done  bool
+	count i64
+}
+
+// Next reads the next row.
+func (r mut Rows<C, T>) Next() Result<T, Error>? {
+	if r.done {
+		return None
+	}
+
+	var outcome Result<T, Error> = match heldEntry(mut r.lease.entry) {
+		Ok(held) => match held.connection.NextRow() {
+			Ok(true) => readRow<T, C>(mut held.connection, ref held.table),
+			Ok(false) => {
+				r.done = true
+				r.trace.end(ref None, r.count)
+				return None
+			},
+			Err(e) => Err(e),
+		},
+		Err(e) => Err(e),
+	}
+
+	match outcome {
+		Ok(row) => {
+			r.count += 1
+			return Some(Ok(row))
+		},
+		Err(e) => {
+			r.done = true
+			r.lease.note(ref e)
+			r.trace.end(ref Some(e.Clone()), r.count)
+			return Some(Err(e))
+		},
+	}
+}
+
+// A Row is one row of a result, lent to the function EachRow is given:
+// its columns are read by index, their text and bytes lent from the
+// driver's buffer.
+struct Row<C: Connection> {
+	connection mut C
+	failed     bool  // a read failed, so a failure the function returns may be the driver's
+}
+
+// Columns returns the number of the row's columns.
+func (r ref Row<C>) Columns() int {
+	return r.connection.Columns()
+}
+
+// ColumnName returns the name of column index.
+func (r ref Row<C>) ColumnName(index int) ref string {
+	return r.connection.ColumnName(index)
+}
+
+// IsNull reports whether column index is NULL.
+func (r mut Row<C>) IsNull(index int) Result<bool, Error> {
+	r.column(index)?
+	return Ok(r.connection.IsNull())
+}
+
+// Get reads column index as a V, by the mapping a field of type V is
+// read by.
+func (r mut Row<C>) Get<V>(index int) Result<V, Error> {
+	r.column(index)?
+	return match readValue<V, C>(r.connection) {
+		Ok(value) => Ok(value),
+		Err(e) => {
+			r.failed = true
+			Err(e)
+		},
+	}
+}
+
+// VarChar lends the text of column index from the driver's buffer, until
+// the row's next read.
+func (r mut Row<C>) VarChar(index int) Result<ref string, Error> {
+	r.column(index)?
+	if r.connection.IsNull() {
+		return Err(MappingError("NULL read as text"))
+	}
+
+	earlier := r.failed
+	r.failed = true // until the read is seen to succeed: the text lent holds the row
+	return match r.connection.ReadVarChar() {
+		Ok(text) => {
+			r.failed = earlier
+			Ok(text)
+		},
+		Err(e) => Err(e),
+	}
+}
+
+// VarBinary lends the bytes of column index from the driver's buffer,
+// until the row's next read.
+func (r mut Row<C>) VarBinary(index int) Result<ref []byte, Error> {
+	r.column(index)?
+	if r.connection.IsNull() {
+		return Err(MappingError("NULL read as bytes"))
+	}
+
+	earlier := r.failed
+	r.failed = true // until the read is seen to succeed: the bytes lent hold the row
+	return match r.connection.ReadVarBinary() {
+		Ok(bytes) => {
+			r.failed = earlier
+			Ok(bytes)
+		},
+		Err(e) => Err(e),
+	}
+}
+
+// column moves the driver to column index, and records a failure.
+func (r mut Row<C>) column(index int) Result<(), Error> {
+	return match r.connection.Column(index) {
+		Ok(_) => Ok(()),
+		Err(e) => {
+			r.failed = true
+			Err(e)
+		},
+	}
+}
+
+// lendRows moves to the statement's result and lends f its rows,
+// counting them.
+func lendRows<C: Connection>(lease mut poolLease<C>, f func(row mut Row<C>) Result<(), Error>, count mut i64, fromProgram mut bool) Result<(), Error> {
+	held := heldEntry(mut lease.entry)?
+	connection := mut held.connection
+	advance(connection)?
+	var row = Row<C>{connection: connection, failed: false}
+	for row.connection.NextRow()? {
+		match f(mut row) {
+			Ok(_) => {},
+			Err(e) => {
+				*fromProgram = !row.failed
+				return Err(e)
+			},
+		}
+
+		*count += 1
+	}
+
+	return Ok(())
+}

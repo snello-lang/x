@@ -11,12 +11,13 @@
 //	db := sql.Open(config, sql.Settings{})
 //	item := db.Query("SELECT id, name FROM items WHERE id = ?").Bind(ref id).One<Item>()?
 //
-// A Config is how to reach a server and log in, read from either form
-// of PostgreSQL's connection strings, its environment variables and its
-// password file; it is the connector sql.Open takes. A connection logs
-// in with SCRAM-SHA-256, a cleartext password, or none for a server that
-// trusts it, over TCP or a Unix socket. TLS is not built yet: a
-// connection string that asks for it is refused.
+// A Config is how to reach a server and log in, read by ParseConfig from
+// either form of PostgreSQL's connection strings, its environment
+// variables and its service and password files; it is the connector
+// sql.Open takes. It may name several servers, tried in order. A
+// connection logs in with SCRAM-SHA-256, MD5, a cleartext password, or
+// none for a server that trusts it, over TCP or a Unix socket. TLS is
+// not built yet: a connection string that asks for it is refused.
 //
 // The standard's ? marks a statement's arguments, and the driver gives
 // PostgreSQL its $1, $2 and on, a ? in a string, a quoted name, a
@@ -27,7 +28,16 @@
 // PostgreSQL's binary forms where the driver knows the type, and as
 // their text otherwise, so a column of any type is read as its text.
 //
-// A Conn, reached through sql.Conn's Raw, gives the settings the server
-// reports. An Interval is PostgreSQL's interval whole, for a program
-// that wants its months, days and time together.
+// A Conn, reached through sql.Conn's Raw, gives what PostgreSQL alone
+// has: CopyFrom, CopyFromReader and CopyTo load and read a table in one
+// stream, Listen and WaitForNotification take what NOTIFY sends, and
+// Parameter gives a setting the server reports.
+//
+//	var conn = db.Conn()?
+//	if raw := conn.Raw() {
+//		loaded := raw.CopyFrom("items", ref items)?
+//	}
+//
+// An Interval is PostgreSQL's interval whole, for a program that wants
+// its months, days and time together.
 package postgres

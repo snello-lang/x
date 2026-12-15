@@ -1,0 +1,82 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "sql"
+
+// Transactions are package sql's, which runs the standard's statements;
+// here is what only PostgreSQL has of them: the status it gives after
+// each statement, by which one left open is ended, and its way of
+// answering a COMMIT it could not make.
+
+// The statement that ends a transaction left open, which is also the
+// command tag the server answers a COMMIT with, and no error, when it
+// rolled back instead; the other statement that tag is expected of; and
+// the code and the message such a COMMIT fails with.
+const rollbackStatement = "ROLLBACK"
+const abortStatement = "ABORT"
+const failedTransactionCode = "25P02"
+const rolledBackMessage = "the transaction was rolled back: a statement in it had failed"
+
+// The status a ReadyForQuery gives a session in no transaction; any
+// other is in one, or in one that failed. unknownStatus is the
+// driver's own, of a session whose deferred texts are yet to run.
+const idleStatus byte = 'I'
+const unknownStatus byte = '?'
+
+// EndTransaction queues a ROLLBACK that is sent only if a transaction
+// is open once the results before it are read, which tell.
+func (c mut Conn) EndTransaction() {
+	if c.status == idleStatus && c.syncs == 0 && len(c.answers) == 0 && len(c.deferred) == 0 {
+		return
+	}
+
+	if last := len(c.deferred) - 1; last >= 0 {
+		match ref c.deferred[last] {
+			deferredRollback => return,
+			_ => {},
+		}
+	}
+
+	c.deferred.Push(deferredRollback)
+}
+
+// keepStatus keeps the status a ReadyForQuery gives.
+func (c mut Conn) keepStatus(m message) {
+	if m.start < m.end {
+		c.status = c.input[m.start]
+	}
+}
+
+// writeRollback writes the ROLLBACK EndTransaction queued, or reports
+// false, and writes nothing, when the session is in no transaction.
+func (c mut Conn) writeRollback(out mut outgoing) bool {
+	if c.status == idleStatus {
+		return false
+	}
+
+	c.status = idleStatus
+	writeQuery(out, rollbackStatement)
+	return true
+}
+
+// refusedCommit returns the failure of a COMMIT the server answered by
+// rolling back, as it answers one of a transaction a statement failed
+// in: a ROLLBACK's tag for a text that asks for none. It returns None
+// for every other answer.
+func (c ref Conn) refusedCommit(m message) sql.Error? {
+	var body = m
+	if *body.readCString(ref c.input) != rollbackStatement {
+		return None
+	}
+
+	slot := c.currentSlot()?
+	text := c.cache.entries[slot].description.text.ToUpper()
+	if text.Contains(rollbackStatement) || text.Contains(abortStatement) {
+		return None
+	}
+
+	return Some(sql.DatabaseError(failedTransactionCode, rolledBackMessage))
+}

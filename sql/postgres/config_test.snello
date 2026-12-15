@@ -4,222 +4,27 @@
 
 package postgres
 
-import (
-	"expect"
-	"os"
-	"testing"
-	"time"
-)
+import "expect"
 
-// The URI form gives each part its place, and a keyword the driver does
-// not read is a setting for the server.
-func TestParseURI() {
-	config := expect.IsOk(ParseConfig("postgres://app:s%40cret@db.example:5433/shop?application_name=orders&search_path=sales&connect_timeout=5&default_query_exec_mode=cache_describe"))
-	expect.EqualText(ref config.User, "app")
-	expect.EqualText(ref config.Password, "s@cret")
-	expect.EqualText(ref config.Host, "db.example")
-	expect.Equal(ref config.Port, ref 5433)
-	expect.EqualText(ref config.Database, "shop")
-	expect.EqualText(ref config.ApplicationName, "orders")
-	expect.Equal(ref config.ConnectTimeout, ref 5*time.Second)
-	expect.Equal(ref config.StatementCache, ref CacheDescribe)
-	expect.Len(ref config.RuntimeParams, 1)
-	expect.EqualText(ref config.RuntimeParams[0].Name, "search_path")
-	expect.EqualText(ref config.RuntimeParams[0].Value, "sales")
-	expect.IsNone(socketPath(ref config.Host, config.Port))
+// A configuration's servers are its host, then its fallbacks, in order.
+func TestServers() {
+	config := expect.IsOk(ParseConfig("host=a,b port=1,2 user=app"))
+	servers := config.servers()
+	expect.Len(ref servers, 2)
+	expect.EqualText(ref servers[0].Host, "a")
+	expect.EqualText(ref servers[1].Host, "b")
+	expect.Equal(ref servers[1].Port, ref 2)
 }
 
-// The keyword/value form reads bare and quoted values, with escapes,
-// and spaces around =.
-func TestParseKeywords() {
-	config := expect.IsOk(ParseConfig("host=/var/run/postgresql port = 5434 dbname='my shop' user=app password='it\\'s' sslmode=disable"))
-	expect.EqualText(ref config.Host, "/var/run/postgresql")
-	expect.Equal(ref config.Port, ref 5434)
-	expect.EqualText(ref config.Database, "my shop")
-	expect.EqualText(ref config.Password, "it's")
-	expect.EqualText(ref expect.IsSome(socketPath(ref config.Host, config.Port)), "/var/run/postgresql/.s.PGSQL.5434")
-}
-
-// A socket's directory may be written percent-encoded as the URI's
-// host.
-func TestParseURISocket() {
-	config := expect.IsOk(ParseConfig("postgresql://%2Ftmp/shop?user=app"))
-	expect.EqualText(ref config.Host, "/tmp")
-	expect.EqualText(ref config.User, "app")
-}
-
-// What the string leaves out comes from the PG variables, then from
-// the defaults: port 5432, the login name, the database named as the
-// user.
-func TestEnvironmentAndDefaults() {
-	login := expect.IsOk(testing.Setenv("USER", "carol"))
-	host := expect.IsOk(testing.Setenv("PGHOST", "envhost"))
-	port := expect.IsOk(testing.Setenv("PGPORT", "6000"))
-	config := expect.IsOk(ParseConfig(""))
-	expect.EqualText(ref config.Host, "envhost")
-	expect.Equal(ref config.Port, ref 6000)
-	expect.EqualText(ref config.User, "carol")
-	expect.EqualText(ref config.Database, "carol")
-
-	overridden := expect.IsOk(ParseConfig("host=other port=7000"))
-	expect.EqualText(ref overridden.Host, "other")
-	expect.Equal(ref overridden.Port, ref 7000)
-	_ = (login, host, port)
-}
-
-// A connection string that asks for TLS or holds a malformed value is
-// refused.
-func TestParseRefusals() {
-	user := expect.IsOk(testing.Setenv("USER", "carol"))
-	_ = expect.IsErr(ParseConfig("host=h sslmode=require"))
-	_ = expect.IsErr(ParseConfig("postgres://h/db?sslmode=verify-full"))
-	_ = expect.IsErr(ParseConfig("port=seventy"))
-	_ = expect.IsErr(ParseConfig("port=70000"))
-	_ = expect.IsErr(ParseConfig("dbname='open"))
-	_ = expect.IsErr(ParseConfig("dbname"))
-	_ = expect.IsErr(ParseConfig("default_query_exec_mode=simple"))
-	_ = expect.IsOk(ParseConfig("sslmode=prefer"))
-	_ = user
-}
-
-// The password file gives each host the password of the first line
-// that matches it, * matching anything; one others may read is passed
-// over; a password the configuration gives serves every host.
-func TestPasswordFile() {
-	user := expect.IsOk(testing.Setenv("USER", "carol"))
-	scratch := testing.TempDir()
-	path := scratch.Join("pgpass")
-	lines := "# a comment\nother:5432:*:carol:wrong\ndb.example:*:shop:carol:pass\\:word\n*:*:*:*:fallback\n"
-	_ = expect.IsOk(os.WriteFile(ref path, ref lines.Bytes(), 0o600))
-	file := expect.IsOk(testing.Setenv("PGPASSFILE", ref path))
-
-	config := expect.IsOk(ParseConfig("host=db.example dbname=shop"))
-	expect.EqualText(ref config.passwordFor(ref config.servers()[0]), "pass:word")
-	fallback := expect.IsOk(ParseConfig("host=elsewhere"))
-	expect.EqualText(ref fallback.passwordFor(ref fallback.servers()[0]), "fallback")
-	given := expect.IsOk(ParseConfig("host=db.example dbname=shop password=mine"))
-	expect.EqualText(ref given.passwordFor(ref given.servers()[0]), "mine")
-	var both = expect.IsOk(ParseConfig("host=db.example,other dbname=shop"))
-	expect.EqualText(ref both.passwordFor(ref both.Fallbacks[0]), "wrong")
-	both.Password = "set"
-	expect.EqualText(ref both.passwordFor(ref both.Fallbacks[0]), "set")
-
-	_ = expect.IsOk(os.Chmod(ref path, 0o644))
-	ignored := expect.IsOk(ParseConfig("host=db.example dbname=shop"))
-	expect.EqualText(ref ignored.passwordFor(ref ignored.servers()[0]), "")
-	_ = (user, file)
-}
-
-// Each keyword a connection string takes sets what it names: hostaddr,
-// the probes' idle time or none, the logins taken, the kind of server,
-// the fallback application name; TLS's own keywords are passed over
-// when no TLS is asked for, and options and any keyword the driver does
-// not read are settings for the server.
-func TestParseConnectionKeywords() {
-	user := expect.IsOk(testing.Setenv("USER", "carol"))
-	config := expect.IsOk(ParseConfig("host=db.example hostaddr=10.0.0.7 keepalives_idle=30 require_auth=scram-sha-256,password target_session_attrs=read-write fallback_application_name=batch sslrootcert=/ca.pem client_encoding=UTF8 options='-c work_mem=64MB' work_mem=32MB"))
-	expect.EqualText(ref config.HostAddr, "10.0.0.7")
-	expect.Equal(ref config.KeepAlive, ref Some(30*time.Second))
-	expect.Len(ref config.RequireAuth, 2)
-	expect.True(config.authenticationTaken("password"))
-	expect.False(config.authenticationTaken("none"))
-	expect.EqualText(ref config.TargetSessionAttrs, "read-write")
-	expect.EqualText(ref config.ApplicationName, "batch")
-	expect.Len(ref config.RuntimeParams, 2)
-	expect.EqualText(ref config.RuntimeParams[0].Name, "options")
-	expect.EqualText(ref config.RuntimeParams[1].Name, "work_mem")
-
-	defaults := expect.IsOk(ParseConfig("host=h"))
-	expect.Equal(ref defaults.KeepAlive, ref Some(defaultKeepAlive))
-	expect.EqualText(ref defaults.TargetSessionAttrs, "any")
-	expect.True(defaults.authenticationTaken("none"))
-
-	off := expect.IsOk(ParseConfig("host=h keepalives=0 keepalives_idle=30"))
-	expect.IsNone(off.KeepAlive)
-	refusing := expect.IsOk(ParseConfig("host=h require_auth=!password,!md5"))
-	expect.False(refusing.authenticationTaken("md5"))
-	expect.True(refusing.authenticationTaken("scram-sha-256"))
-	named := expect.IsOk(ParseConfig("application_name=api fallback_application_name=batch"))
-	expect.EqualText(ref named.ApplicationName, "api")
-	_ = user
-}
-
-// A keyword that asks for what the driver does not do, or a value no
-// kind of its keyword takes, is refused by its name.
-func TestParseKeywordRefusals() {
-	user := expect.IsOk(testing.Setenv("USER", "carol"))
-	for _, source := range []string{
-		"require_auth=scram-sha-256,!password", "require_auth=kerberos", "target_session_attrs=writable",
-		"client_encoding=LATIN1", "gssencmode=require", "channel_binding=require", "requiressl=1",
-		"replication=database", "requirepeer=postgres", "min_protocol_version=3.2", "keepalives_idle=soon",
-		"load_balance_hosts=sometimes",
-	} {
-		_ = expect.IsErr(ParseConfig(ref source))
-	}
-
-	_ = user
-}
-
-// A service's keywords come from the service file the string or
-// PGSERVICE names, below what the string gives; a service no file holds
-// is refused.
-func TestServiceFile() {
-	user := expect.IsOk(testing.Setenv("USER", "carol"))
-	scratch := testing.TempDir()
-	path := scratch.Join("pg_service.conf")
-	lines := "# services\n[other]\nhost=elsewhere\n\n[shop]\nhost = db.example\nport=5433\ndbname=shop\n"
-	_ = expect.IsOk(os.WriteFile(ref path, ref lines.Bytes(), 0o600))
-	file := expect.IsOk(testing.Setenv("PGSERVICEFILE", ref path))
-
-	config := expect.IsOk(ParseConfig("service=shop port=6000"))
-	expect.EqualText(ref config.Host, "db.example")
-	expect.Equal(ref config.Port, ref 6000)
-	expect.EqualText(ref config.Database, "shop")
-	_ = expect.IsErr(ParseConfig("service=missing"))
-
-	service := expect.IsOk(testing.Setenv("PGSERVICE", "other"))
-	fromVariable := expect.IsOk(ParseConfig(""))
-	expect.EqualText(ref fromVariable.Host, "elsewhere")
-	_ = (user, file, service)
-}
-
-// Several hosts are tried in order: each pairs with the port and the
-// address at its place, one port serves them all, an empty entry takes
-// the default, and lists of different lengths are refused. A URI names
-// them in its authority, an IPv6 address in brackets.
-func TestSeveralHosts() {
-	user := expect.IsOk(testing.Setenv("USER", "carol"))
-	config := expect.IsOk(ParseConfig("host=a,b,/sockets port=5433,,5434"))
-	expect.EqualText(ref config.Host, "a")
-	expect.Equal(ref config.Port, ref 5433)
-	expect.Len(ref config.Fallbacks, 2)
-	expect.EqualText(ref config.Fallbacks[0].Host, "b")
-	expect.Equal(ref config.Fallbacks[0].Port, ref 5432)
-	expect.EqualText(ref config.Fallbacks[1].Host, "/sockets")
-	expect.Equal(ref config.Fallbacks[1].Port, ref 5434)
-
-	shared := expect.IsOk(ParseConfig("host=a,b port=6000 load_balance_hosts=random"))
-	expect.Equal(ref shared.Fallbacks[0].Port, ref 6000)
-	expect.True(shared.LoadBalanceHosts)
-
-	addresses := expect.IsOk(ParseConfig("hostaddr=10.0.0.1,10.0.0.2"))
-	expect.EqualText(ref addresses.HostAddr, "10.0.0.1")
-	expect.EqualText(ref addresses.Fallbacks[0].HostAddr, "10.0.0.2")
-
-	uri := expect.IsOk(ParseConfig("postgres://app:pw@a:5433,b,[::1]:5434/shop?target_session_attrs=primary"))
-	expect.EqualText(ref uri.User, "app")
-	expect.EqualText(ref uri.Password, "pw")
-	expect.EqualText(ref uri.Database, "shop")
-	expect.EqualText(ref uri.Host, "a")
-	expect.Equal(ref uri.Port, ref 5433)
-	expect.EqualText(ref uri.Fallbacks[0].Host, "b")
-	expect.Equal(ref uri.Fallbacks[0].Port, ref 5432)
-	expect.EqualText(ref uri.Fallbacks[1].Host, "::1")
-	expect.Equal(ref uri.Fallbacks[1].Port, ref 5434)
-	expect.EqualText(ref uri.passwordFor(ref uri.Fallbacks[1]), "pw")
-
-	_ = expect.IsErr(ParseConfig("host=a,b port=1,2,3"))
-	_ = expect.IsErr(ParseConfig("host=a,b hostaddr=10.0.0.1"))
-	_ = expect.IsErr(ParseConfig("postgres://[::1:5432/shop"))
-	_ = user
+// A login is taken when require_auth names it, names others to refuse,
+// or is not given.
+func TestAuthenticationTaken() {
+	var config = expect.IsOk(ParseConfig("host=a user=app"))
+	expect.True(config.authenticationTaken(md5Login))
+	config.RequireAuth = []string{scramLogin}
+	expect.True(config.authenticationTaken(scramLogin))
+	expect.False(config.authenticationTaken(md5Login))
+	config.RequireAuth = []string{refusedMark + md5Login}
+	expect.True(config.authenticationTaken(scramLogin))
+	expect.False(config.authenticationTaken(md5Login))
 }

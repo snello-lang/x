@@ -1,0 +1,14 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "expect"
+
+// A name quoted as an identifier is in double quotes, each one inside
+// it doubled.
+func TestQuoteIdentifier() {
+	expect.EqualText(ref quoteIdentifier("orders"), "\"orders\"")
+	expect.EqualText(ref quoteIdentifier("a\"b; DROP TABLE t"), "\"a\"\"b; DROP TABLE t\"")
+}

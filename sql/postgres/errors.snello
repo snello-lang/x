@@ -136,6 +136,11 @@ func ioFailure(e ref io.Error) sql.Error {
 	return sql.NewError(kind, ref (driverFailure + e.Error()))
 }
 
+// socketFailure is ioFailure of a failure given away.
+func socketFailure(e io.Error) sql.Error {
+	return ioFailure(ref e)
+}
+
 // protocolError returns the failure of a server that broke the
 // protocol, which leaves the connection lost.
 func protocolError(message ref string) sql.Error {

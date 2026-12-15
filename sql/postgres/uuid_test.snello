@@ -1,0 +1,24 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "expect"
+
+// A UUID's text and bytes convert both ways, with or without hyphens,
+// and text that is no UUID is refused.
+func TestUUIDForms() {
+	var bytes = []byte{}
+	expect.True(appendUUID(mut bytes, "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+	var text = []byte{}
+	expect.True(uuidText(ref bytes, mut text))
+	expect.EqualText(text.Text(), "f81d4fae-7dec-11d0-a765-00a0c91e6bf6")
+	var plain = []byte{}
+	expect.True(appendUUID(mut plain, "F81D4FAE7DEC11D0A76500A0C91E6BF6"))
+	expect.EqualSlice(ref plain, ref bytes)
+	var bad = []byte{}
+	expect.False(appendUUID(mut bad, "f81d4fae-7dec-11d0-a765"))
+	expect.False(appendUUID(mut bad, "zz1d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+	expect.Len(ref bad, 0)
+}

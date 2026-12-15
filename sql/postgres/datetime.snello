@@ -1,0 +1,255 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"strconv"
+	"time"
+)
+
+// The microseconds of a second, a minute, an hour and a day; the
+// seconds from 1970 to 2000, PostgreSQL's epoch; and the values its
+// binary dates and timestamps hold for infinity.
+const microsPerSecond i64 = 1000000
+const microsPerMinute i64 = 60000000
+const microsPerHour i64 = 3600000000
+const microsPerDay i64 = 86400000000
+const nanosPerMicro = 1000
+const epochUnixMicros i64 = 946684800000000
+const dateInfinity i32 = 2147483647
+const dateMinusInfinity i32 = -2147483648
+const timestampInfinity i64 = 9223372036854775807
+const timestampMinusInfinity i64 = -9223372036854775808
+
+// The parts of a date's and a time's text in the ISO DateStyle: the
+// separators of a date, of a clock, of a second's fraction, the space
+// between a date and its time, the signs of a zone's offset, and the
+// mark of a year before Christ.
+const dateSeparator = "-"
+const clockSeparator = ":"
+const fractionMark = "."
+const dateTimeSeparator = " "
+const offsetSigns = "+-"
+const beforeChrist = " BC"
+const noFraction = ""
+const zeroDigit = "0"
+
+// The DateStyle whose text the driver reads, the first word of the
+// server's setting, and the setting's name.
+const isoDateStyle = "ISO"
+const dateStyleParameter = "DateStyle"
+
+// The digits of a second's fraction PostgreSQL keeps, microseconds, and
+// the units of the parts an offset's text may hold, hours, minutes and
+// seconds.
+const fractionDigits = 6
+
+var offsetUnits = []i64{microsPerHour, microsPerMinute, microsPerSecond}
+
+// epochDate returns 2000-01-01, which PostgreSQL counts days from.
+func epochDate() time.PlainDate {
+	return time.UnixMicro(epochUnixMicros).Date()
+}
+
+// dateDays returns the days from PostgreSQL's epoch to d.
+func dateDays(d time.PlainDate) i32 {
+	return i32(epochDate().DaysUntil(d))
+}
+
+// dateOf returns the date days after PostgreSQL's epoch, or None for
+// infinity.
+func dateOf(days i32) time.PlainDate? {
+	if days == dateInfinity || days == dateMinusInfinity {
+		return None
+	}
+
+	return Some(epochDate().AddDays(int(days)))
+}
+
+// clockMicros returns the microseconds of a time of day since midnight.
+func clockMicros(t time.PlainTime) i64 {
+	return i64(t.Hour())*microsPerHour + i64(t.Minute())*microsPerMinute + i64(t.Second())*microsPerSecond + i64(t.Nanosecond()/nanosPerMicro)
+}
+
+// clockOf returns the time of day micros after midnight.
+func clockOf(micros i64) time.PlainTime? {
+	if micros < 0 || micros > microsPerDay {
+		return None
+	}
+
+	hours := micros / microsPerHour
+	minutes := (micros % microsPerHour) / microsPerMinute
+	seconds := (micros % microsPerMinute) / microsPerSecond
+	nanos := (micros % microsPerSecond) * i64(nanosPerMicro)
+	return time.PlainTime.Of(int(hours%24), int(minutes), int(seconds), int(nanos))
+}
+
+// timestampMicros returns the microseconds from PostgreSQL's epoch to a
+// date and time of day.
+func timestampMicros(dt time.PlainDateTime) i64 {
+	return i64(dateDays(dt.Date()))*microsPerDay + clockMicros(dt.Clock())
+}
+
+// timestampOf returns the date and time of day micros after PostgreSQL's
+// epoch, or None for infinity.
+func timestampOf(micros i64) time.PlainDateTime? {
+	if micros == timestampInfinity || micros == timestampMinusInfinity {
+		return None
+	}
+
+	var days = micros / microsPerDay
+	var rest = micros % microsPerDay
+	if rest < 0 {
+		days -= 1
+		rest += microsPerDay
+	}
+
+	clock := clockOf(rest) ?? return None
+	return Some(epochDate().AddDays(int(days)).At(clock))
+}
+
+// instantMicros returns the microseconds from PostgreSQL's epoch to an
+// instant, its nanoseconds truncated to PostgreSQL's microseconds.
+func instantMicros(t time.Time) i64 {
+	return t.UnixMicro() - epochUnixMicros
+}
+
+// instantOf returns the instant micros after PostgreSQL's epoch, or None
+// for infinity.
+func instantOf(micros i64) time.Time? {
+	if micros == timestampInfinity || micros == timestampMinusInfinity {
+		return None
+	}
+
+	return Some(time.UnixMicro(micros + epochUnixMicros))
+}
+
+// appendFraction appends a second's fraction, micros of a million,
+// after its point, to the last digit that is not zero, as the server
+// writes it; nothing for none.
+func appendFraction(out mut []byte, micros i64) {
+	if micros == 0 {
+		return
+	}
+
+	out.Push(fractionMark[0])
+	var fraction = micros
+	for divisor := microsPerSecond / 10; fraction > 0; divisor /= 10 {
+		out.Push(zeroDigit[0] + byte(fraction/divisor))
+		fraction %= divisor
+	}
+}
+
+// dateFromText reads a date as the ISO DateStyle writes it, 2026-01-31,
+// with BC after a year before the first; an infinite date, or text of
+// another form, gives None.
+func dateFromText(text ref string) time.PlainDate? {
+	body, beforeFirst := cutBeforeChrist(text)
+	return dateOfText(body, beforeFirst)
+}
+
+// clockFromText reads a time of day as PostgreSQL writes it,
+// 13:45:30.25, into the microseconds since midnight.
+func clockFromText(text ref string) i64? {
+	hours, rest := text.SplitOnce(clockSeparator)?
+	minutes, seconds := rest.SplitOnce(clockSeparator)?
+	whole, fraction := seconds.SplitOnce(fractionMark) ?? (seconds, ref noFraction)
+	var micros = i64(strconv.Atoi(hours) ?? return None)*microsPerHour + i64(strconv.Atoi(minutes) ?? return None)*microsPerMinute
+	micros += i64(strconv.Atoi(whole) ?? return None) * microsPerSecond
+	return Some(micros + (fractionMicros(fraction) ?? return None))
+}
+
+// timestampFromText reads a timestamp as the ISO DateStyle writes it,
+// 2026-01-31 13:45:30.25, into the microseconds since PostgreSQL's
+// epoch; one with a zone's offset after its clock, +05:30, is moved to
+// UTC.
+func timestampFromText(text ref string) i64? {
+	body, beforeFirst := cutBeforeChrist(text)
+	dateText, clockText := body.SplitOnce(dateTimeSeparator)?
+	date := dateOfText(dateText, beforeFirst)?
+	var clock = clockText
+	var offset = i64(0)
+	if at := clockText.LastIndexAny(offsetSigns) {
+		clock = clockText[:at]
+		offset = offsetFromText(clockText[at:])?
+	}
+
+	return Some(i64(dateDays(date))*microsPerDay + clockFromText(clock)? - offset)
+}
+
+// cutBeforeChrist returns text without the BC that ends a date before
+// the first year, and whether it ended so.
+func cutBeforeChrist(keep text ref string) (ref string, bool) {
+	return match text.CutSuffix(beforeChrist) {
+		Some(body) => (body, true),
+		None => (text, false),
+	}
+}
+
+// dateOfText reads year-month-day, the year before the first when
+// beforeFirst: 1 BC is year 0.
+func dateOfText(text ref string, beforeFirst bool) time.PlainDate? {
+	yearText, rest := text.SplitOnce(dateSeparator)?
+	monthText, dayText := rest.SplitOnce(dateSeparator)?
+	var year = strconv.Atoi(yearText) ?? return None
+	month := strconv.Atoi(monthText) ?? return None
+	day := strconv.Atoi(dayText) ?? return None
+	if beforeFirst {
+		year = 1 - year
+	}
+
+	if month < 1 || month > monthsPerYear {
+		return None
+	}
+
+	first := time.PlainDate.Of(year, time.January, 1)?.AddDate(0, month-1, 0)
+	if day < 1 || day > first.DaysInMonth() {
+		return None
+	}
+
+	return Some(first.AddDays(day - 1))
+}
+
+// fractionMicros reads the digits of a second's fraction into
+// microseconds, the digits past the sixth dropped.
+func fractionMicros(digits ref string) i64? {
+	var micros = i64(0)
+	for i := 0; i < fractionDigits; i++ {
+		micros *= 10
+		if i < len(digits) {
+			if !isDigit(digits[i]) {
+				return None
+			}
+
+			micros += i64(digits[i] - '0')
+		}
+	}
+
+	return Some(micros)
+}
+
+// offsetFromText reads a zone's offset, +05, +05:30 or -03:30:15, into
+// microseconds east of UTC.
+func offsetFromText(text ref string) i64? {
+	negative := text.HasPrefix(minusSign)
+	parts := text[1:].Split(clockSeparator)
+	if len(parts) > len(offsetUnits) {
+		return None
+	}
+
+	var micros = i64(0)
+	for i, part := range parts {
+		micros += i64(strconv.Atoi(part) ?? return None) * offsetUnits[i]
+	}
+
+	return Some(if negative { -micros } else { micros })
+}
+
+// microsOfSecond returns the microseconds past the second of a time
+// micros after PostgreSQL's epoch, before it or after it.
+func microsOfSecond(micros i64) i64 {
+	part := micros % microsPerSecond
+	return if part < 0 { part + microsPerSecond } else { part }
+}

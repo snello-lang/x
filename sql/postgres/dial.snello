@@ -1,0 +1,291 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"deque"
+	"io"
+	"math/rand"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+
+	"log"
+	"sql"
+)
+
+// The startup message's settings, and the encoding the driver speaks.
+const userSetting = "user"
+const databaseSetting = "database"
+const applicationSetting = "application_name"
+const encodingSetting = "client_encoding"
+const utf8Encoding = "UTF8"
+
+// The queries that tell a server's kind, whether its transactions are
+// read-only and whether it is in recovery, and the text of a setting
+// that is on.
+const readOnlyQuery = "SHOW transaction_read_only"
+const recoveryQuery = "SELECT pg_is_in_recovery()"
+const settingOn = "on"
+
+// What parts the messages of several servers' failures.
+const failureSeparator = "; "
+
+// connect opens a connection to the first of the configuration's
+// servers that takes it and is of the kind target_session_attrs asks
+// for, trying them in order, or in a random order for
+// load_balance_hosts=random; prefer-standby tries every server for a
+// standby first, then for any. When none takes it, it returns the last
+// server's failure, its message telling of every one's.
+func connect(config ref Config) Result<Conn, sql.Error> {
+	var servers = config.servers()
+	if config.LoadBalanceHosts {
+		rand.Shuffle(mut servers)
+	}
+
+	kinds := match config.TargetSessionAttrs == preferStandbySession {
+		true => []string{standbySession.Clone(), anySession.Clone()},
+		false => []string{config.TargetSessionAttrs.Clone()},
+	}
+
+	var failures = []sql.Error{}
+	for _, kind := range ref kinds {
+		for _, server := range ref servers {
+			match connectTo(config, server, kind) {
+				Ok(conn) => return Ok(conn),
+				Err(e) => failures.Push(e),
+			}
+		}
+	}
+
+	return Err(allFailed(failures))
+}
+
+// allFailed returns the failure of a connection no server took: the
+// last one, with the messages of the others before its own.
+func allFailed(failures []sql.Error) sql.Error {
+	var messages = []string{}
+	for _, failure := range ref failures {
+		message := failure.MessageText().Clone()
+		if !messages.Contains(message) {
+			messages.Push(message)
+		}
+	}
+
+	var rest = failures
+	last := rest.Pop() ?? return protocolError("no server is given")
+	if len(messages) == 1 {
+		return last
+	}
+
+	var diagnostics = last.Diagnostics().Clone()
+	diagnostics.MessageText = strings.Join(ref messages, failureSeparator)
+	return sql.ErrorOf(last.Kind(), diagnostics)
+}
+
+// connectTo opens a connection to server: it dials it, sends the startup
+// message, answers the login, reads the server's settings and the key
+// that cancels its statements, up to its first ReadyForQuery, and checks
+// it is of the kind asked for. connect_timeout bounds it all, and a
+// failure it causes says so.
+func connectTo(config ref Config, server ref FallbackConfig, kind ref string) Result<Conn, sql.Error> {
+	return match openSession(config, server, kind) {
+		Ok(conn) => Ok(conn),
+		Err(e) => {
+			if e.Kind() == sql.TimedOut && config.ConnectTimeout > 0 {
+				return Err(sql.NewError(sql.TimedOut, ref ("postgres: " + describeServer(server) + " did not take the connection within the connect_timeout of " + config.ConnectTimeout.String())))
+			}
+
+			Err(e)
+		},
+	}
+}
+
+// describeServer returns the server's host and port, for a message.
+func describeServer(server ref FallbackConfig) string {
+	host := if len(server.Host) > 0 { server.Host.Clone() } else { server.HostAddr.Clone() }
+	return host + ":" + strconv.Itoa(server.Port)
+}
+
+// openSession opens a connection to server, as connectTo says.
+func openSession(config ref Config, server ref FallbackConfig, kind ref string) Result<Conn, sql.Error> {
+	startup := startupMessage(config)?
+	dialed := if len(server.HostAddr) > 0 { server.HostAddr.Clone() } else { server.Host.Clone() }
+	var socket = socketPath(ref server.Host, server.Port)
+	if len(server.HostAddr) > 0 {
+		socket = None
+	}
+
+	where := target{host: dialed, port: server.Port, socket: socket, timeout: config.ConnectTimeout}
+	var opened = dial(ref where, where.timeout)?
+	if where.socket.IsNone() {
+		opened.SetNoDelay(true).MapErr(socketFailure)?
+		opened.SetKeepAlive(config.KeepAlive).MapErr(socketFailure)?
+	}
+
+	if config.ConnectTimeout > 0 {
+		opened.SetDeadline(time.Now().Add(config.ConnectTimeout)).MapErr(socketFailure)?
+	}
+
+	var conn = Conn{
+		socket: opened,
+		target: where,
+		processID: 0,
+		secretKey: 0,
+		mode: config.StatementCache,
+		notices: cloneLogger(ref config.Notices),
+		parameters: []Parameter{},
+		input: make([]byte, initialInput),
+		read: 0,
+		filled: 0,
+		output: newOutgoing(),
+		pipeline: newOutgoing(),
+		encoding: []byte{},
+		scratch: []byte{},
+		arrayText: []byte{},
+		notifications: deque.New<Notification>(),
+		deferred: []deferredWork{},
+		status: idleStatus,
+		cache: newStatementCache(),
+		building: None,
+		queue: []queued{},
+		results: []queued{},
+		next: 0,
+		inResult: false,
+		answers: []deferredWork{},
+		syncs: 0,
+		aborted: false,
+		affected: None,
+		values: []valueSpan{},
+		cursor: cursor{column: 0, inArray: false, array: valueSpan{start: 0, length: 0}, element: 0, dimensions: []int{}, depth: 0, at: 0, advance: false},
+		lost: false,
+	}
+
+	conn.write(ref startup)?
+	login(mut conn, config, server)?
+	checkSession(mut conn, kind)?
+	if config.ConnectTimeout > 0 {
+		conn.socket.SetDeadline(time.Time{}).MapErr(socketFailure)?
+	}
+
+	return Ok(conn)
+}
+
+// checkSession checks the server is of the kind asked for, once logged
+// in: read-write takes a server whose transactions may write, read-only
+// one whose may not, primary a server not in recovery, standby one in
+// recovery, and any takes any server.
+func checkSession(conn mut Conn, wanted ref string) Result<(), sql.Error> {
+	if *wanted == anySession {
+		return Ok(())
+	}
+
+	query := if *wanted == readWriteSession || *wanted == readOnlySession { readOnlyQuery } else { recoveryQuery }
+	conn.Statement(query)?
+	conn.Execute()?
+	conn.Send()?
+	if !conn.NextResult()? || !conn.NextRow()? {
+		return Err(protocolError("the server's kind could not be read"))
+	}
+
+	conn.Column(0)?
+	value := match conn.ReadValue()? {
+		sql.Boolean(b) => b,
+		sql.VarChar(text) => text == settingOn,
+		_ => false,
+	}
+
+	for conn.NextRow()? {
+	}
+
+	_ = conn.NextResult()?
+	taken := match {
+		*wanted == readWriteSession || *wanted == primarySession => !value,
+		_ => value,
+	}
+
+	if !taken {
+		return Err(sql.NewError(sql.ConnectionLost, ref ("postgres: the server is not of the kind target_session_attrs asks for: " + wanted)))
+	}
+
+	return Ok(())
+}
+
+// startupMessage returns the message that begins a session: the
+// protocol's version, then the settings the configuration gives.
+func startupMessage(config ref Config) Result<outgoing, sql.Error> {
+	var startup = newOutgoing()
+	startup.beginUntyped()
+	startup.int32(i32(protocolVersion))
+	writeSetting(mut startup, userSetting, ref config.User)?
+	writeSetting(mut startup, databaseSetting, ref config.Database)?
+	if len(config.ApplicationName) > 0 {
+		writeSetting(mut startup, applicationSetting, ref config.ApplicationName)?
+	}
+
+	writeSetting(mut startup, encodingSetting, utf8Encoding)?
+	for i := 0; i < len(config.RuntimeParams); i++ {
+		writeSetting(mut startup, ref config.RuntimeParams[i].Name, ref config.RuntimeParams[i].Value)?
+	}
+
+	startup.byte(terminator)
+	startup.end()
+	return Ok(startup)
+}
+
+// writeSetting writes a setting of the startup message. One that holds a
+// zero byte is refused: the byte would end it there, and what follows
+// would be read as settings of its own.
+func writeSetting(out mut outgoing, name ref string, value ref string) Result<(), sql.Error> {
+	if name.IndexByte(terminator).IsSome() || value.IndexByte(terminator).IsSome() {
+		return Err(sql.NewError(sql.Data, "postgres: a user, a database or a setting of the connection holds a zero byte"))
+	}
+
+	out.cString(name)
+	out.cString(value)
+	return Ok(())
+}
+
+// cloneLogger returns another handle on logger, when there is one.
+func cloneLogger(logger ref (log.Logger?)) log.Logger? {
+	return match logger {
+		Some(l) => Some(l.Clone()),
+		None => None,
+	}
+}
+
+// A target is where the server is, a host and a port, or a Unix
+// socket's path, and the configuration's connect_timeout: what Cancel
+// dials again.
+struct target {
+	host    string
+	port    int
+	socket  string?
+	timeout time.Duration
+}
+
+// dial opens a socket to the server: its Unix socket, or its host and
+// port, waiting at most timeout when it is not 0.
+func dial(at ref target, timeout time.Duration) Result<net.Conn, sql.Error> {
+	opened := match ref at.socket {
+		Some(path) => net.DialUnix(path),
+		None => dialHost(at, timeout),
+	}
+
+	return match opened {
+		Ok(socket) => Ok(socket),
+		Err(e) => Err(ioFailure(ref e)),
+	}
+}
+
+// dialHost dials the target's host and port, waiting at most timeout
+// when it is not 0.
+func dialHost(at ref target, timeout time.Duration) Result<net.Conn, io.Error> {
+	return match {
+		timeout > 0 => net.DialTimeout(ref at.host, at.port, timeout),
+		_ => net.Dial(ref at.host, at.port),
+	}
+}

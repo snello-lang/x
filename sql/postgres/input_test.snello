@@ -1,0 +1,40 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"net"
+	"strconv"
+
+	"sql"
+)
+
+// A value many times the input's first size is read whole, and the rows
+// after it too.
+func TestInputGrows() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	texts := expect.IsOk(db.Query("SELECT repeat(x, 1000000) FROM (VALUES ('a'), ('b')) AS t(x)").All<string>())
+	expect.Len(ref texts, 2)
+	expect.Equal(ref len(texts[0]), ref 1000000)
+	expect.True(texts[1].HasPrefix("b") && texts[1].HasSuffix("b"))
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+}
+
+// A server whose message claims more than PostgreSQL sends is refused,
+// with nothing made ready for it.
+func TestInputRefusesALongMessage() {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener) {
+		var connection = owned.Accept().Expect("a connection")
+		_ = readFrame(mut connection, false) ?? return
+		_ = connection.Write(ref []byte{authenticationMessage, 0x7f, 0xff, 0xff, 0xff})
+		_ = readFrame(mut connection, true)
+	}(listener)
+
+	config := expect.IsOk(ParseConfig(ref ("host=127.0.0.1 user=app port=" + strconv.Itoa(port))))
+	expect.Equal(ref expect.IsErr(connect(ref config)).Kind(), ref sql.ConnectionLost)
+}

@@ -1,0 +1,91 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+
+	"sql"
+)
+
+// A transaction a program leaves open ends with its hold on the
+// connection, however it was begun: on a connection of its own, by a
+// statement on the pool, or in a batch that failed before its COMMIT.
+// The next statement runs outside it, and is seen by another
+// connection.
+func TestTransactionLeftOpen() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	watcher := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS left_open").Run())
+	_ = expect.IsOk(db.Exec("CREATE TABLE left_open (id int8 PRIMARY KEY)").Run())
+	{
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec("BEGIN").Run())
+		_ = expect.IsOk(conn.Exec("INSERT INTO left_open VALUES (1)").Run())
+	}
+
+	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (2)").Run())
+	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2})
+
+	_ = expect.IsOk(db.Exec("BEGIN").Run())
+	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (3)").Run())
+	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2, 3})
+
+	{
+		batch := sql.NewBatch()
+		_ = batch.Queue("START TRANSACTION")
+		_ = batch.Queue("INSERT INTO left_open VALUES (4)")
+		_ = batch.Queue("INSERT INTO left_open VALUES (4)")
+		_ = batch.Queue("COMMIT")
+		results := expect.IsOk(db.SendBatch(batch))
+		_ = expect.IsOk(results.Run())
+		_ = expect.IsOk(results.Run())
+		expect.Equal(ref expect.IsErr(results.Run()).Kind(), ref sql.Integrity)
+	}
+
+	_ = expect.IsOk(db.Exec("INSERT INTO left_open VALUES (5)").Run())
+	expect.EqualSlice(ref expect.IsOk(watcher.Query("SELECT id FROM left_open ORDER BY id").All<i64>()), ref []i64{2, 3, 5})
+	_ = expect.IsOk(db.Exec("DROP TABLE left_open").Run())
+}
+
+// A transaction a deferred text began is rolled back too.
+func TestDeferredTransactionLeftOpen() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	watcher := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(db.Exec("DROP TABLE IF EXISTS deferred_open").Run())
+	_ = expect.IsOk(db.Exec("CREATE TABLE deferred_open (id int8)").Run())
+	{
+		var conn = expect.IsOk(db.Conn())
+		expect.IsSome(conn.Raw()).Defer("BEGIN")
+	}
+
+	_ = expect.IsOk(db.Exec("INSERT INTO deferred_open VALUES (1)").Run())
+	expect.Equal(ref expect.IsOk(watcher.Query("SELECT count(*) FROM deferred_open").One<i64>()), ref 1)
+	_ = expect.IsOk(db.Exec("DROP TABLE deferred_open").Run())
+}
+
+// COMMIT of a transaction a statement failed in rolls it back, and says
+// so: the server answers it with no error. The connection is kept.
+func TestCommitOfFailedTransaction() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	session := expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>())
+	var tx = expect.IsOk(db.Begin())
+	_ = expect.IsErr(tx.Query("SELECT 1 / 0").One<i64>())
+	expect.EqualText(expect.IsErr(tx.Commit()).Code(), "25P02")
+	expect.Equal(ref expect.IsOk(db.Query("SELECT pg_backend_pid()").One<i64>()), ref session)
+}
+
+// EndTransaction queues one rollback however many times it is asked,
+// and none for a session that is in no transaction.
+func TestEndTransactionQueuesOnce() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	conn.EndTransaction()
+	expect.Len(ref conn.deferred, 0)
+	_ = expect.IsOk(conn.run("BEGIN"))
+	conn.EndTransaction()
+	conn.EndTransaction()
+	expect.Len(ref conn.deferred, 1)
+}

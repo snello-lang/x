@@ -1,0 +1,44 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"os"
+	"testing"
+
+	"sql"
+)
+
+// The password file gives each host the password of the first line
+// that matches it, * matching anything; one others may read is refused
+// with the reason; a password the configuration gives serves every
+// host.
+func TestPasswordFile() {
+	user := expect.IsOk(testing.Setenv("USER", "carol"))
+	scratch := testing.TempDir()
+	path := scratch.Join("pgpass")
+	lines := "# a comment\nother:5432:*:carol:wrong\ndb.example:*:shop:carol:pass\\:word\n*:*:*:*:fallback\n"
+	_ = expect.IsOk(os.WriteFile(ref path, ref lines.Bytes(), 0o600))
+	file := expect.IsOk(testing.Setenv("PGPASSFILE", ref path))
+
+	config := expect.IsOk(ParseConfig("host=db.example dbname=shop"))
+	expect.EqualText(ref expect.IsOk(config.passwordFor(ref config.servers()[0])), "pass:word")
+	fallback := expect.IsOk(ParseConfig("host=elsewhere"))
+	expect.EqualText(ref expect.IsOk(fallback.passwordFor(ref fallback.servers()[0])), "fallback")
+	given := expect.IsOk(ParseConfig("host=db.example dbname=shop password=mine"))
+	expect.EqualText(ref expect.IsOk(given.passwordFor(ref given.servers()[0])), "mine")
+	var both = expect.IsOk(ParseConfig("host=db.example,other dbname=shop"))
+	expect.EqualText(ref expect.IsOk(both.passwordFor(ref both.Fallbacks[0])), "wrong")
+	both.Password = "set"
+	expect.EqualText(ref expect.IsOk(both.passwordFor(ref both.Fallbacks[0])), "set")
+
+	_ = expect.IsOk(os.Chmod(ref path, 0o644))
+	ignored := expect.IsOk(ParseConfig("host=db.example dbname=shop"))
+	expect.Contains(expect.IsErr(ignored.passwordFor(ref ignored.servers()[0])).MessageText(), "0600")
+	_ = expect.IsOk(os.Remove(ref path))
+	expect.Equal(ref expect.IsErr(ignored.passwordFor(ref ignored.servers()[0])).Kind(), ref sql.Authorization)
+	_ = (user, file)
+}

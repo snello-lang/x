@@ -44,31 +44,6 @@ var roundConstants = [64]u32{
 	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 }
 
-// MD5's steps in each of its four rounds, and its bits of a word, RFC
-// 1321.
-const md5RoundSteps = 16
-const wordBits u32 = 32
-
-// MD5's initial state, RFC 1321 section 3.3.
-var md5Initial = [4]u32{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476}
-
-// The bits each step of MD5 rotates its sum left by, four for each
-// round, RFC 1321 section 3.4.
-var md5Shifts = [16]u32{7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21}
-
-// MD5's constants: the whole part of 4294967296 times the absolute sine
-// of 1 to 64 radians, RFC 1321 section 3.4.
-var md5Constants = [64]u32{
-	0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-	0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-	0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-	0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-	0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-	0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-	0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-	0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-}
-
 // A sha256 is SHA-256's state over a message written in pieces: the hash
 // so far, the bytes of a block not yet full, and the message's length.
 struct sha256 {
@@ -255,70 +230,4 @@ func padKey(key ref []byte, pad byte) []byte {
 	}
 
 	return padded
-}
-
-// md5Sum returns the MD5 digest of data, RFC 1321: the message padded
-// as SHA-256 pads it, but its length least significant byte first,
-// each block run through four rounds of sixteen steps, and the state
-// written out least significant byte first.
-func md5Sum(data ref []byte) []byte {
-	var message = data.Clone()
-	pad(mut message, u64(len(data)), true)
-
-	var state = md5Initial
-	for at := 0; at < len(message); at += blockSize {
-		md5Block(mut state, ref message, at)
-	}
-
-	digest := []byte{}
-	for i := 0; i < len(state); i++ {
-		for shift := u32(0); shift < wordBits; shift += u32(bitsPerByte) {
-			digest.Push(byte(state[i] >> shift))
-		}
-	}
-
-	return digest
-}
-
-// md5Block runs MD5's four rounds, RFC 1321 section 3.4, over the block
-// of data starting at at. Each round mixes the state with its own
-// function and takes the block's words in its own order.
-func md5Block(state mut [4]u32, data ref []byte, at int) {
-	var words [16]u32
-	for t := 0; t < len(words); t++ {
-		at4 := at + t*wordBytes
-		words[t] = u32(data[at4]) | u32(data[at4+1])<<8 | u32(data[at4+2])<<16 | u32(data[at4+3])<<24
-	}
-
-	var a = state[0]
-	var b = state[1]
-	var c = state[2]
-	var d = state[3]
-	for step := 0; step < len(md5Constants); step++ {
-		round := step / md5RoundSteps
-		mixed := match round {
-			0 => (b & c) | (^b & d),
-			1 => (d & b) | (^d & c),
-			2 => b ^ c ^ d,
-			_ => c ^ (b | ^d),
-		}
-
-		word := match round {
-			0 => step,
-			1 => (5*step + 1) % md5RoundSteps,
-			2 => (3*step + 5) % md5RoundSteps,
-			_ => (7 * step) % md5RoundSteps,
-		}
-
-		sum := a + mixed + md5Constants[step] + words[word]
-		a = d
-		d = c
-		c = b
-		b = b + bits.RotateLeft32(sum, int(md5Shifts[round*4+step%4]))
-	}
-
-	state[0] += a
-	state[1] += b
-	state[2] += c
-	state[3] += d
 }

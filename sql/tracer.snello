@@ -1,0 +1,84 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"sync"
+	"time"
+)
+
+// A Tracer is told of each statement a pool runs: StatementStart with
+// its text when it is sent, returning a number the tracer chooses to
+// know it by, and StatementEnd with that number and how it ended. A
+// program logs through it, or records spans for OpenTelemetry.
+trait Tracer: Send {
+	func (t ref Self) StatementStart(text ref string) u64
+	func (t ref Self) StatementEnd(span u64, trace ref Trace)
+}
+
+// A Trace is how a statement ended: how long it took from its start to
+// the end of its results, the rows it read or affected, and its failure.
+struct Trace {
+	Elapsed time.Duration
+	Rows    i64
+	Failure Error?
+}
+
+// WithTracer returns a handle on the same pool that tells tracer of every
+// statement run through it, and through the transactions, connections
+// and batches it gives.
+func (db ref DB<C>) WithTracer(tracer Tracer) DB<C> {
+	return DB<C>{pool: db.pool.Clone(), tracer: Some(sync.NewArc(tracer))}
+}
+
+// A tracing is a statement's tracer, the number its tracer knows it by,
+// and when it started, kept apart so that a statement with no tracer
+// carries one word, reads no clock and allocates nothing for it.
+struct tracing {
+	traced *traced?
+}
+
+// end tells the tracer how the statement ended.
+func (t ref tracing) end(failure ref (Error?), rows i64) {
+	if each := ref t.traced {
+		each.tracer.Get().StatementEnd(each.span, ref Trace{Elapsed: time.Now().Sub(each.started), Rows: rows, Failure: cloneFailure(failure)})
+	}
+}
+
+// A traced is what a statement with a tracer keeps of its start.
+struct traced {
+	tracer  sync.Arc<Tracer>
+	span    u64
+	started time.Time
+}
+
+// startTracing tells tracer of a statement's start, when there is one.
+func startTracing(tracer ref (sync.Arc<Tracer>?), text ref string) tracing {
+	return match tracer {
+		Some(t) => tracing{traced: Some(&traced{tracer: t.Clone(), span: t.Get().StatementStart(text), started: time.Now()})},
+		None => untraced(),
+	}
+}
+
+// untraced returns the tracing of a statement with no tracer.
+func untraced() tracing {
+	return tracing{traced: None}
+}
+
+// cloneTracer returns another handle on tracer, when there is one.
+func cloneTracer(tracer ref (sync.Arc<Tracer>?)) sync.Arc<Tracer>? {
+	return match tracer {
+		Some(t) => Some(t.Clone()),
+		None => None,
+	}
+}
+
+// cloneFailure returns a copy of failure, when there is one.
+func cloneFailure(failure ref (Error?)) Error? {
+	return match failure {
+		Some(e) => Some(e.Clone()),
+		None => None,
+	}
+}

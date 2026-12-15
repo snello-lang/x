@@ -17,7 +17,9 @@ const noStatementMessage = "the batch has no more statements"
 // database allows it. It keeps each argument with its type as it is
 // built, so no connection is held until it is sent. Whether its
 // statements run as one transaction is the database's: a batch that
-// must be one queues START TRANSACTION first and COMMIT last.
+// must be one queues START TRANSACTION first and COMMIT last, and one
+// that fails before its COMMIT is rolled back when its results are
+// dropped.
 //
 //	batch := sql.NewBatch()
 //	for item := range items {
@@ -173,95 +175,4 @@ func sendStatements<C: Connection>(lease mut poolLease<C>, batch ref Batch) Resu
 	}
 
 	return connection.Send()
-}
-
-// replay gives w a value the recorder kept.
-func replay<W: Writer>(w mut W, entry ref recorded) Result<(), Error> {
-	return match entry {
-		recordedValue(value) => writeEncoded(w, value),
-		recordedArrayBegin(length) => w.BeginArray(*length),
-		recordedArrayEnd => w.EndArray(),
-	}
-}
-
-// A recorder keeps a batch's arguments as they are written, to give them
-// to a connection when the batch is sent.
-struct recorder impl Writer {
-	entries []recorded
-}
-
-// A recorded is one argument a recorder kept, or an array's begin or
-// end.
-enum recorded {
-	recordedValue(Value)
-	recordedArrayBegin(int)
-	recordedArrayEnd
-}
-
-func (r mut recorder) WriteNull() Result<(), Error> {
-	return r.record(Null)
-}
-
-func (r mut recorder) WriteBoolean(value bool) Result<(), Error> {
-	return r.record(Boolean(value))
-}
-
-func (r mut recorder) WriteBigInt(value i64) Result<(), Error> {
-	return r.record(BigInt(value))
-}
-
-func (r mut recorder) WriteDouble(value f64) Result<(), Error> {
-	return r.record(Double(value))
-}
-
-func (r mut recorder) WriteNumeric(value ref string) Result<(), Error> {
-	return r.record(Numeric(value.Clone()))
-}
-
-func (r mut recorder) WriteVarChar(value ref string) Result<(), Error> {
-	return r.record(VarChar(value.Clone()))
-}
-
-func (r mut recorder) WriteVarBinary(value ref []byte) Result<(), Error> {
-	return r.record(VarBinary(value.Clone()))
-}
-
-func (r mut recorder) WriteDate(value time.PlainDate) Result<(), Error> {
-	return r.record(Date(value))
-}
-
-func (r mut recorder) WriteTime(value time.PlainTime) Result<(), Error> {
-	return r.record(Time(value))
-}
-
-func (r mut recorder) WriteTimestamp(value time.PlainDateTime) Result<(), Error> {
-	return r.record(Timestamp(value))
-}
-
-func (r mut recorder) WriteTimestampWithTimeZone(value time.Time) Result<(), Error> {
-	return r.record(TimestampWithTimeZone(value))
-}
-
-func (r mut recorder) WriteIntervalYearToMonth(months i64) Result<(), Error> {
-	return r.record(IntervalYearToMonth(months))
-}
-
-func (r mut recorder) WriteIntervalDayToSecond(value time.Duration) Result<(), Error> {
-	return r.record(IntervalDayToSecond(value))
-}
-
-func (r mut recorder) BeginArray(length int) Result<(), Error> {
-	r.entries.Push(recordedArrayBegin(length))
-	return Ok(())
-}
-
-func (r mut recorder) EndArray() Result<(), Error> {
-	r.entries.Push(recordedArrayEnd)
-	return Ok(())
-}
-
-// record keeps value.
-func (r mut recorder) record(value Value) Result<(), Error> {
-	r.entries.Push(recordedValue(value))
-	return Ok(())
 }

@@ -1,0 +1,27 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql_test
+
+import (
+	"expect"
+	"time"
+
+	"sql"
+	"sql/sqltest"
+)
+
+// Ping opens a connection and checks it; a connector that fails is told.
+func TestPing() {
+	script := sqltest.New()
+	db := open(ref script)
+	_ = expect.IsOk(db.Ping())
+	expect.Equal(ref script.Opened(), ref 1)
+
+	script.Refuse(Some(sql.NewError(sql.Authorization, "password refused")))
+	script.Kill()
+	time.Sleep(600 * time.Millisecond)
+	failure := expect.IsErr(db.Ping())
+	expect.Equal(ref failure.Kind(), ref sql.Authorization)
+}

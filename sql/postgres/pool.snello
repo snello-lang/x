@@ -1,0 +1,100 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "time"
+
+// The pool is package sql's, one for every database; here is what it asks
+// of a PostgreSQL connection: whether it is closed, whether the server
+// is still there, to undo its session before the next to hold it, and
+// to stop a statement. EndTransaction, which it asks too, is with
+// transactions.
+
+// How long Cancel gives each of its two steps, the dial and the request,
+// where the configuration sets no connect_timeout: a server out of reach
+// must not keep the pool's task from the next connection to cancel.
+const cancelWait = 10 * time.Second
+
+// The statements a session's reset runs: what DISCARD ALL does, as
+// PostgreSQL's documentation lists it, but DEALLOCATE ALL and DISCARD
+// PLANS, which would throw away the cache of statements.
+const resetStatement = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES"
+
+// IsClosed reports whether the connection was lost: its socket failed,
+// the server ended the session, or an answer was not read to its end.
+func (c ref Conn) IsClosed() bool {
+	return c.lost
+}
+
+// Alive reads what the server has sent already, for arrivalWait, unless
+// results are still to be read, which a statement reads. Nothing left to
+// read is alive, and so is a read its cancelled task cut short, which
+// says nothing of the connection; the connection's end, or an error,
+// which an idle session is sent only at its end, is not. A notice, a
+// setting or a notification is taken as any read takes it.
+func (c mut Conn) Alive() bool {
+	if c.lost {
+		return false
+	}
+
+	if c.syncs > 0 || len(c.answers) > 0 {
+		return true
+	}
+
+	if c.setReadDeadline(time.Now().Add(arrivalWait)).IsErr() {
+		return false
+	}
+
+	for {
+		match c.readMessage() {
+			Ok(m) => {
+				if m.kind == errorMessage {
+					c.lost = true
+					return false
+				}
+			},
+			Err(_) => break, // a connection that ended is lost by now, and a read that ran out is not
+		}
+	}
+
+	return c.setReadDeadline(time.Time{}).IsOk() && !c.lost
+}
+
+// Reset queues what DISCARD ALL does but drop the cache of statements:
+// cursors, the session's settings and authorization, listens, advisory
+// locks, temporary tables and sequences' state. The statements executed
+// and not sent go with the session. A reset that fails loses the
+// connection.
+func (c mut Conn) Reset() {
+	c.dropQueue()
+	c.deferred.Push(deferredReset)
+	c.notifications.Clear()
+}
+
+// Cancel asks the server to stop the statement the connection runs: a
+// CancelRequest, with the key the server gave at the login, on a
+// connection of its own, given up on after the configuration's
+// connect_timeout, or cancelWait.
+func (c mut Conn) Cancel() {
+	var request = newOutgoing()
+	request.beginUntyped()
+	request.int32(i32(cancelRequestCode))
+	request.int32(c.processID)
+	request.int32(c.secretKey)
+	request.end()
+	wait := if c.target.timeout > 0 { c.target.timeout } else { cancelWait }
+	var socket = match dial(ref c.target, wait) {
+		Ok(s) => s,
+		Err(_) => return,
+	}
+
+	if socket.SetDeadline(time.Now().Add(wait)).IsErr() {
+		return
+	}
+
+	_ = socket.Write(ref request.bytes)
+	var sink = []byte{0}
+	_ = socket.Read(mut sink) // the server closes the connection once it has the request
+}

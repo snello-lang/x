@@ -1,0 +1,643 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"math"
+	"strconv"
+	"time"
+
+	"sql"
+)
+
+// The parts of the timestamps written as text, for a parameter of a
+// type the driver writes no binary form for.
+const timestampLayout = "%Y-%m-%d %H:%M:%S%.f"
+const instantLayout = "%Y-%m-%dT%H:%M:%S%.f%:z"
+
+// The messages of an argument that has no place.
+const tooManyArguments = "more arguments than the statement has parameters"
+const unevenArrayMessage = "an array's arrays must all have one length"
+const deepArrayMessage = "an array of more dimensions than PostgreSQL takes"
+
+// WriteNull gives NULL as the next argument, whatever its type, or as
+// the next element of the array being written.
+func (c mut Conn) WriteNull() Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.Null))
+	}
+
+	_ = c.nextType()?
+	c.encoding.Clear()
+	return c.place(binaryFormat, true)
+}
+
+// WriteBoolean gives a bool as the next argument. A parameter of another
+// type is given true or false as text, for the server to read.
+func (c mut Conn) WriteBoolean(value bool) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.Boolean(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	if oid == boolType {
+		c.encoding.Push(if value { 1 } else { 0 })
+		return c.place(binaryFormat, false)
+	}
+
+	c.encoding.Extend((if value { trueWord } else { falseWord }).Bytes())
+	return c.place(textFormat, false)
+}
+
+// WriteBigInt gives a whole number as the next argument, in the form of
+// its parameter: an integer, signed or not, a float or a numeric. One
+// too large for the parameter is a failure of kind Data, before anything
+// is sent. A parameter of any other type is given its digits as text.
+func (c mut Conn) WriteBigInt(value i64) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.BigInt(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	match {
+		isIntegerType(oid) => {
+			if !fitsInteger(oid, value) {
+				return Err(outOfRange(oid))
+			}
+
+			appendInteger(mut c.encoding, oid, value)
+			return c.place(binaryFormat, false)
+		},
+		oid == float4Type || oid == float8Type => {
+			appendFloat(mut c.encoding, oid, f64(value))
+			return c.place(binaryFormat, false)
+		},
+		oid == numericType => {
+			_ = appendNumeric(mut c.encoding, ref strconv.Itoa(int(value)))
+			return c.place(binaryFormat, false)
+		},
+		_ => {
+			_ = strconv.AppendInt(mut c.encoding, int(value), 10)
+			return c.place(textFormat, false)
+		},
+	}
+}
+
+// WriteDouble gives a float as the next argument, in the form of its
+// parameter: a float4, a float8 or a numeric, or an integer when it has
+// no fraction. One its parameter cannot hold is a failure of kind Data.
+// A parameter of any other type is given it as text.
+func (c mut Conn) WriteDouble(value f64) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.Double(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	match {
+		oid == float4Type || oid == float8Type => {
+			if oid == float4Type && !math.IsInf(value, 0) && !math.IsNaN(value) && math.Abs(value) > f64(math.MaxFloat32) {
+				return Err(outOfRange(oid))
+			}
+
+			appendFloat(mut c.encoding, oid, value)
+			return c.place(binaryFormat, false)
+		},
+		isIntegerType(oid) => {
+			whole := i64(value)
+			if f64(whole) != value || !fitsInteger(oid, whole) {
+				return Err(outOfRange(oid))
+			}
+
+			appendInteger(mut c.encoding, oid, whole)
+			return c.place(binaryFormat, false)
+		},
+		oid == numericType => {
+			if !appendNumeric(mut c.encoding, ref strconv.FormatFloat(value, -1)) {
+				c.encoding.Clear()
+				c.encoding.Extend(strconv.FormatFloat(value, -1).Bytes())
+				return c.place(textFormat, false)
+			}
+
+			return c.place(binaryFormat, false)
+		},
+		_ => {
+			strconv.AppendFloat(mut c.encoding, value, -1)
+			return c.place(textFormat, false)
+		},
+	}
+}
+
+// WriteNumeric gives an exact number as the next argument, written in
+// decimal with no exponent, 12.50, or as NaN, Infinity or -Infinity.
+// Text that is no number is a failure of kind Data. A parameter of
+// another type than numeric is given the text.
+func (c mut Conn) WriteNumeric(value ref string) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.Numeric(value.Clone())))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	if oid == numericType {
+		if !appendNumeric(mut c.encoding, value) {
+			return Err(sql.NewError(sql.Data, ref ("not a number: " + value)))
+		}
+
+		return c.place(binaryFormat, false)
+	}
+
+	c.encoding.Extend(value.Bytes())
+	return c.place(textFormat, false)
+}
+
+// WriteVarChar gives text as the next argument: as it is to a text type,
+// json or jsonb, and in the binary form of a uuid, a numeric or an
+// interval. Text that is no uuid or no number is a failure of kind Data.
+// A parameter of any other type, an enum, a date, an inet, is given the
+// text, which the server reads as it reads a literal.
+func (c mut Conn) WriteVarChar(value ref string) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.VarChar(value.Clone())))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	var interval Interval? = None
+	if oid == intervalType {
+		interval = intervalFromText(value)
+	}
+
+	match {
+		isTextType(oid) => {
+			c.encoding.Extend(value.Bytes())
+			return c.place(binaryFormat, false)
+		},
+		oid == jsonbType => {
+			c.encoding.Push(jsonbVersion)
+			c.encoding.Extend(value.Bytes())
+			return c.place(binaryFormat, false)
+		},
+		oid == uuidType => {
+			if !appendUUID(mut c.encoding, value) {
+				return Err(sql.NewError(sql.Data, ref ("not a UUID: " + value)))
+			}
+
+			return c.place(binaryFormat, false)
+		},
+		oid == numericType => {
+			if !appendNumeric(mut c.encoding, value) {
+				return Err(sql.NewError(sql.Data, ref ("not a number: " + value)))
+			}
+
+			return c.place(binaryFormat, false)
+		},
+		interval.IsSome() => {
+			parts := interval ?? return Err(sql.NewError(sql.Data, ref ("not an interval: " + value)))
+			appendInterval(mut c.encoding, parts.Microseconds, parts.Days, parts.Months)
+			return c.place(binaryFormat, false)
+		},
+		_ => {
+			c.encoding.Extend(value.Bytes())
+			return c.place(textFormat, false)
+		},
+	}
+}
+
+// WriteVarBinary gives bytes as the next argument, a bytea's. A
+// parameter of another type is a failure of kind Data, since bytes have
+// no one text.
+func (c mut Conn) WriteVarBinary(value ref []byte) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.VarBinary(value.Clone())))
+	}
+
+	oid := c.nextType()?
+	if oid != byteaType {
+		return Err(sql.NewError(sql.Data, ref ("a VARBINARY given for a parameter of type " + typeName(oid))))
+	}
+
+	c.encoding.Clear()
+	c.encoding.Extend(value)
+	return c.place(binaryFormat, false)
+}
+
+// WriteDate gives a date as the next argument. A parameter of another
+// type, a timestamp, is given it as text.
+func (c mut Conn) WriteDate(value time.PlainDate) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.Date(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	if oid == dateType {
+		appendWord(mut c.encoding, u32(dateDays(value)))
+		return c.place(binaryFormat, false)
+	}
+
+	c.encoding.Extend(value.String().Bytes())
+	return c.place(textFormat, false)
+}
+
+// WriteTime gives a time of day as the next argument, what is below a
+// microsecond dropped. A parameter of another type is given it as text.
+func (c mut Conn) WriteTime(value time.PlainTime) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.Time(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	if oid == timeType {
+		micros := clockMicros(value)
+		appendInt64(mut c.encoding, micros)
+		return c.place(binaryFormat, false)
+	}
+
+	c.encoding.Extend(value.String().Bytes())
+	return c.place(textFormat, false)
+}
+
+// WriteTimestamp gives a date and a time of day in no zone as the next
+// argument, what is below a microsecond dropped. A parameter of another
+// type is given it as text.
+func (c mut Conn) WriteTimestamp(value time.PlainDateTime) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.Timestamp(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	if oid == timestampType {
+		micros := timestampMicros(value)
+		appendInt64(mut c.encoding, micros)
+		return c.place(binaryFormat, false)
+	}
+
+	c.encoding.Extend(value.Format(timestampLayout).Bytes())
+	return c.place(textFormat, false)
+}
+
+// WriteTimestampWithTimeZone gives an instant as the next argument, what
+// is below a microsecond dropped. A parameter of another type is given
+// it as text, in UTC.
+func (c mut Conn) WriteTimestampWithTimeZone(value time.Time) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.TimestampWithTimeZone(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	if oid == timestamptzType {
+		micros := instantMicros(value)
+		appendInt64(mut c.encoding, micros)
+		return c.place(binaryFormat, false)
+	}
+
+	c.encoding.Extend(value.Format(instantLayout).Bytes())
+	return c.place(textFormat, false)
+}
+
+// WriteIntervalYearToMonth gives an interval of months as the next
+// argument. More months than an interval holds is a failure of kind
+// Data. A parameter of another type is given it as ISO 8601 writes it.
+func (c mut Conn) WriteIntervalYearToMonth(months i64) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.IntervalYearToMonth(months)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	if months > i64(math.MaxInt32) || months < i64(math.MinInt32) {
+		return Err(outOfRange(intervalType))
+	}
+
+	if oid == intervalType {
+		appendInterval(mut c.encoding, 0, 0, i32(months))
+		return c.place(binaryFormat, false)
+	}
+
+	appendIntervalText(mut c.encoding, 0, 0, i32(months))
+	return c.place(textFormat, false)
+}
+
+// WriteIntervalDayToSecond gives a Duration as the next argument: its
+// days of 24 hours, and the time left, what is below a microsecond
+// dropped. A parameter of another type is given it as ISO 8601 writes
+// it.
+func (c mut Conn) WriteIntervalDayToSecond(value time.Duration) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptValue(sql.IntervalDayToSecond(value)))
+	}
+
+	oid := c.nextType()?
+	c.encoding.Clear()
+	days, rest := daysAndMicros(value)
+	if days > i64(math.MaxInt32) || days < i64(math.MinInt32) {
+		return Err(outOfRange(intervalType))
+	}
+
+	if oid == intervalType {
+		appendInterval(mut c.encoding, rest, i32(days), 0)
+		return c.place(binaryFormat, false)
+	}
+
+	appendIntervalText(mut c.encoding, rest, i32(days), 0)
+	return c.place(textFormat, false)
+}
+
+// BeginArray begins an array argument, whose elements, or arrays of one
+// length each, the next writes give.
+func (c mut Conn) BeginArray(length int) Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptArrayBegin(length))
+	}
+
+	var built = take(mut c.building) ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	outcome := c.beginArrayIn(mut built, length)
+	c.building = Some(built)
+	return outcome
+}
+
+// EndArray ends the array begun last; the outermost one is written as
+// the statement's next argument.
+func (c mut Conn) EndArray() Result<(), sql.Error> {
+	if c.isRecording() {
+		return c.record(keptArrayEnd)
+	}
+
+	var built = take(mut c.building) ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	var writer = take(mut built.array) ?? {
+		c.building = Some(built)
+		return Err(sql.NewError(sql.Other, "no array was begun"))
+	}
+
+	writer.depth -= 1
+	if writer.depth > 0 {
+		built.array = Some(writer)
+		c.building = Some(built)
+		return Ok(())
+	}
+
+	c.building = Some(built)
+	c.encoding.Clear()
+	appendArrayHeader(mut c.encoding, ref writer.dimensions, writer.hasNull, writer.element)
+	c.encoding.Extend(ref writer.body)
+	return c.place(binaryFormat, false)
+}
+
+// beginBind begins the Bind of the statement in slot: no portal, its
+// name, a format for each parameter, written as each argument is, and
+// the parameters' count.
+func (c mut Conn) beginBind(slot int) {
+	count := len(c.cache.entries[slot].description.parameters)
+	c.output.begin(bindMessage)
+	c.output.cString("")
+	c.output.cString(ref c.cache.entries[slot].description.name)
+	c.output.int16(i16(count))
+	formatsAt := len(c.output.bytes)
+	for i := 0; i < count; i++ {
+		c.output.int16(binaryFormat)
+	}
+
+	c.output.int16(i16(count))
+	if built := mut c.building {
+		built.formatsAt = formatsAt
+	}
+}
+
+// endBind ends the Bind with the format of each column, then writes the
+// Execute of all its rows.
+func (c mut Conn) endBind(slot int) {
+	count := len(c.cache.entries[slot].description.columns)
+	c.output.int16(i16(count))
+	for i := 0; i < count; i++ {
+		c.output.int16(c.cache.entries[slot].description.columns[i].format)
+	}
+
+	c.output.end()
+	c.output.begin(executeMessage)
+	c.output.cString("")
+	c.output.int32(0)
+	c.output.end()
+}
+
+// nextType returns the type the next argument is written as: the next
+// parameter's, or the element type of the array being written.
+func (c ref Conn) nextType() Result<u32, sql.Error> {
+	built := ref c.building ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	if writer := ref built.array {
+		return Ok(writer.element)
+	}
+
+	return c.parameterType(built)
+}
+
+// parameterType returns the type of the statement's next parameter, or
+// of the COPY row's next column.
+func (c ref Conn) parameterType(built ref building) Result<u32, sql.Error> {
+	if types := ref built.copying {
+		if built.param >= len(types) {
+			return Err(sql.NewError(sql.Data, tooManyArguments))
+		}
+
+		return Ok(types[built.param])
+	}
+
+	slot := built.slot ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	parameters := ref c.cache.entries[slot].description.parameters
+	if built.param >= len(parameters) {
+		return Err(sql.NewError(sql.Data, tooManyArguments))
+	}
+
+	return Ok(parameters[built.param])
+}
+
+// place writes the value just encoded, or NULL, as the next argument in
+// format, or as the next element of the array being written.
+func (c mut Conn) place(format i16, isNull bool) Result<(), sql.Error> {
+	var built = take(mut c.building) ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	if writer := mut built.array {
+		if !isNull && format != binaryFormat {
+			c.building = Some(built)
+			return Err(sql.NewError(sql.Data, "an array's element of a type its elements are not"))
+		}
+
+		if isNull {
+			appendWord(mut writer.body, u32(nullLength))
+			writer.hasNull = true
+		} else {
+			appendWord(mut writer.body, u32(len(c.encoding)))
+			writer.body.Extend(ref c.encoding)
+		}
+
+		c.building = Some(built)
+		return Ok(())
+	}
+
+	if built.copying.IsSome() {
+		if !isNull && format != binaryFormat {
+			oid := c.parameterType(ref built)?
+			c.building = Some(built)
+			return Err(sql.NewError(sql.Data, ref ("the value has no binary form for a column of type " + typeName(oid))))
+		}
+	} else {
+		at := built.formatsAt + 2*built.param
+		c.output.bytes[at] = byte(u16(format) >> 8)
+		c.output.bytes[at+1] = byte(format)
+	}
+
+	if isNull {
+		c.output.int32(i32(nullLength))
+	} else {
+		c.output.int32(i32(len(c.encoding)))
+		c.output.raw(ref c.encoding)
+	}
+
+	built.param += 1
+	c.building = Some(built)
+	return Ok(())
+}
+
+// beginArrayIn begins an array, or an array within the array being
+// written, of length elements.
+func (c mut Conn) beginArrayIn(built mut building, length int) Result<(), sql.Error> {
+	if writer := mut built.array {
+		if writer.depth >= mostDimensions {
+			return Err(sql.NewError(sql.Data, deepArrayMessage))
+		}
+
+		if writer.depth < len(writer.dimensions) {
+			if writer.dimensions[writer.depth] != length {
+				return Err(sql.NewError(sql.Data, unevenArrayMessage))
+			}
+		} else {
+			writer.dimensions.Push(length)
+		}
+
+		writer.depth += 1
+		return Ok(())
+	}
+
+	oid := c.parameterType(built)?
+	element := elementType(oid) ?? return Err(sql.NewError(sql.Data, ref ("an array given for a parameter of type " + typeName(oid))))
+	built.array = Some(arrayWriter{element: element, dimensions: []int{length}, depth: 1, body: []byte{}, hasNull: false})
+	return Ok(())
+}
+
+// isRecording reports whether the statement being written is not yet
+// described, so its arguments are kept.
+func (c ref Conn) isRecording() bool {
+	return match ref c.building {
+		Some(built) => built.slot.IsNone() && built.copying.IsNone(),
+		None => false,
+	}
+}
+
+// record keeps an argument of a statement not yet described.
+func (c mut Conn) record(kept argument) Result<(), sql.Error> {
+	if built := mut c.building {
+		built.recorded.Push(kept)
+		return Ok(())
+	}
+
+	return Err(sql.NewError(sql.Other, noStatementMessage))
+}
+
+// encodeRecorded writes the Bind and Execute of a statement just
+// described, from the arguments kept for it.
+func (c mut Conn) encodeRecorded(at int) Result<(), sql.Error> {
+	slot := c.results[at].slot ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	arguments := replace(mut c.results[at].recorded, []argument{})
+	start := len(c.output.bytes)
+	c.building = Some(building{slot: Some(slot), key: "", text: "", recorded: []argument{}, start: start, formatsAt: 0, param: 0, array: None, copying: None})
+	c.cache.entries[slot].pins += 1
+	c.beginBind(slot)
+	for i := 0; i < len(arguments); i++ {
+		match c.replay(ref arguments[i]) {
+			Ok(_) => {},
+			Err(e) => {
+				c.building = None
+				c.cache.entries[slot].pins -= 1
+				c.output.bytes.Truncate(start)
+				return Err(e)
+			},
+		}
+	}
+
+	var built = take(mut c.building) ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	c.cache.entries[slot].pins -= 1
+	if built.param != len(c.cache.entries[slot].description.parameters) {
+		c.output.bytes.Truncate(start)
+		return Err(sql.NewError(sql.Data, tooFewArguments))
+	}
+
+	c.endBind(slot)
+	if c.output.tooLong {
+		c.output.bytes.Truncate(start)
+		c.output.tooLong = false
+		return Err(sql.NewError(sql.Data, tooLongMessage))
+	}
+
+	c.results[at].start = start
+	c.results[at].end = len(c.output.bytes)
+	return Ok(())
+}
+
+// replay gives the statement being written an argument kept for it.
+func (c mut Conn) replay(kept ref argument) Result<(), sql.Error> {
+	return match kept {
+		keptArrayBegin(length) => c.BeginArray(*length),
+		keptArrayEnd => c.EndArray(),
+		keptValue(value) => c.replayValue(value),
+	}
+}
+
+// replayValue gives the statement being written a value kept for it.
+func (c mut Conn) replayValue(value ref sql.Value) Result<(), sql.Error> {
+	return match value {
+		Null => c.WriteNull(),
+		Boolean(b) => c.WriteBoolean(*b),
+		BigInt(n) => c.WriteBigInt(*n),
+		Double(f) => c.WriteDouble(*f),
+		Numeric(text) => c.WriteNumeric(text),
+		VarChar(text) => c.WriteVarChar(text),
+		VarBinary(bytes) => c.WriteVarBinary(bytes),
+		Date(d) => c.WriteDate(*d),
+		Time(t) => c.WriteTime(*t),
+		Timestamp(t) => c.WriteTimestamp(*t),
+		TimestampWithTimeZone(t) => c.WriteTimestampWithTimeZone(*t),
+		IntervalYearToMonth(months) => c.WriteIntervalYearToMonth(*months),
+		IntervalDayToSecond(d) => c.WriteIntervalDayToSecond(*d),
+	}
+}
+
+// An argument is a value a statement not yet described was given, kept
+// to be written once it is.
+enum argument {
+	keptValue(sql.Value)
+	keptArrayBegin(int)
+	keptArrayEnd
+}
+
+// An arrayWriter is an array argument being written: its element type,
+// the lengths of its dimensions, how deep the writes are, its elements
+// written, and whether one is NULL.
+struct arrayWriter {
+	element    u32
+	dimensions []int
+	depth      int
+	body       []byte
+	hasNull    bool
+}
+
+// outOfRange returns the failure of an argument too large for its
+// parameter's type, as PostgreSQL's 22003 says it.
+func outOfRange(oid u32) sql.Error {
+	return sql.ErrorOf(sql.Data, sql.Diagnostics{Code: "22003", MessageText: typeName(oid) + " out of range", Schema: "", Table: "", Column: "", Constraint: ""})
+}

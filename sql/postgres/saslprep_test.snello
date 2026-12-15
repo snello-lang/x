@@ -1,0 +1,19 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "expect"
+
+// SASLprep leaves ASCII as it is, maps other spaces to a space, leaves
+// out what B.1 maps to nothing, applies NFKC, and uses a password with a
+// prohibited character as it is given.
+func TestSASLPrep() {
+	expect.EqualText(ref saslPrep("pencil"), "pencil")
+	expect.EqualText(ref saslPrep("I­X"), "IX")
+	expect.EqualText(ref saslPrep("a b"), "a b")
+	expect.EqualText(ref saslPrep("Ⅸ"), "IX")
+	expect.EqualText(ref saslPrep("ª"), "a")
+	expect.EqualText(ref saslPrep("a\u0007bé"), "a\u0007bé")
+}

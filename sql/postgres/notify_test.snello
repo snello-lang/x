@@ -1,0 +1,69 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"time"
+
+	"sql"
+)
+
+// A notification is received while waiting, or during a statement and
+// kept for the next wait; a wait that runs out returns None and leaves
+// the connection usable; a channel is quoted as an identifier; and a
+// connection given back to the pool listens no more.
+func TestListenNotify() {
+	db := openTest(sql.Settings{MaxConns: 2}) ?? return
+	{
+		var conn = expect.IsOk(db.Conn())
+		var raw = expect.IsSome(conn.Raw())
+		_ = expect.IsOk(raw.Listen("orders"))
+		_ = expect.IsOk(raw.Listen("odd\" name"))
+		_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind("first").Run())
+		first := expect.IsSome(expect.IsOk(raw.WaitForNotification(5 * time.Second)))
+		expect.EqualText(ref first.Channel, "orders")
+		expect.EqualText(ref first.Payload, "first")
+		expect.True(first.ProcessID != 0)
+
+		expect.IsNone(expect.IsOk(raw.WaitForNotification(100 * time.Millisecond)))
+		expect.Equal(ref expect.IsOk(conn.Query("SELECT 1").One<i64>()), ref 1)
+
+		_ = expect.IsOk(conn.Exec("SELECT pg_notify('odd\" name', 'during')").Run())
+		during := expect.IsSome(expect.IsOk(expect.IsSome(conn.Raw()).WaitForNotification(0)))
+		expect.EqualText(ref during.Channel, "odd\" name")
+		expect.EqualText(ref during.Payload, "during")
+
+		var again = expect.IsSome(conn.Raw())
+		_ = expect.IsOk(again.Unlisten("odd\" name"))
+		_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("odd\" name").Bind("unheard").Run())
+		expect.IsNone(expect.IsOk(again.WaitForNotification(100 * time.Millisecond)))
+		_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind("left").Run())
+		_ = expect.IsOk(conn.Query("SELECT 1").One<i64>())
+	}
+
+	var next = expect.IsOk(db.Conn())
+	_ = expect.IsOk(db.Exec("SELECT pg_notify(?, ?)").Bind("orders").Bind("after").Run())
+	expect.IsNone(expect.IsOk(expect.IsSome(next.Raw()).WaitForNotification(100 * time.Millisecond)))
+}
+
+// A statement the cache gave up is closed before a wait for a
+// notification, not during it.
+func TestWaitAfterStaleStatement() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	_ = expect.IsOk(other.Exec("DROP TABLE IF EXISTS stale").Run())
+	_ = expect.IsOk(other.Exec("CREATE TABLE stale (id int8)").Run())
+	var conn = expect.IsOk(db.Conn())
+	_ = expect.IsOk(expect.IsSome(conn.Raw()).Listen("stale_orders"))
+	_ = expect.IsOk(conn.Query("SELECT * FROM stale").Optional<i64>())
+	_ = expect.IsOk(other.Exec("ALTER TABLE stale ADD COLUMN more int8").Run())
+	_ = expect.IsErr(conn.Query("SELECT * FROM stale").Optional<i64>())
+	var raw = expect.IsSome(conn.Raw())
+	expect.IsNone(expect.IsOk(raw.WaitForNotification(50 * time.Millisecond)))
+	_ = expect.IsOk(other.Exec("SELECT pg_notify('stale_orders', 'new')").Run())
+	expect.EqualText(ref expect.IsSome(expect.IsOk(raw.WaitForNotification(5*time.Second))).Payload, "new")
+	_ = expect.IsOk(other.Exec("DROP TABLE stale").Run())
+}

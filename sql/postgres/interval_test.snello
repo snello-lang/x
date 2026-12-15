@@ -41,3 +41,26 @@ func TestIntervalDuration() {
 	expect.Equal(ref expect.IsSome(Interval{Months: 0, Days: 1, Microseconds: 1}.Duration()), ref 24*time.Hour+time.Microsecond)
 	expect.IsNone(Interval{Months: 1, Days: 0, Microseconds: 0}.Duration())
 }
+
+// An interval is written as ISO 8601 writes a duration.
+func TestIntervalText() {
+	expect.EqualText(ref intervalText(0, 0, 14), "P1Y2M")
+	expect.EqualText(ref intervalText(3723500000, 3, 1), "P1M3DT1H2M3.5S")
+	expect.EqualText(ref intervalText(0, 0, 0), "PT0S")
+	expect.EqualText(ref intervalText(3, 2, 1), "P1M2DT0.000003S")
+	expect.EqualText(ref intervalText(-1500000, 0, 0), "PT-1.5S")
+}
+
+// Intervals read as the postgres and iso_8601 IntervalStyles write them.
+func TestIntervalFromText() {
+	interval := expect.IsSome(intervalFromText("1 year 2 mons -3 days +04:05:06.5"))
+	expect.Equal(ref interval, ref Interval{Months: 14, Days: -3, Microseconds: 4*microsPerHour + 5*microsPerMinute + 6500000})
+	negative := expect.IsSome(intervalFromText("-00:00:01"))
+	expect.Equal(ref negative.Microseconds, ref -microsPerSecond)
+	long := expect.IsSome(intervalFromText("100:00:00"))
+	expect.Equal(ref long.Microseconds, ref (100 * microsPerHour))
+	expect.Equal(ref expect.IsSome(intervalFromText("P1Y2M3DT4H")), ref Interval{Months: 14, Days: 3, Microseconds: 4 * microsPerHour})
+	expect.Equal(ref expect.IsSome(intervalFromText("PT1.000001S")).Microseconds, ref i64(1000001))
+	expect.IsNone(intervalFromText("1 fortnight"))
+	expect.IsNone(intervalFromText("1-2"))
+}

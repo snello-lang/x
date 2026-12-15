@@ -1,0 +1,313 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"strconv"
+
+	"sql"
+)
+
+// The messages of a statement that cannot run, or did not.
+const abortedMessage = "an earlier statement of the pipeline failed"
+const tooFewArguments = "fewer arguments than the statement has parameters"
+
+// Statement begins a statement: what is left of the results before it
+// is read and dropped, and the statement is found in the cache, or kept
+// to be described before it is sent.
+func (c mut Conn) Statement(text ref string) Result<(), sql.Error> {
+	c.settle()?
+	start := len(c.output.bytes)
+	if c.mode != DescribeExec {
+		if slot := c.cache.find(text) {
+			c.cache.entries[slot].pins += 1
+			c.building = Some(building{slot: Some(slot), key: "", text: "", recorded: []argument{}, start: start, formatsAt: 0, param: 0, array: None, copying: None})
+			c.beginBind(slot)
+			return Ok(())
+		}
+	}
+
+	translated := translate(text)
+	if len(translated) > longestText {
+		return Err(sql.NewError(sql.Data, tooLongMessage))
+	}
+
+	c.building = Some(building{slot: None, key: text.Clone(), text: translated, recorded: []argument{}, start: start, formatsAt: 0, param: 0, array: None, copying: None})
+	return Ok(())
+}
+
+// Execute queues the statement begun.
+func (c mut Conn) Execute() Result<(), sql.Error> {
+	var built = take(mut c.building) ?? return Err(sql.NewError(sql.Other, noStatementMessage))
+	match built.slot {
+		Some(slot) => {
+			if built.param != len(c.cache.entries[slot].description.parameters) {
+				c.cache.entries[slot].pins -= 1
+				c.output.bytes.Truncate(built.start)
+				return Err(sql.NewError(sql.Data, tooFewArguments))
+			}
+
+			c.endBind(slot)
+			if c.output.tooLong {
+				c.cache.entries[slot].pins -= 1
+				c.output.bytes.Truncate(built.start)
+				c.output.tooLong = false
+				return Err(sql.NewError(sql.Data, tooLongMessage))
+			}
+
+			c.queue.Push(queued{slot: Some(slot), key: "", text: "", recorded: []argument{}, start: built.start, end: len(c.output.bytes), failure: None})
+		},
+		None => c.queue.Push(queued{slot: None, key: built.key, text: built.text, recorded: built.recorded, start: built.start, end: built.start, failure: None}),
+	}
+
+	return Ok(())
+}
+
+// NextResult moves to the next statement's result, failing with that
+// statement's failure, or false when every statement's result was read.
+// One whose read runs out of time has moved to nothing, and is called
+// again.
+func (c mut Conn) NextResult() Result<bool, sql.Error> {
+	c.dropAnswers()?
+	if c.inResult {
+		c.skipRows()?
+	}
+
+	if c.next >= len(c.results) {
+		c.finishPipeline()?
+		return Ok(false)
+	}
+
+	at := c.next
+	if c.aborted {
+		c.next += 1
+		return Err(sql.NewError(sql.Other, abortedMessage))
+	}
+
+	if failure := take(mut c.results[at].failure) {
+		c.next += 1
+		c.aborted = true
+		return Err(failure)
+	}
+
+	for {
+		m := c.readMessage()?
+		match {
+			m.kind == parseCompleteMessage || m.kind == closeCompleteMessage => continue,
+			m.kind == readyMessage && c.syncs > 1 => c.syncs -= 1, // the end of the pipeline before this statement's
+			m.kind == bindCompleteMessage => {
+				c.next += 1
+				c.inResult = true
+				c.affected = None
+				c.values.Clear()
+				return Ok(true)
+			},
+			m.kind == errorMessage => {
+				c.next += 1
+				return Err(c.failStatement(m, at))
+			},
+			_ => return Err(c.loseWith(protocolError("a statement's result began with no BindComplete"))),
+		}
+	}
+}
+
+// Columns returns the number of the current result's columns.
+func (c ref Conn) Columns() int {
+	return match c.currentSlot() {
+		Some(slot) => len(c.cache.entries[slot].description.columns),
+		None => 0,
+	}
+}
+
+// ColumnName returns the name of column index of the current result.
+func (c ref Conn) ColumnName(index int) ref string {
+	return match c.currentSlot() {
+		Some(slot) => ref c.cache.entries[slot].description.columns[index].name,
+		None => c.scratch[0:0].Text(),
+	}
+}
+
+// ColumnTypeName returns the name PostgreSQL gives the type of column
+// index.
+func (c ref Conn) ColumnTypeName(index int) ref string {
+	return match c.currentSlot() {
+		Some(slot) => ref c.cache.entries[slot].description.columns[index].typeName,
+		None => c.scratch[0:0].Text(),
+	}
+}
+
+// NextRow moves to the current result's next row, or says it has no
+// more; its end gives the rows it affected.
+func (c mut Conn) NextRow() Result<bool, sql.Error> {
+	if !c.inResult {
+		return Ok(false)
+	}
+
+	m := c.readMessage()?
+	match {
+		m.kind == dataRowMessage => {
+			c.readRow(m)?
+			return Ok(true)
+		},
+		m.kind == commandCompleteMessage => {
+			c.affected = rowsInTag(ref c.input, m)
+			refused := c.refusedCommit(m)
+			c.endResult()?
+			if failure := refused {
+				return Err(failure)
+			}
+
+			return Ok(false)
+		},
+		m.kind == emptyQueryMessage || m.kind == portalSuspendedMessage => {
+			c.endResult()?
+			return Ok(false)
+		},
+		m.kind == errorMessage => return Err(c.failStatement(m, c.next-1)),
+		_ => return Err(c.loseWith(protocolError("a row was expected"))),
+	}
+}
+
+// RowsAffected returns the rows the current result affected, from its
+// command tag.
+func (c ref Conn) RowsAffected() i64? {
+	return c.affected
+}
+
+// readReady reads the ReadyForQuery of every Sync sent.
+func (c mut Conn) readReady() Result<(), sql.Error> {
+	for c.syncs > 0 {
+		m := c.readMessage()?
+		if m.kind == readyMessage {
+			c.syncs -= 1
+		}
+	}
+
+	return Ok(())
+}
+
+// skipRows reads and drops the rest of the current result's rows.
+func (c mut Conn) skipRows() Result<(), sql.Error> {
+	for c.inResult {
+		m := c.readMessage()?
+		match {
+			m.kind == dataRowMessage => {},
+			m.kind == commandCompleteMessage => {
+				c.inResult = false
+				if failure := c.refusedCommit(m) {
+					return Err(failure)
+				}
+			},
+			m.kind == emptyQueryMessage || m.kind == portalSuspendedMessage => c.inResult = false,
+			m.kind == errorMessage => return Err(c.failStatement(m, c.next-1)),
+			_ => return Err(c.loseWith(protocolError("a row was expected"))),
+		}
+	}
+
+	return Ok(())
+}
+
+// endResult ends the current result, and the pipeline after its last.
+func (c mut Conn) endResult() Result<(), sql.Error> {
+	c.inResult = false
+	if c.next >= len(c.results) {
+		c.finishPipeline()?
+	}
+
+	return Ok(())
+}
+
+// finishPipeline reads the pipeline's ReadyForQuery, so that the
+// connection is ready for its next statement.
+func (c mut Conn) finishPipeline() Result<(), sql.Error> {
+	c.readReady()?
+
+	c.unpinResults()
+	return Ok(())
+}
+
+// failStatement reads a statement's ErrorResponse: the pipeline's later
+// statements did not run; a statement the server no longer takes, or
+// any that fails while only descriptions are kept, whose description a
+// changed schema may have made stale, is forgotten by the cache, to be
+// described again; a fatal one loses the connection.
+func (c mut Conn) failStatement(m message, at int) sql.Error {
+	failure := c.serverFailure(m)
+	c.inResult = false
+	c.aborted = true
+	code := failure.Code()
+	if c.mode == CacheDescribe || *code == planChangedCode || *code == statementGoneCode {
+		if at >= 0 && at < len(c.results) {
+			if slot := c.results[at].slot {
+				c.cache.forget(slot)
+			}
+		}
+	}
+
+	return failure
+}
+
+// unpinResults lets the cache give up the entries of statements whose
+// results are read, and forgets them.
+func (c mut Conn) unpinResults() {
+	for i := 0; i < len(c.results); i++ {
+		if slot := c.results[i].slot {
+			c.cache.entries[slot].pins -= 1
+		}
+	}
+
+	c.results.Clear()
+	c.next = 0
+}
+
+// currentSlot returns the cache entry of the result being read.
+func (c ref Conn) currentSlot() int? {
+	if c.next == 0 || c.next > len(c.results) {
+		return None
+	}
+
+	return c.results[c.next-1].slot
+}
+
+// A building is the statement being given its arguments: its entry in
+// the cache when it is described, or its text and its arguments kept
+// until it is, and where its Bind message is in the output.
+struct building {
+	slot      int?
+	key       string
+	text      string
+	recorded  []argument
+	start     int
+	formatsAt int
+	param     int
+	array     arrayWriter?
+	copying   ([]u32)?     // the column types of a COPY row being written
+}
+
+// A queued is a statement executed: its entry, or its text and its
+// arguments while it is not described, where its messages are in the
+// output, and why it was not sent, when it could not be.
+struct queued {
+	slot     int?
+	key      string
+	text     string
+	recorded []argument
+	start    int
+	end      int
+	failure  sql.Error?
+}
+
+// rowsInTag returns the rows a command tag counts, its last word, as
+// INSERT 0 5, UPDATE 3 and SELECT 2 write it, or None for a tag that
+// counts none.
+func rowsInTag(input ref []byte, m message) i64? {
+	var body = m
+	tag := body.readCString(input)
+	space := tag.LastIndex(" ") ?? return None
+	return match strconv.ParseInt(tag[space+1:], 10) {
+		Ok(n) => Some(i64(n)),
+		Err(_) => None,
+	}
+}

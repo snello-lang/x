@@ -7,8 +7,6 @@ package postgres
 import (
 	"math"
 	"strconv"
-	"strings"
-	"time"
 )
 
 // The object identifiers of the types the driver reads and writes in
@@ -67,36 +65,8 @@ const xidArray u32 = 1011
 const cidArray u32 = 1012
 const xid8Array u32 = 271
 
-// The microseconds of a second, a minute, an hour and a day; the
-// seconds from 1970 to 2000, PostgreSQL's epoch; and the values its
-// binary dates and timestamps hold for infinity.
-const microsPerSecond i64 = 1000000
-const microsPerMinute i64 = 60000000
-const microsPerHour i64 = 3600000000
-const microsPerDay i64 = 86400000000
-const nanosPerMicro = 1000
-const epochUnixMicros i64 = 946684800000000
-const dateInfinity i32 = 2147483647
-const dateMinusInfinity i32 = -2147483648
-const timestampInfinity i64 = 9223372036854775807
-const timestampMinusInfinity i64 = -9223372036854775808
-
-// numeric's binary form: the decimal digits a digit in base 10,000
-// holds, and the signs, PostgreSQL's NUMERIC_POS, NUMERIC_NEG,
-// NUMERIC_NAN, NUMERIC_PINF and NUMERIC_NINF.
-const digitsPerGroup = 4
-const numericPositive u16 = 0x0000
-const numericNegative u16 = 0x4000
-const numericNaN u16 = 0xC000
-const numericPlusInfinity u16 = 0xD000
-const numericMinusInfinity u16 = 0xF000
-
 // jsonb's binary form begins with its version, 1.
 const jsonbVersion byte = 1
-
-// The bytes and the text of a UUID, and where its text puts hyphens.
-const uuidBytes = 16
-const hexDigits = "0123456789abcdef"
 
 // The texts of numeric's special values, and of a boolean as PostgreSQL
 // writes it, t and f, and as a parameter written in text takes it.
@@ -111,8 +81,18 @@ const falseWord = "false"
 // What an array type's name begins with before its element's.
 const arrayPrefix = "_"
 
-// The dimensions an array may have, PostgreSQL's MAXDIM.
-const mostDimensions = 6
+// The exponent from which a float8's text is written with one, as the
+// server writes it: below it, its digits; and the mark of an exponent.
+const float8ExponentFrom = 15
+const exponentMark = "e+"
+
+// The signs of a number, of a zone's offset and of an interval's parts.
+const minusSign = "-"
+const plusSign = "+"
+
+// The formats a value is written and read in.
+const textFormat i16 = 0
+const binaryFormat i16 = 1
 
 // isBinaryType reports whether the driver reads and writes the type in
 // binary; any other type travels as its text.
@@ -293,437 +273,52 @@ func readFloat(data ref []byte, oid u32) f64? {
 	}
 }
 
-// epochDate returns 2000-01-01, which PostgreSQL counts days from.
-func epochDate() time.PlainDate {
-	return time.UnixMicro(epochUnixMicros).Date()
-}
-
-// dateDays returns the days from PostgreSQL's epoch to d.
-func dateDays(d time.PlainDate) i32 {
-	return i32(epochDate().DaysUntil(d))
-}
-
-// dateOf returns the date days after PostgreSQL's epoch, or None for
-// infinity.
-func dateOf(days i32) time.PlainDate? {
-	if days == dateInfinity || days == dateMinusInfinity {
-		return None
+// appendFloatText appends a float as the server writes it: NaN, Infinity
+// and -Infinity by name; a float4 in the shortest text of an f32; a
+// float8 in the shortest text of an f64, its digits written out where
+// that has an exponent below 15.
+func appendFloatText(out mut []byte, f f64, float4 bool) {
+	if math.IsNaN(f) {
+		out.Extend(nanText.Bytes())
+		return
 	}
 
-	return Some(epochDate().AddDays(int(days)))
-}
-
-// clockMicros returns the microseconds of a time of day since midnight.
-func clockMicros(t time.PlainTime) i64 {
-	return i64(t.Hour())*microsPerHour + i64(t.Minute())*microsPerMinute + i64(t.Second())*microsPerSecond + i64(t.Nanosecond()/nanosPerMicro)
-}
-
-// clockOf returns the time of day micros after midnight.
-func clockOf(micros i64) time.PlainTime? {
-	if micros < 0 || micros > microsPerDay {
-		return None
+	if math.IsInf(f, 0) {
+		out.Extend((if f > 0 { infinityText } else { minusInfinityText }).Bytes())
+		return
 	}
 
-	hours := micros / microsPerHour
-	minutes := (micros % microsPerHour) / microsPerMinute
-	seconds := (micros % microsPerMinute) / microsPerSecond
-	nanos := (micros % microsPerSecond) * i64(nanosPerMicro)
-	return time.PlainTime.Of(int(hours%24), int(minutes), int(seconds), int(nanos))
-}
-
-// timestampMicros returns the microseconds from PostgreSQL's epoch to a
-// date and time of day.
-func timestampMicros(dt time.PlainDateTime) i64 {
-	return i64(dateDays(dt.Date()))*microsPerDay + clockMicros(dt.Clock())
-}
-
-// timestampOf returns the date and time of day micros after PostgreSQL's
-// epoch, or None for infinity.
-func timestampOf(micros i64) time.PlainDateTime? {
-	if micros == timestampInfinity || micros == timestampMinusInfinity {
-		return None
+	if float4 {
+		strconv.AppendFloat32(out, f32(f), -1)
+		return
 	}
 
-	var days = micros / microsPerDay
-	var rest = micros % microsPerDay
-	if rest < 0 {
-		days -= 1
-		rest += microsPerDay
+	text := strconv.FormatFloat(f, -1)
+	mantissa, exponentText := text.SplitOnce(exponentMark) ?? {
+		out.Extend(text.Bytes())
+		return
 	}
 
-	clock := clockOf(rest) ?? return None
-	return Some(epochDate().AddDays(int(days)).At(clock))
-}
-
-// instantMicros returns the microseconds from PostgreSQL's epoch to an
-// instant, its nanoseconds truncated to PostgreSQL's microseconds.
-func instantMicros(t time.Time) i64 {
-	return t.UnixMicro() - epochUnixMicros
-}
-
-// instantOf returns the instant micros after PostgreSQL's epoch, or None
-// for infinity.
-func instantOf(micros i64) time.Time? {
-	if micros == timestampInfinity || micros == timestampMinusInfinity {
-		return None
+	exponent := strconv.Atoi(exponentText) ?? float8ExponentFrom
+	if exponent >= float8ExponentFrom {
+		out.Extend(text.Bytes())
+		return
 	}
 
-	return Some(time.UnixMicro(micros + epochUnixMicros))
-}
-
-// durationOf returns days and micros as a Duration, a day 24 hours.
-func durationOf(days i64, micros i64) time.Duration {
-	return time.Duration((days*microsPerDay + micros) * i64(nanosPerMicro))
-}
-
-// daysAndMicros splits a Duration into whole days of 24 hours and the
-// microseconds left, as an interval keeps them.
-func daysAndMicros(d time.Duration) (i64, i64) {
-	micros := i64(d) / i64(nanosPerMicro)
-	return (micros/microsPerDay, micros%microsPerDay)
-}
-
-// appendInterval appends an interval's binary form: its microseconds,
-// its days and its months.
-func appendInterval(out mut []byte, micros i64, days i32, months i32) {
-	appendInt64(out, micros)
-	appendWord(out, u32(days))
-	appendWord(out, u32(months))
-}
-
-// readInterval reads an interval's microseconds, days and months.
-func readInterval(data ref []byte) (i64, i32, i32)? {
-	if len(data) != 16 {
-		return None
-	}
-
-	return Some((getInt64(data, 0), getInt32(data, 8), getInt32(data, 12)))
-}
-
-// intervalText returns an interval as ISO 8601 writes a duration,
-// P1Y2M3DT4H5M6.5S, PostgreSQL's iso_8601 style.
-func intervalText(micros i64, days i32, months i32) string {
-	var out = []byte{}
-	appendIntervalText(mut out, micros, days, months)
-	return string(out)
-}
-
-// appendIntervalText appends an interval as ISO 8601 writes a duration:
-// each part that is not zero, and PT0S for an interval of none.
-func appendIntervalText(out mut []byte, micros i64, days i32, months i32) {
-	start := len(out)
-	out.Push(durationStart)
-	appendPart(out, i64(months/i32(monthsPerYear)), yearDesignator)
-	appendPart(out, i64(months%i32(monthsPerYear)), monthDesignator)
-	appendPart(out, i64(days), dayDesignator)
-	if micros != 0 {
-		out.Push(timeStart)
-		appendPart(out, micros/microsPerHour, hourDesignator)
-		appendPart(out, (micros%microsPerHour)/microsPerMinute, minuteDesignator)
-		seconds := micros % microsPerMinute
-		if seconds != 0 {
-			appendSeconds(out, seconds)
-			out.Push(secondDesignator)
-		}
-	}
-
-	if len(out) == start+1 {
-		out.Push(timeStart)
-		out.Push(zeroDigit[0])
-		out.Push(secondDesignator)
-	}
-}
-
-// appendSeconds appends micros as seconds, their fraction written to
-// the last digit that is not zero, never in an exponent's form.
-func appendSeconds(out mut []byte, micros i64) {
-	var value = micros
-	if value < 0 {
+	var digits = mantissa
+	if digits.HasPrefix(minusSign) {
 		out.Push(minusSign[0])
-		value = -value
+		digits = digits[1:]
 	}
 
-	_ = strconv.AppendInt(out, int(value/microsPerSecond), 10)
-	appendFraction(out, value%microsPerSecond)
-}
-
-// appendFraction appends a second's fraction, micros of a million,
-// after its point, to the last digit that is not zero, as the server
-// writes it; nothing for none.
-func appendFraction(out mut []byte, micros i64) {
-	if micros == 0 {
-		return
+	whole, fraction := digits.SplitOnce(fractionMark) ?? (digits, ref noFraction)
+	out.Extend(whole.Bytes())
+	for i := 0; i < exponent; i++ {
+		out.Push(if i < len(fraction) { fraction[i] } else { zeroDigit[0] })
 	}
 
-	out.Push(fractionMark[0])
-	var fraction = micros
-	for divisor := microsPerSecond / 10; fraction > 0; divisor /= 10 {
-		out.Push(zeroDigit[0] + byte(fraction/divisor))
-		fraction %= divisor
-	}
-}
-
-// appendPart appends count and its designator, or nothing for none.
-func appendPart(out mut []byte, count i64, designator byte) {
-	if count != 0 {
-		_ = strconv.AppendInt(out, int(count), 10)
-		out.Push(designator)
-	}
-}
-
-// appendNumeric appends the binary form of a numeric written in text:
-// an optional sign, digits, an optional point and digits, or NaN,
-// Infinity and -Infinity; it says none for text that is no number.
-func appendNumeric(out mut []byte, text ref string) bool {
-	if *text == nanText || *text == infinityText || *text == minusInfinityText {
-		sign := match {
-			*text == nanText => numericNaN,
-			*text == infinityText => numericPlusInfinity,
-			_ => numericMinusInfinity,
-		}
-
-		appendNumericHeader(out, 0, 0, sign, 0)
-		return true
-	}
-
-	var at = 0
-	var negative = false
-	if at < len(text) && (text[at] == '-' || text[at] == '+') {
-		negative = text[at] == '-'
-		at += 1
-	}
-
-	integerStart := at
-	for at < len(text) && isDigit(text[at]) {
-		at += 1
-	}
-
-	integer := text[integerStart:at]
-	var fraction = text[0:0]
-	if at < len(text) && text[at] == '.' {
-		at += 1
-		fractionStart := at
-		for at < len(text) && isDigit(text[at]) {
-			at += 1
-		}
-
-		fraction = text[fractionStart:at]
-	}
-
-	if at != len(text) || len(integer)+len(fraction) == 0 {
-		return false
-	}
-
-	// Groups of four digits, aligned on the point: the integer part
-	// padded on the left, the fraction on the right.
-	leading := (digitsPerGroup - len(integer)%digitsPerGroup) % digitsPerGroup
-	var digits = []u16{}
-	var group = 0
-	var count = leading
-
-	for i := 0; i < len(integer); i++ {
-		group = group*10 + int(integer[i]-'0')
-		count += 1
-		if count == digitsPerGroup {
-			digits.Push(u16(group))
-			group = 0
-			count = 0
-		}
-	}
-
-	integerGroups := len(digits)
-	for i := 0; i < len(fraction); i++ {
-		group = group*10 + int(fraction[i]-'0')
-		count += 1
-		if count == digitsPerGroup {
-			digits.Push(u16(group))
-			group = 0
-			count = 0
-		}
-	}
-
-	if count > 0 {
-		for count < digitsPerGroup {
-			group *= 10
-			count += 1
-		}
-
-		digits.Push(u16(group))
-	}
-
-	var weight = integerGroups - 1
-	var first = 0
-	for first < len(digits) && digits[first] == 0 {
-		first += 1
-		weight -= 1
-	}
-
-	var last = len(digits)
-	for last > first && digits[last-1] == 0 {
-		last -= 1
-	}
-
-	sign := if negative && last > first { numericNegative } else { numericPositive }
-	if last == first {
-		weight = 0
-	}
-
-	appendNumericHeader(out, last-first, weight, sign, len(fraction))
-	for i := first; i < last; i++ {
-		out.Push(byte(digits[i] >> 8))
-		out.Push(byte(digits[i]))
-	}
-
-	return true
-}
-
-// appendNumericHeader appends numeric's header: its digits, its weight,
-// its sign and its scale.
-func appendNumericHeader(out mut []byte, count int, weight int, sign u16, scale int) {
-	out.Push(byte(u16(count) >> 8))
-	out.Push(byte(count))
-	out.Push(byte(u16(i16(weight)) >> 8))
-	out.Push(byte(weight))
-	out.Push(byte(sign >> 8))
-	out.Push(byte(sign))
-	out.Push(byte(u16(scale) >> 8))
-	out.Push(byte(scale))
-}
-
-// numericText writes the text of a numeric's binary form into out, or
-// says the form is malformed.
-func numericText(data ref []byte, out mut []byte) bool {
-	if len(data) < 8 {
-		return false
-	}
-
-	count := int(getInt16(data, 0))
-	weight := int(getInt16(data, 2))
-	sign := u16(getInt16(data, 4))
-	scale := int(getInt16(data, 6))
-	if len(data) != 8+2*count || count < 0 || scale < 0 {
-		return false
-	}
-
-	match {
-		sign == numericNaN => {
-			out.Extend(nanText.Bytes())
-			return true
-		},
-		sign == numericPlusInfinity => {
-			out.Extend(infinityText.Bytes())
-			return true
-		},
-		sign == numericMinusInfinity => {
-			out.Extend(minusInfinityText.Bytes())
-			return true
-		},
-		_ => {},
-	}
-
-	if sign == numericNegative {
-		out.Push('-')
-	}
-
-	if weight < 0 {
-		out.Push('0')
-	} else {
-		for i := 0; i <= weight; i++ {
-			digit := if i < count { int(getInt16(data, 8+2*i)) } else { 0 }
-			appendGroup(out, digit, i > 0)
-		}
-	}
-
-	if scale > 0 {
-		out.Push('.')
-		var written = 0
-		var i = weight + 1
-		for written < scale {
-			digit := if i >= 0 && i < count { int(getInt16(data, 8+2*i)) } else { 0 }
-			var place = 1000
-			for place > 0 && written < scale {
-				out.Push(byte('0' + (digit/place)%10))
-				place /= 10
-				written += 1
-			}
-
-			i += 1
-		}
-	}
-
-	return true
-}
-
-// appendGroup appends a base-10,000 digit in decimal, its four places
-// when padded, or without leading zeros.
-func appendGroup(out mut []byte, digit int, padded bool) {
-	if !padded {
-		_ = strconv.AppendInt(out, digit, 10)
-		return
-	}
-
-	var place = 1000
-	for place > 0 {
-		out.Push(byte('0' + (digit/place)%10))
-		place /= 10
-	}
-}
-
-// uuidText writes a UUID's 16 bytes as its text, 8-4-4-4-12 hexadecimal
-// digits, into out.
-func uuidText(data ref []byte, out mut []byte) bool {
-	if len(data) != uuidBytes {
-		return false
-	}
-
-	for i := 0; i < uuidBytes; i++ {
-		if i == 4 || i == 6 || i == 8 || i == 10 {
-			out.Push('-')
-		}
-
-		out.Push(hexDigits[data[i]>>4])
-		out.Push(hexDigits[data[i]&0x0f])
-	}
-
-	return true
-}
-
-// appendUUID appends the 16 bytes of a UUID's text, with or without its
-// hyphens, or says the text is no UUID.
-func appendUUID(out mut []byte, text ref string) bool {
-	var nibbles = 0
-	var high byte = 0
-	start := len(out)
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c == '-' {
-			continue
-		}
-
-		value := hexValue(c) ?? return false
-		if nibbles%2 == 0 {
-			high = value
-		} else {
-			out.Push(high<<4 | value)
-		}
-
-		nibbles += 1
-	}
-
-	if nibbles != 2*uuidBytes {
-		out.Truncate(start)
-		return false
-	}
-
-	return true
-}
-
-// hexValue returns the value of a hexadecimal digit.
-func hexValue(c byte) byte? {
-	return match {
-		c >= '0' && c <= '9' => Some(c - '0'),
-		c >= 'a' && c <= 'f' => Some(c - 'a' + 10),
-		c >= 'A' && c <= 'F' => Some(c - 'A' + 10),
-		_ => None,
+	if len(fraction) > exponent {
+		out.Push(fractionMark[0])
+		out.Extend(fraction[exponent:].Bytes())
 	}
 }

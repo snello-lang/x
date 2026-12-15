@@ -182,6 +182,10 @@ func (c mut fixedConnection) ReadIntervalDayToSecond() Result<time.Duration, sql
 }
 
 func (c mut fixedConnection) ReadValue() Result<sql.Value, sql.Error> {
+	if c.IsNull() {
+		return Ok(sql.Null)
+	}
+
 	return Err(unsupported())
 }
 
@@ -255,7 +259,13 @@ func (c mut fixedConnection) EndArray() Result<(), sql.Error> {
 
 func (c mut fixedConnection) Defer(text ref string) {}
 
+func (c mut fixedConnection) EndTransaction() {}
+
 func (c mut fixedConnection) Reset() {}
+
+func (c ref fixedConnection) IsClosed() bool {
+	return false
+}
 
 func (c mut fixedConnection) Alive() bool {
 	return true

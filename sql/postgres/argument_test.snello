@@ -1,0 +1,57 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+
+	"sql"
+	"uuid"
+)
+
+// A product with PostgreSQL's own types: a uuid, a jsonb document, and
+// an array of numerics.
+struct Product {
+	ID      uuid.UUID
+	Details sql.JSON<Details>
+	Prices  []sql.Decimal
+}
+
+// The document a product's details are.
+struct Details {
+	Color string
+	Sizes []int
+}
+
+// uuid, jsonb, numeric arrays, an unknown type as text, and an interval
+// PostgreSQL's way, each written and read back.
+func TestPostgresTypes() {
+	db := openTest(sql.Settings{}) ?? return
+	id := expect.IsOk(uuid.Parse("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+	details := sql.JSON<Details>{Value: Details{Color: "blue", Sizes: []int{38, 40}}}
+	prices := []sql.Decimal{sql.Decimal("12.50"), sql.Decimal("-0.001")}
+	product := expect.IsOk(db.Query("SELECT CAST(? AS uuid) AS id, CAST(? AS jsonb) AS details, CAST(? AS numeric[]) AS prices").Bind(ref id).Bind(ref details).Bind(ref prices).One<Product>())
+	expect.Equal(ref product.ID, ref id)
+	expect.EqualText(ref product.Details.Value.Color, "blue")
+	expect.Len(ref product.Prices, 2)
+	expect.EqualText(string(ref product.Prices[1]), "-0.001")
+
+	address := expect.IsOk(db.Query("SELECT CAST(? AS inet)").Bind("192.168.0.1/24").One<string>())
+	expect.EqualText(ref address, "192.168.0.1/24")
+
+	every := Interval{Months: 1, Days: 2, Microseconds: 3500000}
+	back := expect.IsOk(db.Query("SELECT CAST(? AS interval)").Bind(ref every).One<Interval>())
+	expect.Equal(ref back, ref every)
+	expect.EqualText(ref expect.IsOk(db.Query("SELECT interval '1 month 2 days 00:00:03.5'").One<string>()), "P1M2DT3.5S")
+	for _, kept := range []Interval{Interval{Months: 0, Days: 0, Microseconds: 36 * microsPerHour}, Interval{Months: 0, Days: 1, Microseconds: -microsPerHour}, Interval{Months: 0, Days: 2, Microseconds: 0}} {
+		expect.Equal(ref expect.IsOk(db.Query("SELECT CAST(? AS interval)").Bind(ref kept).One<Interval>()), ref kept)
+	}
+
+	expect.Equal(ref expect.IsOk(db.Query("SELECT CAST(? AS interval) = interval '90 minutes'").Bind("1 hour 30 minutes").One<bool>()), ref true)
+
+	periods := []Interval{Interval{Months: 1, Days: 2, Microseconds: 3}, Interval{Months: 0, Days: 0, Microseconds: microsPerHour}}
+	backs := expect.IsOk(db.Query("SELECT CAST(? AS interval[])").Bind(ref periods).One<[]Interval>())
+	expect.EqualSlice(ref backs, ref periods)
+}

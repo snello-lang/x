@@ -1,0 +1,166 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import (
+	"expect"
+	"net"
+	"task"
+	"time"
+
+	"sql"
+)
+
+// A connection held with Conn is reset when it goes back: its temporary
+// tables and its settings are gone for the next task.
+func TestSessionReset() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	{
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec("CREATE TEMPORARY TABLE leftover (id INTEGER)").Run())
+		_ = expect.IsOk(conn.Exec("SET application_name = 'changed'").Run())
+	}
+
+	expect.Equal(ref expect.IsOk(db.Query("SELECT count(*) FROM pg_tables WHERE tablename = 'leftover'").One<i64>()), ref 0)
+	expect.True(expect.IsOk(db.Query("SELECT current_setting('application_name')").One<string>()) != "changed")
+}
+
+// A connection the server ends fails as ConnectionLost, and the pool
+// opens another.
+func TestTerminatedConnection() {
+	db := openTest(sql.Settings{MaxConns: 2}) ?? return
+	var victim = expect.IsOk(db.Conn())
+	pid := expect.IsOk(victim.Query("SELECT pg_backend_pid()").One<i64>())
+	_ = expect.IsOk(db.Query("SELECT pg_terminate_backend(CAST(? AS integer))").Bind(ref pid).One<bool>())
+	failure := expect.IsErr(victim.Query("SELECT 1").One<i64>())
+	expect.Equal(ref failure.Kind(), ref sql.ConnectionLost)
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 2").One<i64>()), ref 2)
+}
+
+// A connection a Conn gave back, whose session the server then ended,
+// is found dead when it is next taken, and another is opened.
+func TestResetConnectionFoundDead() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var session i64 = 0
+	{
+		var conn = expect.IsOk(db.Conn())
+		session = expect.IsOk(conn.Query("SELECT pg_backend_pid()").One<i64>())
+	}
+
+	expect.True(expect.IsOk(other.Query("SELECT pg_terminate_backend(CAST(? AS int4))").Bind(ref session).One<bool>()))
+	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 1").One<i64>()), ref 1)
+}
+
+// A statement run in a cancelled task says nothing of the connections
+// it finds idle, which the pool keeps.
+func TestCancelledTaskKeepsIdleConnections() {
+	db := openTest(sql.Settings{MaxConns: 3}) ?? return
+	{
+		var first = expect.IsOk(db.Conn())
+		var second = expect.IsOk(db.Conn())
+		var third = expect.IsOk(db.Conn())
+		_ = expect.IsOk(first.Query("SELECT 1").One<i64>())
+		_ = expect.IsOk(second.Query("SELECT 1").One<i64>())
+		_ = expect.IsOk(third.Query("SELECT 1").One<i64>())
+	}
+
+	time.Sleep(700 * time.Millisecond) // past the half second a pool uses a connection without asking
+	var group = task.NewGroup()
+	group.Add(spawn func(shared sql.DB<Conn>) {
+		time.Sleep(50 * time.Millisecond) // cut short, or past the cancel
+		_ = shared.Query("SELECT 1").One<i64>()
+	}(db.Clone()))
+
+	group.Cancel()
+	_ = group.Wait()
+	time.Sleep(200 * time.Millisecond)
+	expect.True(db.Stats().Open >= 2)
+}
+
+// A statement past its deadline returns at once, and the pool's task
+// cancels it on the server, which goes on serving.
+func TestCancelOnTheServer() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	started := time.Now()
+	outcome := task.Within(200*time.Millisecond, func() Result<i64, sql.Error> {
+		return db.Query("SELECT 1 FROM pg_sleep(30)").One<i64>()
+	})
+
+	expect.IsNone(outcome)
+	expect.True(time.Now().Sub(started) < 2*time.Second)
+	expect.Equal(ref expect.IsOk(db.Query("SELECT 7").One<i64>()), ref 7)
+	expect.Equal(ref expect.IsOk(db.Query("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(30)%' AND state = 'active' AND pid <> pg_backend_pid()").One<i64>()), ref 0)
+}
+
+// A notification, a notice or a setting the server sent while the
+// connection was idle is read, and the connection is alive: the read
+// does not wait for a message that is not coming.
+func TestAliveAfterNotification() {
+	db := openTest(sql.Settings{MaxConns: 1}) ?? return
+	other := openTest(sql.Settings{MaxConns: 1}) ?? return
+	var conn = expect.IsOk(db.Conn())
+	var raw = expect.IsSome(conn.Raw())
+	_ = expect.IsOk(raw.Listen("idle_orders"))
+	_ = expect.IsOk(other.Exec("SELECT pg_notify('idle_orders', 'one')").Run())
+	time.Sleep(200 * time.Millisecond)
+	alive := task.Within(5*time.Second, func() bool {
+		return raw.Alive()
+	})
+
+	expect.True(expect.IsSome(alive))
+	expect.EqualText(ref expect.IsSome(expect.IsOk(raw.WaitForNotification(time.Second))).Payload, "one")
+}
+
+// A connection whose socket was closed with no word from the server is
+// not alive.
+func TestAliveAfterClose() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	conn.socket = expect.IsOk(net.Dial("127.0.0.1", listener.Port()))
+	{
+		_ = listener.Accept().Expect("a connection")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	expect.False(conn.Alive())
+	expect.True(conn.IsClosed())
+}
+
+// A session whose reset failed, here past the statement_timeout the
+// connection string gives, is not passed on: its connection is closed,
+// and the statement after runs on another, with none of its settings.
+func TestFailedResetIsNotPassedOn() {
+	var config = testConfig() ?? return
+	config.RuntimeParams.Push(Parameter{Name: "statement_timeout", Value: "5"})
+	db := sql.Open(config, sql.Settings{MaxConns: 1})
+	{
+		var conn = expect.IsOk(db.Conn())
+		_ = expect.IsOk(conn.Exec("SET statement_timeout = 0").Run())
+		_ = expect.IsOk(conn.Exec("DO $$ BEGIN FOR i IN 1..2000 LOOP EXECUTE 'CREATE TEMPORARY TABLE reset_' || i || ' (id int8)'; END LOOP; END $$").Run())
+		_ = expect.IsOk(conn.Exec("SET application_name = 'left'").Run())
+	}
+
+	failure := expect.IsErr(db.Query("SELECT current_setting('application_name')").One<string>())
+	expect.Equal(ref failure.Kind(), ref sql.ConnectionLost)
+	expect.Contains(failure.MessageText(), "could not be reset")
+	expect.True(expect.IsOk(db.Query("SELECT current_setting('application_name')").One<string>()) != "left")
+}
+
+// Cancel gives up on a server that takes its connection and answers
+// nothing, so that the pool's task goes on to the next.
+func TestCancelGivesUp() {
+	config := testConfig() ?? return
+	var conn = expect.IsOk(connect(ref config))
+	conn.target = target{host: "127.0.0.1", port: silentServer(), socket: None, timeout: time.Second}
+	given := task.Within(10*time.Second, func() bool {
+		conn.Cancel()
+		return true
+	})
+
+	expect.IsSome(given)
+}
