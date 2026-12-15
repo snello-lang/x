@@ -4,7 +4,11 @@
 
 package http
 
-import "expect"
+import (
+	"expect"
+	"math"
+	"sync"
+)
 
 // A handler of the tests that answers each request's path with another
 // kind of response.
@@ -162,4 +166,57 @@ func TestRespondJSON() {
 	expect.True(declared.Header().Get("Content-Length").IsNone())
 	expect.HasSuffix(ref body, "}\n")
 	expect.True(body.Len() > 40)
+}
+
+// A transportSecurity is a layer of the tests, as a service writes one:
+// it adds RFC 6797's field to every response.
+struct transportSecurity<H: Handler> impl Handler { handler H }
+
+func (t ref transportSecurity<H>) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	answer := respond
+	answer.Header("Strict-Transport-Security", "max-age=60")
+	return t.handler.Serve(request, answer)
+}
+
+// A layer's field is in the handler's response and in the problem that is
+// answered for one, where the handler's own fields are not.
+func TestResponderHeader() {
+	for target, wanted := range map[string]int{"/f": StatusOK, "/missing": StatusNotFound, "/half": StatusConflict} {
+		router := routes()
+		router.Get("/half", Func(func(request mut Request, respond Responder) Result<Sent, Problem> {
+			_ = respond.With(StatusOK).Header("X-Half", "1")
+			return Err(Conflict(""))
+		})).Expect("a route")
+
+		exchange := NewMemoryExchange(("GET " + target + " HTTP/1.1\r\nHost: a\r\n\r\n").Bytes()).Expect("an exchange")
+		exchange.Serve(ref transportSecurity<Router>{handler: router})
+		expect.Equal(exchange.Status(), wanted)
+		expect.Equal(len(exchange.Header().Values("Strict-Transport-Security")), 1)
+		expect.Equal(ref exchange.Header().Get("Strict-Transport-Security"), ref Some("max-age=60"))
+		expect.False(exchange.Header().Has("X-Half"))
+	}
+}
+
+// A value with no JSON text is answered 500, why being the Sent's to say
+// and not the client's.
+func TestJSONFailure() {
+	found := sync.NewArc(sync.NewMutex("".Clone()))
+	exchange := NewMemoryExchange("GET / HTTP/1.1\r\nHost: a\r\n\r\n".Bytes()).Expect("an exchange")
+	exchange.Serve(ref unwritable{reason: found.Clone()})
+	expect.Equal(exchange.Status(), StatusInternalServerError)
+	expect.False(exchange.Body().Text().Contains("NaN"))
+	guard := found.Get().Lock()
+	expect.Contains(guard.Get(), "unsupported value: NaN")
+}
+
+// An unwritable is a handler of the tests that answers a value with no
+// JSON text, and keeps what the Sent says of it.
+struct unwritable impl Handler { reason sync.Arc<sync.Mutex<string>> }
+
+func (u ref unwritable) Serve(request mut Request, respond Responder) Result<Sent, Problem> {
+	_ = request.Method()
+	sent := respond.With(StatusOK).JSON(ref []f64{math.NaN()})
+	guard := u.reason.Get().Lock()
+	*guard.Get() = sent.Source().Expect("a source").Error()
+	return Ok(sent)
 }

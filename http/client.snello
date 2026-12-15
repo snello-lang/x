@@ -300,7 +300,7 @@ func (r ClientRequest) Send() Result<Response, Problem> {
 	redirects := 0
 	for {
 		client.prepare(mut current)
-		route := routeOf(client.shared.Get(), ref current.target).MapErr(func(cause io.Error) Problem { return InternalError(ref cause.Error()) })?
+		route := routeOf(client.shared.Get(), ref current.target).MapErr(func(cause io.Error) Problem { return InternalError("").WithCause(ref cause) })?
 		response := send(ref client.shared, ref current, ref route, deadline).MapErr(problemOfTransport)?
 		if jar := ref client.shared.Get().jar {
 			jar.SetCookies(ref current.target, ref response.Cookies())
@@ -311,11 +311,11 @@ func (r ClientRequest) Send() Result<Response, Problem> {
 		}
 
 		if redirects >= settings.Redirects {
-			return Err(ProblemOf(StatusBadGateway, ref ("stopped after " + strconv.Itoa(settings.Redirects) + " redirects, at " + current.target.String())))
+			return Err(ProblemOf(StatusBadGateway, "").WithCause(ref failureText{text: "stopped after " + strconv.Itoa(settings.Redirects) + " redirects, at " + current.target.String()}))
 		}
 
 		location := (response.header.Get(locationField) ?? "").Clone()
-		next := current.target.Parse(ref location).MapErr(func(cause url.Error) Problem { return ProblemOf(StatusBadGateway, ref ("a redirect to " + location + ": " + cause.Error())) })?
+		next := current.target.Parse(ref location).MapErr(func(cause url.Error) Problem { return ProblemOf(StatusBadGateway, "").WithCause(ref failureText{text: "a redirect to " + location + ": " + cause.Error()}) })?
 		status := response.status
 		answered := response
 		answered.discard(redirectDrainLimit)
@@ -465,7 +465,9 @@ func isRedirect(status int) bool {
 
 // problemOfTransport returns the problem of a request a connection could
 // not carry: 504 for a timeout, 503 for a cancelled task, 502 for the
-// rest, its reason the detail.
+// rest. Its reason, which names the host asked, is the failure behind the
+// problem and not its detail, since a service that passes the problem on
+// answers its own client with it.
 func problemOfTransport(cause io.Error) Problem {
 	kind := cause.Kind()
 	status := match {
@@ -474,5 +476,5 @@ func problemOfTransport(cause io.Error) Problem {
 		_ => StatusBadGateway,
 	}
 
-	return ProblemOf(status, ref cause.Error())
+	return ProblemOf(status, "").WithCause(ref cause)
 }

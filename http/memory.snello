@@ -109,7 +109,7 @@ func (e mut MemoryExchange) Serve<H: Handler>(handler ref H) {
 		Ok(_) => {},
 		Err(cause) => {
 			if !e.record.sent {
-				e.response.Clear()
+				e.response.truncate(e.record.kept)
 				e.output.Clear()
 				failed := response{
 					header: mut e.response,

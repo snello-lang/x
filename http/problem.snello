@@ -4,7 +4,10 @@
 
 package http
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // The media type of a problem, RFC 9457 section 3, and the type a
 // problem has when it names none, section 4.2.1.
@@ -24,11 +27,32 @@ const hexDigits = "0123456789abcdef"
 // and the server answers it, unless the response had begun.
 //
 //	item := store.Find(id) ?? return Err(http.NotFound("no item " + id))
+//
+// A problem may have a failure behind it, which is the service's to know
+// and is never sent, as RFC 9457 section 5 asks of a service's insides:
+// WithCause gives it, and Source and the verb %+v say it, to a layer of
+// the program's that logs for one.
+//
+//	items := query.All<Item>().MapErr(func(e sql.Error) http.Problem { return http.InternalError("").WithCause(ref e) })?
 struct Problem impl Error {
 	Status int
 	Title  string = ""
 	Detail string = ""
 	Type   string = blankProblemType
+	cause  string = ""               // the text of the failure behind it, never sent
+}
+
+// WithCause returns the problem with cause as the failure behind it, in
+// place of any it had. Its text is kept, with that of each failure
+// behind it in turn.
+func (p Problem) WithCause<E: Error>(cause ref E) Problem {
+	return Problem{Status: p.Status, Title: p.Title, Detail: p.Detail, Type: p.Type, cause: fmt.Sprintf("%+v", cause)}
+}
+
+// Source returns the failure behind the problem, or None when it was
+// given none. It is Error's method.
+func (p ref Problem) Source() Error? {
+	return if p.cause.Len() > 0 { Some(failureText{text: p.cause.Clone()}) } else { None }
 }
 
 // Error returns the problem as one line: its status, title and detail.
@@ -40,7 +64,7 @@ func (p ref Problem) Error() string {
 
 // clone returns a copy of the problem.
 func (p ref Problem) clone() Problem {
-	return Problem{Status: p.Status, Title: p.Title.Clone(), Detail: p.Detail.Clone(), Type: p.Type.Clone()}
+	return Problem{Status: p.Status, Title: p.Title.Clone(), Detail: p.Detail.Clone(), Type: p.Type.Clone(), cause: p.cause.Clone()}
 }
 
 // title returns the problem's title, or, when it set none, the reason of
@@ -49,32 +73,28 @@ func (p ref Problem) title(status int) ref string {
 	return if p.Title.Len() > 0 { ref p.Title } else { StatusText(status) }
 }
 
-// writeJSON writes the problem as RFC 9457 section 3.1's JSON object to
-// the response's body.
-func (p ref Problem) writeJSON(w mut response) {
-	w.scratch.Clear()
-	w.scratch.Extend("{\"type\":".Bytes())
-	appendJSONString(w.scratch, p.Type.Bytes())
-	w.scratch.Extend(",\"title\":".Bytes())
-	appendJSONString(w.scratch, p.title(w.status).Bytes())
-	w.scratch.Extend(",\"status\":".Bytes())
-	appendDecimal(w.scratch, i64(w.status))
-	if p.Detail.Len() > 0 {
-		w.scratch.Extend(",\"detail\":".Bytes())
-		appendJSONString(w.scratch, p.Detail.Bytes())
+// appendBody writes the body the problem is answered with, for a
+// response of status: RFC 9457 section 3.1's JSON object, or a line of
+// plain text for a client that takes no JSON.
+func (p ref Problem) appendBody(output mut []byte, status int, asJSON bool) {
+	if !asJSON {
+		p.appendLine(output, status)
+		output.Push('\n')
+		return
 	}
 
-	w.scratch.Extend("}\n".Bytes())
-	w.writeScratch()
-}
+	output.Extend("{\"type\":".Bytes())
+	appendJSONString(output, p.Type.Bytes())
+	output.Extend(",\"title\":".Bytes())
+	appendJSONString(output, p.title(status).Bytes())
+	output.Extend(",\"status\":".Bytes())
+	appendDecimal(output, i64(status))
+	if p.Detail.Len() > 0 {
+		output.Extend(",\"detail\":".Bytes())
+		appendJSONString(output, p.Detail.Bytes())
+	}
 
-// writeText writes the problem as a line of plain text to the response's
-// body.
-func (p ref Problem) writeText(w mut response) {
-	w.scratch.Clear()
-	p.appendLine(w.scratch, w.status)
-	w.scratch.Push('\n')
-	w.writeScratch()
+	output.Extend("}\n".Bytes())
 }
 
 // appendLine writes the problem's status, title and detail on one line.
@@ -86,6 +106,16 @@ func (p ref Problem) appendLine(output mut []byte, status int) {
 		output.Extend(": ".Bytes())
 		output.Extend(p.Detail.Bytes())
 	}
+}
+
+// A failureText is the failure behind a problem, as its text.
+struct failureText impl Error, Clone {
+	text string
+}
+
+// Error returns the text.
+func (f ref failureText) Error() string {
+	return f.text.Clone()
 }
 
 // ProblemOf returns the problem of status with detail.

@@ -605,3 +605,127 @@ func TestIdleAfterBusy() {
 	expect.True(idled < 600*time.Millisecond)
 	server.Close()
 }
+
+// outOfRange is a handler with a bug: it reads past a slice's end.
+func outOfRange(request mut Request, respond Responder) Result<Sent, Problem> {
+	found := []int{1}
+	return Ok(respond.With(found[request.Target().Len()]).Empty())
+}
+
+// startedThenFails is one whose bug is met after its response began.
+func startedThenFails(request mut Request, respond Responder) Result<Sent, Problem> {
+	body := respond.With(StatusOK).Stream()
+	body.WriteString("half").Ok()
+	body.Flush().Ok()
+	found := []int{1}
+	return Ok(if found[request.Target().Len()] == 1 { body.End() } else { body.End() })
+}
+
+// A request whose handler a bug stops is answered 500 and its connection
+// closed, the answers to the requests before it on the connection sent;
+// one whose response had begun is cut short; and the server goes on,
+// with no connection left in its state.
+func TestUnexpectedCondition() {
+	router := NewRouter()
+	router.Get("/bug", Func(outOfRange)).Expect("a route")
+	router.Get("/half", Func(startedThenFails)).Expect("a route")
+	router.Get("/{+rest}", echoPath{}).Expect("a route")
+	server, port := startServer(router, Settings{MaxConns: 1})
+	for i := 0; i < 3; i++ {
+		reply := exchange(port, "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /bug HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect.Contains(ref reply, "GET /aHTTP/1.1 500 Internal Server Error\r\n")
+		expect.Contains(ref reply, "\r\nConnection: close\r\n")
+		expect.HasSuffix(ref reply, "\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500}\n")
+	}
+
+	begun := exchange(port, "GET /half HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect.HasPrefix(ref begun, "HTTP/1.1 200 OK\r\n")
+	expect.HasSuffix(ref begun, "4\r\nhalf\r\n") // no last chunk: the client knows the body was cut
+	expect.HasSuffix(ref exchange(port, "GET /after HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"), "GET /after")
+	expect.True(server.Shutdown(2 * time.Second))
+}
+
+// The 500 of a handler a bug stopped has its layer's fields, as every
+// response has, and no body for a HEAD, RFC 9110 section 9.3.2.
+func TestUnexpectedConditionAnswer() {
+	server, port := startServer(transportSecurity<funcHandler>{handler: Func(outOfRange)}, Settings{})
+	whole := exchange(port, "GET /bug HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect.Contains(ref whole, "\r\nStrict-Transport-Security: max-age=60\r\n")
+	head := exchange(port, "HEAD /bug HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect.HasPrefix(ref head, "HTTP/1.1 500 Internal Server Error\r\n")
+	expect.HasSuffix(ref head, "\r\nConnection: close\r\n\r\n")
+	server.Close()
+}
+
+// informed sends an informational response and the start of a body, then
+// fails, or meets a bug when the path says so.
+func informed(request mut Request, respond Responder) Result<Sent, Problem> {
+	answer := respond
+	answer.Inform(StatusEarlyHints, ref NewHeader())
+	body := answer.With(StatusOK).Stream()
+	body.WriteString("begun").Ok()
+	found := []int{1}
+	return if request.Path().HasSuffix("bug") && found[request.Path().Len()] == 1 { Ok(body.End()) } else { Err(Conflict("late")) }
+}
+
+// A request that fails after its informational response, behind another on
+// its connection, is answered with one whole response and nothing of the
+// body it had begun.
+func TestInformThenFails() {
+	router := NewRouter()
+	router.Get("/informed/{how}", Func(informed)).Expect("a route")
+	router.Get("/{+rest}", echoPath{}).Expect("a route")
+	server, port := startServer(router, Settings{})
+	for path, status := range map[string]string{"/informed/late": "409 Conflict", "/informed/bug": "500 Internal Server Error"} {
+		reply := exchange(port, "GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET "+path+" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+		expect.Contains(ref reply, "GET /firstHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 "+status+"\r\n")
+		expect.False(reply.Contains("begun"))
+		expect.HasSuffix(ref reply, "}\n")
+	}
+
+	server.Close()
+}
+
+// slowPath is echoPath after a while.
+func slowPath(request mut Request, respond Responder) Result<Sent, Problem> {
+	time.Sleep(300 * time.Millisecond)
+	return echoPath{}.Serve(request, respond)
+}
+
+// At the most connections a server may have, one that waits for a
+// request is closed to make room for another.
+func TestMaxConnsClosesIdle() {
+	server, port := startServer(echoPath{}, Settings{MaxConns: 2})
+	idle := []net.Conn{}
+	for i := 0; i < 2; i++ {
+		connection := net.Dial("127.0.0.1", port).Expect("a connection")
+		connection.WriteString("GET /kept HTTP/1.1\r\nHost: a\r\n\r\n").Expect("sent")
+		expect.HasSuffix(ref readFor(mut connection, 200*time.Millisecond), "GET /kept")
+		idle.Push(connection)
+	}
+
+	started := time.Now()
+	expect.HasSuffix(ref exchange(port, "GET /new HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"), "GET /new")
+	expect.True(time.Since(started) < time.Second)
+	closed := 0
+	for i := 0; i < len(idle); i++ {
+		idle[i].SetReadDeadline(time.Now().Add(200 * time.Millisecond)).Expect("a deadline")
+		closed += if (idle[i].Read(mut make([]byte, 1)) ?? -1) == 0 { 1 } else { 0 }
+	}
+
+	expect.Equal(closed, 1)
+	server.Close()
+}
+
+// When every connection serves a request, the next one waits for one of
+// them to end, and is then served.
+func TestMaxConnsWaits() {
+	server, port := startServer(Func(slowPath), Settings{MaxConns: 1})
+	first := spawn func() string { return exchange(port, "GET /1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") }()
+	time.Sleep(100 * time.Millisecond)
+	started := time.Now()
+	expect.HasSuffix(ref exchange(port, "GET /2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"), "GET /2")
+	expect.True(time.Since(started) > 350*time.Millisecond) // the rest of the first, and its own
+	expect.HasSuffix(ref first.Join().Expect("the first"), "GET /1")
+	expect.True(server.Shutdown(2 * time.Second))
+}

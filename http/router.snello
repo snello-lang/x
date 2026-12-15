@@ -500,7 +500,11 @@ func NewRouter() Router {
 	return Router{routes: []route{}, nodes: []node{}, roots: []root{}}
 }
 
-// Func returns a Handler that calls serve.
+// Func returns a Handler that calls serve. A handler that needs more than
+// the request, a pool of connections for one, is a struct that holds it
+// and has Serve:
+//
+//	struct createOrder impl http.Handler { db sql.DB<postgres.Conn> }
 func Func(serve func(request mut Request, respond Responder) Result<Sent, Problem>) funcHandler {
 	return funcHandler{serve: serve}
 }

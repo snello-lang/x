@@ -6,6 +6,7 @@ package http
 
 import (
 	"expect"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -262,7 +263,8 @@ func TestClientTimeoutAndCancellation() {
 func TestClientRefusals() {
 	https := Get("https://example.com/").Send().Err().Expect("a problem")
 	expect.Equal(https.Status, StatusInternalServerError)
-	expect.Contains(ref https.Detail, "HTTPS is not built yet")
+	expect.Contains(ref fmt.Sprintf("%+v", https), "HTTPS is not built yet")
+	expect.Equal(ref https.Error(), ref "500 Internal Server Error") // which names no host
 	expect.True(Get("ftp://example.com/").Send().IsErr())
 	expect.True(Get("http://[::1").Send().IsErr())
 	expect.True(defaultClient.Get().Request("B AD", "http://a.test/").Send().IsErr())

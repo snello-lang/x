@@ -26,7 +26,7 @@
 //	router := http.NewRouter()
 //	router.Get("/items/{id}", http.Func(item))?
 //	router.Get("/static/{+path}", http.StripPrefix("/static", http.ServeDir("./public")))?
-//	http.ListenAndServe("127.0.0.1", 8080, http.Compressed(http.Logged(router, logger)))?
+//	http.ListenAndServe("127.0.0.1", 8080, http.Compressed(router))?
 //
 // The client is a chain, with a pool of kept connections, redirects, a
 // proxy from the environment, gzip, cookies through x/http/cookiejar,
@@ -105,15 +105,21 @@ const refusalFields = "Content-Type: text/plain; charset=utf-8\r\nConnection: cl
 //   - ReadTimeout the reading of its body;
 //   - WriteTimeout the writing of its response;
 //   - IdleTimeout the wait for the next request on a kept connection;
+//   - MaxConns the connections open at once, zero, the default, for no
+//     bound but the system's on open files: at the most, one that waits
+//     for a request is closed to make room for the next, as RFC 9112
+//     section 9.5 lets a server close it, and when none does the next
+//     waits to be served, as those after it do in the system's queue;
 //   - MaxHeaderBytes the head, at least 64, a request line past it
 //     answered 414 and a head 431;
 //   - MaxBodyBytes the body, a declared one past it answered 413 and a
 //     chunked one failing to read past it; a handler sets its own.
 struct Settings impl Clone {
-	ReadHeaderTimeout time.Duration = 60 * time.Second
+	ReadHeaderTimeout time.Duration = 30 * time.Second
 	ReadTimeout       time.Duration = 60 * time.Second
 	WriteTimeout      time.Duration = 60 * time.Second
 	IdleTimeout       time.Duration = 75 * time.Second
+	MaxConns          int           = 0
 	MaxHeaderBytes    int           = 16384
 	MaxBodyBytes      i64           = 4194304
 }
@@ -121,6 +127,12 @@ struct Settings impl Clone {
 // A Server serves a Handler's requests on a host and a port. It is a
 // handle: a clone is the same server, so one task serves while another
 // shuts it down. A server serves one listener, once.
+//
+// A bug in a handler, an index past a slice's end for one, stops that
+// connection's task and no other: its request is answered 500, RFC 9110
+// section 15.6.1's unexpected condition, unless its response had begun,
+// and the connection closes. Standard error has what stopped it, and
+// where.
 //
 //	server := http.NewServer("127.0.0.1", 8080, router, http.Settings{})
 //	spawn func(s http.Server<http.Router>) { s.ListenAndServe() }(server.Clone())
@@ -250,6 +262,7 @@ func (s ref Server<H>) acceptAll(accepted chan net.Conn, ended chan ()) {
 	id := 0
 	for {
 		socket := <-incoming ?? break
+		s.waitForRoom()
 		id += 1
 		idle := sync.NewArc(sync.NewAtomic(connectionBusy))
 		guard := s.shared.Get().Lock()
@@ -257,6 +270,42 @@ func (s ref Server<H>) acceptAll(accepted chan net.Conn, ended chan ()) {
 		group.Add(spawn serveConn<H>(socket, s.handler.Clone(), s.settings.Clone(), s.draining.Clone(), idle.Clone(), sender.Clone(), s.shared.Clone(), id))
 		guard.Get().connections.Push(connectionEntry{id: id, group: group, idle: idle})
 	}
+}
+
+// waitForRoom returns once a connection more may be served. At the most
+// the settings allow it closes one that waits for a request, claimed
+// first as a shutdown claims it, and waits for one to end.
+func (s ref Server<H>) waitForRoom() {
+	most := s.settings.Get().MaxConns
+	if most <= 0 {
+		return
+	}
+
+	for {
+		freed := s.makeRoom(most) ?? return
+		<-freed
+	}
+}
+
+// makeRoom closes a connection that waits for a request when the server
+// has the most it may, and returns the channel that says one has ended,
+// or None when there is room.
+func (s ref Server<H>) makeRoom(most int) (<-chan ())? {
+	guard := s.shared.Get().Lock()
+	state := guard.Get()
+	if len(state.connections) < most {
+		return None
+	}
+
+	for _, entry := range ref state.connections {
+		if entry.idle.Get().CompareAndSwap(connectionIdle, connectionClaimed) {
+			entry.group.Cancel()
+			break
+		}
+	}
+
+	var freed <-chan () = state.freed.Clone()
+	return Some(freed)
 }
 
 // stopIdle stops accepting and cancels the connections waiting for a
@@ -289,6 +338,7 @@ func (s ref Server<H>) stopIdle() (<-chan ())? {
 // closed.
 struct serverState {
 	port        int
+	freed       chan ()           // holds a word when a connection has ended since it was last read
 	acceptors   task.Group?
 	connections []connectionEntry
 	ended       (<-chan ())?
@@ -395,6 +445,7 @@ func ListenAndServe<H: Handler>(host ref string, port int, handler H) Result<(),
 func NewServer<H: Handler>(host ref string, port int, handler H, settings Settings) Server<H> {
 	state := serverState{
 		port: port,
+		freed: make(chan (), 1),
 		acceptors: None,
 		connections: []connectionEntry{},
 		ended: None,
@@ -437,23 +488,86 @@ func acceptLoop(listener net.Listener, accepted chan<- net.Conn) {
 	}
 }
 
-// serveConn serves a connection's requests until it ends, then takes its
-// entry out of the server's state.
-func serveConn<H: Handler>(socket net.Conn, handler sync.Arc<H>, settings sync.Arc<Settings>, draining sync.Arc<sync.Atomic<bool>>, idle sync.Arc<sync.Atomic<int>>, ended chan<- (), shared sync.Arc<sync.Mutex<serverState>>, id int) {
-	reader, writer := socket.Split()
-	connection := newConnection(settings.Get(), reader.RemoteAddr())
-	serveRequests(handler.Get(), settings.Get(), draining.Get(), idle.Get(), mut reader, mut writer, mut connection)
+// A servedConnection is a connection as its task holds it, whose Drop
+// ends it however the task does: a request whose handler a bug stopped
+// before it answered is answered 500, and the connection's entry is
+// taken out of the server's state.
+struct servedConnection impl Drop {
+	id           int
+	writer       net.ConnWriter
+	buffers      connectionBuffers
+	writeTimeout time.Duration
+	shared       sync.Arc<sync.Mutex<serverState>>
+}
 
-	guard := shared.Get().Lock()
+// Drop answers what is left to answer and takes the entry out.
+func (c mut servedConnection) Drop() {
+	if c.buffers.record.answering && !c.buffers.record.sent {
+		c.answerUnexpected()
+	}
+
+	guard := c.shared.Get().Lock()
 	state := guard.Get()
 	for i := 0; i < len(state.connections); i++ {
-		if state.connections[i].id == id {
+		if state.connections[i].id == c.id {
 			last := len(state.connections) - 1
 			state.connections.Swap(i, last)
 			state.connections.Truncate(last)
 			break
 		}
 	}
+
+	select {
+	case state.freed <- ():
+	default: // a word is there already
+	}
+}
+
+// answerUnexpected answers the request whose handler stopped, with a 500
+// as any problem is answered, in place of what the handler had begun,
+// and the connection's close.
+func (c mut servedConnection) answerUnexpected() {
+	from := c.buffers.record.start
+	isHead := c.buffers.record.isHead
+	c.buffers.output.Truncate(from)
+	c.buffers.response.truncate(c.buffers.record.kept)
+	answer := response{
+		header: mut c.buffers.response,
+		output: mut c.buffers.output,
+		scratch: mut c.buffers.scratch,
+		sink: toSocket(mut c.writer, mut c.buffers.writeDeadline),
+		record: mut c.buffers.record,
+		date: ref c.buffers.date,
+		requestHead: ref c.buffers.input,
+		status: 0,
+		start: from,
+		bodyStart: from,
+		chunkStart: from,
+		mode: undecided,
+		declared: unreadLength,
+		written: 0,
+		isHead: isHead,
+		minor: 1, // a short body, with its length and the close, is written alike for an HTTP/1.0 client
+		closing: true,
+		draining: None,
+		bufferSize: writeBufferSize,
+		writeTimeout: c.writeTimeout,
+		compressor: None,
+		compressing: false,
+		compressible: false,
+		failure: None,
+	}
+
+	Responder{state: answer}.Problem(ref InternalError(""))
+	c.buffers.flush(mut c.writer, c.writeTimeout)
+}
+
+// serveConn serves a connection's requests until it ends.
+func serveConn<H: Handler>(socket net.Conn, handler sync.Arc<H>, settings sync.Arc<Settings>, draining sync.Arc<sync.Atomic<bool>>, idle sync.Arc<sync.Atomic<int>>, ended chan<- (), shared sync.Arc<sync.Mutex<serverState>>, id int) {
+	reader, writer := socket.Split()
+	buffers := newConnection(settings.Get(), reader.RemoteAddr())
+	var served = servedConnection{id: id, writer: writer, buffers: buffers, writeTimeout: settings.Get().WriteTimeout, shared: shared}
+	serveRequests(handler.Get(), settings.Get(), draining.Get(), idle.Get(), mut reader, mut served.writer, mut served.buffers)
 }
 
 // serveRequests reads and answers the connection's requests, in order,
@@ -589,12 +703,15 @@ func serveOne<H: Handler>(handler ref H, settings ref Settings, draining ref syn
 
 	isHead := connection.input.text[line.method.from:line.method.to].Text() == MethodHead
 	connection.record = noOutcome()
+	connection.record.start = len(connection.output)
+	connection.record.isHead = isHead
 	reusable := true
 	consumed := 0
 	spareFrom := 0
 	spareTo := 0
 	pending := len(connection.output)
 	connection.compressed.bytes.Clear()
+	connection.record.answering = true
 	{
 		var compressor gzip.Writer<compressionSink>? = None
 		if acceptsGzip(ref connection.input) { // a writer allocates nothing until written, which only a Compressed layer lets it be
@@ -656,8 +773,9 @@ func serveOne<H: Handler>(handler ref H, settings ref Settings, draining ref syn
 				if connection.record.sent {
 					reusable = false
 				} else {
-					connection.output.Truncate(pending)
-					connection.response.Clear()
+					from := connection.record.start // nothing is before it once an informational response was sent
+					connection.output.Truncate(from)
+					connection.response.truncate(connection.record.kept)
 					failed := response{
 						header: mut connection.response,
 						output: mut connection.output,
@@ -667,9 +785,9 @@ func serveOne<H: Handler>(handler ref H, settings ref Settings, draining ref syn
 						date: ref connection.date,
 						requestHead: ref connection.input,
 						status: 0,
-						start: pending,
-						bodyStart: pending,
-						chunkStart: pending,
+						start: from,
+						bodyStart: from,
+						chunkStart: from,
 						mode: undecided,
 						declared: unreadLength,
 						written: 0,
@@ -699,6 +817,8 @@ func serveOne<H: Handler>(handler ref H, settings ref Settings, draining ref syn
 		spareFrom = request.body.state.spareFrom
 		spareTo = request.body.state.spareTo
 	}
+
+	connection.record.answering = false
 
 	// What follows the request moves to the front of the buffer: the
 	// bytes after its body, then those its chunked body's reader read

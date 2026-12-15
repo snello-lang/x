@@ -70,6 +70,19 @@ struct Responder {
 	state response
 }
 
+// Header adds a field to whatever response is sent, name and value as
+// Header's Add takes them: for a layer, whose fields are then in the
+// handler's response, in the problem the server answers for one and in
+// the 500 of a handler a bug stopped, where a field given to a
+// ResponseHead is in that response alone.
+//
+//	respond.Header("Strict-Transport-Security", "max-age=31536000")
+//	return s.handler.Serve(request, respond)
+func (r mut Responder) Header(name ref string, value ref string) {
+	r.state.header.Add(name, value)
+	r.state.record.kept = r.state.header.Len()
+}
+
 // With starts the response with status, a final status from 200 to 999;
 // any other is sent as 500, since an informational one is Inform's.
 func (keep r Responder) With(status int) ResponseHead {
@@ -145,8 +158,8 @@ func (h ResponseHead) Bytes(body ref []byte) Sent {
 // JSON sends value written as JSON as the whole body, its Content-Type
 // application/json unless one was set. A value that cannot be written as
 // JSON is answered 500 instead, with a problem, since no byte of the
-// response has gone; a length declared for the JSON is dropped, and the
-// encoder's own message stays in the server.
+// response has gone; a length declared for the JSON is dropped, and why
+// it cannot be written is the Sent's, for the log, and not the client's.
 //
 //	return Ok(respond.With(http.StatusCreated).JSON(ref item))
 func (h ResponseHead) JSON<T>(value ref T) Sent {
@@ -158,11 +171,11 @@ func (h ResponseHead) JSON<T>(value ref T) Sent {
 
 			h.Bytes(text.Bytes())
 		},
-		Err(_) => {
+		Err(cause) => {
 			h.state.status = StatusInternalServerError
 			h.state.declared = noLength
 			h.state.header.Del(contentLengthField)
-			h.Problem(ref InternalError("the response cannot be written as JSON"))
+			h.Problem(ref InternalError("the response cannot be written as JSON").WithCause(ref cause))
 		},
 	}
 }
@@ -182,15 +195,13 @@ func (keep h ResponseHead) Stream() BodyWriter {
 // far.
 func (h ResponseHead) Problem(problem ref Problem) Sent {
 	h.state.header.Set(contentTypeOptionsField, noSniff)
-	if acceptsJSON(h.state.requestHead) {
-		h.state.header.Set(contentTypeField, problemType)
-		problem.writeJSON(mut h.state)
-	} else {
-		h.state.header.Set(contentTypeField, plainTextType)
-		problem.writeText(mut h.state)
-	}
-
-	return h.state.end()
+	asJSON := acceptsJSON(h.state.requestHead)
+	h.state.header.Set(contentTypeField, if asJSON { problemType } else { plainTextType })
+	h.state.scratch.Clear()
+	problem.appendBody(h.state.scratch, h.state.status, asJSON)
+	h.state.writeScratch()
+	sent := h.state.end()
+	return Sent{status: sent.status, length: sent.length, cause: problem.cause.Clone()}
 }
 
 // standsFor says whether the 200 a 304 stands for would have been
@@ -233,10 +244,12 @@ func (b BodyWriter) End() Sent {
 
 // A Sent is the token of a response sent, which a handler returns: only
 // the package makes one, at a response's last step. It says the status
-// and the body's length, which a layer that logs reads.
-struct Sent impl Copy, Clone {
+// and the body's length, and for a problem sent the failure behind it,
+// for a layer of the program's that logs.
+struct Sent impl Clone {
 	status int
 	length i64
+	cause  string
 }
 
 // Status returns the response's status.
@@ -249,16 +262,28 @@ func (s ref Sent) Length() i64 {
 	return s.length
 }
 
-// An outcome is what the server learns of a response after its handler:
-// whether a byte of its final response was sent, after which a failure
-// can no longer be answered, whether it ended, its status and body's length, and whether
-// the connection may carry another request.
+// Source returns the failure behind the problem the response is, a value
+// with no JSON text for one, or None for any other response.
+func (s ref Sent) Source() Error? {
+	return if s.cause.Len() > 0 { Some(failureText{text: s.cause.Clone()}) } else { None }
+}
+
+// An outcome is what the server learns of a response as its handler runs
+// and after: whether a byte of its final response was sent, after which a
+// failure can no longer be answered, whether it ended, its status and
+// body's length, and whether the connection may carry another request.
+// Its flags are side by side, to take one word: it is on the stack of
+// each connection's task.
 struct outcome {
-	sent     bool
-	ended    bool
-	status   int
-	written  i64
-	reusable bool
+	answering bool // the handler runs, its request not answered yet
+	isHead    bool // its request is a HEAD
+	sent      bool
+	ended     bool
+	reusable  bool
+	status    int
+	written   i64
+	start     int  // where the response starts in the output, after those before it not yet sent
+	kept      int  // the fields first in the response's header, its layers', which a problem answered in its place has too
 }
 
 // A response is the state the steps of a response pass along: the
@@ -700,6 +725,7 @@ func (w mut response) writeInformational(code int, fields ref Header) {
 			w.start = 0
 			w.bodyStart = 0
 			w.chunkStart = 0
+			w.record.start = 0
 		},
 		toMemory => {},
 	}
@@ -803,7 +829,7 @@ func insertAt(buffer mut []byte, at int, piece ref []byte) {
 
 // noOutcome returns the record of a response that has done nothing yet.
 func noOutcome() outcome {
-	return outcome{sent: false, ended: false, status: 0, written: 0, reusable: false}
+	return outcome{answering: false, isHead: false, sent: false, ended: false, reusable: false, status: 0, written: 0, start: 0, kept: 0}
 }
 
 // weakenEntityTag makes a strong ETag weak, W/ before it: the compressed
