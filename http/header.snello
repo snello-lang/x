@@ -133,6 +133,16 @@ func (h mut Header) Clear() {
 	h.fields.Clear()
 }
 
+// truncate removes every field after the first count.
+func (h mut Header) truncate(count int) {
+	if count >= len(h.fields) {
+		return
+	}
+
+	h.fields.Truncate(count)
+	h.text.Truncate(if count == 0 { 0 } else { h.fields[count-1].value.to })
+}
+
 // Clone returns a copy of the header.
 func (h ref Header) Clone() Header {
 	return Header{text: h.text.Clone(), fields: h.fields.Clone()}

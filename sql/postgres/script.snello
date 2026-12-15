@@ -1,0 +1,61 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package postgres
+
+import "sql"
+
+// What a script that cannot be sent is refused with.
+const scriptTooLong = "a script is longer than the 1 GiB PostgreSQL takes"
+const scriptHoldsZero = "postgres: a script holds a zero byte, which ends its text"
+
+// ExecuteScript runs the statements of text, separated by semicolons, as
+// a file of them holds: a migration. It returns the rows each affected,
+// in order, 0 for a statement that counts none, as CREATE TABLE is.
+//
+//	script := os.ReadToString("migrations/0002_orders.sql")?
+//	raw.ExecuteScript(ref script)?
+//
+// PostgreSQL runs the text as one transaction: the first statement to
+// fail is what is returned, those after it do not run, and what those
+// before it did is undone. A text with a BEGIN and a COMMIT of its own
+// keeps to those instead, and a statement PostgreSQL runs in no
+// transaction, CREATE INDEX CONCURRENTLY for one, is run alone, by Exec.
+//
+// The text takes no arguments, so a value from outside the program never
+// goes into it: a statement with a value is Exec's, with Bind. The rows
+// a statement returns are read and dropped. A COPY from the program is
+// refused, which fails the text as any statement does: CopyFrom and
+// CopyFromReader load data.
+func (c mut Conn) ExecuteScript(text ref string) Result<[]i64, sql.Error> {
+	c.idleFor("a script is run")?
+	if text.Bytes().Index(0).IsSome() {
+		return Err(sql.NewError(sql.Data, scriptHoldsZero))
+	}
+
+	var request = newOutgoing()
+	writeQuery(mut request, text)
+	if request.tooLong {
+		return Err(sql.NewError(sql.Data, scriptTooLong))
+	}
+
+	c.write(ref request)?
+	affected := []i64{}
+	var failure sql.Error? = None
+	for {
+		m := c.readAnswer()?
+		match {
+			m.kind == commandCompleteMessage => affected.Push(rowsInTag(ref c.input, m) ?? 0),
+			m.kind == copyInMessage => c.refuseCopy()?,
+			m.kind == errorMessage => failure = Some(c.answerFailure(m)?),
+			m.kind == readyMessage => break,
+			_ => {}, // a result's rows, or the data of a COPY to the program
+		}
+	}
+
+	return match failure {
+		Some(e) => Err(e),
+		None => Ok(affected),
+	}
+}

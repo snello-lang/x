@@ -89,3 +89,20 @@ func TestHeaderClone() {
 	header.Set("A", "2")
 	expect.Equal(ref example.Get("a"), ref Some("1"))
 }
+
+// truncate keeps the first fields and takes another after them.
+func TestHeaderTruncate() {
+	header := NewHeader()
+	header.Add("A", "1")
+	header.Add("B", "2")
+	header.truncate(3)
+	expect.Equal(header.Len(), 2)
+	header.truncate(1)
+	header.Add("C", "3")
+	expect.Equal(header.Len(), 2)
+	expect.Equal(ref header.Get("A"), ref Some("1"))
+	expect.True(header.Get("B").IsNone())
+	expect.Equal(ref header.Get("C"), ref Some("3"))
+	header.truncate(0)
+	expect.Equal(header.Len(), 0)
+}

@@ -107,7 +107,7 @@ for row := range conn.Query("select id, name, price from items").Rows<Item>()? {
 | `BOOLEAN` | `bool` | |
 | `SMALLINT`, `INTEGER`, `BIGINT` | `i8`, `i16`, `i32`, `i64`, `int`, and the unsigned ones | as `BIGINT`, above |
 | `REAL`, `DOUBLE PRECISION`, `FLOAT` | `f32`, `f64` | as `DOUBLE PRECISION`; a value too large for an `f32` is an error of kind `Mapping` |
-| `NUMERIC`, `DECIMAL` | `sql.Decimal` | its exact text; Snello has no decimal type, and a float would lose digits |
+| `NUMERIC`, `DECIMAL` | `sql.Decimal` | its exact text; Snello has no decimal type, and a float would lose digits. In JSON it is a string, as RFC 7493 section 2.2 asks of a number of more precision than a double's, and is read from a string or a number |
 | `CHARACTER VARYING`, `CHARACTER` | `string` | |
 | `BINARY VARYING`, `BINARY` | `[]byte` | |
 | `DATE`, `TIME`, `TIMESTAMP` | `time.PlainDate`, `time.PlainTime`, `time.PlainDateTime` | no zone, as the types have none |
@@ -295,7 +295,7 @@ trait Connector<C>: Send {
 
 ## Not in this version
 
-- **Several statements in one text,** a migration's script: the standard's statement is one, and a database that takes several does so its own way, which its driver may offer through `Raw()`.
+- **Several statements in one text,** a migration's script: the standard's statement is one, and a database that takes several does so its own way, which its driver may offer through `Raw()`, as PostgreSQL's does with `ExecuteScript`, below.
 - **Migrations of a schema,** which golang-migrate and sqlx's `migrate` give: a library of its own over `x/sql`.
 - **Named parameters,** pgx's `NamedArgs`, `@id`: the standard marks a parameter with `?`.
 - **`TIME WITH TIME ZONE`, `MULTISET`, `ROW`, `XML` and user-defined types:** read as text through `Decode`, or through a driver's own types.
@@ -449,6 +449,14 @@ written := raw.CopyTo("COPY items TO STDOUT (FORMAT csv, HEADER)", mut out)?
 ### Errors
 
 An `ErrorResponse` becomes an `sql.Error`, its `Kind` read by `sql.KindOf` from the code, and from PostgreSQL's own codes for what the standard leaves to it: `40P01`, a deadlock, `Serialization`; `57014`, a statement cancelled, `Cancelled`; `57P01`, `57P02` and `57P03`, a server shutting down or not yet up, `ConnectionLost`. Its fields fill the diagnostics: `C` the code, `M` the message, `s` the schema, `t` the table, `c` the column, `n` the constraint. `D` and `H`, PostgreSQL's detail and hint, follow the message on lines of their own, `DETAIL:` and `HINT:`. A `FATAL` error closes the connection, `ConnectionLost`. A `NoticeResponse` goes to `Config.Notices`, an `x/log` logger, when one is given.
+
+### Scripts
+
+```
+affected := raw.ExecuteScript(ref script)?
+```
+
+**`ExecuteScript(text)`**, named after Python's `sqlite3`'s `executescript`, runs a text of several statements, a migration's file, which the extended query refuses: PostgreSQL's simple query, which it runs as one transaction unless the text has its own `BEGIN`. It returns the rows each statement affected, or the first failure, with what the text did undone. The server splits the statements, so a `;` in a string, a comment or a function's body is its to read. The text takes no arguments: a value has no way into it but by the program's own hand, and a statement with one is `Exec`'s. A `COPY` from the program fails the text; the data of one to the program is dropped, as rows are. It keeps no record of which scripts have run: that is a table of the program's.
 
 ### The connection's memory
 

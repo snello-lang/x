@@ -39,10 +39,10 @@ HTTP keeps evolving: HTTP/2 and HTTP/3 carry the same semantics over other frami
 Every HTTP library this design compares, net/http, fasthttp, hyper, axum, Vapor, reqwest and Ky, leaves these to the program's care. Snello's ownership and its `?` close each:
 
 - **A response that is forgotten, sent twice, or given a field after its body began.** A handler writes through a value it owns and uses up, step by step: a status, fields, then a body, and the last step gives back a `Sent`, which the handler must return. A second response, a field after the body, or a return with no response does not compile. The steps write the connection's buffers as a writer would, so the guarantee costs nothing when the program runs.
-- **A failure with nowhere to go.** A handler returns `Result<Sent, Problem>`: `?` passes a failure up, and the server answers it with RFC 9457's problem details, so an API's errors have one form without code of the program's own.
+- **A failure with nowhere to go.** A handler returns `Result<Sent, Problem>`: `?` passes a failure up, and the server answers it with RFC 9457's problem details, so an API's errors have one form without code of the program's own. A failure the client is to know nothing of, as RFC 9457 section 5 warns, is put behind the problem with `WithCause`: `Source`, the `Error` trait's own method, and `%+v` say it, for the program's log, and no response holds it. The client's own problems are made so, since the reason of one names the host it asked.
 - **Routes as strings of the library's own syntax.** A route's path is an RFC 6570 URI template, the syntax OpenAPI and link relations already use, and its method a call, `router.Get`, which a typo cannot turn into another method.
 - **A client that is verbose, leaks connections and fails in types of its own.** A request is a chain whose `Send` takes it, its response closes itself, and its failures are the server's `Problem`, so services pass failures on with `?`.
-- **Middleware that costs a call through a pointer per layer.** A layer is a generic type around the handler it wraps, `Compressed(Logged(router, logger))`, so each call is direct.
+- **Middleware that costs a call through a pointer per layer.** A layer is a generic type around the handler it wraps, `Compressed(StripPrefix("/api", router))`, so each call is direct.
 
 ## The shape
 
@@ -62,15 +62,18 @@ func NewServer<H: Handler>(host ref string, port int, handler H, settings Settin
 
 | Setting | Default | Follows |
 |---|---|---|
-| `ReadHeaderTimeout` | 60 s | nginx's `client_header_timeout` |
+| `ReadHeaderTimeout` | 30 s | hyper's and Kestrel's; nginx's and Node's 60 s let a client that sends a byte at a time hold a connection twice as long |
 | `ReadTimeout` (the body) | 60 s | nginx's `client_body_timeout` |
 | `WriteTimeout` | 60 s | nginx's `send_timeout` |
 | `IdleTimeout` | 75 s | nginx's `keepalive_timeout` |
+| `MaxConns` | none | Node's `maxConnections` and Kestrel's `MaxConcurrentConnections`; a connection takes some 18 KB, so a program with a bound on its memory sets one |
 | `MaxHeaderBytes` | 16 KiB | Node's `maxHeaderSize`; 431 past it, 414 for a request line past it |
 | `MaxBodyBytes` | 4 MiB | fasthttp's `MaxRequestBodySize`; 413 past it; a handler raises it per request |
 
 - **A deadline is left standing while it is near the one wanted.** Each read and write of the socket is bounded by its timeout from when it starts, which would set a deadline, and arm a timer, for each. The connection keeps the deadline its socket has for each direction and sets one again only when that one is later than the one wanted, or short of it by a quarter of the timeout or by 300 ms, whichever is less: nginx's rule for its timers, which keeps one that is within 300 ms of the new one. A wait so ends no later than its timeout and no earlier than the timeout less that slack, and a connection that serves request after request sets a deadline a few times a second at most. Measured at one connection, 41,999 requests a second against 40,706 with a deadline set for each read and write.
 - **Each connection is a task** in a group of its own, which the server keeps, so `Shutdown` cancels the idle ones and `Close` every one, and a handler's failure stays in its task. Groups nest under the task that makes them, so the accept loop hands each socket to the serving task over a channel, and stopping the loop leaves the connections running.
+- **At the most connections** a server takes, it closes one that waits for a request, as RFC 9112 section 9.5 lets it at any time, and serves the new one in its place; when every one serves a request, the next waits, and those after it wait in the system's queue. A client so waits rather than being refused, and an idle one, whose next request opens a connection anew, gives way to one with a request.
+- **A bug in a handler** that stops it, an index past a slice's end for one, is answered 500, RFC 9110 section 15.6.1's unexpected condition, as any problem is, with its layers' fields and no body for a `HEAD`, and the connection closes. The connection is a value its task holds, and its `Drop`, which runs however the task ends, answers the request left without a response and takes the connection out of the server's state. The answers to the requests before it on the connection are sent; a response that had begun is cut short, so that its client sees it is not whole. It costs a request nothing.
 
 ### A request
 
@@ -120,12 +123,12 @@ A route's path is an RFC 6570 URI template in the subset whose matching is unamb
 
 The most specific route wins: one wins over another when the requests it matches are a strict subset of the other's, so a literal segment beats `{name}`, `{name}` beats `{+rest}`, a method beats every method, and `GET` beats `Any` but not `HEAD`. Two routes that match a request in common, neither more specific, conflict, and the second is refused with both named. Matching walks a tree of segments, a literal child, then a wildcard, then a rest, with a stack of choices instead of recursion. **`Param("id")`** gives a segment, decoded into the connection's buffer of parameters. A path matched under other methods only is answered 405 with `Allow` (RFC 9110 section 15.5.6). A path with `.` or `..` segments or empty ones is redirected to its form with them removed (RFC 3986 section 5.2.4), and a path with no route but whose form with a trailing slash has one to that form, with 301.
 
-The routes are trait values, built once: one allocation per route when the router is built, one call through a pointer per request. **`Func(f)`** makes a function a `Handler`, since a function's type implements no trait.
+The routes are trait values, built once: one allocation per route when the router is built, one call through a pointer per request. **`Func(f)`** makes a function a `Handler`, since a function's type implements no trait. A handler that needs more than the request, a pool of connections or a configuration, is a struct that holds it and has `Serve`: a closure cannot be one, since it borrows what it mentions and the router keeps it after the call.
 
 ### Middleware and handlers the package gives
 
 - **`Compressed(handler)`** lets a response be compressed with gzip when the request accepts it (`Accept-Encoding` with a q-value above 0, RFC 9110 section 12.5.3), its status carries a body, it set no `Content-Encoding`, its type is not one already compressed (images other than SVG, audio, video, archives: gzhttp's list), and it reaches 1,024 bytes; below that it is sent as it is. It adds `Vary: Accept-Encoding`. A struct's borrows share one region, so a layer cannot lend a compressor of its own frame into the `Responder` its caller made. The server therefore makes the compressor, in the request's frame, over a sink the connection keeps, when the request accepts gzip, and the layer lets the response use it. `x/compress`'s writer allocates nothing until its first write, a change to `x/compress` in a commit of its own, so a response sent as it is costs the struct and nothing more. The compressor's state lives for the request, as nginx's does, so an idle connection holds none. A compressed body's strong `ETag` is made weak, since RFC 9110 section 8.8.3 forbids two representations one strong tag. A HEAD carries the fields its GET would, sized by the length it declares; a 304 carries those of the 200 it stands for, RFC 9110 section 15.4.5, when that 200 would have been compressed, which its type and length show or, for `ServeDir`, the file's type and size. A layer of the program's own around `Compressed` passes the compressor on untouched, there being nothing for it to forward.
-- **`Logged(handler, logger)`** writes one line per request through `x/log`: method, target, status, bytes, duration, the client's address, from the `Sent`.
+- **A layer's own fields** go on the `Responder`, with `Header(name, value)`: they are in whatever response is sent, the handler's or the problem answered for it, as a field like RFC 6797's `Strict-Transport-Security` must be. A field given to a `ResponseHead` is in that response alone.
 - **`ServeDir(root)`** and **`ServeFile(request, respond, path)`**, tower-http's names:
   - the type comes from `x/mime` by extension, `application/octet-stream` when unknown, as nginx's `default_type`;
   - `Last-Modified`, and nginx's strong `ETag`, `"mtime-size"` in hexadecimal;
@@ -220,6 +223,7 @@ The design rests on these:
 - **Directory listings.**
 - **`sendfile`:** files are read and written through the buffer, since the standard library has no such call.
 - **Hosts in routes.** A handler of the program's own routes by `request.Host()`.
+- **What no standard defines, and frameworks add:** a log of requests, an id for each, values handed from a layer to a handler, limits on rates. They are the program's, as Go's `net/http` and Node leave them: a layer that logs is a handler around another, which reads the `Sent`'s `Status`, `Length` and `Source`, or the `Problem`, and whose deferred call writes a line for a request whose handler a bug stopped too. A handler that needs the user calls a function of the program's that reads the request and returns one, `user := authenticate(request)?`, which the compiler checks, where a value under a name is found or not as the program runs.
 
 ## How it is tested and measured
 

@@ -4,7 +4,11 @@
 
 package http
 
-import "expect"
+import (
+	"expect"
+	"fmt"
+	"io"
+)
 
 // A problem's title is its status's reason unless set; it prints as one
 // line.
@@ -51,4 +55,23 @@ func TestProblemStatusOutOfRange() {
 	exchange.Serve(ref Func(func(request mut Request, respond Responder) Result<Sent, Problem> { return Err(ProblemOf(42, "")) }))
 	expect.Equal(exchange.Status(), StatusInternalServerError)
 	expect.Contains(ref exchange.Body().Text(), "\"title\":\"Internal Server Error\",\"status\":500")
+}
+
+// The failure behind a problem is its Source, with those behind it in
+// turn, and is in neither its message nor its body.
+func TestProblemCause() {
+	failure := io.NewError("query", "orders", "deadlock detected", io.Other)
+	problem := InternalError("").WithCause(ref failure)
+	expect.Equal(ref problem.Error(), ref "500 Internal Server Error")
+	expect.Equal(ref fmt.Sprintf("%+v", problem), ref ("500 Internal Server Error: " + failure.Error()))
+	expect.True(NotFound("x").Source().IsNone())
+
+	conflict := Conflict("the order changed").WithCause(ref problem).clone()
+	expect.Equal(ref conflict.Error(), ref "409 Conflict: the order changed")
+	expect.Equal(ref fmt.Sprintf("%+v", conflict), ref ("409 Conflict: the order changed: 500 Internal Server Error: " + failure.Error()))
+	for _, asJSON := range []bool{true, false} {
+		body := []byte{}
+		conflict.appendBody(mut body, 409, asJSON)
+		expect.False(body.Text().Contains("deadlock"))
+	}
 }

@@ -10,10 +10,6 @@ import "time"
 // is declared with: Created time.Time @sql.Column("created_at").
 type Column string impl FieldAttribute
 
-// A Decimal is an exact number, the SQL standard's NUMERIC and DECIMAL,
-// kept as its text, "12.50", since a float would lose its digits.
-type Decimal string
-
 // A Value is one value as the SQL standard's predefined types hold it,
 // or NULL: what a type of the program's own becomes through Encode and
 // is made from through Decode. An interval is an INTERVAL YEAR TO MONTH
