@@ -2,4 +2,4 @@
 // directory of the module, imported under x/: import "x/regexp".
 module x
 
-snello 0.1.0
+snello 0.1.0-rc.0

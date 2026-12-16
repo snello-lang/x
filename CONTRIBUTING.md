@@ -8,18 +8,16 @@ The work on `x` is planned in [this repository's issues](https://github.com/snel
 
 ## Setting up
 
-Until Snello 0.1.0 is released, `x` is built and tested with Snello built from the main branch of its repository, as its CI builds it, since its libraries use what no release has yet. Building Snello needs Go:
+`x` is built and tested with the Snello release `SNELLO_VERSION` names in `.github/workflows/test.yml` and `release.yml`, installed as a developer installs it:
 
 ```
-git clone https://github.com/snello-lang/snello
-(cd snello && go build -o bin/snello ./cmd/snello)
-export PATH="$PWD/snello/bin:$PATH"
+curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=v0.1.0-rc.0 sh
 git clone https://github.com/snello-lang/x
 cd x
 make test
 ```
 
-A build needs `clang`, which `snello doctor` checks. Once Snello 0.1.0 is released, `x` is tested against it again, installed as a developer installs it, and `.github/workflows/test.yml` and `release.yml` name its version.
+A build needs `clang`, which `snello doctor` checks.
 
 ## Testing a change
 

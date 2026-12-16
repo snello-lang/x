@@ -1,12 +1,11 @@
 # Every package of the module is checked and tested on each pull
 # request, never on a push to main, which takes changes through a pull
-# request held up to date with it, with Snello built from the main
-# branch of snello-lang/snello, as a developer of Snello builds it: x's
-# libraries for Snello 0.1.0 use what Snello's main has and no release
-# has yet. Once Snello 0.1.0 is released, x is tested against that
-# release again, installed as a developer installs it, so that x is
-# tested against a compiler its users can install; the runners' own
-# clang builds through it. Linux on both processors and macOS on arm64.
+# request held up to date with it, with the Snello release SNELLO_VERSION
+# names, installed as a developer installs it, so that x is tested
+# against a compiler its users can install; the runners' own clang builds
+# through it. Linux on both processors and macOS on arm64. A new Snello
+# release x needs is taken by raising SNELLO_VERSION here and in
+# release.yml.
 name: Tests
 
 on:
@@ -18,6 +17,8 @@ on:
 permissions:
   contents: read
 
+env:
+  SNELLO_VERSION: 0.1.0-rc.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -55,23 +56,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: snello-lang/snello
-          ref: main
-          path: snello-src
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: snello-src/go.mod
-          cache-dependency-path: snello-src/go.mod
-      - name: Build Snello from main
+      - name: Install Snello ${{ env.SNELLO_VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # The compiler as a developer of Snello builds it, put where the
-          # next steps find it; the checkout is moved out of the module's
-          # directory, so that make finds no Snello file of the compiler's.
-          mv snello-src "$RUNNER_TEMP/snello-src"
-          (cd "$RUNNER_TEMP/snello-src" && go build -o "$RUNNER_TEMP/bin/snello" ./cmd/snello)
+          # The release's own install script, from its tag: the archive
+          # checked against the release's SHA256SUMS, the binary put
+          # where the next steps find it.
+          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/snello-lang/snello/v$SNELLO_VERSION/release/install.sh" | SNELLO_INSTALL="$RUNNER_TEMP/bin" sh
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: snello version
         run: snello version
@@ -107,20 +99,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: snello-lang/snello
-          ref: main
-          path: snello-src
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: snello-src/go.mod
-          cache-dependency-path: snello-src/go.mod
-      - name: Build Snello from main
+      - name: Install Snello ${{ env.SNELLO_VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mv snello-src "$RUNNER_TEMP/snello-src"
-          (cd "$RUNNER_TEMP/snello-src" && go build -o "$RUNNER_TEMP/bin/snello" ./cmd/snello)
+          # The release's own install script, from its tag: the archive
+          # checked against the release's SHA256SUMS, the binary put
+          # where the next steps find it.
+          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/snello-lang/snello/v$SNELLO_VERSION/release/install.sh" | SNELLO_INSTALL="$RUNNER_TEMP/bin" sh
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: valgrind
         run: sudo apt-get update -q && sudo apt-get install -q -y --no-install-recommends valgrind
@@ -144,20 +130,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: snello-lang/snello
-          ref: main
-          path: snello-src
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: snello-src/go.mod
-          cache-dependency-path: snello-src/go.mod
-      - name: Build Snello from main
+      - name: Install Snello ${{ env.SNELLO_VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mv snello-src "$RUNNER_TEMP/snello-src"
-          (cd "$RUNNER_TEMP/snello-src" && go build -o "$RUNNER_TEMP/bin/snello" ./cmd/snello)
+          # The release's own install script, from its tag: the archive
+          # checked against the release's SHA256SUMS, the binary put
+          # where the next steps find it.
+          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/snello-lang/snello/v$SNELLO_VERSION/release/install.sh" | SNELLO_INSTALL="$RUNNER_TEMP/bin" sh
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: PostgreSQL ${{ matrix.postgres }}
         run: sh .github/ci/postgres/setup.sh

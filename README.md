@@ -49,7 +49,7 @@ The libraries to come are planned in [this repository's issues](https://github.c
 A module requires `x` by version and imports a library by its directory:
 
 ```sh
-snello add x https://github.com/snello-lang/x
+snello add x https://github.com/snello-lang/x 0.1.0-rc.0
 ```
 
 ```go
@@ -60,7 +60,7 @@ import (
 )
 ```
 
-`x` has no release yet; the first comes with Snello 0.1.0. Until then a module requires a clone of `x` by its directory, `require x ../x`, and builds with Snello built from its main branch, as [CONTRIBUTING.md](CONTRIBUTING.md) says. Each library's documentation is in its package, its doc comments and its examples, which `snello doc x/<package>` shows; its design, what it covers and leaves out, and its measurements are its note in [_designs/](_designs/).
+The releases so far are pre-releases, which `snello add` takes only by their version; `x` 0.1.0-rc.0 needs Snello 0.1.0-rc.0. Each library's documentation is in its package, its doc comments and its examples, which `snello doc x/<package>` shows; its design, what it covers and leaves out, and its measurements are its note in [_designs/](_designs/).
 
 ## Contributing
 
