@@ -1,0 +1,17 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "expect"
+
+// The AEAD test vector of RFC 8439 section 2.8.2.
+func TestRFC8439() {
+	cipher := ChaCha20Poly1305.New(ref fromHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")).Expect("a cipher")
+	nonce := [NonceSize]byte{7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47}
+	sealed := []byte{}
+	cipher.SealWithNonce(mut sealed, ref nonce, "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".Bytes(), ref fromHex("50515253c0c1c2c3c4c5c6c7")).Expect("sealed")
+	expectHex(ref sealed, "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+	expect.Equal(cipher.mostBytes(), 274877906880)
+}

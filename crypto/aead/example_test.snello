@@ -1,0 +1,25 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "fmt"
+
+// A message opens for what it was sealed for, and for nothing else.
+func ExampleAEAD() {
+	key := make([]byte, 32) // of crypto/rand, in a crypto/secret Box
+	cipher := ChaCha20Poly1305.New(ref key) ?? return
+
+	sealed := cipher.Seal("ship it".Bytes(), "order 7".Bytes()) ?? return
+	for _, order := range []string{"order 7", "order 8"} {
+		match cipher.Open(ref sealed, order.Bytes()) {
+			Ok(message) => fmt.Println(order, string(message)),
+			Err(e) => fmt.Println(order, e),
+		}
+	}
+
+	// Output:
+	// order 7 ship it
+	// order 8 aead: the message was not sealed with this key, or was changed
+}

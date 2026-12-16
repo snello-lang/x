@@ -1,0 +1,40 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"expect"
+	"math/bits"
+)
+
+// The GHASH of test case 2 of McGrew and Viega's specification of GCM.
+func TestGHASH() {
+	var key [hashKeyWords]u64
+	hashKey(mut key, 0x66e94bd4ef8a2c3b, 0x884cfa59ca342b2e)
+	hash := newGHASH(ref key)
+	hash.write(ref fromHex("0388dace60b6a392f328c2b971b2fe78"))
+	hash.writeLengths(0, aesBlock)
+	expect.Equal(hash.sum[0], u64(0xf38cbb1ad69223dc))
+	expect.Equal(hash.sum[1], u64(0xc3457ae5b6b0f885))
+}
+
+// multiply gives the low word of the product a bit at a time does.
+func TestMultiply() {
+	var x u64 = 0x9e3779b97f4a7c15
+	var y u64 = 0xffffffffffffffff
+	for i := 0; i < 300; i++ {
+		var want u64 = 0
+		for bit := 0; bit < 64; bit++ {
+			if y>>u64(bit)&1 == 1 {
+				want ^= x << u64(bit)
+			}
+		}
+
+		expect.Equal(multiply(x, y), want)
+		x, y = y, bits.RotateLeft64(x, 23)*0xbf58476d1ce4e5b9
+	}
+
+	expect.Equal(multiply(0xffffffffffffffff, 0xffffffffffffffff), u64(0x5555555555555555))
+}

@@ -8,6 +8,8 @@
 package bench
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/pbkdf2"
@@ -102,3 +104,30 @@ func BenchmarkSHA3Long(b *testing.B) {
 		message[0] = sha3.Sum256(message)[0]
 	}
 }
+
+// sealing measures AES-GCM under a key of keySize bytes.
+func sealing(b *testing.B, keySize, length int) {
+	block, err := aes.NewCipher(make([]byte, keySize))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	sealer, err := cipher.NewGCM(block)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	nonce, message, output := make([]byte, sealer.NonceSize()), make([]byte, length), []byte{}
+	b.ReportAllocs()
+	for b.Loop() {
+		output = sealer.Seal(output[:0], nonce, message, nonce)
+	}
+}
+
+func BenchmarkSealAES128GCMShort(b *testing.B) { sealing(b, 16, short) }
+
+func BenchmarkSealAES128GCMLong(b *testing.B) { sealing(b, 16, long) }
+
+func BenchmarkSealAES256GCMShort(b *testing.B) { sealing(b, 32, short) }
+
+func BenchmarkSealAES256GCMLong(b *testing.B) { sealing(b, 32, long) }

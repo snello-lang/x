@@ -1,0 +1,170 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package aead encrypts a message so that only one who holds the key
+// can read it, and so that no one else can change it: authenticated
+// encryption with associated data, RFC 5116, by ChaCha20-Poly1305, RFC
+// 8439, or AES-GCM, NIST's SP 800-38D.
+//
+//	key := secret.New<u8, 32>()
+//	rand.Read(mut key.ExposeMut()[:])?
+//	cipher := aead.ChaCha20Poly1305.New(ref key.Expose()[:])?
+//
+//	sealed := cipher.Seal(ref message, "order 7".Bytes())?
+//	opened := cipher.Open(ref sealed, "order 7".Bytes())?
+//
+// The last argument is the associated data, which is neither encrypted
+// nor kept, and without which the message does not open: what the
+// message belongs to, so that one sealed for order 7 is not taken for
+// order 8's. It may be empty.
+//
+// A key is random bytes of crypto/rand, or what x/crypto/hkdf makes of a
+// secret. A password is no key: x/crypto/argon2 makes one of it.
+//
+// ChaCha20Poly1305 is the one to choose where nothing names another:
+// it is quick on every processor. AES-GCM is for what names it, and is
+// slower here by several times, since Snello has no way yet to use the
+// processor's instructions for it.
+//
+// A nonce is never used twice under one key. Two messages that share
+// one tell what they differ in, and let others seal messages of their
+// own: with that nonce, and under AES-GCM with any they have seen a
+// message under. Seal makes a new one at random for each, which is
+// enough for 4,294,967,296 messages of one key, SP 800-38D section 8.3;
+// past that a program takes a new key. SealWithNonce is for a protocol
+// that counts its messages.
+//
+// What is hidden is what a message says and not how long it is. And
+// that a message opens does not show that it opens under this key alone:
+// one who chooses the keys can make a message that opens under two.
+//
+// No branch is taken and no address read by a byte of the key or the
+// message. The key is wiped as the cipher is dropped; what is left on
+// the stack by New, sealing and opening is wiped by calling them in
+// crypto/secret's Do.
+package aead
+
+import (
+	"crypto/rand"
+	"io"
+)
+
+// NonceSize is how many bytes a nonce is.
+const NonceSize = 12
+
+// TagSize is how many bytes the tag is that a sealed message ends with.
+const TagSize = 16
+
+// An Error says why a key was not taken, or a message not sealed or not
+// opened.
+enum Error impl Error, Clone {
+	// KeyLength is a key of another length than the cipher's KeySize.
+	KeyLength
+	// MessageLength is a message longer than the cipher's standard lets
+	// one be.
+	MessageLength
+	// Random is that the system gave no random bytes for a nonce.
+	Random(cause io.Error)
+	// Authentication is that the message was not sealed so: under this
+	// key, with this nonce and these associated data, and unchanged
+	// since. It does not say which, since that would help one who tries.
+	Authentication
+}
+
+// Error returns what is wrong.
+func (e ref Error) Error() string {
+	return match *e {
+		KeyLength => "aead: the key is not as long as the cipher's".Clone(),
+		MessageLength => "aead: the message is too long to seal".Clone(),
+		Random(cause) => "aead: " + cause.Error(),
+		Authentication => "aead: the message was not sealed with this key, or was changed".Clone(),
+	}
+}
+
+// An AEAD is a cipher under its key: ChaCha20Poly1305, AES128GCM or
+// AES256GCM. Tasks may share one. It is not copied, so that the key is in
+// one place, and is wiped as it is dropped.
+trait AEAD: Send {
+	// New returns the cipher under key, or KeyLength for one that is not
+	// KeySize bytes. What key lends is the program's to wipe.
+	func New(key ref []byte) Result<Self, Error>
+
+	// KeySize returns how many bytes the cipher's key is.
+	func KeySize() int
+
+	// Seal encrypts message and returns it sealed with additional, the
+	// associated data: a new random nonce, the encrypted message and the
+	// tag, NonceSize and TagSize bytes longer than the message.
+	func (c ref Self) Seal(message ref []byte, additional ref []byte) Result<[]byte, Error> {
+		var nonce [NonceSize]byte
+		rand.Read(mut nonce[:])?
+		sealed := make([]byte, 0, NonceSize+len(message)+TagSize)
+		sealed.Extend(ref nonce[:])
+		c.SealWithNonce(mut sealed, ref nonce, message, additional)?
+		return Ok(sealed)
+	}
+
+	// Open returns the message Seal sealed, or Authentication for anything
+	// else.
+	func (c ref Self) Open(sealed ref []byte, additional ref []byte) Result<[]byte, Error> {
+		if len(sealed) < NonceSize+TagSize {
+			return Err(Authentication)
+		}
+
+		var nonce [NonceSize]byte
+		(mut nonce[:]).Copy(sealed[:NonceSize])
+		message := make([]byte, 0, len(sealed)-NonceSize-TagSize)
+		c.OpenWithNonce(mut message, ref nonce, sealed[NonceSize:], additional)?
+		return Ok(message)
+	}
+
+	// SealWithNonce encrypts message with a nonce of the program's own, and
+	// appends it to output, then the tag. The nonce is not appended: one who
+	// opens the message has to know it. A nonce used twice under one key
+	// gives away what the two messages differ in and the means to seal
+	// others, so this is for a protocol that counts its messages, and Seal
+	// for the rest.
+	func (c ref Self) SealWithNonce(output mut []byte, nonce ref [NonceSize]byte, message ref []byte, additional ref []byte) Result<(), Error> {
+		if len(message) > c.mostBytes() {
+			return Err(MessageLength)
+		}
+
+		output.Grow(len(message) + TagSize)
+		start := len(*output)
+		output.Extend(message)
+		tag := c.encrypt(nonce, mut output[start:], additional)
+		output.Extend(ref tag[:])
+		return Ok(())
+	}
+
+	// OpenWithNonce appends to output the message SealWithNonce sealed with
+	// the same nonce. For anything else it returns Authentication, and
+	// output is as it was: nothing is decrypted before the tag is known to
+	// be right.
+	func (c ref Self) OpenWithNonce(output mut []byte, nonce ref [NonceSize]byte, sealed ref []byte, additional ref []byte) Result<(), Error> {
+		if len(sealed) < TagSize || len(sealed)-TagSize > c.mostBytes() {
+			return Err(Authentication)
+		}
+
+		end := len(sealed) - TagSize
+		start := len(*output)
+		output.Extend(sealed[:end])
+		if !c.decrypt(nonce, mut output[start:], additional, sealed[end:]) {
+			output.Truncate(start)
+			return Err(Authentication)
+		}
+
+		return Ok(())
+	}
+
+	// mostBytes returns the longest message the cipher's standard allows.
+	func (c ref Self) mostBytes() int
+
+	// encrypt encrypts data where it is and returns the tag.
+	func (c ref Self) encrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte) [TagSize]byte
+
+	// decrypt decrypts data where it is when tag is right, and else changes
+	// nothing and returns false.
+	func (c ref Self) decrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte, tag ref []byte) bool
+}

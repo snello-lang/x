@@ -1,0 +1,30 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "simd"
+
+// FIPS 197's examples, appendices C.1 and C.3, wherever among the eight
+// blocks they are, each of which is encrypted on its own.
+func TestAES() {
+	for at := 0; at < parallel; at++ {
+		expectBlock(at, "000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a")
+		expectBlock(at, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089")
+	}
+}
+
+// expectBlock checks the examples' block, encrypted under key as the
+// block at of eight of which the others are of other bytes.
+func expectBlock(at int, key ref string, want ref string) {
+	var blocks = [parallel]simd.Vector<u8, 16>{}
+	for i := 0; i < parallel; i++ {
+		blocks[i] = simd.Vector<u8, 16>.Splat(u8(i * 37))
+	}
+
+	blocks[at] = simd.Vector<u8, 16>.Load(ref fromHex("00112233445566778899aabbccddeeff"), 0).Expect("a block")
+	newAES(ref fromHex(key)).encrypt(mut blocks)
+	got := blocks[at].ToArray()
+	expectHex(ref got[:], want)
+}

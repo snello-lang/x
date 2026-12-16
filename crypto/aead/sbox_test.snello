@@ -1,0 +1,68 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"expect"
+	"simd"
+)
+
+// The circuit gives the S-box as FIPS 197 section 5.1.1 defines it, of
+// every byte: its inverse in the field, and an affine map of that.
+func TestSubstitute() {
+	for first := 0; first < 256; first += parallel * aesBlock {
+		var blocks = [parallel]simd.Vector<u8, 16>{}
+		for i := 0; i < parallel; i++ {
+			var bytes [aesBlock]u8
+			for j := 0; j < aesBlock; j++ {
+				bytes[j] = u8(first + i*aesBlock + j)
+			}
+
+			blocks[i] = simd.Vector<u8, 16>.FromArray(bytes)
+		}
+
+		slice(mut blocks)
+		substitute(mut blocks)
+		slice(mut blocks)
+		for i := 0; i < parallel; i++ {
+			for j := 0; j < aesBlock; j++ {
+				expect.Equal(blocks[i][j], defined(u8(first+i*aesBlock+j)))
+			}
+		}
+	}
+}
+
+// defined returns a byte's entry in the S-box by its definition.
+func defined(x u8) u8 {
+	var inverse u8 = 0
+	for y := 1; y < 256; y++ {
+		if product(x, u8(y)) == 1 {
+			inverse = u8(y)
+		}
+	}
+
+	var entry u8 = 0x63
+	for turn := 0; turn < 5; turn++ {
+		entry ^= inverse<<u8(turn) | u8(u32(inverse)>>u32(8-turn))
+	}
+
+	return entry
+}
+
+// product returns the product of two bytes in the field of FIPS 197
+// section 4.2.
+func product(x u8, y u8) u8 {
+	var sum u8 = 0
+	var power = x
+	for i := 0; i < 8; i++ {
+		if y>>u8(i)&1 == 1 {
+			sum ^= power
+		}
+
+		power = power<<1 ^ if power >= 128 { 0x1b } else { 0 }
+	}
+
+	return sum
+}

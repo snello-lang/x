@@ -1,0 +1,329 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"encoding/hex"
+	"expect"
+	"fmt"
+	"sync"
+	"task"
+
+	"crypto/sha256"
+)
+
+// What each cipher seals is what another implementation does, for every
+// length of message to past two batches of the key stream, with
+// associated data of many lengths, all hashed together.
+func TestSealWithNonce() {
+	expectSweep<ChaCha20Poly1305>("4eeea28ccf8e4fd810e9c23b7f95c7f6d130def6ef78e796e580a6c1e3e8457e")
+	expectSweep<AES128GCM>("cc6950c0e88a2b406461181c867615876936e0b46f574234a273348a9dc6c91e")
+	expectSweep<AES256GCM>("616dc91f392cccff780bce9a6984c439233a8344163e819521b131e305d75d58")
+}
+
+// Long messages, whose counter of blocks goes past its first byte and
+// past its second, are sealed as another implementation does: a counter
+// that came back to a number it had would encrypt two parts alike, and
+// the message would open all the same.
+func TestLong() {
+	expectLong<ChaCha20Poly1305>(70001, "ae690317e57d7547a20ccc87fd7f126b4f9cc340813f06a85221e56977559065")
+	expectLong<ChaCha20Poly1305>(17000003, "31dfff90355b7fb661a40a6452a546d7fc804d673e280f2444152dd5a0ba2232")
+	expectLong<AES128GCM>(70001, "4e6610cd67c13c210565149e7fb791c104056d266a08a4f2c0178d086c8b5e19")
+	expectLong<AES128GCM>(17000003, "7f644a36ea30a499d8efd87e71739e55d5b7eea79e2dab602621dd0005d06574")
+	expectLong<AES256GCM>(70001, "1cc2a099f7a480649939f57b7b362e48415dc9d3e672c3328716daaee9345297")
+	expectLong<AES256GCM>(17000003, "252fb4d76347b47ea0a24928d8a069388392f2438658f163e7ed29dadcd2167e")
+}
+
+// A message longer than the cipher's limit is not sealed, and one said
+// to be is not opened. The cipher of the test has a limit of 10 bytes, as
+// those of the others take more memory than there is.
+func TestMessageLength() {
+	cipher, nonce := limited{}, [NonceSize]byte{}
+	output := []byte{}
+	expect.True(cipher.SealWithNonce(mut output, ref nonce, ref counted(10), ref []byte{}).IsOk())
+	expect.True(cipher.OpenWithNonce(mut output, ref nonce, ref counted(10+TagSize), ref []byte{}).IsOk())
+	output.Clear()
+	expect.True(match cipher.SealWithNonce(mut output, ref nonce, ref counted(11), ref []byte{}) {
+		Err(MessageLength) => true,
+		_ => false,
+	})
+
+	expect.True(match cipher.OpenWithNonce(mut output, ref nonce, ref counted(11+TagSize), ref []byte{}) {
+		Err(Authentication) => true,
+		_ => false,
+	})
+
+	expect.Empty(ref output)
+}
+
+// A message opens under what it was sealed with. With one bit changed
+// anywhere, of it, the nonce or the associated data, cut short, or under
+// another key, it does not, and nothing is written.
+func TestOpenWithNonce() {
+	expectOpens<ChaCha20Poly1305>()
+	expectOpens<AES128GCM>()
+	expectOpens<AES256GCM>()
+}
+
+// Open returns what Seal sealed, whose nonce is another each time, and
+// takes nothing else.
+func TestSeal() {
+	expectSeals<ChaCha20Poly1305>()
+	expectSeals<AES128GCM>()
+	expectSeals<AES256GCM>()
+}
+
+// A key of another length than the cipher's is refused, AES's other one
+// among them.
+func TestKeyLength() {
+	expectKeyLength<ChaCha20Poly1305>(32)
+	expectKeyLength<AES128GCM>(16)
+	expectKeyLength<AES256GCM>(32)
+}
+
+// A cipher does not print its key.
+func TestPrinted() {
+	key := make([]byte, 32)
+	for i := 0; i < len(key); i++ {
+		key[i] = 171
+	}
+
+	expect.False(fmt.Sprint(ChaCha20Poly1305.New(ref key).Expect("a cipher")).Contains("171"))
+	expect.EqualText(ref fmt.Sprint(ChaCha20Poly1305.New(ref key).Expect("a cipher")), "{secret.Box}")
+	expect.EqualText(ref fmt.Sprint(AES256GCM.New(ref key).Expect("a cipher")), "{{{secret.Box 14} secret.Box}}")
+}
+
+// Tasks share one cipher.
+func TestShared() {
+	cipher := sync.NewArc(ChaCha20Poly1305.New(ref make([]byte, 32)).Expect("a cipher"))
+	tasks := []task.Handle<bool>{}
+	for i := 0; i < 8; i++ {
+		tasks.Push(spawn opensItsOwn(cipher.Clone(), i))
+	}
+
+	for _, each := range tasks {
+		expect.True(each.Join().Ok() ?? false)
+	}
+}
+
+// A limited is a cipher that encrypts nothing and takes messages of 10
+// bytes or fewer.
+struct limited impl AEAD {}
+
+// limited.New returns it under any key.
+func limited.New(_ ref []byte) Result<limited, Error> {
+	return Ok(limited{})
+}
+
+// limited.KeySize returns 0.
+func limited.KeySize() int {
+	return 0
+}
+
+// mostBytes returns 10.
+func (c ref limited) mostBytes() int {
+	return 10
+}
+
+// encrypt returns a tag of zeros.
+func (c ref limited) encrypt(_ ref [NonceSize]byte, _ mut []byte, _ ref []byte) [TagSize]byte {
+	return [TagSize]byte{}
+}
+
+// decrypt takes any tag.
+func (c ref limited) decrypt(_ ref [NonceSize]byte, _ mut []byte, _ ref []byte, _ ref []byte) bool {
+	return true
+}
+
+// opensItsOwn reports whether messages one task seals open.
+func opensItsOwn(cipher sync.Arc<ChaCha20Poly1305>, length int) bool {
+	for i := 0; i < 50; i++ {
+		message := counted(length*100 + i)
+		sealed := cipher.Get().Seal(ref message, ref []byte{}).Expect("sealed")
+		opened := cipher.Get().Open(ref sealed, ref []byte{}).Expect("opened")
+		if hex.EncodeToString(ref opened) != hex.EncodeToString(ref message) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// expectSweep checks the SHA-256 of messages of 600 lengths sealed by C,
+// each under a key, a nonce and associated data of its own, and that
+// each opens.
+func expectSweep<C: AEAD>(want ref string) {
+	all := sha256.New()
+	for length := 0; length < 600; length++ {
+		key := make([]byte, C.KeySize())
+		for i := 0; i < len(key); i++ {
+			key[i] = byte(i*7 + length)
+		}
+
+		var nonce [NonceSize]byte
+		for i := 0; i < NonceSize; i++ {
+			nonce[i] = byte(i*3 + length)
+		}
+
+		cipher := C.New(ref key).Expect("a cipher")
+		message, additional := counted(length), counted(length*5%300)
+		sealed := []byte{}
+		cipher.SealWithNonce(mut sealed, ref nonce, ref message, ref additional).Expect("sealed")
+		all.Write(ref sealed).Ok()
+
+		opened := []byte{}
+		cipher.OpenWithNonce(mut opened, ref nonce, ref sealed, ref additional).Expect("opened")
+		expect.EqualSlice(ref opened, ref message)
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), want)
+}
+
+// expectLong checks the SHA-256 of a message of length bytes sealed by C
+// with 4,001 bytes of associated data, and that it opens.
+func expectLong<C: AEAD>(length int, want ref string) {
+	key := make([]byte, C.KeySize())
+	for i := 0; i < len(key); i++ {
+		key[i] = byte(i*7 + 3)
+	}
+
+	message := make([]byte, length)
+	for i := 0; i < length; i++ {
+		message[i] = byte(i*i + i>>8)
+	}
+
+	cipher := C.New(ref key).Expect("a cipher")
+	nonce := [NonceSize]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	sealed := []byte{}
+	cipher.SealWithNonce(mut sealed, ref nonce, ref message, message[:4001]).Expect("sealed")
+	sum := sha256.Sum256(ref sealed)
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), want)
+
+	opened := []byte{}
+	cipher.OpenWithNonce(mut opened, ref nonce, ref sealed, message[:4001]).Expect("opened")
+	expect.EqualSlice(ref opened, ref message)
+}
+
+// expectOpens checks what C opens and what it does not.
+func expectOpens<C: AEAD>() {
+	key := counted(C.KeySize())
+	cipher := C.New(ref key).Expect("a cipher")
+	nonce := [NonceSize]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	message, additional := counted(70), counted(20)
+	sealed := []byte{9}
+	cipher.SealWithNonce(mut sealed, ref nonce, ref message, ref additional).Expect("sealed")
+	expect.Equal(len(sealed), 1+len(message)+TagSize)
+	expect.Equal(sealed.Remove(0), 9) // which was there before
+
+	for i := 0; i < 8*len(sealed); i++ {
+		changed := sealed.Clone()
+		changed[i/8] ^= byte(1 << (i % 8))
+		expectRefused(ref cipher, ref nonce, ref changed, ref additional)
+	}
+
+	for i := 0; i < 8*NonceSize; i++ {
+		var changed = nonce
+		changed[i/8] ^= byte(1 << (i % 8))
+		expectRefused(ref cipher, ref changed, ref sealed, ref additional)
+	}
+
+	for i := 0; i < 8*len(additional); i++ {
+		changed := additional.Clone()
+		changed[i/8] ^= byte(1 << (i % 8))
+		expectRefused(ref cipher, ref nonce, ref sealed, ref changed)
+	}
+
+	for length := 0; length < len(sealed); length++ {
+		expectRefused(ref cipher, ref nonce, sealed[:length], ref additional)
+	}
+
+	longer := sealed.Clone()
+	longer.Push(0)
+	expectRefused(ref cipher, ref nonce, ref longer, ref additional)
+	expectRefused(ref cipher, ref nonce, ref sealed, additional[:19])
+
+	// A byte moved from the associated data to the message.
+	moved := []byte{additional[19]}
+	moved.Extend(ref sealed)
+	expectRefused(ref cipher, ref nonce, ref moved, additional[:19])
+
+	key[0] ^= 1
+	expectRefused(ref C.New(ref key).Expect("a cipher"), ref nonce, ref sealed, ref additional)
+	key[0] ^= 1
+	key[C.KeySize()-1] ^= 128
+	expectRefused(ref C.New(ref key).Expect("a cipher"), ref nonce, ref sealed, ref additional)
+}
+
+// expectRefused checks that sealed does not open, and that nothing is
+// written after what was there.
+func expectRefused<C: AEAD>(cipher ref C, nonce ref [NonceSize]byte, sealed ref []byte, additional ref []byte) {
+	output := []byte{9, 8}
+	expect.True(match cipher.OpenWithNonce(mut output, nonce, sealed, additional) {
+		Err(Authentication) => true,
+		_ => false,
+	})
+
+	expect.EqualSlice(ref output, ref []byte{9, 8})
+}
+
+// expectSeals checks Seal and Open of C, and that every byte of the nonce
+// is made anew.
+func expectSeals<C: AEAD>() {
+	cipher := C.New(ref counted(C.KeySize())).Expect("a cipher")
+	var varied [NonceSize]byte
+	first := cipher.Seal(ref []byte{}, ref []byte{}).Expect("sealed")
+	for i := 0; i < 64; i++ {
+		other := cipher.Seal(ref []byte{}, ref []byte{}).Expect("sealed")
+		for j := 0; j < NonceSize; j++ {
+			varied[j] |= first[j] ^ other[j]
+		}
+	}
+
+	for j := 0; j < NonceSize; j++ {
+		expect.True(varied[j] != 0)
+	}
+
+	for _, length := range []int{0, 1, 15, 16, 17, 1000} {
+		message := counted(length)
+		sealed := cipher.Seal(ref message, "order 7".Bytes()).Expect("sealed")
+		again := cipher.Seal(ref message, "order 7".Bytes()).Expect("sealed")
+		expect.Equal(len(sealed), NonceSize+length+TagSize)
+		expect.NotEqual(ref hex.EncodeToString(sealed[:NonceSize]), ref hex.EncodeToString(again[:NonceSize]))
+		expect.EqualSlice(ref cipher.Open(ref sealed, "order 7".Bytes()).Expect("opened"), ref message)
+		expect.EqualSlice(ref cipher.Open(ref again, "order 7".Bytes()).Expect("opened"), ref message)
+		expect.EqualText(ref expect.IsErr(cipher.Open(ref sealed, "order 8".Bytes())).Error(), "aead: the message was not sealed with this key, or was changed")
+		expect.True(cipher.Open(ref []byte{}, "order 7".Bytes()).IsErr())
+		expect.True(cipher.Open(sealed[:NonceSize+TagSize-1], "order 7".Bytes()).IsErr())
+	}
+}
+
+// expectKeyLength checks that C takes keys of length bytes and no other.
+func expectKeyLength<C: AEAD>(length int) {
+	expect.Equal(C.KeySize(), length)
+	for other := 0; other < 70; other++ {
+		expect.Equal(C.New(ref make([]byte, other)).IsOk(), other == length)
+	}
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}
+
+// expectHex checks that got is the bytes want writes in hexadecimal.
+func expectHex(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}
+
+// fromHex returns the bytes text writes in hexadecimal.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}

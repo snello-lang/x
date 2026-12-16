@@ -1,0 +1,99 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "simd"
+
+// constants is the four words ChaCha20's state begins with, RFC 8439
+// section 2.3: "expand 32-byte k".
+var constants = [4]u32{0x61707865, 0x3320646e, 0x79622d32, 0x6b206574}
+
+// doubleRounds is how many times the four columns and the four diagonals
+// of the state are mixed.
+const doubleRounds = 10
+
+// turnSixteen is where each byte comes from as every word turns left by
+// 16 bits.
+var turnSixteen = [16]u8{2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13}
+
+// turnEight is the same for 8 bits.
+var turnEight = [16]u8{3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14}
+
+// chacha20 writes to stream four blocks of ChaCha20's key stream, from
+// the one counter numbers, RFC 8439 section 2.3, in the order of their
+// bytes.
+// Each vector of the state has one word of each of the four blocks, so
+// that the four are made by the same steps.
+func chacha20(stream mut [batchVectors]simd.Vector<u8, 16>, key ref [keyWords]u32, nonce ref [NonceSize]byte, counter u32) {
+	var start [16]simd.Vector<u32, 4> = [16]simd.Vector<u32, 4>{}
+	for i := 0; i < 4; i++ {
+		start[i] = simd.Vector<u32, 4>.Splat(constants[i])
+	}
+
+	for i := 0; i < keyWords; i++ {
+		start[4+i] = simd.Vector<u32, 4>.Splat(key[i])
+	}
+
+	start[12] = simd.Vector<u32, 4>.Splat(counter) + simd.Vector<u32, 4>.FromArray([4]u32{0, 1, 2, 3})
+	for i := 0; i < 3; i++ {
+		word := u32(nonce[4*i]) | u32(nonce[4*i+1])<<8 | u32(nonce[4*i+2])<<16 | u32(nonce[4*i+3])<<24
+		start[13+i] = simd.Vector<u32, 4>.Splat(word)
+	}
+
+	var x0, x1, x2, x3 = start[0], start[1], start[2], start[3]
+	var x4, x5, x6, x7 = start[4], start[5], start[6], start[7]
+	var x8, x9, x10, x11 = start[8], start[9], start[10], start[11]
+	var x12, x13, x14, x15 = start[12], start[13], start[14], start[15]
+	for round := 0; round < doubleRounds; round++ {
+		x0, x4, x8, x12 = quarterRound(x0, x4, x8, x12)
+		x1, x5, x9, x13 = quarterRound(x1, x5, x9, x13)
+		x2, x6, x10, x14 = quarterRound(x2, x6, x10, x14)
+		x3, x7, x11, x15 = quarterRound(x3, x7, x11, x15)
+		x0, x5, x10, x15 = quarterRound(x0, x5, x10, x15)
+		x1, x6, x11, x12 = quarterRound(x1, x6, x11, x12)
+		x2, x7, x8, x13 = quarterRound(x2, x7, x8, x13)
+		x3, x4, x9, x14 = quarterRound(x3, x4, x9, x14)
+	}
+
+	first := transpose(x0+start[0], x1+start[1], x2+start[2], x3+start[3])
+	second := transpose(x4+start[4], x5+start[5], x6+start[6], x7+start[7])
+	third := transpose(x8+start[8], x9+start[9], x10+start[10], x11+start[11])
+	fourth := transpose(x12+start[12], x13+start[13], x14+start[14], x15+start[15])
+	*stream = [batchVectors]simd.Vector<u8, 16>{
+		first[0], second[0], third[0], fourth[0],
+		first[1], second[1], third[1], fourth[1],
+		first[2], second[2], third[2], fourth[2],
+		first[3], second[3], third[3], fourth[3],
+	}
+}
+
+// quarterRound mixes four words, RFC 8439 section 2.1, of each of the
+// four blocks.
+func quarterRound(a simd.Vector<u32, 4>, b simd.Vector<u32, 4>, c simd.Vector<u32, 4>, d simd.Vector<u32, 4>) (simd.Vector<u32, 4>, simd.Vector<u32, 4>, simd.Vector<u32, 4>, simd.Vector<u32, 4>) {
+	a1 := a + b
+	d1 := d.Xor(a1).As<u8, 16>().Shuffle(simd.Vector<u8, 16>.FromArray(turnSixteen)).As<u32, 4>()
+	c1 := c + d1
+	b1 := rotated(b.Xor(c1), 12)
+	a2 := a1 + b1
+	d2 := d1.Xor(a2).As<u8, 16>().Shuffle(simd.Vector<u8, 16>.FromArray(turnEight)).As<u32, 4>()
+	c2 := c1 + d2
+	b2 := rotated(b1.Xor(c2), 7)
+	return (a2, b2, c2, d2)
+}
+
+// rotated returns words with each rotated left by count bits.
+func rotated(words simd.Vector<u32, 4>, count int) simd.Vector<u32, 4> {
+	return words.ShiftLeft(count).Or(words.ShiftRight(32 - count))
+}
+
+// transpose returns the first words of the four vectors, then their
+// second, third and fourth: four words of one block each.
+func transpose(a simd.Vector<u32, 4>, b simd.Vector<u32, 4>, c simd.Vector<u32, 4>, d simd.Vector<u32, 4>) [4]simd.Vector<u8, 16> {
+	low, high := a.Interleave(b)
+	lowAfter, highAfter := c.Interleave(d)
+	first, second := low.As<u64, 2>().Interleave(lowAfter.As<u64, 2>())
+	third, fourth := high.As<u64, 2>().Interleave(highAfter.As<u64, 2>())
+	return [4]simd.Vector<u8, 16>{first.As<u8, 16>(), second.As<u8, 16>(), third.As<u8, 16>(), fourth.As<u8, 16>()}
+}

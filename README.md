@@ -27,7 +27,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | Package                         | Description                                                                                                               | Design                                 |
 |---------------------------------|---------------------------------------------------------------------------------------------------------------------------|----------------------------------------|
 | [`compress`](compress/)         | DEFLATE, gzip and zlib: streaming readers and writers at every level                                                      | [compress.md](_designs/compress.md)    |
-| [`crypto`](crypto/)             | Hashes (SHA-2, SHA-3, BLAKE2b), HMAC, HKDF, and keys of passwords: Argon2id, scrypt, PBKDF2, and bcrypt checked           | [crypto.md](_designs/crypto.md)        |
+| [`crypto`](crypto/)             | Encryption (ChaCha20-Poly1305, AES-GCM), hashes, HMAC, HKDF, and keys of passwords: Argon2id, scrypt, PBKDF2, bcrypt      | [crypto.md](_designs/crypto.md)        |
 | [`csv`](csv/)                   | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            | [csv.md](_designs/csv.md)              |
 | [`html`](html/)                 | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      | [html.md](_designs/html.md)            |
 | [`http`](http/)                 | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` | [http.md](_designs/http.md)            |

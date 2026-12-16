@@ -1,10 +1,10 @@
 # x/crypto: the design
 
-Status: the hashes, message authentication and the functions that make keys are built and measured. This note is their design. The rest of `x/crypto`, encryption, key agreement and signatures, is designed in its issue and joins this note as it is built.
+Status: the hashes, message authentication, the functions that make keys and authenticated encryption are built and measured. This note is their design. The rest of `x/crypto`, key agreement and signatures, is designed in its issue and joins this note as it is built.
 
 ## What it is for
 
-A program that keeps a password, proves a message came from one who holds a key, or names a file by what it holds. These are the parts nearly every program that meets another needs, and the parts the rest of cryptography stands on.
+A program that keeps a password, encrypts what it stores or sends, proves a message came from one who holds a key, or names a file by what it holds. These are the parts nearly every program that meets another needs, and the parts the rest of cryptography stands on.
 
 The packages are the functions their standards define, and nothing of any use of them: no token, no webhook, no format a password is kept in. Each of those is a few lines over them, and is the program's or a library's of its own.
 
@@ -22,6 +22,7 @@ The packages are the functions their standards define, and nothing of any use of
 | `x/crypto/pbkdf2` | the same, for what names it or must be NIST's | RFC 8018 section 5.2, NIST SP 800-132 |
 | `x/crypto/bcrypt` | checks a password against a bcrypt hash already kept; makes none | Provos and Mazières; no standards body's |
 | `x/crypto/digest` | what a hash offers those built on it | |
+| `x/crypto/aead` | authenticated encryption: ChaCha20-Poly1305, AES-128-GCM and AES-256-GCM | RFC 5116; RFC 8439; FIPS 197 and NIST SP 800-38D |
 
 ## The shape
 
@@ -49,11 +50,25 @@ key := pbkdf2.Key<sha256.Hash256>(password.Bytes(), ref salt, 600000, sha256.Siz
 - **The password functions take their costs as a struct,** `Parameters`, named after RustCrypto's `Params`, so that three numbers in a row are not put in the wrong order. The defaults are RFC 9106's second recommended option for Argon2id and OWASP's for scrypt; both take at most 4 GiB in all, past which a system is likelier to end the program than to give it.
 - **`bcrypt.Verify` takes no cost above 16,** some seconds, since the stored text names it. It reads 72 bytes of a password, as OpenBSD's does, and says so.
 
+```go
+cipher := aead.ChaCha20Poly1305.New(ref key.Expose()[:])?
+sealed := cipher.Seal(ref message, "order 7".Bytes())?
+opened := cipher.Open(ref sealed, "order 7".Bytes())?
+```
+
+- **Encryption is authenticated or it is not offered.** There is no block cipher, no mode and no bare key stream in the API: a message that was changed does not open, and a program cannot leave that out.
+- **`Seal` makes the nonce** at random, as SP 800-38D section 8.2.2 allows, and puts it before the message, the form of Go's `NewGCMWithRandomNonce` and of CryptoKit's `combined`. `SealWithNonce` takes the program's, for a protocol that counts its messages, and its documentation says what using one twice gives away. How long a message may be is each standard's limit, and a longer one is refused. How many messages one key may seal with random nonces is SP 800-38D's limit for GCM, and is held to for ChaCha20-Poly1305 too, whose nonce is as long: only a program can count them, so it is written down.
+- **One failure for every message that does not open,** `Authentication`, with no reason given, since the reason helps one who tries. Nothing is decrypted before the tag is known to be right, and the output is as it was: a program cannot use what was not checked.
+- **A nonce is an array,** `[12]byte`, so one of another length does not compile. A key is a slice, as HKDF and a key agreement give, and its length is checked once, in `New`.
+- **`aead.AEAD`** is the trait the three are used by where the cipher is chosen as the program runs or by a type parameter, named as RFC 5116 names them. Its steps inside are unexported, so no other package adds a cipher to it.
+- **A cipher is not copied:** it has no `Clone`, tasks share one under an `Arc`, and it prints without its key.
+
 ## Secrets
 
 - **Constant time.** No hash, no code and no key derivation but those of passwords takes a branch or reads an address by a byte of what it is given: they are additions, rotations and bitwise operations, their constants read by the round's number. It was checked through the machine code of a release build on arm64, with the key, the password and the message marked as undefined memory under valgrind's memcheck (ctgrind's method): SHA-256, SHA-512, HMAC with a short and a long key, `Verify`, PBKDF2, SHA-1, MD5, SHA-3, SHAKE256, BLAKE2b with a key and its `Verify`, and HKDF reported nothing, and a branch on a byte of the key, beside them, was reported. How long a message, a key or a password is, is not hidden. Some arm64 processors take less time to add some numbers than others; `subtle.WithDataIndependentTiming`, around a program's own work on a secret, asks them not to, and costs too much to ask for each short code.
 - **Where a password chooses the memory read,** one who shares the processor's cache may learn of it: in scrypt, in Argon2id after the first half of its first pass, as RFC 9106 has it, so that a guess may be told wrong there however many passes there are, and in bcrypt, whose tables are read by the password's own bytes. The algorithms are so, and each package says so.
-- **Wiped.** A hash's state is wiped as it is dropped, the key as HMAC pads it, and the code `Verify` expected. The password functions run in `secret.Do`, which wipes the stack and the registers after them, those of Argon2id's tasks too, and the memory they filled is wiped. What HMAC and a hash leave on the stack is wiped where a program calls them in `secret.Do`, which costs about a microsecond, more than a short code does.
+- **Encryption reads no table by a secret.** ChaCha20 and Poly1305 need none. AES is bitsliced, eight blocks at once with the S-box as a circuit of 115 operations on bits, and GHASH multiplies by the processor's multiplication with the carries masked out, so it is constant-time where that multiplication is, as it is on the processors Snello builds for with their data-independent timing on. The usual AES without the processor's instructions looks bytes up in a table, which tells one who shares the cache of the key, Go's own code among them. Under memcheck, with the key, the message and the associated data marked, sealing reported nothing for any of the three, and opening one branch: whether the tag was right, which `Open` answers.
+- **Wiped.** A cipher's key is in a `secret.Box` and is wiped as it is dropped; what `New`, a seal or an opening leaves on the stack is wiped where a program calls them in `secret.Do`. A hash's state is wiped as it is dropped, the key as HMAC pads it, and the code `Verify` expected. The password functions run in `secret.Do`, which wipes the stack and the registers after them, those of Argon2id's tasks too, and the memory they filled is wiped. What HMAC and a hash leave on the stack is wiped where a program calls them in `secret.Do`, which costs about a microsecond, more than a short code does.
 
 ## Memory safety
 
@@ -63,17 +78,19 @@ Nothing here is outside the rules of any Snello package: every index is checked,
 
 ## Not here
 
-- **Encryption, key agreement and signatures:** the stages of `x/crypto` after this one.
+- **Key agreement and signatures:** the stages of `x/crypto` after this one.
 - **Argon2i and Argon2d,** which RFC 9106 section 4 finds no use for where Argon2id is; and Argon2's secret and associated data, which the code has for the RFC's test vector and the API leaves out until a program asks.
 - **A text form for a kept password,** `$argon2id$v=19$…`: no standard defines it. The salt, the parameters and the key are the program's to keep.
+- **XChaCha20-Poly1305,** whose longer nonce is safer at random and which no standards body has published; **AES-GCM-SIV** (RFC 8452), which forgives a nonce used twice: added when a program or a protocol asks. **AES-CBC, CTR and ECB:** not authenticated.
 - **BLAKE2s, BLAKE3, KMAC, cSHAKE:** added when a program or a protocol asks.
-- **The processor's instructions for SHA-1, SHA-2 and SHA-3.** Snello has no way to use them yet (snello-lang/snello#305). The measurements say what that costs.
+- **The processor's instructions for AES, GHASH, SHA-1, SHA-2 and SHA-3.** Snello has no way to use them yet (snello-lang/snello#305). The measurements say what that costs.
 - **A validation under FIPS 140-3.** The functions follow the standards, and no laboratory has tested them. They have had no independent audit.
 
 ## How it is tested
 
-- **The standards' vectors:** FIPS 180-4's examples for each hash, the empty message and a million letters; every case of RFC 4231 for four hashes; RFC 7914's for PBKDF2 and, but for the one that takes a gibibyte, for scrypt; RFC 5869's three for HKDF with SHA-256; RFC 9106's for Argon2id; RFC 1321's test suite for MD5; FIPS 202's and RFC 7693's examples; and RFC 9562's for a UUID of a name.
+- **The standards' vectors:** FIPS 180-4's examples for each hash, the empty message and a million letters; every case of RFC 4231 for four hashes; RFC 7914's for PBKDF2 and, but for the one that takes a gibibyte, for scrypt; RFC 5869's three for HKDF with SHA-256; RFC 9106's for Argon2id; RFC 1321's test suite for MD5; FIPS 202's and RFC 7693's examples; RFC 8439's for ChaCha20, for Poly1305 about its modulus and for both as an AEAD; FIPS 197's for AES-128 and AES-256, in each of the eight places; McGrew and Viega's for GCM; and RFC 9562's for a UUID of a name.
 - **Another implementation's answers,** OpenSSL's, Python's `hashlib`'s and, for bcrypt, the system's `crypt`'s, for messages of every length from none to past two blocks, HMAC's keys of every length to past two, over each hash it takes, derived keys of every length to past three hashes, and 40 sets of parameters each for scrypt and Argon2id, where padding and indexing go wrong.
+- **Encryption,** against OpenSSL: messages of every length from none to past two batches of the key stream, each with its own key, nonce and associated data, for each cipher, and messages of 70,001 and 17,000,003 bytes, whose counters go past their first byte and their second. A message with any one bit changed, of it, the nonce or the associated data, cut short at any length, or under another key, does not open, and leaves the output as it was. The S-box's circuit is checked for all 256 bytes against its definition, and one carry of Poly1305 that random messages all but never have, by a message made to have it.
 - **Numbers out of range,** the first past RFC 8018's limit and the largest there is among them, are refused before memory is taken.
 - **`Verify`** refuses a code with any one bit changed, of any other length, under another key and of another message.
 - **The PostgreSQL driver** logs in by SCRAM-SHA-256 with these packages, against PostgreSQL itself.
@@ -95,20 +112,26 @@ On an Apple M1, in Docker's Linux on arm64, clang 19.1.7 and Go 1.27.2 (`crypto/
 | SHA3-256 of 8 KiB | 14.7 µs | 20.4 µs | 23.7 µs |
 | SHA-1 of 8 KiB | 16.5 µs | 19.4 µs | 3.4 µs |
 | MD5 of 8 KiB | 15.8 µs | 18.9 µs | 12.4 µs |
+| ChaCha20-Poly1305 of 32 bytes, sealed | 0.26 µs | 0.32 µs | 0.32 µs, assembly |
+| ChaCha20-Poly1305 of 8 KiB, sealed | 10.7 µs | 15.9 µs | 10.8 µs, assembly |
+| AES-128-GCM of 32 bytes, sealed | 0.40 µs | 0.69 µs, reading tables | 0.18 µs |
+| AES-128-GCM of 8 KiB, sealed | 32 µs | 84 µs, reading tables | 4.6 µs |
+| AES-256-GCM of 8 KiB, sealed | 37 µs | 93 µs, reading tables | 4.9 µs |
 
-What Go's standard library does not have is measured beside OpenSSL 3.5.10 and, for bcrypt, the system's `crypt`, both C, OpenSSL's with assembly for some:
+Go's ChaCha20-Poly1305 is `golang.org/x/crypto`'s, the copy its standard library carries. What Go does not have, and that cipher again, is measured beside OpenSSL 3.5.10 and, for bcrypt, the system's `crypt`, both C, OpenSSL's with assembly for some:
 
 | | x/crypto | C |
 |---|---|---|
 | BLAKE2b-512 of 8 KiB | 12.9 µs | 11.7 µs |
+| ChaCha20-Poly1305 of 8 KiB, sealed | 10.7 µs | 5.8 µs, assembly |
 | Argon2id, 64 MiB, 3 passes, 4 lanes | **63 ms**, a task for each lane | 195 ms, one thread |
 | Argon2id, the same, 1 lane | 206 ms | 193 ms |
 | scrypt, N 131,072, R 8, P 1 | 419 ms | 386 ms |
 | bcrypt, cost 10 | 53 ms | 55 ms |
 
-**Behind:** everything where Go uses the processor's instructions, SHA-256 of a long message the most, eight times; and, with none, SHA-256 by 5 to 9%, HMAC by 19% and PBKDF2 by 40%, which make and wipe copies of the hash's state for each code beside the hashing. SHA-512, SHA-1 and MD5 are ahead of Go's own code, and SHA-3 ahead of both. Beside C, BLAKE2b is behind by 10%, scrypt by 9% and one lane of Argon2id by 7%. A password kept by 600,000 iterations takes about 0.45 s here and 0.17 s in Go. The instructions close most of this.
+**Behind:** everything where Go uses the processor's instructions, SHA-256 of a long message the most, eight times, and AES-GCM by seven; and, with none, SHA-256 by 5 to 9%, HMAC by 19% and PBKDF2 by 40%, which make and wipe copies of the hash's state for each code beside the hashing. SHA-512, SHA-1 and MD5 are ahead of Go's own code, and SHA-3 ahead of both. ChaCha20-Poly1305 is level with Go's assembly, and AES-GCM is 2.6 times as quick as Go's own code, which reads tables by the key. Beside C, ChaCha20-Poly1305 takes 1.8 times as long as OpenSSL's assembly, and BLAKE2b is behind by 10%, scrypt by 9% and one lane of Argon2id by 7%. A password kept by 600,000 iterations takes about 0.45 s here and 0.17 s in Go. The instructions close most of this.
 
-**What building it changed.** SHA-1's schedule was moved beside its rounds too, from 29 µs to 16.5; scrypt reads a block and the one it is combined with at once; and Argon2id multiplies as 32 bits by 32, which took a lane from 246 ms to 206. The message schedule, made whole before the rounds at first, is made beside them, which took SHA-256 of 8 KiB from 40 µs to 28.7; eight rounds are written at a time; and `Finish` was added for what HMAC ends and reads no more.
+**What building it changed.** ChaCha20 turns words by 16 and 8 bits with a shuffle, Poly1305 brings the part of its product past bit 128 down at once, and both hash values stay in registers over a message, which took ChaCha20-Poly1305 of 8 KiB from 13.1 µs to 10.7. SHA-1's schedule was moved beside its rounds too, from 29 µs to 16.5; scrypt reads a block and the one it is combined with at once; and Argon2id multiplies as 32 bits by 32, which took a lane from 246 ms to 206. The message schedule, made whole before the rounds at first, is made beside them, which took SHA-256 of 8 KiB from 40 µs to 28.7; eight rounds are written at a time; and `Finish` was added for what HMAC ends and reads no more.
 
 ## References
 
@@ -121,6 +144,7 @@ What Go's standard library does not have is measured beside OpenSSL 3.5.10 and, 
 - NIST, [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final): SHA-3 and the SHAKEs.
 - [RFC 7693](https://www.rfc-editor.org/rfc/rfc7693), BLAKE2; [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869), HKDF; [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914), scrypt; [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106), Argon2, with its recommended parameters, section 4.
 - [RFC 1321](https://www.rfc-editor.org/rfc/rfc1321), MD5, and [RFC 6151](https://www.rfc-editor.org/rfc/rfc6151), which says where it may not be used; [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562), the UUIDs of names.
+- [RFC 5116](https://www.rfc-editor.org/rfc/rfc5116), an interface for authenticated encryption; [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), ChaCha20 and Poly1305; NIST, [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final), AES, and [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final), GCM, with its limits on nonces, section 8.
 - Provos and Mazières, [A Future-Adaptable Password Scheme](https://www.usenix.org/legacy/events/usenix99/provos.html), USENIX 1999: bcrypt.
 - Stevens, Bursztein, Karpman, Albertini and Markov, [The first collision for full SHA-1](https://shattered.io/), 2017; and NIST's [retirement of SHA-1](https://www.nist.gov/news-events/news/2022/12/nist-retires-sha-1-cryptographic-algorithm) by the end of 2030.
 
@@ -140,4 +164,5 @@ What Go's standard library does not have is measured beside OpenSSL 3.5.10 and, 
 
 - RustCrypto's [`digest`](https://docs.rs/digest): a hash as a trait, and ending one in place.
 - Go's [`crypto/sha256`](https://pkg.go.dev/crypto/sha256), [`crypto/sha512`](https://pkg.go.dev/crypto/sha512) and [`crypto/pbkdf2`](https://pkg.go.dev/crypto/pbkdf2): the names of the functions, and what the measurements stand beside.
+- Käsper and Schwabe, [Faster and timing-attack resistant AES-GCM](https://eprint.iacr.org/2009/129), 2009: AES bitsliced, eight blocks at once. Boyar, Matthews and Peralta, [Logic Minimization Techniques with Applications to Cryptology](https://csrc.nist.gov/pubs/journal/2013/04/logic-minimization-techniques-with-applications-to/final), Journal of Cryptology, 2013: the circuit, of 32 ANDs and 83 XORs. Thomas Pornin's [BearSSL](https://www.bearssl.org/constanttime.html): GHASH by masked multiplications.
 - Adam Langley's [ctgrind](https://github.com/agl/ctgrind): secrets marked as undefined memory, for valgrind to report a branch or an address made of one.

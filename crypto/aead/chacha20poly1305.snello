@@ -1,0 +1,111 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"simd"
+)
+
+// keyWords is how many words ChaCha20's key is.
+const keyWords = 8
+
+// batchVectors is how many vectors four blocks of the key stream are,
+// which are made at once.
+const batchVectors = 16
+
+// batchBlocks is how many blocks that is.
+const batchBlocks = 4
+
+// firstVectors is how many vectors of the first batch are no part of the
+// stream a message is encrypted with: block 0, of which Poly1305's key is
+// made.
+const firstVectors = 4
+
+// mostBlocks is how many blocks a message may be, RFC 8439 section 2.8:
+// the counter is four bytes, and block 0 is taken.
+const mostBlocks = 4294967295
+
+// blockBytes is how many bytes a block of the key stream is.
+const blockBytes = 64
+
+// A ChaCha20Poly1305 is RFC 8439's AEAD_CHACHA20_POLY1305 under its key
+// of 32 bytes.
+struct ChaCha20Poly1305 impl AEAD {
+	key secret.Box<u32, keyWords>
+}
+
+// ChaCha20Poly1305.New returns the cipher under key, 32 bytes, or
+// KeyLength.
+func ChaCha20Poly1305.New(key ref []byte) Result<ChaCha20Poly1305, Error> {
+	if len(key) != ChaCha20Poly1305.KeySize() {
+		return Err(KeyLength)
+	}
+
+	held := secret.New<u32, keyWords>()
+	words := held.ExposeMut()
+	for i := 0; i < keyWords; i++ {
+		words[i] = u32(key[4*i]) | u32(key[4*i+1])<<8 | u32(key[4*i+2])<<16 | u32(key[4*i+3])<<24
+	}
+
+	return Ok(ChaCha20Poly1305{key: held})
+}
+
+// ChaCha20Poly1305.KeySize returns 32.
+func ChaCha20Poly1305.KeySize() int {
+	return 4 * keyWords
+}
+
+// mostBytes returns the longest message, RFC 8439 section 2.8.
+func (c ref ChaCha20Poly1305) mostBytes() int {
+	return mostBlocks * blockBytes
+}
+
+// encrypt encrypts data where it is and returns the tag, section 2.8.1.
+func (c ref ChaCha20Poly1305) encrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte) [TagSize]byte {
+	var first = [batchVectors]simd.Vector<u8, 16>{}
+	chacha20(mut first, c.key.Expose(), nonce, 0)
+	c.mask(nonce, ref first, data)
+	return c.tag(ref first, data, additional)
+}
+
+// decrypt decrypts data where it is when tag is right.
+func (c ref ChaCha20Poly1305) decrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte, tag ref []byte) bool {
+	var first = [batchVectors]simd.Vector<u8, 16>{}
+	chacha20(mut first, c.key.Expose(), nonce, 0)
+	expected := c.tag(ref first, data, additional)
+	if !subtle.EqualBytes(ref expected[:], tag).Declassify() {
+		return false
+	}
+
+	c.mask(nonce, ref first, data)
+	return true
+}
+
+// mask exclusive-ors data with the key stream from block 1 on, of which
+// first is the first batch.
+func (c ref ChaCha20Poly1305) mask(nonce ref [NonceSize]byte, first ref [batchVectors]simd.Vector<u8, 16>, data mut []byte) {
+	var at = min(len(data), (batchVectors-firstVectors)*vectorBytes)
+	mask(mut data[:at], first, firstVectors)
+	var stream = [batchVectors]simd.Vector<u8, 16>{}
+	for counter := u32(batchBlocks); at < len(data); counter += u32(batchBlocks) {
+		end := min(len(data), at+batchVectors*vectorBytes)
+		chacha20(mut stream, c.key.Expose(), nonce, counter)
+		mask(mut data[at:end], ref stream, 0)
+		at = end
+	}
+}
+
+// tag returns the tag of the encrypted data and the associated data:
+// the Poly1305 of both, each filled to whole blocks with zeros, and of
+// their lengths, under the key the first block of the stream is.
+func (c ref ChaCha20Poly1305) tag(first ref [batchVectors]simd.Vector<u8, 16>, data ref []byte, additional ref []byte) [TagSize]byte {
+	code := newPoly1305(first[0].As<u64, 2>().ToArray(), first[1].As<u64, 2>().ToArray())
+	code.write(additional)
+	code.write(data)
+	code.writeLengths(len(additional), len(data))
+	return code.end()
+}

@@ -1,0 +1,113 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"crypto/secret"
+	"math/bits"
+)
+
+// hashKeyWords is how many words what is made of GHASH's key is.
+const hashKeyWords = 6
+
+// A ghash is the GHASH of the whole blocks written so far, SP 800-38D
+// section 6.4: each is added to a polynomial over the field of two
+// elements, which is then multiplied by the key's, modulo x to the power
+// 128 plus x to the 7, x squared, x and 1.
+struct ghash impl Drop {
+	key [hashKeyWords]u64
+	sum [2]u64            // the polynomial so far, x to the power 0 the highest bit of the first word
+}
+
+// Drop wipes the polynomial and the key.
+func (g mut ghash) Drop() {
+	secret.Zeroize(mut g.key[:])
+	secret.Zeroize(mut g.sum[:])
+}
+
+// write adds data, its last block filled with zeros, as SP 800-38D
+// section 7.1 has both parts filled.
+func (g mut ghash) write(data ref []byte) {
+	var high, low = g.sum[0], g.sum[1]
+	var at = 0
+	for ; at+aesBlock <= len(data); at += aesBlock {
+		block := data[at : at+aesBlock]
+		high, low = fieldProduct(high^bits.ReverseBytes64(wordAt(block, 0)), low^bits.ReverseBytes64(wordAt(block, 8)), ref g.key)
+	}
+
+	if at < len(data) {
+		var last [aesBlock]byte
+		(mut last[:]).Copy(data[at:])
+		high, low = fieldProduct(high^bits.ReverseBytes64(wordAt(ref last[:], 0)), low^bits.ReverseBytes64(wordAt(ref last[:], 8)), ref g.key)
+	}
+
+	g.sum = [2]u64{high, low}
+}
+
+// writeLengths adds the block SP 800-38D section 7.1 ends with: how many
+// bits the associated data are and how many the message is.
+func (g mut ghash) writeLengths(additional int, message int) {
+	high, low := fieldProduct(g.sum[0]^u64(additional)*8, g.sum[1]^u64(message)*8, ref g.key)
+	g.sum = [2]u64{high, low}
+}
+
+// newGHASH returns the GHASH of nothing under what hashKey made of a
+// key.
+func newGHASH(key ref [hashKeyWords]u64) ghash {
+	return ghash{key: *key, sum: [2]u64{}}
+}
+
+// hashKey writes to key what GHASH multiplies by, the two halves of H
+// and their sum, and the same in reverse.
+func hashKey(key mut [hashKeyWords]u64, high u64, low u64) {
+	*key = [hashKeyWords]u64{low, high, low ^ high, bits.Reverse64(low), bits.Reverse64(high), bits.Reverse64(low ^ high)}
+}
+
+// multiply returns the low word of the product of two polynomials over
+// the field of two elements. Each is taken in four parts of every fourth
+// bit, so that the carries of the processor's multiplication fall in the
+// three bits between, which are cleared: no bit is tested and no table is
+// read.
+func multiply(x u64, y u64) u64 {
+	x0, x1, x2, x3 := x&0x1111111111111111, x&0x2222222222222222, x&0x4444444444444444, x&0x8888888888888888
+	y0, y1, y2, y3 := y&0x1111111111111111, y&0x2222222222222222, y&0x4444444444444444, y&0x8888888888888888
+	z0 := x0*y0 ^ x1*y3 ^ x2*y2 ^ x3*y1
+	z1 := x0*y1 ^ x1*y0 ^ x2*y3 ^ x3*y2
+	z2 := x0*y2 ^ x1*y1 ^ x2*y0 ^ x3*y3
+	z3 := x0*y3 ^ x1*y2 ^ x2*y1 ^ x3*y0
+	return z0&0x1111111111111111 | z1&0x2222222222222222 | z2&0x4444444444444444 | z3&0x8888888888888888
+}
+
+// fieldProduct returns the product of a polynomial and the key's, each in
+// two words, the one with x to the power 0 first. The product of two
+// halves is made by Karatsuba's three multiplications of words, and the
+// high word of each is the low word of the product of the same bits in
+// reverse (Pornin, BearSSL).
+func fieldProduct(high u64, low u64, key ref [hashKeyWords]u64) (u64, u64) {
+	highTurned, lowTurned := bits.Reverse64(high), bits.Reverse64(low)
+	low0 := multiply(low, key[0])
+	high0 := multiply(high, key[1])
+	middle0 := multiply(low^high, key[2]) ^ low0 ^ high0
+	low1 := multiply(lowTurned, key[3])
+	high1 := multiply(highTurned, key[4])
+	middle1 := multiply(lowTurned^highTurned, key[5]) ^ low1 ^ high1
+
+	// The product's four words, the lowest first, moved up by one bit, since
+	// the bits of a block are in the reverse of their powers' order.
+	p0 := low0
+	p1 := bits.Reverse64(low1)>>1 ^ middle0
+	p2 := high0 ^ bits.Reverse64(middle1)>>1
+	p3 := bits.Reverse64(high1) >> 1
+	v3 := p3<<1 | p2>>63
+	v2 := p2<<1 | p1>>63
+	v1 := p1<<1 | p0>>63
+	v0 := p0 << 1
+
+	// The two lowest words, the highest powers, are brought under the
+	// modulus.
+	w2 := v2 ^ v0 ^ v0>>1 ^ v0>>2 ^ v0>>7
+	w1 := v1 ^ v0<<63 ^ v0<<62 ^ v0<<57
+	return (v3^w1^w1>>1^w1>>2^w1>>7, w2^w1<<63^w1<<62^w1<<57)
+}
