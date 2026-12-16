@@ -1,0 +1,133 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package argon2
+
+import (
+	"crypto/secret"
+	"sync"
+	"task"
+)
+
+// blockBytes is how many bytes a block is.
+const blockBytes = 1024
+
+// blockWords is how many words a block is.
+const blockWords = 128
+
+// slices is how many slices a pass is in, RFC 9106 section 3.4: the
+// lanes fill a slice each on its own, and wait for each other at its
+// end.
+const slices = 4
+
+// wordBytes is how many bytes a word is.
+const wordBytes = 8
+
+// byteBits is how many bits a byte is.
+const byteBits = 8
+
+// A matrix is the memory of one key, blocks in lanes, each lane in four
+// segments, one for each slice. A segment is under a lock of its own:
+// the task that fills it holds it to write, and every task reads those
+// of the other slices, which no one writes meanwhile, so no one waits.
+struct matrix {
+	segments   []sync.Arc<sync.RwLock<[]u64>> // lane after lane, its four segments in order
+	blocks     int                            // how many blocks a segment has
+	parameters Parameters
+}
+
+// fill fills the memory from started and returns the key of length
+// bytes it makes, RFC 9106 section 3.2, steps 3 to 7.
+func fill(started ref []byte, parameters Parameters, length int) []byte {
+	lanes := parameters.Parallelism
+	shared := sync.NewArc(newMatrix(started, parameters))
+	for pass := 0; pass < parameters.Iterations; pass++ {
+		for slice := 0; slice < slices; slice++ {
+			others := []task.Handle<()>{}
+			for lane := 1; lane < lanes; lane++ {
+				others.Push(spawn fillShared(shared.Clone(), pass, slice, lane))
+			}
+
+			fillSegment(shared.Get(), pass, slice, 0)
+			for _, other := range others {
+				other.Join().Ok() // a lane has nothing that fails: its lengths are those the matrix was made with
+			}
+		}
+	}
+
+	return shared.Get().finish(length)
+}
+
+// fillShared fills a segment as fillSegment does, in a task of its own.
+func fillShared(shared sync.Arc<matrix>, pass int, slice int, lane int) {
+	fillSegment(shared.Get(), pass, slice, lane)
+}
+
+// finish returns the key: the long hash of the last blocks of the lanes,
+// all exclusive-ored together. It wipes the memory.
+func (m ref matrix) finish(length int) []byte {
+	var last [blockWords]u64
+	for at := 0; at < len(m.segments); at++ {
+		segment := m.segments[at].Get().Write()
+		words := segment.Get()
+		if at%slices == slices-1 {
+			from := len(*words) - blockWords
+			for i := 0; i < blockWords; i++ {
+				last[i] ^= words[from+i]
+			}
+		}
+
+		secret.Zeroize(words)
+	}
+
+	bytes := make([]byte, blockBytes)
+	for i := 0; i < blockBytes; i++ {
+		bytes[i] = byte(last[i/wordBytes] >> u64(byteBits*(i%wordBytes)))
+	}
+
+	key := longHash(ref bytes, length)
+	secret.Zeroize(mut bytes)
+	secret.Zeroize(mut last[:])
+	return key
+}
+
+// newMatrix returns the memory with the first two blocks of each lane
+// made of started, RFC 9106 section 3.2, steps 3 and 4.
+func newMatrix(started ref []byte, parameters Parameters) matrix {
+	lanes := parameters.Parallelism
+	blocks := parameters.Memory / (slices * lanes)
+	segments := []sync.Arc<sync.RwLock<[]u64>>{}
+	for lane := 0; lane < lanes; lane++ {
+		for slice := 0; slice < slices; slice++ {
+			words := make([]u64, blocks*blockWords)
+			if slice == 0 {
+				for column := 0; column < 2; column++ {
+					writeFirst(mut words[column*blockWords:(column+1)*blockWords], started, column, lane)
+				}
+			}
+
+			segments.Push(sync.NewArc(sync.NewRwLock(words)))
+		}
+	}
+
+	return matrix{segments: segments, blocks: blocks, parameters: parameters}
+}
+
+// writeFirst writes to block the long hash of started, the column and
+// the lane.
+func writeFirst(block mut []u64, started ref []byte, column int, lane int) {
+	input := make([]byte, 0, len(started)+2*4)
+	input.Extend(started)
+	for _, number := range []int{column, lane} {
+		input.Extend(ref []byte{byte(number), byte(number >> 8), byte(number >> 16), byte(number >> 24)})
+	}
+
+	bytes := longHash(ref input, blockBytes)
+	for i := 0; i < blockBytes; i++ {
+		block[i/wordBytes] |= u64(bytes[i]) << u64(byteBits*(i%wordBytes))
+	}
+
+	secret.Zeroize(mut input)
+	secret.Zeroize(mut bytes)
+}

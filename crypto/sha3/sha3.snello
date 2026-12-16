@@ -1,0 +1,344 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package sha3 computes the hashes of FIPS 202: SHA3-224, SHA3-256,
+// SHA3-384 and SHA3-512, and SHAKE128 and SHAKE256, whose output is as
+// long as is asked for. They are built on another principle than SHA-2,
+// so that a flaw found in one is none in the other; neither has one
+// known. ML-KEM and ML-DSA are defined over these.
+//
+//	sum := sha3.Sum256(ref data)
+//
+//	shake := sha3.NewSHAKE256()
+//	shake.Write(ref seed).Ok()
+//	output := shake.Output()
+//	output.Read(mut bytes).Ok()
+//
+// From the hash of a secret and a message no one can make that of the
+// same with more after it, as they can from SHA-256's. A code is still
+// made with x/crypto/hmac, which protocols name.
+//
+// No branch is taken and no address read by a byte of the message,
+// which may be a secret. What a hash holds of it is wiped as it is
+// dropped; what it leaves on the stack is wiped by calling it in
+// crypto/secret's Do.
+package sha3
+
+import (
+	"io"
+
+	"crypto/digest"
+)
+
+// Size224 is how many bytes a SHA3-224 is.
+const Size224 = 28
+
+// Size256 is how many bytes a SHA3-256 is.
+const Size256 = 32
+
+// Size384 is how many bytes a SHA3-384 is.
+const Size384 = 48
+
+// Size512 is how many bytes a SHA3-512 is.
+const Size512 = 64
+
+// A Hash224 is the SHA3-224 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is read,
+// and never held whole.
+struct Hash224 impl digest.Digest, io.Writer, Clone {
+	sponge sponge
+}
+
+// Hash224.New returns the SHA3-224 of no bytes, as New224 does, for
+// code that takes any digest.Digest.
+func Hash224.New() Hash224 {
+	return Hash224{sponge: newSponge(rateOf(Size224), hashSuffix)}
+}
+
+// Hash224.Size returns Size224, how many bytes the hash is.
+func Hash224.Size() int {
+	return Size224
+}
+
+// Hash224.BlockSize returns how many bytes the hash takes at a time,
+// the rate of its sponge.
+func Hash224.BlockSize() int {
+	return rateOf(Size224)
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash224) Write(data ref []byte) Result<int, io.Error> {
+	h.sponge.absorb(data)
+	return Ok(len(data))
+}
+
+// Sum224 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash224) Sum224() [Size224]byte {
+	ended := h.sponge.Clone()
+	return ended.hash<Size224>()
+}
+
+// AppendSum appends what Sum224 returns to output, and changes nothing
+// else.
+func (h ref Hash224) AppendSum(output mut []byte) {
+	hash := h.Sum224()
+	output.Extend(ref hash[:])
+}
+
+// Finish appends what Sum224 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash224) Finish(output mut []byte) {
+	hash := h.sponge.hash<Size224>()
+	output.Extend(ref hash[:])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash224) Reset() {
+	h.sponge = newSponge(rateOf(Size224), hashSuffix)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash224) Clone() Hash224 {
+	return Hash224{sponge: h.sponge.Clone()}
+}
+
+// A Hash256 is the SHA3-256 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is read,
+// and never held whole.
+struct Hash256 impl digest.Digest, io.Writer, Clone {
+	sponge sponge
+}
+
+// Hash256.New returns the SHA3-256 of no bytes, as New256 does, for
+// code that takes any digest.Digest.
+func Hash256.New() Hash256 {
+	return Hash256{sponge: newSponge(rateOf(Size256), hashSuffix)}
+}
+
+// Hash256.Size returns Size256, how many bytes the hash is.
+func Hash256.Size() int {
+	return Size256
+}
+
+// Hash256.BlockSize returns how many bytes the hash takes at a time,
+// the rate of its sponge.
+func Hash256.BlockSize() int {
+	return rateOf(Size256)
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash256) Write(data ref []byte) Result<int, io.Error> {
+	h.sponge.absorb(data)
+	return Ok(len(data))
+}
+
+// Sum256 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash256) Sum256() [Size256]byte {
+	ended := h.sponge.Clone()
+	return ended.hash<Size256>()
+}
+
+// AppendSum appends what Sum256 returns to output, and changes nothing
+// else.
+func (h ref Hash256) AppendSum(output mut []byte) {
+	hash := h.Sum256()
+	output.Extend(ref hash[:])
+}
+
+// Finish appends what Sum256 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash256) Finish(output mut []byte) {
+	hash := h.sponge.hash<Size256>()
+	output.Extend(ref hash[:])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash256) Reset() {
+	h.sponge = newSponge(rateOf(Size256), hashSuffix)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash256) Clone() Hash256 {
+	return Hash256{sponge: h.sponge.Clone()}
+}
+
+// A Hash384 is the SHA3-384 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is read,
+// and never held whole.
+struct Hash384 impl digest.Digest, io.Writer, Clone {
+	sponge sponge
+}
+
+// Hash384.New returns the SHA3-384 of no bytes, as New384 does, for
+// code that takes any digest.Digest.
+func Hash384.New() Hash384 {
+	return Hash384{sponge: newSponge(rateOf(Size384), hashSuffix)}
+}
+
+// Hash384.Size returns Size384, how many bytes the hash is.
+func Hash384.Size() int {
+	return Size384
+}
+
+// Hash384.BlockSize returns how many bytes the hash takes at a time,
+// the rate of its sponge.
+func Hash384.BlockSize() int {
+	return rateOf(Size384)
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash384) Write(data ref []byte) Result<int, io.Error> {
+	h.sponge.absorb(data)
+	return Ok(len(data))
+}
+
+// Sum384 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash384) Sum384() [Size384]byte {
+	ended := h.sponge.Clone()
+	return ended.hash<Size384>()
+}
+
+// AppendSum appends what Sum384 returns to output, and changes nothing
+// else.
+func (h ref Hash384) AppendSum(output mut []byte) {
+	hash := h.Sum384()
+	output.Extend(ref hash[:])
+}
+
+// Finish appends what Sum384 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash384) Finish(output mut []byte) {
+	hash := h.sponge.hash<Size384>()
+	output.Extend(ref hash[:])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash384) Reset() {
+	h.sponge = newSponge(rateOf(Size384), hashSuffix)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash384) Clone() Hash384 {
+	return Hash384{sponge: h.sponge.Clone()}
+}
+
+// A Hash512 is the SHA3-512 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is read,
+// and never held whole.
+struct Hash512 impl digest.Digest, io.Writer, Clone {
+	sponge sponge
+}
+
+// Hash512.New returns the SHA3-512 of no bytes, as New512 does, for
+// code that takes any digest.Digest.
+func Hash512.New() Hash512 {
+	return Hash512{sponge: newSponge(rateOf(Size512), hashSuffix)}
+}
+
+// Hash512.Size returns Size512, how many bytes the hash is.
+func Hash512.Size() int {
+	return Size512
+}
+
+// Hash512.BlockSize returns how many bytes the hash takes at a time,
+// the rate of its sponge.
+func Hash512.BlockSize() int {
+	return rateOf(Size512)
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash512) Write(data ref []byte) Result<int, io.Error> {
+	h.sponge.absorb(data)
+	return Ok(len(data))
+}
+
+// Sum512 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash512) Sum512() [Size512]byte {
+	ended := h.sponge.Clone()
+	return ended.hash<Size512>()
+}
+
+// AppendSum appends what Sum512 returns to output, and changes nothing
+// else.
+func (h ref Hash512) AppendSum(output mut []byte) {
+	hash := h.Sum512()
+	output.Extend(ref hash[:])
+}
+
+// Finish appends what Sum512 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash512) Finish(output mut []byte) {
+	hash := h.sponge.hash<Size512>()
+	output.Extend(ref hash[:])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash512) Reset() {
+	h.sponge = newSponge(rateOf(Size512), hashSuffix)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash512) Clone() Hash512 {
+	return Hash512{sponge: h.sponge.Clone()}
+}
+
+// New224 returns the SHA3-224 of no bytes, ready to be written to.
+func New224() Hash224 {
+	return Hash224.New()
+}
+
+// New256 returns the SHA3-256 of no bytes, ready to be written to.
+func New256() Hash256 {
+	return Hash256.New()
+}
+
+// New384 returns the SHA3-384 of no bytes, ready to be written to.
+func New384() Hash384 {
+	return Hash384.New()
+}
+
+// New512 returns the SHA3-512 of no bytes, ready to be written to.
+func New512() Hash512 {
+	return Hash512.New()
+}
+
+// Sum224 returns the SHA3-224 of data.
+func Sum224(data ref []byte) [Size224]byte {
+	sponge := newSponge(rateOf(Size224), hashSuffix)
+	sponge.absorb(data)
+	return sponge.hash<Size224>()
+}
+
+// Sum256 returns the SHA3-256 of data.
+func Sum256(data ref []byte) [Size256]byte {
+	sponge := newSponge(rateOf(Size256), hashSuffix)
+	sponge.absorb(data)
+	return sponge.hash<Size256>()
+}
+
+// Sum384 returns the SHA3-384 of data.
+func Sum384(data ref []byte) [Size384]byte {
+	sponge := newSponge(rateOf(Size384), hashSuffix)
+	sponge.absorb(data)
+	return sponge.hash<Size384>()
+}
+
+// Sum512 returns the SHA3-512 of data.
+func Sum512(data ref []byte) [Size512]byte {
+	sponge := newSponge(rateOf(Size512), hashSuffix)
+	sponge.absorb(data)
+	return sponge.hash<Size512>()
+}

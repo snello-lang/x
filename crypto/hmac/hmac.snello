@@ -18,7 +18,7 @@
 //
 // A key is random bytes, of crypto/rand, as many as the hash has: RFC
 // 2104 section 3 finds fewer weak, and more no stronger. A password is no
-// key: x/crypto/pbkdf2 makes one of it. A key of any length is taken, an
+// key: x/crypto/argon2 makes one of it. A key of any length is taken, an
 // empty one too, which anyone has; and since a short key is padded with
 // zeros and a long one hashed, a key and the same with a zero byte after
 // it make the same codes, which matters where others choose their keys.

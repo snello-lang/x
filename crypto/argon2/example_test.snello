@@ -1,0 +1,27 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package argon2
+
+import (
+	"crypto/subtle"
+	"fmt"
+)
+
+// A password is kept as the key it makes, with the salt and the
+// parameters, and checked by making it again.
+func ExampleKey() {
+	salt := "16 random bytes!".Bytes()                    // of crypto/rand, new for each password
+	parameters := Parameters{Memory: 1024, Iterations: 1} // far less than the defaults, for an example
+
+	kept := Key("correct horse".Bytes(), salt, parameters, 32) ?? return
+	for _, attempt := range []string{"correct horse", "correct house"} {
+		given := Key(attempt.Bytes(), salt, parameters, 32) ?? return
+		fmt.Println(subtle.EqualBytes(ref kept, ref given).Declassify())
+	}
+
+	// Output:
+	// true
+	// false
+}

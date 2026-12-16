@@ -1,0 +1,108 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bcrypt
+
+import "expect"
+
+// A kept is a hash another implementation made of a password of length
+// bytes, those password gives.
+struct kept {
+	length int
+	hash   string
+}
+
+// Passwords of no byte, of some, with bytes past 127, and of those
+// about the 72 that are read are checked against the hashes of each
+// version another implementation made; another password is not taken.
+func TestVerify() {
+	hashes := []kept{
+		kept{length: 0, hash: "$2a$04$/////////////////////.ErBBGRv5t6dbHDPP.TYH7B/hszMRgA2"},
+		kept{length: 1, hash: "$2b$05$CDEFGHIJKLMNOPQRSTUVWOtGhQiDQ0ArsPS55JEe4aTQgi2.8D4zO"},
+		kept{length: 2, hash: "$2y$04$FHJLNPRTVXZbdfhjlnprtemDPhNPS02iKWfXS6EGz11lCoTwTty/."},
+		kept{length: 5, hash: "$2a$05$INSXchmrw16/EJOTYdinsu5bcaWSRfGAcKISKO6cV7ywX8VFYvftC"},
+		kept{length: 13, hash: "$2b$04$LYly/MZmzANan0BObo1CP.QVeYGBq228KFTsukIVLK99mBUVYg7tm"},
+		kept{length: 55, hash: "$2y$05$OF8zqhYPG90riZQH.1sjaO8M/kZXy2YDjm9zHziW0MLUcIVEOM5E6"},
+		kept{length: 71, hash: "$2a$04$RYfmt07CJQXelsz6BIPWdeIEga0tuKxLE3yoYnnzWej/PvZAZTd0y"},
+		kept{length: 72, hash: "$2b$05$Ucks08EMUcks08EMUcks0uK6goIsFmaXEEyaQwAx8bZaaHUYopH0y"},
+		kept{length: 73, hash: "$2y$04$Xgpy7ENWfox6DMVenw5CL.nUiXWmE3B1NoBDoBslxrxNpL1UimxGu"},
+		kept{length: 100, hash: "$2a$05$a.iGqOyW6eCmKuS2a.iGqO07vnNKaXpsaVNrgBWpTHhIALS1.o1nO"},
+		kept{length: 255, hash: "$2b$04$dcbaZYXWVUTSRQPONMLKJeukgULgeET4PSPaWFOch84BNDIUKmNoS"},
+	}
+
+	for _, example := range ref hashes {
+		expect.True(expect.IsOk(Verify(ref example.hash, ref password(example.length))))
+		expect.False(expect.IsOk(Verify(ref example.hash, ref password(example.length+256))) && example.length < 72)
+		changed := password(example.length)
+		if len(changed) > 0 {
+			changed[0] ^= 1
+			expect.False(expect.IsOk(Verify(ref example.hash, ref changed)))
+		}
+	}
+
+	expect.True(expect.IsOk(Verify("$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW", "U*U".Bytes())))
+}
+
+// No more than 72 bytes of a password are read, as the documentation
+// says.
+func TestLongPasswords() {
+	hash := "$2b$04$abcdefghijklmnopqrstuuTCzIY4T1OMFjHfZ/YGrYALi8oq7RIvW"
+	long := password(100)
+	expect.True(expect.IsOk(Verify(hash, ref long)))
+	expect.True(expect.IsOk(Verify(hash, long[:72])))
+	expect.False(expect.IsOk(Verify(hash, long[:71])))
+}
+
+// A hash with any character changed is another's, or none.
+func TestChangedHash() {
+	hash := "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"
+	for i := saltAt; i < len(hash); i++ {
+		changed := []byte(hash.Clone())
+		changed[i] = if changed[i] == 'x' { 'y' } else { 'x' }
+		expect.False(Verify(ref string(changed), "U*U".Bytes()) ?? false)
+	}
+}
+
+// What is no hash Verify can check is refused, with why.
+func TestRefused() {
+	form := ".".Clone()
+	for i := 0; i < 52; i++ {
+		form += "."
+	}
+
+	for text, want := range map[string]Error{
+		"": Malformed,
+		"$2b$05$short": Malformed,
+		"$2b$05$" + form + ".": Malformed,
+		"$1b$05$" + form: Malformed,
+		"$2b#05$" + form: Malformed,
+		"$2b$05#" + form: Malformed,
+		"$2b$x5$" + form: Malformed,
+		"$2b$+5$" + form: Malformed,
+		"$2b$05$!" + form[1:]: Malformed,
+		"$2b$05$" + form[1:] + "!": Malformed,
+		"$2b$05$" + form[:21] + "/" + form[22:]: Malformed, // with bits set past the salt's last byte
+		"$2b$05$" + form[1:] + "/": Malformed,              // and past the hash's
+		"$2x$05$" + form: Version,
+		"$2$$05$" + form: Version,
+		"$2b$03$" + form: Cost,
+		"$2b$17$" + form: Cost,
+		"$2b$31$" + form: Cost,
+		"$2b$99$" + form: Cost,
+	} {
+		expect.Equal(ref Verify(text, "p".Bytes()).Err(), ref Some(want))
+	}
+
+	expect.EqualText(ref Cost.Error(), "bcrypt: the hash's cost is not from 4 to 16")
+}
+
+// password returns a password of length bytes, none of them zero.
+func password(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte((i*7+length)%255 + 1)
+	}
+
+	return bytes
+}

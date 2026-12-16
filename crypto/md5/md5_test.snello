@@ -1,0 +1,80 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package md5
+
+import (
+	"encoding/hex"
+	"expect"
+)
+
+// sweepLengths is how many lengths of message, from none, the sweeps
+// hash: past two blocks, so that every place one may end in its last is
+// met.
+const sweepLengths = 200
+
+// MD5 gives RFC 1321's test suite, appendix A.5.
+func TestRFC1321() {
+	for message, want := range map[string]string{
+		"": "d41d8cd98f00b204e9800998ecf8427e",
+		"a": "0cc175b9c0f1b6a831c399e269772661",
+		"abc": "900150983cd24fb0d6963f7d28e17f72",
+		"message digest": "f96b697d7cb7938d525a2f31aaf161d0",
+		"abcdefghijklmnopqrstuvwxyz": "c3fcd3d76192e4007dfb496cca67e13b",
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789": "d174ab98d277d9f5a5611c2c9f419d9f",
+		"12345678901234567890123456789012345678901234567890123456789012345678901234567890": "57edf4a22be3c955ac49da2e2107b67a",
+	} {
+		sum := Sum(message.Bytes())
+		expectHex(ref sum[:], want)
+	}
+}
+
+// MD5 gives, of a message of each length of the sweep, all hashed
+// together, what another implementation makes of them.
+func TestSum() {
+	all := New()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum := all.Sum()
+	expectHex(ref sum[:], "0e31983fb09e7f80b96e5ec823d6bb1a")
+}
+
+// A message written in pieces of any length hashes as when it is written
+// whole; reading the hash ends nothing; and a clone and a Reset go their
+// own ways.
+func TestPieces() {
+	message := counted(3*BlockSize + 5)
+	whole := Sum(ref message)
+	hash := New()
+	for piece := 1; piece <= len(message); piece++ {
+		for at := 0; at < len(message); at += piece {
+			hash.Write(message[at:min(at+piece, len(message))]).Ok()
+			if at == piece {
+				_ = hash.Clone().Sum()
+			}
+		}
+
+		sum0 := hash.Sum()
+		expectHex(ref sum0[:], ref hex.EncodeToString(ref whole[:]))
+		hash.Reset()
+	}
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}
+
+// expectHex checks that got is the bytes want writes in hexadecimal.
+func expectHex(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}

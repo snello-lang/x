@@ -1,0 +1,292 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package blake2b computes BLAKE2b, RFC 7693, a hash of any length up
+// to 64 bytes, as strong as SHA-3 and quicker than either it or SHA-2
+// where the processor has no instructions for those. Argon2 is built on
+// it.
+//
+//	sum := blake2b.Sum512(ref data)
+//
+// With a key it is a code, as HMAC is, with no more made of it: RFC 7693
+// section 2.9 has the key be the message's first block.
+//
+//	code := blake2b.New(32, ref key)?
+//	code.Write(ref message).Ok()
+//	if code.Verify(ref given) {
+//
+// Two hashes of two lengths are two hashes, and not one cut short.
+//
+// No branch is taken and no address read by a byte of the key or the
+// message. What a hash holds of them is wiped as it is dropped; what it
+// leaves on the stack is wiped by calling it in crypto/secret's Do.
+package blake2b
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"io"
+
+	"crypto/digest"
+)
+
+// Size is how many bytes the longest BLAKE2b is, and the longest key.
+const Size = 64
+
+// Size256 is how many bytes a BLAKE2b-256 is.
+const Size256 = 32
+
+// BlockSize is how many bytes the hash takes at a time.
+const BlockSize = 128
+
+// An Error says which of what New was asked for RFC 7693 does not allow.
+enum Error impl Error, Copy, Clone, Eq {
+	// Length is a hash of fewer bytes than 1 or of more than 64.
+	Length
+	// KeyLength is a key of more than 64 bytes.
+	KeyLength
+}
+
+// Error returns what is wrong.
+func (e ref Error) Error() string {
+	return match *e {
+		Length => "blake2b: a hash is from 1 to 64 bytes".Clone(),
+		KeyLength => "blake2b: a key is at most 64 bytes".Clone(),
+	}
+}
+
+// A Hash is a BLAKE2b of the bytes written to it so far, of the length
+// and under the key it was made with. It is an io.Writer.
+struct Hash impl io.Writer, Clone {
+	state   state
+	started state // the state of no bytes, under the key
+	size    int
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Size returns how many bytes the hash is.
+func (h ref Hash) Size() int {
+	return h.size
+}
+
+// Sum returns the hash of the bytes written so far, and changes nothing:
+// more may be written after it.
+func (h ref Hash) Sum() []byte {
+	hash := make([]byte, 0, h.size)
+	h.AppendSum(mut hash)
+	return hash
+}
+
+// AppendSum appends what Sum returns to output, and changes nothing
+// else.
+func (h ref Hash) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.end()
+	output.Extend(hash[:h.size])
+}
+
+// Finish appends what Sum returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash) Finish(output mut []byte) {
+	hash := h.state.end()
+	output.Extend(hash[:h.size])
+}
+
+// Verify reports whether code is the whole hash of the bytes written so
+// far, in a time that says nothing of how much of it is right, for a
+// hash with a key.
+func (h ref Hash) Verify(code ref []byte) bool {
+	expected := h.Sum()
+	right := subtle.EqualBytes(ref expected, code).Declassify()
+	secret.Zeroize(mut expected)
+	return right
+}
+
+// Reset makes it the hash of no bytes again, under the same key.
+func (h mut Hash) Reset() {
+	h.state = h.started.Clone()
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash) Clone() Hash {
+	return Hash{state: h.state.Clone(), started: h.started.Clone(), size: h.size}
+}
+
+// A Hash512 is the BLAKE2b-512 of the bytes written to it so far, with
+// no key. It is an io.Writer, and a digest.Digest for what is built on
+// any hash.
+struct Hash512 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash512.New returns the BLAKE2b-512 of no bytes, as New512 does, for
+// code that takes any digest.Digest.
+func Hash512.New() Hash512 {
+	return Hash512{state: newState(Size, ref []byte{})}
+}
+
+// Hash512.Size returns Size, how many bytes the hash is.
+func Hash512.Size() int {
+	return Size
+}
+
+// Hash512.BlockSize returns BlockSize, how many bytes the hash takes at
+// a time.
+func Hash512.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash512) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum512 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash512) Sum512() [Size]byte {
+	ended := h.state.Clone()
+	return ended.end()
+}
+
+// AppendSum appends what Sum512 returns to output, and changes nothing
+// else.
+func (h ref Hash512) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.end()
+	output.Extend(hash[:Size])
+}
+
+// Finish appends what Sum512 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash512) Finish(output mut []byte) {
+	hash := h.state.end()
+	output.Extend(hash[:Size])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash512) Reset() {
+	*h = Hash512.New()
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash512) Clone() Hash512 {
+	return Hash512{state: h.state.Clone()}
+}
+
+// A Hash256 is the BLAKE2b-256 of the bytes written to it so far, with
+// no key. It is an io.Writer, and a digest.Digest for what is built on
+// any hash.
+struct Hash256 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash256.New returns the BLAKE2b-256 of no bytes, as New256 does, for
+// code that takes any digest.Digest.
+func Hash256.New() Hash256 {
+	return Hash256{state: newState(Size256, ref []byte{})}
+}
+
+// Hash256.Size returns Size256, how many bytes the hash is.
+func Hash256.Size() int {
+	return Size256
+}
+
+// Hash256.BlockSize returns BlockSize, how many bytes the hash takes at
+// a time.
+func Hash256.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash256) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum256 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash256) Sum256() [Size256]byte {
+	ended := h.state.Clone()
+	whole := ended.end()
+	var hash [Size256]byte
+	(mut hash[:]).Copy(whole[:Size256])
+	return hash
+}
+
+// AppendSum appends what Sum256 returns to output, and changes nothing
+// else.
+func (h ref Hash256) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.end()
+	output.Extend(hash[:Size256])
+}
+
+// Finish appends what Sum256 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash256) Finish(output mut []byte) {
+	hash := h.state.end()
+	output.Extend(hash[:Size256])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash256) Reset() {
+	*h = Hash256.New()
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash256) Clone() Hash256 {
+	return Hash256{state: h.state.Clone()}
+}
+
+// New returns a hash of size bytes of no bytes, under key, which may be
+// empty for none, or an Error for a length that cannot be. A key is
+// random bytes, of crypto/rand, 32 of them or more.
+func New(size int, key ref []byte) Result<Hash, Error> {
+	if size < 1 || size > Size {
+		return Err(Length)
+	}
+
+	if len(key) > Size {
+		return Err(KeyLength)
+	}
+
+	started := newState(size, key)
+	return Ok(Hash{state: started.Clone(), started: started, size: size})
+}
+
+// New512 returns the BLAKE2b-512 of no bytes, ready to be written to.
+func New512() Hash512 {
+	return Hash512.New()
+}
+
+// New256 returns the BLAKE2b-256 of no bytes, ready to be written to.
+func New256() Hash256 {
+	return Hash256.New()
+}
+
+// Sum512 returns the BLAKE2b-512 of data.
+func Sum512(data ref []byte) [Size]byte {
+	hash := Hash512.New()
+	hash.state.write(data)
+	return hash.Sum512()
+}
+
+// Sum256 returns the BLAKE2b-256 of data.
+func Sum256(data ref []byte) [Size256]byte {
+	hash := Hash256.New()
+	hash.state.write(data)
+	return hash.Sum256()
+}

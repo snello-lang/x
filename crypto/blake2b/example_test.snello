@@ -1,0 +1,20 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package blake2b
+
+import "fmt"
+
+// A hash under a key is a code, which Verify checks.
+func ExampleNew() {
+	code := New(32, "32 bytes of crypto/rand, not this".Bytes()[:32]) ?? return
+	code.Write("pay 10".Bytes()).Ok()
+	made := code.Sum()
+	fmt.Println(code.Verify(ref made))
+	code.Write("0".Bytes()).Ok()
+	fmt.Println(code.Verify(ref made))
+	// Output:
+	// true
+	// false
+}

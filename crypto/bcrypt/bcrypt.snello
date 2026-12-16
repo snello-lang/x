@@ -1,0 +1,192 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package bcrypt checks a password against a bcrypt hash a program
+// already keeps, "$2b$12$" and 53 characters, as Provos and Mazières
+// defined it ("A Future-Adaptable Password Scheme", USENIX 1999) and
+// OpenBSD writes it. It makes none: a new password is kept with
+// x/crypto/argon2, and a user is moved to it at the next login, when
+// the password is at hand.
+//
+//	if bcrypt.Verify(stored, password.Bytes())? {
+//		kept := argon2.Key(password.Bytes(), ref salt, argon2.Parameters{}, 32)?
+//
+// No standards body publishes bcrypt, and it has three faults a program
+// that keeps its hashes knows of. It reads no more than the first 72
+// bytes of a password, so two that begin with the same 72 are one to
+// it. It reads a shorter one over and over with a zero byte between, so
+// "ab" and "ab", a zero byte and "ab" are one too. And it looks words
+// up by the password's bytes, so one who shares the processor and
+// watches its cache may learn of them: the algorithm is made so, and
+// this package cannot hide it.
+//
+// Some systems write a 2a hash of their own for a few passwords with a
+// byte of 255, which no text in UTF-8 has. Verify takes the hash 2b has
+// of those, and not theirs.
+package bcrypt
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+)
+
+// MostCost is the highest cost Verify takes. A stored hash names its
+// cost, and each one more doubles the work: at 16 a check takes some
+// seconds, and the 31 the form can write a day.
+const MostCost = 16
+
+// leastCost is the lowest cost there is.
+const leastCost = 4
+
+// hashLength is how many characters a stored hash is.
+const hashLength = 60
+
+// costAt is where its cost begins, two digits.
+const costAt = 4
+
+// saltAt is where its salt begins, in base64.
+const saltAt = 7
+
+// keptAt is where the hash itself begins, in base64, and the salt ends.
+const keptAt = 29
+
+// saltBytes is how many bytes the salt is.
+const saltBytes = 16
+
+// keptBytes is how many bytes of the hash are kept, one fewer than it
+// has.
+const keptBytes = 23
+
+// passwordBytes is how many bytes of a password are read.
+const passwordBytes = 72
+
+// encryptions is how many times the text is encrypted.
+const encryptions = 64
+
+// alphabet is the characters of bcrypt's base64, which is none of RFC
+// 4648's.
+const alphabet = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// plain is the text that is encrypted, "OrpheanBeholderScryDoubt", as
+// words.
+var plain = [6]u32{0x4f727068, 0x65616e42, 0x65686f6c, 0x64657253, 0x63727944, 0x6f756274}
+
+// An Error says why a stored text is no hash Verify can check a password
+// by. It tells nothing of a password.
+enum Error impl Error, Copy, Clone, Eq {
+	// Malformed is a text that is not of a bcrypt hash's form.
+	Malformed
+	// Version is a version other than 2a, 2b and 2y.
+	Version
+	// Cost is a cost below 4, or above MostCost.
+	Cost
+}
+
+// Error returns what is wrong.
+func (e ref Error) Error() string {
+	return match *e {
+		Malformed => "bcrypt: the text is no bcrypt hash".Clone(),
+		Version => "bcrypt: the hash is of a version other than 2a, 2b and 2y".Clone(),
+		Cost => "bcrypt: the hash's cost is not from 4 to 16".Clone(),
+	}
+}
+
+// Verify reports whether stored, a bcrypt hash, is password's, or
+// returns an Error for a text that is no hash it can check. How long it
+// takes is the cost's to say, and comparing the two hashes tells
+// nothing of how near they are.
+func Verify(stored ref string, password ref []byte) Result<bool, Error> {
+	text := stored.Bytes()
+	cost := costOf(text)?
+	var salt [saltBytes]byte
+	var kept [keptBytes]byte
+	if !decode(text[saltAt:keptAt], mut salt[:]) || !decode(text[keptAt:], mut kept[:]) {
+		return Err(Malformed)
+	}
+
+	return Ok(secret.Do(func() bool {
+		words := wordsOf(password)
+		hash := encrypted(ref newBlowfish(ref words, ref salt, cost))
+		return subtle.EqualBytes(hash[:keptBytes], ref kept[:]).Declassify()
+	}))
+}
+
+// costOf returns the cost a stored hash names, once its length, its
+// version and its separators are what they must be.
+func costOf(text ref []byte) Result<int, Error> {
+	if len(text) != hashLength || text[0] != '$' || text[1] != '2' || text[3] != '$' || text[6] != '$' {
+		return Err(Malformed)
+	}
+
+	if text[2] != 'a' && text[2] != 'b' && text[2] != 'y' {
+		return Err(Version)
+	}
+
+	tens, ones := text[costAt], text[costAt+1]
+	if tens < '0' || tens > '9' || ones < '0' || ones > '9' {
+		return Err(Malformed)
+	}
+
+	cost := int(tens-'0')*10 + int(ones-'0')
+	return if cost < leastCost || cost > MostCost { Err(Cost) } else { Ok(cost) }
+}
+
+// wordsOf returns the key of a password: its bytes and a zero, over and
+// over, the first 72 of them, as words.
+func wordsOf(password ref []byte) [keyWords]u32 {
+	var words [keyWords]u32
+	var at = 0
+	for i := 0; i < passwordBytes; i++ {
+		var character byte = 0 // the one after the password
+		if at < len(password) {
+			character = password[at]
+		}
+
+		at = if at < len(password) { at + 1 } else { 0 }
+		words[i/4] = words[i/4]<<8 | u32(character)
+	}
+
+	return words
+}
+
+// encrypted returns the text encrypted 64 times, as bytes.
+func encrypted(blowfish ref blowfish) [24]byte {
+	var hash [24]byte
+	for block := 0; block < len(plain); block += 2 {
+		var left = plain[block]
+		var right = plain[block+1]
+		for i := 0; i < encryptions; i++ {
+			left, right = blowfish.encrypt(left, right)
+		}
+
+		for i := 0; i < 4; i++ {
+			hash[4*block+i] = byte(left >> u32(24-8*i))
+			hash[4*block+4+i] = byte(right >> u32(24-8*i))
+		}
+	}
+
+	return hash
+}
+
+// decode reads text, of bcrypt's base64, into bytes, which it fills, and
+// reports whether text is what those bytes are written as: every
+// character is one of the alphabet's, and the bits past the last byte
+// are zeros, so that a hash is written one way.
+func decode(text ref []byte, bytes mut []byte) bool {
+	var held u32 = 0
+	var bits = 0
+	var count = 0
+	for _, character := range text {
+		value := alphabet.Bytes().Index(character) ?? return false
+		held = held<<6 | u32(value)
+		bits += 6
+		if bits >= 8 {
+			bits -= 8
+			bytes[count] = byte(held >> u32(bits))
+			count++
+		}
+	}
+
+	return held&(1<<u32(bits)-1) == 0
+}

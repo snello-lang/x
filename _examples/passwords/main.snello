@@ -1,0 +1,77 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command passwords moves a user from a bcrypt hash to an Argon2id key
+// at their next login, when the password is at hand, and checks them by
+// the new one after.
+package main
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"fmt"
+
+	"x/crypto/argon2"
+	"x/crypto/bcrypt"
+)
+
+// memory is how many KiB a key is made with, few, for the program to be
+// quick: one that keeps passwords takes the defaults, or more.
+const memory = 4096
+
+// keyLength is how many bytes a key is.
+const keyLength = 32
+
+// saltLength is how many random bytes a salt is.
+const saltLength = 16
+
+// A user is what is kept of one: the old hash, until they are moved, or
+// the salt and the key.
+struct user {
+	bcrypt string
+	salt   []byte
+	key    []byte
+}
+
+func main() {
+	ada := user{
+		bcrypt: "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW",
+		salt: []byte{},
+		key: []byte{},
+	}
+
+	for _, attempt := range []string{"wrong", "U*U", "U*U", "wrong"} {
+		moved := len(ada.key) > 0
+		match ada.login(attempt.Bytes()) {
+			Ok(right) => fmt.Println(attempt, right, if moved { "by Argon2id" } else { "by bcrypt" }),
+			Err(e) => fmt.Println(attempt, "could not be checked:", e),
+		}
+	}
+}
+
+// login reports whether password is the user's, and keeps it as a key
+// when it was not kept so. The old hash goes only once there is a key:
+// when none can be made, the user is as they were.
+func (u mut user) login(password ref []byte) Result<bool, Error> {
+	if len(u.key) > 0 {
+		given := makeKey(password, ref u.salt)?
+		return Ok(subtle.EqualBytes(ref u.key, ref given).Declassify())
+	}
+
+	if !bcrypt.Verify(ref u.bcrypt, password)? {
+		return Ok(false)
+	}
+
+	salt := make([]byte, saltLength)
+	rand.Read(mut salt)?
+	u.key = makeKey(password, ref salt)?
+	u.salt = salt
+	u.bcrypt = ""
+	return Ok(true)
+}
+
+// makeKey returns the key a password is kept as.
+func makeKey(password ref []byte, salt ref []byte) Result<[]byte, argon2.Error> {
+	return argon2.Key(password, salt, argon2.Parameters{Memory: memory}, keyLength)
+}

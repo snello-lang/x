@@ -16,7 +16,7 @@
 // messages of one hash, or a message of a given hash. It proves nothing
 // of who wrote the message, since anyone can hash it: that takes a key,
 // and is x/crypto/hmac's. It is far too quick to keep a password by,
-// which is x/crypto/pbkdf2's. Nor is the hash of a secret followed by a
+// which is x/crypto/argon2's. Nor is the hash of a secret followed by a
 // message a proof of it: from that hash alone anyone can make the hash of
 // the same with more bytes after it, which HMAC is made to prevent.
 //

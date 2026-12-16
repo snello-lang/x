@@ -7,9 +7,16 @@ package bench
 import (
 	"testing"
 
+	"x/crypto/argon2"
+	"x/crypto/bcrypt"
+	"x/crypto/blake2b"
 	"x/crypto/hmac"
+	"x/crypto/md5"
 	"x/crypto/pbkdf2"
+	"x/crypto/scrypt"
+	"x/crypto/sha1"
 	"x/crypto/sha256"
+	"x/crypto/sha3"
 	"x/crypto/sha512"
 )
 
@@ -68,5 +75,66 @@ func BenchmarkPBKDF2SHA256() {
 	for testing.Loop() {
 		key := pbkdf2.Key<sha256.Hash256>(ref password, ref []byte("salt and salt and"), iterations, short).Expect("a key")
 		password[0] = key[0]
+	}
+}
+
+func BenchmarkMD5Long() {
+	message := make([]byte, long)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = md5.Sum(ref message)[0]
+	}
+}
+
+func BenchmarkSHA1Long() {
+	message := make([]byte, long)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = sha1.Sum(ref message)[0]
+	}
+}
+
+func BenchmarkSHA3Long() {
+	message := make([]byte, long)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = sha3.Sum256(ref message)[0]
+	}
+}
+
+func BenchmarkBLAKE2bLong() {
+	message := make([]byte, long)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = blake2b.Sum512(ref message)[0]
+	}
+}
+
+// The password rows have the parameters their packages give by default.
+func BenchmarkScrypt() {
+	password := make([]byte, short)
+	for testing.Loop() {
+		password[0] = scrypt.Key(ref password, ref password, scrypt.Parameters{}, short).Expect("a key")[0]
+	}
+}
+
+func BenchmarkArgon2() {
+	password := make([]byte, short)
+	for testing.Loop() {
+		password[0] = argon2.Key(ref password, ref password, argon2.Parameters{}, short).Expect("a key")[0]
+	}
+}
+
+func BenchmarkArgon2OneLane() {
+	password := make([]byte, short)
+	for testing.Loop() {
+		password[0] = argon2.Key(ref password, ref password, argon2.Parameters{Parallelism: 1}, short).Expect("a key")[0]
+	}
+}
+
+func BenchmarkBcrypt() {
+	password := make([]byte, short)
+	for testing.Loop() {
+		password[0] = if bcrypt.Verify("$2b$10$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW", ref password).Expect("a hash") { 1 } else { 0 }
 	}
 }

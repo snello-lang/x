@@ -1,0 +1,113 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import "io"
+
+// A SHAKE128 is the SHAKE128 of the bytes written to it so far, a
+// function whose output is as long as is asked for, FIPS 202 section
+// 6.2, and whose strength is at most 128 bits. It is an io.Writer.
+// Output ends the message and gives what is read.
+struct SHAKE128 impl io.Writer, Clone {
+	sponge sponge
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (s mut SHAKE128) Write(data ref []byte) Result<int, io.Error> {
+	s.sponge.absorb(data)
+	return Ok(len(data))
+}
+
+// Output ends the message and returns its output, to be read. It takes
+// the SHAKE128, so nothing is written to one after.
+func (s SHAKE128) Output() Output {
+	s.sponge.end()
+	return Output{sponge: s.sponge}
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (s ref SHAKE128) Clone() SHAKE128 {
+	return SHAKE128{sponge: s.sponge.Clone()}
+}
+
+// A SHAKE256 is the SHAKE256 of the bytes written to it so far, a
+// function whose output is as long as is asked for, FIPS 202 section
+// 6.2, and whose strength is at most 256 bits. It is an io.Writer.
+// Output ends the message and gives what is read.
+struct SHAKE256 impl io.Writer, Clone {
+	sponge sponge
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (s mut SHAKE256) Write(data ref []byte) Result<int, io.Error> {
+	s.sponge.absorb(data)
+	return Ok(len(data))
+}
+
+// Output ends the message and returns its output, to be read. It takes
+// the SHAKE256, so nothing is written to one after.
+func (s SHAKE256) Output() Output {
+	s.sponge.end()
+	return Output{sponge: s.sponge}
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (s ref SHAKE256) Clone() SHAKE256 {
+	return SHAKE256{sponge: s.sponge.Clone()}
+}
+
+// An Output is the output of a SHAKE, which does not end: reading it
+// goes on where the last read stopped.
+struct Output impl io.Reader, Clone {
+	sponge sponge
+}
+
+// Read fills buffer with the next bytes of the output and returns its
+// length. It never fails. It is io.Reader's method.
+func (o mut Output) Read(buffer mut []byte) Result<int, io.Error> {
+	o.sponge.squeeze(buffer)
+	return Ok(len(*buffer))
+}
+
+// Clone returns a copy, which reads on from the same place.
+func (o ref Output) Clone() Output {
+	return Output{sponge: o.sponge.Clone()}
+}
+
+// NewSHAKE128 returns the SHAKE128 of no bytes, ready to be written to.
+func NewSHAKE128() SHAKE128 {
+	return SHAKE128{sponge: newSponge(rateOf(16), outputSuffix)}
+}
+
+// NewSHAKE256 returns the SHAKE256 of no bytes, ready to be written to.
+func NewSHAKE256() SHAKE256 {
+	return SHAKE256{sponge: newSponge(rateOf(32), outputSuffix)}
+}
+
+// SumSHAKE128 returns the first length bytes of the SHAKE128 of data,
+// none for a length below one.
+func SumSHAKE128(data ref []byte, length int) []byte {
+	shake := NewSHAKE128()
+	shake.sponge.absorb(data)
+	output := make([]byte, max(length, 0))
+	ended := shake.Output()
+	ended.sponge.squeeze(mut output)
+	return output
+}
+
+// SumSHAKE256 returns the first length bytes of the SHAKE256 of data,
+// none for a length below one.
+func SumSHAKE256(data ref []byte, length int) []byte {
+	shake := NewSHAKE256()
+	shake.sponge.absorb(data)
+	output := make([]byte, max(length, 0))
+	ended := shake.Output()
+	ended.sponge.squeeze(mut output)
+	return output
+}

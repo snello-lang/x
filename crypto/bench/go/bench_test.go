@@ -9,8 +9,11 @@ package bench
 
 import (
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/pbkdf2"
+	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"testing"
 )
@@ -73,5 +76,29 @@ func BenchmarkPBKDF2SHA256(b *testing.B) {
 		}
 
 		password[0] = key[0]
+	}
+}
+
+func BenchmarkMD5Long(b *testing.B) {
+	message := make([]byte, long)
+	b.ReportAllocs()
+	for b.Loop() {
+		message[0] = md5.Sum(message)[0]
+	}
+}
+
+func BenchmarkSHA1Long(b *testing.B) {
+	message := make([]byte, long)
+	b.ReportAllocs()
+	for b.Loop() {
+		message[0] = sha1.Sum(message)[0]
+	}
+}
+
+func BenchmarkSHA3Long(b *testing.B) {
+	message := make([]byte, long)
+	b.ReportAllocs()
+	for b.Loop() {
+		message[0] = sha3.Sum256(message)[0]
 	}
 }

@@ -1,0 +1,76 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package argon2
+
+import (
+	"crypto/secret"
+
+	"crypto/blake2b"
+)
+
+// version is the version of Argon2 RFC 9106 defines, 1.3.
+const version = 0x13
+
+// kind is the number of Argon2id among the three.
+const kind = 2
+
+// halfHash is how many bytes of each BLAKE2b but the last the long hash
+// takes, half of one.
+const halfHash = 32
+
+// start returns H0, RFC 9106 section 3.2: the BLAKE2b-512 of every
+// parameter and of every input after its length, so that no two sets of
+// them start alike.
+func start(password ref []byte, salt ref []byte, pepper ref []byte, data ref []byte, parameters Parameters, length int) []byte {
+	hash := blake2b.New512()
+	for _, number := range []int{parameters.Parallelism, length, parameters.Memory, parameters.Iterations, version, kind} {
+		writeNumber(mut hash, number)
+	}
+
+	for _, input := range []ref []byte{password, salt, pepper, data} {
+		writeNumber(mut hash, len(input))
+		hash.Write(input).Ok()
+	}
+
+	started := []byte{}
+	hash.Finish(mut started)
+	return started
+}
+
+// writeNumber writes number as RFC 9106's LE32, four bytes, the least
+// significant first.
+func writeNumber(hash mut blake2b.Hash512, number int) {
+	hash.Write(ref []byte{byte(number), byte(number >> 8), byte(number >> 16), byte(number >> 24)}).Ok()
+}
+
+// longHash returns the first length bytes of H', RFC 9106 section 3.3,
+// of input: BLAKE2b for as many as it has, and past those half of one
+// after another, each the hash of the one before.
+func longHash(input ref []byte, length int) []byte {
+	first := blake2b.New(min(length, blake2b.Size), ref []byte{}) ?? return []byte{}
+	first.Write(ref []byte{byte(length), byte(length >> 8), byte(length >> 16), byte(length >> 24)}).Ok()
+	first.Write(input).Ok()
+	if length <= blake2b.Size {
+		return first.Sum()
+	}
+
+	output := make([]byte, 0, length)
+	link := first.Sum()
+	for {
+		output.Extend(link[:halfHash])
+		left := length - len(output)
+		next := blake2b.New(min(left, blake2b.Size), ref []byte{}) ?? break
+		next.Write(ref link).Ok()
+		secret.Zeroize(mut link)
+		link = next.Sum()
+		if left <= blake2b.Size {
+			break
+		}
+	}
+
+	output.Extend(ref link)
+	secret.Zeroize(mut link)
+	return output
+}

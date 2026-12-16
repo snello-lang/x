@@ -1,0 +1,74 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha1
+
+import (
+	"encoding/hex"
+	"expect"
+)
+
+// twoBlocks is the longer message of the standards' examples.
+const twoBlocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+
+// sweepLengths is how many lengths of message, from none, the sweeps
+// hash: past two blocks, so that every place one may end in its last is
+// met.
+const sweepLengths = 200
+
+// SHA-1 gives FIPS 180-4's examples, and of a message of each length of
+// the sweep, all hashed together, what another implementation makes of
+// them.
+func TestSum() {
+	sum0 := Sum("".Bytes())
+	expectHex(ref sum0[:], "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+	sum1 := Sum("abc".Bytes())
+	expectHex(ref sum1[:], "a9993e364706816aba3e25717850c26c9cd0d89d")
+	sum2 := Sum(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+	all := New()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum3 := all.Sum()
+	expectHex(ref sum3[:], "c2add6cb3908952ddaf192d7f14c30588649e3b5")
+}
+
+// A message written in pieces of any length hashes as when it is written
+// whole; reading the hash ends nothing; and a clone and a Reset go their
+// own ways.
+func TestPieces() {
+	message := counted(3*BlockSize + 5)
+	whole := Sum(ref message)
+	hash := New()
+	for piece := 1; piece <= len(message); piece++ {
+		for at := 0; at < len(message); at += piece {
+			hash.Write(message[at:min(at+piece, len(message))]).Ok()
+			if at == piece {
+				_ = hash.Clone().Sum()
+			}
+		}
+
+		sum0 := hash.Sum()
+		expectHex(ref sum0[:], ref hex.EncodeToString(ref whole[:]))
+		hash.Reset()
+	}
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}
+
+// expectHex checks that got is the bytes want writes in hexadecimal.
+func expectHex(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}

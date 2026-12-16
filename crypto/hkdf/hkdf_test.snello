@@ -1,0 +1,82 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package hkdf
+
+import (
+	"encoding/hex"
+	"expect"
+
+	"crypto/sha256"
+	"crypto/sha512"
+)
+
+// The three test cases of RFC 5869 with SHA-256, appendix A.1 to A.3:
+// one of short inputs, one of long, and one of no salt and no info.
+func TestRFC5869() {
+	expectKey(ref repeated(0x0b, 22), ref from(0, 13), ref from(0xf0, 10), "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5", "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+	expectKey(ref from(0, 80), ref from(0x60, 80), ref from(0xb0, 80), "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244", "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
+	expectKey(ref repeated(0x0b, 22), ref []byte{}, ref []byte{}, "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04", "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+}
+
+// Keys of every length to past nine hashes, all hashed together, are
+// what another implementation makes; and so is one over SHA-512.
+func TestLengths() {
+	all := sha256.New()
+	for length := 1; length < 300; length++ {
+		all.Write(ref Key<sha256.Hash256>(ref counted(length), ref counted(length%70), ref counted(length/2), length).Expect("a key")).Ok()
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), "fe26c36e4482cf261cfabb93ae40165467ded716e1b7f14cfba58fc3ef18a531")
+	expect.EqualText(ref hex.EncodeToString(ref Key<sha512.Hash512>("shared".Bytes(), "salt".Bytes(), "info".Bytes(), 100).Expect("a key")), "e18d9d84f90d8759e99c25389ebba0bcfa38e9f9305f63284d986d3f0b03e58545f7a4a8b179c8eb80fb2a5d902a9593d440e7a0fc7c8f1c98c9d866627d48b7a8508fe57e7f16e475933ce0b627f5807f34e555c13b2cf19ca676acfb96684063bdf493")
+}
+
+// A length RFC 5869 does not allow is refused, and the longest it does
+// is made.
+func TestRefused() {
+	key := from(0, 32)
+	expect.Equal(ref Expand<sha256.Hash256>(ref key, ref key, 0).Err(), ref Some(Length))
+	expect.Equal(ref Expand<sha256.Hash256>(ref key, ref key, 255*32+1).Err(), ref Some(Length))
+	expect.Equal(ref Expand<sha256.Hash256>(ref key, ref key, 1<<62).Err(), ref Some(Length))
+	expect.Equal(len(Expand<sha256.Hash256>(ref key, ref key, 255*32).Expect("a key")), 255*32)
+	expect.EqualText(ref Length.Error(), "hkdf: the key's length is not from 1 to 255 hashes")
+}
+
+// expectKey checks the even key and the key of as many bytes as want
+// writes.
+func expectKey(shared ref []byte, salt ref []byte, info ref []byte, extracted ref string, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(ref Extract<sha256.Hash256>(shared, salt)), extracted)
+	expect.EqualText(ref hex.EncodeToString(ref Key<sha256.Hash256>(shared, salt, info, len(want)/2).Expect("a key")), want)
+}
+
+// repeated returns count bytes of value.
+func repeated(value byte, count int) []byte {
+	bytes := make([]byte, count)
+	for i := 0; i < count; i++ {
+		bytes[i] = value
+	}
+
+	return bytes
+}
+
+// from returns count bytes, first and those after it.
+func from(first byte, count int) []byte {
+	bytes := make([]byte, count)
+	for i := 0; i < count; i++ {
+		bytes[i] = first + byte(i)
+	}
+
+	return bytes
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}

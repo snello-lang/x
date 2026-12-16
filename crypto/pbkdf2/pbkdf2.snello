@@ -42,7 +42,8 @@
 //
 // A password is guessed many at a time on hardware made for it, which
 // PBKDF2, needing little memory, slows least of the functions there are.
-// It is the one NIST approves and that protocols name.
+// It is the one NIST approves and that protocols name; where neither asks
+// for it, a password is kept with x/crypto/argon2.
 //
 // No branch is taken and no address read by a byte of the password. On an
 // arm64 processor that adds some numbers faster than others, crypto/subtle's

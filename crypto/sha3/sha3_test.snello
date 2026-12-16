@@ -1,0 +1,198 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import (
+	"encoding/hex"
+	"expect"
+
+	"crypto/digest"
+)
+
+// twoBlocks is the longer message of the standards' examples.
+const twoBlocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+
+// sweepLengths is how many lengths of message, from none, the sweeps
+// hash: past two blocks, so that every place one may end in its last is
+// met.
+const sweepLengths = 300
+
+// SHA3-256 gives FIPS 202's examples, and of a message of each length
+// of the sweep, all hashed together, what another implementation makes
+// of them.
+func TestSum256() {
+	sum0 := Sum256("".Bytes())
+	expectHex(ref sum0[:], "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+	sum1 := Sum256("abc".Bytes())
+	expectHex(ref sum1[:], "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+	sum2 := Sum256(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "41c0dba2a9d6240849100376a8235e2c82e1b9998a999e21db32dd97496d3376")
+	all := New256()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum256(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum3 := all.Sum256()
+	expectHex(ref sum3[:], "dabd5ac39c87c1b00c4e69fda62098b8ab8cbe822a59392a3c8c70a4f147cde0")
+}
+
+// SHA3-224 gives FIPS 202's examples, and of a message of each length
+// of the sweep, all hashed together, what another implementation makes
+// of them.
+func TestSum224() {
+	sum0 := Sum224("".Bytes())
+	expectHex(ref sum0[:], "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7")
+	sum1 := Sum224("abc".Bytes())
+	expectHex(ref sum1[:], "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf")
+	sum2 := Sum224(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "8a24108b154ada21c9fd5574494479ba5c7e7ab76ef264ead0fcce33")
+	all := New224()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum224(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum3 := all.Sum224()
+	expectHex(ref sum3[:], "728e8a64919249fc39946cd66f1acf79f3e60502da69ba644bd08a2d")
+}
+
+// SHA3-384 gives FIPS 202's examples, and of a message of each length
+// of the sweep, all hashed together, what another implementation makes
+// of them.
+func TestSum384() {
+	sum0 := Sum384("".Bytes())
+	expectHex(ref sum0[:], "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004")
+	sum1 := Sum384("abc".Bytes())
+	expectHex(ref sum1[:], "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25")
+	sum2 := Sum384(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "991c665755eb3a4b6bbdfb75c78a492e8c56a22c5c4d7e429bfdbc32b9d4ad5aa04a1f076e62fea19eef51acd0657c22")
+	all := New384()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum384(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum3 := all.Sum384()
+	expectHex(ref sum3[:], "98de9b808696745753b73a5b11890cc386f4a9633414397742df93ba12694aee1d7a44c05c7712f2d85f2e190b349c8b")
+}
+
+// SHA3-512 gives FIPS 202's examples, and of a message of each length
+// of the sweep, all hashed together, what another implementation makes
+// of them.
+func TestSum512() {
+	sum0 := Sum512("".Bytes())
+	expectHex(ref sum0[:], "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26")
+	sum1 := Sum512("abc".Bytes())
+	expectHex(ref sum1[:], "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0")
+	sum2 := Sum512(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "04a371e84ecfb5b8b77cb48610fca8182dd457ce6f326a0fd3d7ec2f1e91636dee691fbe0c985302ba1b0d8dc78c086346b533b49c030d99a27daf1139d6e75e")
+	all := New512()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum512(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum3 := all.Sum512()
+	expectHex(ref sum3[:], "0493bb1ed8a67423b47070272de6694f08760209bb73a028830c7546427a73465bfd9ffab0eeb9e34ace03bf29ef4584dd137fdd2e6cd64aae3a56d203cef640")
+}
+
+// A message written in pieces of any length hashes as when it is written
+// whole; reading the hash ends nothing; and a clone and a Reset go their
+// own ways.
+func TestPieces() {
+	message := counted(3*144 + 5)
+	whole := Sum256(ref message)
+	hash := New256()
+	for piece := 1; piece <= len(message); piece++ {
+		for at := 0; at < len(message); at += piece {
+			hash.Write(message[at:min(at+piece, len(message))]).Ok()
+			if at == piece {
+				_ = hash.Clone().Sum256()
+			}
+		}
+
+		sum0 := hash.Sum256()
+		expectHex(ref sum0[:], ref hex.EncodeToString(ref whole[:]))
+		hash.Reset()
+	}
+}
+
+// Each hash is a digest.Digest, whose block is the rate FIPS 202's
+// table 3 gives it for HMAC.
+func TestDigest() {
+	sum224, sum256, sum384, sum512 := Sum224("abc".Bytes()), Sum256("abc".Bytes()), Sum384("abc".Bytes()), Sum512("abc".Bytes())
+	expectDigest<Hash224>(144, ref sum224[:])
+	expectDigest<Hash256>(136, ref sum256[:])
+	expectDigest<Hash384>(104, ref sum384[:])
+	expectDigest<Hash512>(72, ref sum512[:])
+}
+
+// The SHAKEs give what another implementation does, of messages and for
+// outputs of every length of the sweep, and an output read in pieces is
+// the one read whole.
+func TestSHAKE() {
+	first, second := New256(), New256()
+	for length := 0; length < sweepLengths; length++ {
+		first.Write(ref SumSHAKE128(ref counted(length), length*2)).Ok()
+		second.Write(ref SumSHAKE256(ref counted(length), length*2)).Ok()
+	}
+
+	sum0 := first.Sum256()
+	expectHex(ref sum0[:], "b398f9ecae796f4dc0c624bb62252c13cf75ab07e0ad81f6db57c72004b5c4ed")
+	sum1 := second.Sum256()
+	expectHex(ref sum1[:], "b9766852844ee66543d88ae701e83afd0f78f1923dac49bce9d77d8c3e438d95")
+	expect.Empty(ref SumSHAKE128("abc".Bytes(), 0))
+	expect.Empty(ref SumSHAKE128("abc".Bytes(), -1))
+
+	whole := SumSHAKE256("abc".Bytes(), 1000)
+	for piece := 1; piece < 300; piece += 7 {
+		shake := NewSHAKE256()
+		shake.Write("a".Bytes()).Ok()
+		copied := shake.Clone()
+		copied.Write("bc".Bytes()).Ok()
+		output := copied.Output()
+		read := []byte{}
+		for len(read) < len(whole) {
+			part := make([]byte, min(piece, len(whole)-len(read)))
+			expect.Equal(output.Read(mut part).Ok().Expect("bytes"), len(part))
+			read.Extend(ref part)
+		}
+
+		expect.EqualSlice(ref read, ref whole)
+	}
+}
+
+// expectDigest checks D as a digest.Digest, the way HMAC uses it: its
+// BlockSize, and that after a Reset it gives the hash of abc, appended
+// after what is there, and again as it is finished.
+func expectDigest<D: digest.Digest>(blockSize int, want ref []byte) {
+	hash := D.New()
+	hash.Write("to be forgotten".Bytes()).Ok()
+	hash.Reset()
+	hash.Write("abc".Bytes()).Ok()
+	output := []byte{9}
+	hash.AppendSum(mut output)
+	hash.Finish(mut output)
+	expect.Equal(D.BlockSize(), blockSize)
+	expect.Equal(len(want), D.Size())
+	expect.Equal(output[0], 9)
+	expect.EqualText(ref hex.EncodeToString(output[1:]), ref (hex.EncodeToString(want) + hex.EncodeToString(want)))
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}
+
+// expectHex checks that got is the bytes want writes in hexadecimal.
+func expectHex(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}

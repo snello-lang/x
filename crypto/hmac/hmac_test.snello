@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"expect"
 
+	"crypto/blake2b"
 	"crypto/digest"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 )
 
@@ -162,6 +164,18 @@ func TestVerify() {
 	expect.False(Verify<sha256.Hash256>(ref repeated(2, 32), message, ref code))
 }
 
+// The codes of the hashes RFC 4231 has none for, SHA-3's and BLAKE2b's,
+// under keys of every length to past the longest block, all hashed
+// together, are what another implementation makes.
+func TestOtherHashes() {
+	expectSweep<sha3.Hash224>("7c59ba08ffa1315bb15c1e57aa46b6c1f6b6e0876c10dec7dc90857c66f869c5")
+	expectSweep<sha3.Hash256>("a107ec03670b162aff9fa4b83d8ba3721689f3c3420165d948d451dee34b1e32")
+	expectSweep<sha3.Hash384>("f552e0d47cb1fd1670782cb49cd02790f777cf3758526448996dec469eb3a743")
+	expectSweep<sha3.Hash512>("ae83ba10f87b902e7ece77cd5ee14f54900ec0c19bf56ea4ceed8e93ab841ba2")
+	expectSweep<blake2b.Hash512>("d91ee58d36dcc1a73a1d506cf0f17347c765b5aae2c34ca79ed65792323fc5ed")
+	expectSweep<blake2b.Hash256>("b4755d5a31fafd9374d22469c8060e63263834c672a1d94ac4883ef8007e84db")
+}
+
 // Reset begins another message under the same key, a clone goes its own
 // way, and Finish gives what Sum does.
 func TestReset() {
@@ -178,6 +192,18 @@ func TestReset() {
 	copied.Finish(mut ended)
 	expect.Equal(ended[0], 9)
 	expect.EqualSlice(ref ended[1:].Clone(), ref Sum<sha512.Hash512>(ref key, "first".Bytes()))
+}
+
+// expectSweep checks the SHA-256 of the codes of one message under a key
+// of each length.
+func expectSweep<D: digest.Digest>(want ref string) {
+	all := sha256.New()
+	for length := 0; length < 160; length++ {
+		all.Write(ref Sum<D>(ref counted(length), "a message".Bytes())).Ok()
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), want)
 }
 
 // repeated returns count bytes of value.
