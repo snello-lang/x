@@ -64,6 +64,8 @@ The order within the program is kept by a stamp: the 60 bits of milliseconds and
 
 The random bits are not a counter: two UUIDs differ in their stamps, made by one program, and in their 62 random bits, made by two.
 
+**Versions 3 and 5** are the hash of a name in a namespace, `NewV3` and `NewV5`, named after Rust's `uuid`: MD5's and SHA-1's, `x/crypto`'s, its first 16 bytes with the version and the variant put in. They cannot fail, so they return the UUID and no `Result`. The four namespaces of section 6.6 are `NamespaceDNS`, `NamespaceURL`, `NamespaceOID` and `NamespaceX500`, and a program's own is any UUID.
+
 `Time` gives back the milliseconds of a version 7 UUID. It does not read the 12 bits after them: the RFC lets a maker fill them with random bits, and a reader cannot tell which a UUID made elsewhere holds. Versions 1 and 6 hold 60 bits of 100-nanosecond ticks since the start of the Gregorian calendar, 15 October 1582, in two orders, which `Time` reads too, since a program reading UUIDs others made meets them.
 
 ## Memory
@@ -72,7 +74,6 @@ A `UUID` is a `Copy` value of two words, holding no borrow and owning nothing, s
 
 ## What is left out
 
-- **Versions 3 and 5**, names hashed with MD5 and SHA-1, wait for `x/crypto`.
 - **Making versions 1 and 6:** they hold a machine's address, which RFC 9562 advises against for new UUIDs; version 7 takes their place. They are read, as any version is, with their version, variant and time.
 - **Version 8**, whose bits are each maker's own, has nothing for a package to make; it is read.
 

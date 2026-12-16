@@ -38,7 +38,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | [`sql/postgres`](sql/postgres/) | The PostgreSQL driver of `sql`, its protocol in Snello: SCRAM and MD5 logins, pipelines, binary types, `LISTEN`, `COPY`   | [sql.md](_designs/sql.md#xsqlpostgres) |
 | [`toml`](toml/)                 | TOML 1.0.0, the whole of it: documents read into structs and written from them, and read as a tree of values              | [toml.md](_designs/toml.md)            |
 | [`url`](url/)                   | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              | [url.md](_designs/url.md)              |
-| [`uuid`](uuid/)                 | UUIDs as RFC 9562 defines them: read and written in every form, version 4 random and version 7 ordered by time            | [uuid.md](_designs/uuid.md)            |
+| [`uuid`](uuid/)                 | UUIDs as RFC 9562 defines them: read and written in every form, versions 4 and 7, and 3 and 5 of a name                   | [uuid.md](_designs/uuid.md)            |
 | [`xml`](xml/)                   | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       | [xml.md](_designs/xml.md)              |
 | [`yaml`](yaml/)                 | YAML 1.2.2: streams read into structs and written from them, or read as trees of nodes that keep their comments           | [yaml.md](_designs/yaml.md)            |
 
