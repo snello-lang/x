@@ -1,0 +1,370 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package sha512 computes SHA-512, SHA-384, SHA-512/256 and SHA-512/224,
+// the hashes of the SHA-2 family on words of 64 bits, as FIPS 180-4
+// defines them.
+//
+//	sum := sha512.Sum512(ref data)
+//
+//	hash := sha512.New384()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum384()
+//
+// SHA-384, SHA-512/256 and SHA-512/224 are SHA-512 from an initial value
+// of their own, cut short. What is cut is not known from the hash, so
+// more bytes after a message cannot be hashed by one who has its hash
+// alone, as they can after SHA-512's and SHA-256's.
+//
+// What each is for and is not, x/crypto/sha256's documentation says: the
+// same holds here.
+//
+// No branch is taken and no address read by a byte of the message, which
+// may be a secret: the time a hash takes tells how long it is. On an arm64
+// processor that adds some numbers faster than others, crypto/subtle's
+// WithDataIndependentTiming asks it not to. What a hash holds of its
+// message is wiped as it is dropped; what it leaves on the stack, the last
+// block among it, is wiped by calling it in crypto/secret's Do.
+package sha512
+
+import (
+	"io"
+
+	"crypto/digest"
+)
+
+// Size is how many bytes a SHA-512 is.
+const Size = 64
+
+// Size384 is how many bytes a SHA-384 is.
+const Size384 = 48
+
+// Size256 is how many bytes a SHA-512/256 is.
+const Size256 = 32
+
+// Size224 is how many bytes a SHA-512/224 is.
+const Size224 = 28
+
+// BlockSize is how many bytes each of the hashes takes at a time.
+const BlockSize = 128
+
+// A Hash512 is the SHA-512 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is
+// read, and never held whole.
+//
+//	hash := sha512.New()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum512()
+struct Hash512 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash512.New returns the SHA-512 of no bytes, as New does, for code
+// that takes any digest.Digest.
+func Hash512.New() Hash512 {
+	return Hash512{state: newState(ref initial512)}
+}
+
+// Hash512.Size returns Size, how many bytes the hash is.
+func Hash512.Size() int {
+	return Size
+}
+
+// Hash512.BlockSize returns BlockSize, how many bytes the hash takes at
+// a time.
+func Hash512.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash512) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum512 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash512) Sum512() [Size]byte {
+	return h.state.sum<Size>()
+}
+
+// AppendSum appends what Sum512 returns to output, and changes nothing
+// else.
+func (h ref Hash512) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.finish()
+	output.Extend(hash[:Size])
+}
+
+// Finish appends what Sum512 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash512) Finish(output mut []byte) {
+	hash := h.state.finish()
+	output.Extend(hash[:Size])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash512) Reset() {
+	h.state = newState(ref initial512)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made: two messages with the same beginning hash it once.
+func (h ref Hash512) Clone() Hash512 {
+	return Hash512{state: h.state.Clone()}
+}
+
+// A Hash384 is the SHA-384 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is
+// read, and never held whole. SHA-384 is SHA-512 from initial words of
+// its own, cut to 48 bytes.
+//
+//	hash := sha512.New384()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum384()
+struct Hash384 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash384.New returns the SHA-384 of no bytes, as New384 does, for code
+// that takes any digest.Digest.
+func Hash384.New() Hash384 {
+	return Hash384{state: newState(ref initial384)}
+}
+
+// Hash384.Size returns Size384, how many bytes the hash is.
+func Hash384.Size() int {
+	return Size384
+}
+
+// Hash384.BlockSize returns BlockSize, how many bytes the hash takes at
+// a time.
+func Hash384.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash384) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum384 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash384) Sum384() [Size384]byte {
+	return h.state.sum<Size384>()
+}
+
+// AppendSum appends what Sum384 returns to output, and changes nothing
+// else.
+func (h ref Hash384) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.finish()
+	output.Extend(hash[:Size384])
+}
+
+// Finish appends what Sum384 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash384) Finish(output mut []byte) {
+	hash := h.state.finish()
+	output.Extend(hash[:Size384])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash384) Reset() {
+	h.state = newState(ref initial384)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made: two messages with the same beginning hash it once.
+func (h ref Hash384) Clone() Hash384 {
+	return Hash384{state: h.state.Clone()}
+}
+
+// A Hash512_256 is the SHA-512/256 of the bytes written to it so far.
+// It is an io.Writer, so a file or the body of a request is hashed as
+// it is read, and never held whole. SHA-512/256 is SHA-512 from initial
+// words of its own, cut to 32 bytes: as short as a SHA-256, and quicker
+// on a processor of 64 bits with no instructions for either.
+//
+//	hash := sha512.New512_256()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum512_256()
+struct Hash512_256 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash512_256.New returns the SHA-512/256 of no bytes, as New512_256
+// does, for code that takes any digest.Digest.
+func Hash512_256.New() Hash512_256 {
+	return Hash512_256{state: newState(ref initial512_256)}
+}
+
+// Hash512_256.Size returns Size256, how many bytes the hash is.
+func Hash512_256.Size() int {
+	return Size256
+}
+
+// Hash512_256.BlockSize returns BlockSize, how many bytes the hash
+// takes at a time.
+func Hash512_256.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash512_256) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum512_256 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash512_256) Sum512_256() [Size256]byte {
+	return h.state.sum<Size256>()
+}
+
+// AppendSum appends what Sum512_256 returns to output, and changes nothing
+// else.
+func (h ref Hash512_256) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.finish()
+	output.Extend(hash[:Size256])
+}
+
+// Finish appends what Sum512_256 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash512_256) Finish(output mut []byte) {
+	hash := h.state.finish()
+	output.Extend(hash[:Size256])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash512_256) Reset() {
+	h.state = newState(ref initial512_256)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made: two messages with the same beginning hash it once.
+func (h ref Hash512_256) Clone() Hash512_256 {
+	return Hash512_256{state: h.state.Clone()}
+}
+
+// A Hash512_224 is the SHA-512/224 of the bytes written to it so far.
+// It is an io.Writer, so a file or the body of a request is hashed as
+// it is read, and never held whole. SHA-512/224 is SHA-512 from initial
+// words of its own, cut to 28 bytes.
+//
+//	hash := sha512.New512_224()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum512_224()
+struct Hash512_224 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash512_224.New returns the SHA-512/224 of no bytes, as New512_224
+// does, for code that takes any digest.Digest.
+func Hash512_224.New() Hash512_224 {
+	return Hash512_224{state: newState(ref initial512_224)}
+}
+
+// Hash512_224.Size returns Size224, how many bytes the hash is.
+func Hash512_224.Size() int {
+	return Size224
+}
+
+// Hash512_224.BlockSize returns BlockSize, how many bytes the hash
+// takes at a time.
+func Hash512_224.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash512_224) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum512_224 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash512_224) Sum512_224() [Size224]byte {
+	return h.state.sum<Size224>()
+}
+
+// AppendSum appends what Sum512_224 returns to output, and changes nothing
+// else.
+func (h ref Hash512_224) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.finish()
+	output.Extend(hash[:Size224])
+}
+
+// Finish appends what Sum512_224 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash512_224) Finish(output mut []byte) {
+	hash := h.state.finish()
+	output.Extend(hash[:Size224])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash512_224) Reset() {
+	h.state = newState(ref initial512_224)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made: two messages with the same beginning hash it once.
+func (h ref Hash512_224) Clone() Hash512_224 {
+	return Hash512_224{state: h.state.Clone()}
+}
+
+// New returns the SHA-512 of no bytes, ready to be written to.
+func New() Hash512 {
+	return Hash512.New()
+}
+
+// New384 returns the SHA-384 of no bytes, ready to be written to.
+func New384() Hash384 {
+	return Hash384.New()
+}
+
+// New512_256 returns the SHA-512/256 of no bytes, ready to be written to.
+func New512_256() Hash512_256 {
+	return Hash512_256.New()
+}
+
+// New512_224 returns the SHA-512/224 of no bytes, ready to be written to.
+func New512_224() Hash512_224 {
+	return Hash512_224.New()
+}
+
+// Sum512 returns the SHA-512 of data.
+func Sum512(data ref []byte) [Size]byte {
+	hash := Hash512.New()
+	hash.state.write(data)
+	return hash.Sum512()
+}
+
+// Sum384 returns the SHA-384 of data.
+func Sum384(data ref []byte) [Size384]byte {
+	hash := Hash384.New()
+	hash.state.write(data)
+	return hash.Sum384()
+}
+
+// Sum512_256 returns the SHA-512/256 of data.
+func Sum512_256(data ref []byte) [Size256]byte {
+	hash := Hash512_256.New()
+	hash.state.write(data)
+	return hash.Sum512_256()
+}
+
+// Sum512_224 returns the SHA-512/224 of data.
+func Sum512_224(data ref []byte) [Size224]byte {
+	hash := Hash512_224.New()
+	hash.state.write(data)
+	return hash.Sum512_224()
+}

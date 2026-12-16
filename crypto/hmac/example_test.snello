@@ -1,0 +1,23 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package hmac
+
+import (
+	"fmt"
+
+	"crypto/sha256"
+)
+
+// A message sent with its code is known to be whole, and from one who
+// has the key: changed on the way, it is refused.
+func ExampleVerify() {
+	key := "32 bytes of crypto/rand, not this".Bytes()
+	code := Sum<sha256.Hash256>(key, "pay 10".Bytes())
+	fmt.Println(Verify<sha256.Hash256>(key, "pay 10".Bytes(), ref code))
+	fmt.Println(Verify<sha256.Hash256>(key, "pay 99".Bytes(), ref code))
+	// Output:
+	// true
+	// false
+}

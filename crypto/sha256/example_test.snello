@@ -1,0 +1,27 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha256
+
+import (
+	"encoding/hex"
+	"fmt"
+)
+
+// The hash of a message held whole, as a checksum is written.
+func ExampleSum256() {
+	sum := Sum256("abc".Bytes())
+	fmt.Println(hex.EncodeToString(ref sum[:]))
+	// Output: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+}
+
+// The same of one that comes in pieces, as a file is read.
+func ExampleNew() {
+	hash := New()
+	hash.Write("a".Bytes()).Ok()
+	hash.Write("bc".Bytes()).Ok()
+	sum := hash.Sum256()
+	fmt.Println(hex.EncodeToString(ref sum[:]))
+	// Output: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+}

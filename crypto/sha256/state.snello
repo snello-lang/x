@@ -1,0 +1,121 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha256
+
+import "crypto/secret"
+
+// wordBytes is how many bytes a word of the hash is.
+const wordBytes = 4
+
+// lengthBytes is how many bytes the length of a message is written in, at
+// the end of its last block, FIPS 180-4 section 5.1.1.
+const lengthBytes = 8
+
+// paddingStart is the byte a message is padded with first: a bit of one,
+// then zeros.
+const paddingStart byte = 0x80
+
+// byteBits is how many bits a byte is, by which a word is shifted to
+// write it a byte at a time.
+const byteBits = 8
+
+// A state is SHA-256's over the bytes written so far, whichever of the
+// package's hashes they are for: they differ in the words it starts with
+// and in how much of the result they keep.
+struct state impl Clone, Drop {
+	words   [8]u32          // the hash value after the whole blocks so far
+	pending [BlockSize]byte // the bytes of the block not yet whole
+	held    int             // how many of pending have been written
+	length  u64             // how many bytes have been written in all
+}
+
+// Clone returns a copy, which goes on from the same bytes.
+func (s ref state) Clone() state {
+	return state{words: s.words, pending: s.pending, held: s.held, length: s.length}
+}
+
+// Drop wipes the hash value and the bytes held, which may be of a secret.
+func (s mut state) Drop() {
+	secret.Zeroize(mut s.words[:])
+	secret.Zeroize(mut s.pending[:])
+}
+
+// newState returns the state of no bytes, starting from the words initial,
+// those FIPS 180-4 section 5.3 gives the hash it is for.
+func newState(initial ref [8]u32) state {
+	return state{words: *initial, pending: [BlockSize]byte{}, held: 0, length: 0}
+}
+
+// write adds data to the message. The block begun before is made whole
+// first; the whole blocks of data are hashed where they are, with no copy;
+// and what is left is held for the next write.
+func (s mut state) write(data ref []byte) {
+	s.length += u64(len(data))
+	var from = 0
+	if s.held > 0 {
+		from = (mut s.pending[s.held:]).Copy(data)
+		s.held += from
+		if s.held < BlockSize {
+			return
+		}
+
+		compress(mut s.words, ref s.pending[:])
+		s.held = 0
+	}
+
+	whole := from + (len(data)-from)/BlockSize*BlockSize
+	compress(mut s.words, data[from:whole])
+	if whole < len(data) {
+		s.held = (mut s.pending[:]).Copy(data[whole:])
+	}
+}
+
+// end ends the message: it is padded with a bit of one, zeros, and its
+// length in bits, FIPS 180-4 section 5.1.1, so that no two messages end
+// in the same blocks, and the one or two blocks that makes are hashed.
+// The words are then the hash, and the state is of no more use.
+func (s mut state) end() {
+	s.pending[s.held] = paddingStart
+	for i := s.held + 1; i < BlockSize; i++ {
+		s.pending[i] = 0
+	}
+
+	if s.held >= BlockSize-lengthBytes {
+		compress(mut s.words, ref s.pending[:])
+		s.pending = [BlockSize]byte{}
+	}
+
+	bitLength := s.length * u64(byteBits)
+	for i := 0; i < lengthBytes; i++ {
+		s.pending[BlockSize-1-i] = byte(bitLength >> u64(byteBits*i))
+	}
+
+	compress(mut s.words, ref s.pending[:])
+}
+
+// finish ends the message and returns its whole hash: the state's words,
+// each most significant byte first.
+func (s mut state) finish() [Size]byte {
+	s.end()
+	var hash [Size]byte
+	for i := 0; i < Size; i++ {
+		hash[i] = byte(s.words[i/wordBytes] >> u32(byteBits*(wordBytes-1-i%wordBytes)))
+	}
+
+	return hash
+}
+
+// sum returns the first N bytes of the hash of the message so far, and
+// leaves the state as it was.
+func (s ref state) sum<N: int>() [N]byte {
+	ended := s.Clone()
+	whole := ended.finish()
+	var hash [N]byte
+	for i := 0; i < N; i++ {
+		hash[i] = whole[i]
+	}
+
+	return hash
+}

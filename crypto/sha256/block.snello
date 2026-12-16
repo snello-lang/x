@@ -1,0 +1,136 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha256
+
+import "math/bits"
+
+// rounds is how many rounds each block goes through, each with a word of
+// the message schedule and a constant of its own.
+const rounds = 64
+
+// blockWords is how many words a block is, the first of its message
+// schedule.
+const blockWords = 16
+
+// stateWords is how many words the hash value is. A round moves each of
+// them one place on, so eight rounds bring each back to its place: they
+// are written out eight at a time, with the names moved and not the words.
+const stateWords = 8
+
+// compress hashes the blocks of data into hash, the hash value so far,
+// as FIPS 180-4 section 6.2.2 has each hashed: a message schedule is
+// made of the block, and the rounds mix its words and the constants
+// into the eight words of the hash value, to which the result is added.
+// What is past the last whole block of data is not read.
+//
+// It takes no branch and reads no address that depends on a byte of
+// data, which may be a secret.
+func compress(hash mut [8]u32, data ref []byte) {
+	var schedule [rounds]u32
+	for start := 0; start+BlockSize <= len(data); start += BlockSize {
+		block := data[start : start+BlockSize]
+		for t := 0; t < blockWords; t++ {
+			schedule[t] = wordAt(block, t*wordBytes)
+		}
+
+		var a = hash[0]
+		var b = hash[1]
+		var c = hash[2]
+		var d = hash[3]
+		var e = hash[4]
+		var f = hash[5]
+		var g = hash[6]
+		var h = hash[7]
+		for t := 0; t < rounds; t += stateWords { // after eight rounds each word is back in its place
+			if t+stateWords < rounds-stateWords { // the words of the rounds after the next, made beside these rounds
+				extend(mut schedule, t+blockWords)
+			}
+
+			h += bigSigma1(e) + choose(e, f, g) + roundConstants[t] + schedule[t]
+			d += h
+			h += bigSigma0(a) + majority(a, b, c)
+			g += bigSigma1(d) + choose(d, e, f) + roundConstants[t+1] + schedule[t+1]
+			c += g
+			g += bigSigma0(h) + majority(h, a, b)
+			f += bigSigma1(c) + choose(c, d, e) + roundConstants[t+2] + schedule[t+2]
+			b += f
+			f += bigSigma0(g) + majority(g, h, a)
+			e += bigSigma1(b) + choose(b, c, d) + roundConstants[t+3] + schedule[t+3]
+			a += e
+			e += bigSigma0(f) + majority(f, g, h)
+			d += bigSigma1(a) + choose(a, b, c) + roundConstants[t+4] + schedule[t+4]
+			h += d
+			d += bigSigma0(e) + majority(e, f, g)
+			c += bigSigma1(h) + choose(h, a, b) + roundConstants[t+5] + schedule[t+5]
+			g += c
+			c += bigSigma0(d) + majority(d, e, f)
+			b += bigSigma1(g) + choose(g, h, a) + roundConstants[t+6] + schedule[t+6]
+			f += b
+			b += bigSigma0(c) + majority(c, d, e)
+			a += bigSigma1(f) + choose(f, g, h) + roundConstants[t+7] + schedule[t+7]
+			e += a
+			a += bigSigma0(b) + majority(b, c, d)
+		}
+
+		hash[0] += a
+		hash[1] += b
+		hash[2] += c
+		hash[3] += d
+		hash[4] += e
+		hash[5] += f
+		hash[6] += g
+		hash[7] += h
+	}
+}
+
+// extend makes eight words of the message schedule, from the one at
+// from on, each of four words before it. It is called beside the
+// rounds, so that the processor does both at once.
+func extend(schedule mut [rounds]u32, from int) {
+	for t := from; t < from+stateWords; t++ {
+		schedule[t] = schedule[t-16] + smallSigma0(schedule[t-15]) + schedule[t-7] + smallSigma1(schedule[t-2])
+	}
+}
+
+// wordAt returns the word of data that starts at byte at, its most
+// significant byte first, as FIPS 180-4 reads a message.
+func wordAt(data ref []byte, at int) u32 {
+	return u32(data[at])<<24 | u32(data[at+1])<<16 | u32(data[at+2])<<8 | u32(data[at+3])
+}
+
+// choose returns a word whose each bit is y's where x has a one and z's
+// where it has a zero: the function Ch of FIPS 180-4 section 4.1.2,
+// written with one operation fewer than there.
+func choose(x u32, y u32, z u32) u32 {
+	return z ^ (x & (y ^ z))
+}
+
+// majority returns a word whose each bit is the one at least two of the
+// three words have: the function Maj of section 4.1.2.
+func majority(x u32, y u32, z u32) u32 {
+	return (x & y) | (z & (x | y))
+}
+
+// bigSigma0 mixes the bits of the first word of the hash value in a
+// round: the function Σ0 of section 4.1.2.
+func bigSigma0(x u32) u32 {
+	return bits.RotateLeft32(x, -2) ^ bits.RotateLeft32(x, -13) ^ bits.RotateLeft32(x, -22)
+}
+
+// bigSigma1 mixes those of the fifth word: the function Σ1.
+func bigSigma1(x u32) u32 {
+	return bits.RotateLeft32(x, -6) ^ bits.RotateLeft32(x, -11) ^ bits.RotateLeft32(x, -25)
+}
+
+// smallSigma0 mixes the bits of the word fifteen before the one being
+// made in the message schedule: the function σ0.
+func smallSigma0(x u32) u32 {
+	return bits.RotateLeft32(x, -7) ^ bits.RotateLeft32(x, -18) ^ (x >> 3)
+}
+
+// smallSigma1 mixes those of the word two before it: the function σ1.
+func smallSigma1(x u32) u32 {
+	return bits.RotateLeft32(x, -17) ^ bits.RotateLeft32(x, -19) ^ (x >> 10)
+}

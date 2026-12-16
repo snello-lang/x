@@ -1,0 +1,172 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package pbkdf2 makes a key of a password, as RFC 8018 section 5.2
+// defines PBKDF2, over HMAC with any hash of x/crypto/digest: to encrypt
+// what is stored with, NIST's SP 800-132, or to keep in the password's
+// place and check it by, SP 800-63B.
+//
+//	salt := make([]byte, 16)
+//	rand.Read(mut salt)?
+//	kept := pbkdf2.Key<sha256.Hash256>(password.Bytes(), ref salt, 600000, sha256.Size)?
+//
+//	// later, with the salt and the iterations kept beside it
+//	given := pbkdf2.Key<sha256.Hash256>(attempt.Bytes(), ref salt, 600000, sha256.Size)?
+//	if subtle.EqualBytes(ref kept, ref given).Declassify() {
+//
+// A password is guessed, so the key is made slow to make: each guess
+// costs the iterations that the one right use does. The program chooses
+// three things, and keeps them with the key, since each use needs the
+// same:
+//
+//   - The iterations, as many as its users can wait for. RFC 8018 takes
+//     any number from 1 and finds 1,000 the least of use; a protocol that
+//     names its own is followed; and for a password kept today OWASP
+//     asks for 600,000 with SHA-256 and 220,000 with SHA-512.
+//   - The salt, random bytes of crypto/rand, new for each password, 16 of
+//     them or more (SP 800-132 section 5.1): two users of one password so
+//     have two keys, and no table of guesses serves for both.
+//   - The length, the hash's. A longer key costs its user more, one
+//     hash's length after another, and someone who guesses no more; a
+//     shorter one is matched by chance, a key of one byte by one password
+//     in 256, so 16 bytes is the least to keep.
+//
+// A length or a number of iterations that comes from outside the program
+// is held to a bound of the program's before it comes here: RFC 8018 lets
+// a key be 137 gigabytes, and the iterations be a year's work.
+//
+// Two passwords that differ only in zero bytes at their ends make one key,
+// as do one longer than the hash's block and its hash, since HMAC pads
+// and hashes its key so.
+//
+// A password is guessed many at a time on hardware made for it, which
+// PBKDF2, needing little memory, slows least of the functions there are.
+// It is the one NIST approves and that protocols name.
+//
+// No branch is taken and no address read by a byte of the password. On an
+// arm64 processor that adds some numbers faster than others, crypto/subtle's
+// WithDataIndependentTiming asks it not to.
+package pbkdf2
+
+import (
+	"crypto/secret"
+
+	"crypto/digest"
+	"crypto/hmac"
+)
+
+// mostBlocks is the most blocks, each a hash long, a key may be, RFC 8018
+// section 5.2: their number is written in four bytes.
+const mostBlocks = 4294967295
+
+// numberBytes is how many bytes a block's number is written in.
+const numberBytes = 4
+
+// byteBits is how many bits a byte is.
+const byteBits = 8
+
+// An Error says which of the numbers a key was asked for with RFC 8018
+// does not allow.
+enum Error impl Error, Copy, Clone, Eq {
+	// Iterations is a number of iterations below 1.
+	Iterations
+	// Length is a length below 1, or past 4,294,967,295 hashes.
+	Length
+}
+
+// Error returns what is wrong.
+func (e ref Error) Error() string {
+	return match *e {
+		Iterations => "pbkdf2: the iterations are fewer than 1".Clone(),
+		Length => "pbkdf2: the key's length is not from 1 to 4294967295 hashes".Clone(),
+	}
+}
+
+// Key returns the key of length bytes that password and salt make in as
+// many iterations, with HMAC over D, or an Error for a number RFC 8018
+// does not allow. The same four and the same hash always make the same
+// key.
+func Key<D: digest.Digest>(password ref []byte, salt ref []byte, iterations int, length int) Result<[]byte, Error> {
+	if refused := refusal<D>(iterations, length) {
+		return Err(refused)
+	}
+
+	key := make([]byte, length)
+	KeyInto<D>(mut key, password, salt, iterations)?
+	return Ok(key)
+}
+
+// KeyInto writes the key into key, as long as that is, so that it is
+// nowhere else: a crypto/secret Box's, which is wiped as it is dropped.
+//
+//	key := secret.New<u8, 32>()
+//	pbkdf2.KeyInto<sha256.Hash256>(mut key.ExposeMut()[:], password, salt, iterations)?
+//
+// What the work leaves on the stack and in the registers is wiped, here
+// and in Key.
+func KeyInto<D: digest.Digest>(key mut []byte, password ref []byte, salt ref []byte, iterations int) Result<(), Error> {
+	if refused := refusal<D>(iterations, len(key)) {
+		return Err(refused)
+	}
+
+	secret.Do(func() { derive<D>(key, password, salt, iterations) })
+	return Ok(())
+}
+
+// refusal returns what RFC 8018 does not allow of the two numbers, or None
+// when a key can be made of them. It is asked before memory is taken for
+// the key.
+func refusal<D: digest.Digest>(iterations int, length int) Error? {
+	return match {
+		iterations < 1 => Some(Iterations),
+		length < 1 || (length-1)/D.Size() >= mostBlocks => Some(Length),
+		_ => None,
+	}
+}
+
+// derive writes the blocks of the key, T1, T2 and on, each the
+// exclusive-or of as many codes as there are iterations: the first of the
+// salt and the block's number, each other of the one before it.
+func derive<D: digest.Digest>(key mut []byte, password ref []byte, salt ref []byte, iterations int) {
+	code := hmac.New<D>(password)
+	round := make([]byte, 0, D.Size())
+	block := make([]byte, 0, D.Size())
+	var number u32 = 0
+	for from := 0; from < len(key); from += D.Size() {
+		number++
+		written := numbered(number)
+		code.Reset()
+		code.Write(salt).Ok()
+		code.Write(ref written[:]).Ok()
+		round.Clear()
+		code.AppendSum(mut round)
+		block.Clear()
+		block.Extend(ref round)
+		for i := 1; i < iterations; i++ {
+			code.Reset()
+			code.Write(ref round).Ok()
+			round.Clear()
+			code.AppendSum(mut round)
+			for j := 0; j < len(block); j++ {
+				block[j] ^= round[j]
+			}
+		}
+
+		(mut key[from:]).Copy(ref block) // as much of it as the key has room for
+	}
+
+	secret.Zeroize(mut round)
+	secret.Zeroize(mut block)
+}
+
+// numbered returns a block's number as RFC 8018's INT writes it, most
+// significant byte first.
+func numbered(number u32) [numberBytes]byte {
+	var bytes [numberBytes]byte
+	for i := 0; i < numberBytes; i++ {
+		bytes[i] = byte(number >> u32(byteBits*(numberBytes-1-i)))
+	}
+
+	return bytes
+}

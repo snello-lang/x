@@ -1,0 +1,76 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package pbkdf2
+
+import (
+	"crypto/secret"
+	"encoding/hex"
+	"expect"
+
+	"crypto/digest"
+	"crypto/sha256"
+	"crypto/sha512"
+)
+
+// RFC 7914 section 11's test vectors of PBKDF2 with HMAC-SHA-256, two
+// hashes long, of one iteration and of 80,000.
+func TestRFC7914() {
+	expectKey<sha256.Hash256>("passwd", "salt", 1, 64, "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
+	expectKey<sha256.Hash256>("Password", "NaCl", 80000, 64, "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d")
+}
+
+// The same over SHA-512, SHA-384 and SHA-224, of a key that is no whole
+// number of hashes, is what another implementation makes.
+func TestOtherHashes() {
+	password, salt := "passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt"
+	expectKey<sha512.Hash512>(password, salt, 4096, 100, "8c0511f4c6e597c6ac6315d8f0362e225f3c501495ba23b868c005174dc4ee71115b59f9e60cd9532fa33e0f75aefe30225c583a186cd82bd4daea9724a3d3b804f75bdd41494fa324cab24bcc680fb3b96a30cf5d21fac3c2875913919f3399b1d9ce7e")
+	expectKey<sha512.Hash384>(password, salt, 1000, 50, "4ead12bc0677849d57ea9343ad48f11865f6737d8338b0aa63ace945d3719b4d409225e3d6856edd7494becf453cfc5a1614")
+	expectKey<sha256.Hash224>(password, salt, 1000, 20, "e93bc0d03e4b30aa4a6d6972ff4a7c084e16346f")
+}
+
+// Keys of every length from 1 to past three hashes, of passwords and
+// salts of many, all hashed together, are what another implementation
+// makes.
+func TestLengths() {
+	all := sha256.New()
+	for length := 1; length < 100; length++ {
+		password := make([]byte, length%80)
+		for i := 0; i < len(password); i++ {
+			password[i] = 'p'
+		}
+
+		all.Write(ref Key<sha256.Hash256>(ref password, ref make([]byte, length), length%4+1, length).Expect("a key")).Ok()
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), "7af570fd59e649044cbb2010856a82b434cee9291e55c9959ab804787897601b")
+}
+
+// Numbers RFC 8018 does not allow are refused.
+func TestRefused() {
+	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), 0, 32).Err(), ref Some(Iterations))
+	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), -1, 32).Err(), ref Some(Iterations))
+	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), 1, 0).Err(), ref Some(Length))
+	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), 1, -5).Err(), ref Some(Length))
+	most := 4294967295 * sha256.Size // refused past it, and before any memory is taken
+	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), 1, most+1).Err(), ref Some(Length))
+	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), 1, 1<<62).Err(), ref Some(Length))
+	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), 0, 1<<62).Err(), ref Some(Iterations))
+	expect.Equal(ref KeyInto<sha256.Hash256>(mut []byte{}, "p".Bytes(), "s".Bytes(), 1).Err(), ref Some(Length))
+	expect.EqualText(ref Iterations.Error(), "pbkdf2: the iterations are fewer than 1")
+}
+
+// A key is made in a Box, where it is wiped.
+func TestKeyInto() {
+	key := secret.New<u8, 32>()
+	expect.IsOk(KeyInto<sha256.Hash256>(mut key.ExposeMut()[:], "passwd".Bytes(), "salt".Bytes(), 1))
+	expect.EqualText(ref hex.EncodeToString(ref key.Expose()[:]), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc")
+}
+
+// expectKey checks the key of length bytes of a password and a salt.
+func expectKey<D: digest.Digest>(password ref string, salt ref string, iterations int, length int, want ref string) {
+	key := Key<D>(password.Bytes(), salt.Bytes(), iterations, length).Expect("a key")
+	expect.EqualText(ref hex.EncodeToString(ref key), want)
+}
