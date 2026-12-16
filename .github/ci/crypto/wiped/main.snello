@@ -1,0 +1,270 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command wiped looks for a key in the program's own memory, all of it,
+// through Linux's /proc/self/mem: while a function holds the key, where
+// it has to be found, or the search finds nothing; or after the function
+// ended in crypto/secret's Do and the key was dropped, where nothing of
+// it may be left, as the documentation of x/crypto says.
+//
+//	wiped held|after WHAT
+package main
+
+import (
+	"crypto/rand"
+	"crypto/secret"
+	"fmt"
+	"os"
+
+	"x/crypto/aead"
+	"x/crypto/argon2"
+	"x/crypto/blake2b"
+	"x/crypto/hkdf"
+	"x/crypto/hmac"
+	"x/crypto/pbkdf2"
+	"x/crypto/scrypt"
+	"x/crypto/sha256"
+	"x/crypto/sha3"
+	"x/crypto/sha512"
+)
+
+// keyBytes is how many bytes the key is.
+const keyBytes = 32
+
+// patternBytes is how many bytes of the key are looked for at a time: few
+// enough to find a part of it, and too many to be there by chance.
+const patternBytes = 8
+
+// vectorBytes is how many bytes a vector of bitsliced AES is, each all
+// ones or all zeros for a bit of the key, and slicedVectors how many are
+// looked for together, so that they are not there by chance.
+const vectorBytes = 16
+const slicedVectors = 4
+
+// covered is what the bytes looked for are exclusive-ored with while
+// the program holds them, so that it does not find its own list.
+const covered byte = 0xa7
+
+// windowBytes is how much of the map of pages is read at a time.
+const windowBytes = 1048576
+
+// pageBytes is how many bytes a page is.
+const pageBytes u64 = 4096
+
+// entryBytes is how many bytes the map of pages has for each.
+const entryBytes = 8
+
+// inMemory is the bits of an entry's last byte that say the page is in
+// memory, or was written out of it.
+const inMemory byte = 0xc0
+
+// isGuard is the bit that says the page is a guard, MADV_GUARD_INSTALL's,
+// which the C library puts under a thread's stack: it holds nothing and
+// no one can read it.
+const isGuard byte = 0x04
+
+// A pattern is bytes the key is kept as somewhere, covered.
+struct pattern {
+	what  string
+	bytes []byte
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fmt.Println("usage: wiped held|after WHAT")
+		os.Exit(2)
+	}
+
+	held, what := os.Args[1] == "held", os.Args[2].Clone()
+	key := secret.New<u8, keyBytes>()
+	rand.Read(mut key.ExposeMut()[:]).Expect("random bytes")
+	patterns := secret.Do(func() []pattern { return patternsOf(ref key.Expose()[:]) })
+	if held {
+		found := look(ref patterns)
+		fmt.Println(what, "found", found, "while the key is held")
+		os.Exit(if found > 0 { 0 } else { 1 })
+	}
+
+	_ = secret.Do(func() int { return use(ref what, ref key.Expose()[:]) })
+	drop(key)
+	found := look(ref patterns)
+	fmt.Println(what, "found", found, "after it")
+	os.Exit(if found == 0 { 0 } else { 1 })
+}
+
+// drop drops the key, which wipes it.
+func drop(key secret.Box<u8, keyBytes>) {}
+
+// use runs what with the key as its key, its password or its message,
+// and returns a number made of what it gives.
+func use(what ref string, key ref []byte) int {
+	message := make([]byte, 1000)
+	return match {
+		what == "chacha20poly1305" => seal<aead.ChaCha20Poly1305>(key),
+		what == "aes128gcm" => seal<aead.AES128GCM>(key[:16]),
+		what == "aes256gcm" => seal<aead.AES256GCM>(key),
+		what == "hmac" => len(hmac.Sum<sha256.Hash256>(key, ref message)) + len(hmac.Sum<sha512.Hash512>(key, ref message)),
+		what == "blake2b" => {
+			hash := blake2b.New(32, key).Expect("a hash")
+			hash.Write(ref message).Ok()
+			len(hash.Sum())
+		},
+		what == "hashes" => len(sha256.Sum256(key)) + len(sha512.Sum512(key)) + len(sha3.Sum256(key)),
+		what == "hkdf" => len(hkdf.Key<sha256.Hash256>(key, ref []byte{}, ref []byte{}, 64).Expect("a key")),
+		what == "pbkdf2" => len(pbkdf2.Key<sha256.Hash256>(key, ref message, 2, 64).Expect("a key")),
+		what == "scrypt" => len(scrypt.Key(key, ref message, scrypt.Parameters{N: 16}, 64).Expect("a key")),
+		what == "argon2" => len(argon2.Key(key, ref message, argon2.Parameters{Memory: 64}, 64).Expect("a key")),
+		_ => 0 - 1,
+	}
+}
+
+// seal seals a message with C and opens it.
+func seal<C: aead.AEAD>(key ref []byte) int {
+	cipher := C.New(key).Expect("a cipher")
+	message := make([]byte, 1000)
+	sealed := cipher.Seal(ref message, ref []byte{}).Expect("sealed")
+	return len(cipher.Open(ref sealed, ref []byte{}).Expect("opened"))
+}
+
+// patternsOf returns what is looked for: the parts of the key as it is;
+// each of its words four times over, as ChaCha20 has them in its
+// vectors; as HMAC pads it; and the first vectors of AES's first round
+// key, bitsliced.
+func patternsOf(key ref []byte) []pattern {
+	patterns := []pattern{}
+	for at := 0; at < keyBytes; at += patternBytes {
+		plain, inner, outer := []byte{}, []byte{}, []byte{}
+		for i := 0; i < patternBytes; i++ {
+			plain.Push(key[at+i] ^ covered)
+			inner.Push(key[at+i] ^ 0x36 ^ covered)
+			outer.Push(key[at+i] ^ 0x5c ^ covered)
+		}
+
+		patterns.Push(pattern{what: fmt.Sprint("bytes from ", at), bytes: plain})
+		patterns.Push(pattern{what: fmt.Sprint("HMAC's inner key from ", at), bytes: inner})
+		patterns.Push(pattern{what: fmt.Sprint("HMAC's outer key from ", at), bytes: outer})
+	}
+
+	for word := 0; word < keyBytes/4; word++ {
+		twice := []byte{}
+		for i := 0; i < patternBytes; i++ {
+			twice.Push(key[4*word+i%4] ^ covered)
+		}
+
+		patterns.Push(pattern{what: fmt.Sprint("a vector of word ", word), bytes: twice})
+	}
+
+	sliced := []byte{}
+	for bit := 0; bit < slicedVectors; bit++ {
+		for i := 0; i < vectorBytes; i++ {
+			sliced.Push((0 - (key[i] >> u8(bit) & 1)) ^ covered)
+		}
+	}
+
+	patterns.Push(pattern{what: "AES's first round key", bytes: sliced})
+	return patterns
+}
+
+// look returns how many times the patterns are in the memory the program
+// may read and write, and says which. The pages that are in memory are
+// read, as Linux's pagemap tells them: the runtime reserves far more
+// than it uses.
+func look(patterns ref []pattern) int {
+	maps := os.ReadToString("/proc/self/maps").Expect("the map of memory")
+	pages := os.Open("/proc/self/pagemap").Expect("the map of pages")
+	memory := os.Open("/proc/self/mem").Expect("the memory")
+	entries := make([]byte, windowBytes)
+	var found = 0
+	for _, line := range maps.Split("\n") {
+		if !line.Contains(" rw") {
+			continue
+		}
+
+		from, until := rangeOf(line)
+		var start = from // of the pages in memory that follow each other
+		var page = from
+		for page < until {
+			size := min(windowBytes, int((until-page)/pageBytes)*entryBytes)
+			got := pages.ReadAt(mut entries[:size], page/pageBytes*u64(entryBytes)).Expect("the pages")
+			for entry := 0; entry < got; entry += entryBytes {
+				state := entries[entry+entryBytes-1]
+				if state&inMemory == 0 || state&isGuard != 0 {
+					found += read(ref memory, start, page, patterns, line)
+					start = page + pageBytes
+				}
+
+				page += pageBytes
+			}
+		}
+
+		found += read(ref memory, start, until, patterns, line)
+	}
+
+	return found
+}
+
+// read returns how many times the patterns are in the memory between two
+// addresses.
+func read(memory ref os.File, from u64, until u64, patterns ref []pattern, line ref string) int {
+	if from >= until {
+		return 0
+	}
+
+	bytes := make([]byte, int(until-from))
+	got := memory.ReadAt(mut bytes, from).Expect("the memory")
+	found := count(bytes[:got], patterns, line)
+	secret.Zeroize(mut bytes)
+	return found
+}
+
+// count returns how many times the patterns are in a window, uncovering
+// nothing to compare them.
+func count(window ref []byte, patterns ref []pattern, line ref string) int {
+	var found = 0
+	for at := 0; at < len(window); at++ {
+		for i := 0; i < len(patterns); i++ {
+			if window[at]^covered == patterns[i].bytes[0] && same(window[at:], ref patterns[i].bytes) {
+				found++
+				fmt.Println("  ", patterns[i].what, "in", line)
+			}
+		}
+	}
+
+	return found
+}
+
+// same reports whether memory begins with a pattern.
+func same(memory ref []byte, bytes ref []byte) bool {
+	if len(memory) < len(bytes) {
+		return false
+	}
+
+	for i := 0; i < len(bytes); i++ {
+		if memory[i]^covered != bytes[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// rangeOf returns where a line of the map says its memory begins and
+// ends.
+func rangeOf(line ref string) (u64, u64) {
+	var from, number u64 = 0, 0
+	for _, character := range line.Bytes() {
+		if character == ' ' {
+			break
+		}
+
+		if character == '-' {
+			from = number
+			number = 0
+		} else {
+			number = number<<4 | u64(if character <= '9' { character - '0' } else { character - 'a' + 10 })
+		}
+	}
+
+	return (from, number)
+}

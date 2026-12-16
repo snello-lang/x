@@ -1,0 +1,126 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package argon2 makes a key of a password, as RFC 9106 defines
+// Argon2id: the function for a password kept today, which costs one who
+// guesses as much memory as it costs the one who uses it, and so as
+// much more hardware.
+//
+//	salt := make([]byte, 16)
+//	rand.Read(mut salt)?
+//	kept := argon2.Key(password.Bytes(), ref salt, argon2.Parameters{}, 32)?
+//
+//	// later, with the salt and the parameters kept beside it
+//	given := argon2.Key(attempt.Bytes(), ref salt, argon2.Parameters{}, 32)?
+//	if subtle.EqualBytes(ref kept, ref given).Declassify() {
+//
+// The salt is random bytes of crypto/rand, new for each password, 16 of
+// them. The parameters are kept beside the key, since each use needs
+// the same, and so that they can be raised for new passwords as
+// machines grow. Parameters that come from outside the program are held
+// to a bound of its own before they come here, since they choose how
+// much memory and time are spent; and a service bounds how many keys it
+// makes at once, since each takes its memory.
+//
+// Argon2id is the first of RFC 9106's three for every use, section 4;
+// the other two are not here. In the first half of the first pass which
+// memory is read does not depend on the password, and after it does:
+// one who shares the processor and watches its cache can tell a wrong
+// guess after that half pass, however many iterations there are.
+//
+// A key once begun is made to its end: neither a deadline nor a
+// cancelled task cuts it short.
+package argon2
+
+import "crypto/secret"
+
+// mostMemory is the most memory a key is made with, 4 GiB in the KiB
+// the parameters count: past it the system is likelier to end the
+// program than to give it.
+const mostMemory = 4194304
+
+// mostParallelism is RFC 9106's bound on the lanes, section 3.1.
+const mostParallelism = 16777215
+
+// mostNumber is its bound on every other number, which is written in
+// four bytes.
+const mostNumber = 4294967295
+
+// leastLength is the fewest bytes a key may have.
+const leastLength = 4
+
+// leastBlocks is the fewest blocks of memory a lane may have.
+const leastBlocks = 8
+
+// Parameters are what a key costs to make, RFC 9106 section 3.1. The
+// defaults are the RFC's second recommended option, section 4, for
+// where memory is short: 64 MiB, three passes over it, four lanes. Its
+// first is Memory: 2097152, 2 GiB, with Iterations: 1.
+struct Parameters impl Copy, Clone, Eq {
+	Memory      int = 65536 // in KiB, at least 8 for each lane
+	Iterations  int = 3     // how many times the memory is gone over
+	Parallelism int = 4     // how many lanes it is in, each filled by a task of its own
+}
+
+// An Error says what of the parameters or the length cannot be.
+enum Error impl Error, Copy, Clone, Eq {
+	// Memory is less than 8 KiB for each lane, or more than 4 GiB.
+	Memory
+	// Iterations is fewer than 1, or more than 4,294,967,295.
+	Iterations
+	// Parallelism is fewer lanes than 1, or more than 16,777,215.
+	Parallelism
+	// Length is a key of fewer than 4 bytes or more than 4,294,967,295, or
+	// a password or a salt of more than that.
+	Length
+}
+
+// Error returns what is wrong.
+func (e ref Error) Error() string {
+	return match *e {
+		Memory => "argon2: the memory is not from 8 KiB for each lane to 4 GiB".Clone(),
+		Iterations => "argon2: the iterations are not from 1 to 4294967295".Clone(),
+		Parallelism => "argon2: the lanes are not from 1 to 16777215".Clone(),
+		Length => "argon2: the key is not from 4 bytes to 4294967295, or the password or the salt is longer".Clone(),
+	}
+}
+
+// Key returns the key of length bytes that password and salt make with
+// the parameters, by Argon2id, or an Error for what cannot be. The same
+// four always make the same key. The memory it was made with is wiped,
+// with the stacks of the tasks that filled it.
+func Key(password ref []byte, salt ref []byte, parameters Parameters, length int) Result<[]byte, Error> {
+	nothing := []byte{}
+	return derive(password, salt, ref nothing, ref nothing, parameters, length)
+}
+
+// derive is Key with the two inputs more that RFC 9106 has, section
+// 3.1: a secret of the service's, K, and data the key is bound to, X.
+func derive(password ref []byte, salt ref []byte, pepper ref []byte, data ref []byte, parameters Parameters, length int) Result<[]byte, Error> {
+	if refused := refusal(parameters) {
+		return Err(refused)
+	}
+
+	if length < leastLength || length > mostNumber || len(password) > mostNumber || len(salt) > mostNumber {
+		return Err(Length)
+	}
+
+	return Ok(secret.Do(func() []byte {
+		started := start(password, salt, pepper, data, parameters, length)
+		key := fill(ref started, parameters, length)
+		secret.Zeroize(mut started)
+		return key
+	}))
+}
+
+// refusal returns what of the parameters cannot be, or None. It is asked
+// before memory is taken.
+func refusal(parameters Parameters) Error? {
+	return match {
+		parameters.Parallelism < 1 || parameters.Parallelism > mostParallelism => Some(Parallelism),
+		parameters.Memory < leastBlocks*parameters.Parallelism || parameters.Memory > mostMemory => Some(Memory),
+		parameters.Iterations < 1 || parameters.Iterations > mostNumber => Some(Iterations),
+		_ => None,
+	}
+}

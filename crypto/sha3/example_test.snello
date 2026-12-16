@@ -1,0 +1,33 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import (
+	"encoding/hex"
+	"fmt"
+)
+
+// The hash of a message held whole.
+func ExampleSum256() {
+	sum := Sum256("abc".Bytes())
+	fmt.Println(hex.EncodeToString(ref sum[:]))
+	// Output: 3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532
+}
+
+// A SHAKE gives as many bytes as are asked for, here 16 and then 8 more.
+func ExampleNewSHAKE128() {
+	shake := NewSHAKE128()
+	shake.Write("abc".Bytes()).Ok()
+	output := shake.Output()
+	for _, length := range []int{16, 8} {
+		bytes := make([]byte, length)
+		output.Read(mut bytes).Ok()
+		fmt.Println(hex.EncodeToString(ref bytes))
+	}
+
+	// Output:
+	// 5881092dd818bf5cf8a3ddb793fbcba7
+	// 4097d5c526a6d35f
+}

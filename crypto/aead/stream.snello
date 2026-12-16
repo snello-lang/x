@@ -1,0 +1,36 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "simd"
+
+// vectorBytes is how many bytes a vector is.
+const vectorBytes = 16
+
+// mask exclusive-ors data with the bytes of stream from the vector first
+// on. data is no longer than what is left of stream there.
+func mask<N: int>(data mut []byte, stream ref [N]simd.Vector<u8, 16>, first int) {
+	var at = 0
+	var from = first
+	for ; at+vectorBytes <= len(data); at += vectorBytes {
+		piece := simd.Vector<u8, 16>.Load(data, at) ?? break
+		_ = piece.Xor(stream[from]).Store(data, at)
+		from++
+	}
+
+	if at < len(data) {
+		last := stream[from].ToArray()
+		for i := 0; at+i < len(data); i++ {
+			data[at+i] ^= last[i]
+		}
+	}
+}
+
+// wordAt returns the eight bytes of data at byte at as a word, the least
+// significant first.
+func wordAt(data ref []byte, at int) u64 {
+	eight := data[at : at+8]
+	return u64(eight[0]) | u64(eight[1])<<8 | u64(eight[2])<<16 | u64(eight[3])<<24 | u64(eight[4])<<32 | u64(eight[5])<<40 | u64(eight[6])<<48 | u64(eight[7])<<56
+}

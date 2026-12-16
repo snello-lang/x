@@ -1,0 +1,100 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bcrypt
+
+import "crypto/secret"
+
+// keyWords is how many words of subkeys Blowfish has, one for each of
+// its sixteen rounds and two more.
+const keyWords = 18
+
+// boxWords is how many words its four boxes have in all.
+const boxWords = 1024
+
+// saltWords is how many words the salt is.
+const saltWords = 4
+
+// A blowfish is Blowfish under a key made as bcrypt makes it, slowly:
+// Provos and Mazières, "A Future-Adaptable Password Scheme", section 4.
+struct blowfish impl Drop {
+	keys  [keyWords]u32
+	boxes [boxWords]u32
+}
+
+// Drop wipes what the password made.
+func (b mut blowfish) Drop() {
+	secret.Zeroize(mut b.keys[:])
+	secret.Zeroize(mut b.boxes[:])
+}
+
+// expand mixes a key into the subkeys, and then replaces them and the
+// boxes with what they encrypt, one block after another, each with the
+// next words of the salt exclusive-ored into it first: the paper's
+// ExpandKey.
+func (b mut blowfish) expand(salt ref [saltWords]u32, key ref [keyWords]u32) {
+	for i := 0; i < keyWords; i++ {
+		b.keys[i] ^= key[i]
+	}
+
+	var left u32 = 0
+	var right u32 = 0
+	var at = 0
+	for i := 0; i < keyWords; i += 2 {
+		left, right = b.encrypt(left^salt[at], right^salt[at+1])
+		at ^= 2
+		b.keys[i] = left
+		b.keys[i+1] = right
+	}
+
+	for i := 0; i < boxWords; i += 2 {
+		left, right = b.encrypt(left^salt[at], right^salt[at+1])
+		at ^= 2
+		b.boxes[i] = left
+		b.boxes[i+1] = right
+	}
+}
+
+// encrypt encrypts a block, two words.
+func (b ref blowfish) encrypt(first u32, second u32) (u32, u32) {
+	var left = first ^ b.keys[0]
+	var right = second
+	for round := 1; round < keyWords-1; round += 2 {
+		right ^= b.mixed(left) ^ b.keys[round]
+		left ^= b.mixed(right) ^ b.keys[round+1]
+	}
+
+	return (right^b.keys[keyWords-1], left)
+}
+
+// mixed is the function F of a round: a word of each box, by each byte
+// of the half. Which words are read depends on the password, as the
+// algorithm has it.
+func (b ref blowfish) mixed(half u32) u32 {
+	return ((b.boxes[half>>24] + b.boxes[256+(half>>16&0xff)]) ^ b.boxes[512+(half>>8&0xff)]) + b.boxes[768+(half&0xff)]
+}
+
+// newBlowfish returns Blowfish under the key of a password and a salt,
+// made over two to the cost rounds: the paper's EksBlowfishSetup.
+func newBlowfish(password ref [keyWords]u32, salt ref [16]byte, cost int) blowfish {
+	var salted [saltWords]u32
+	var saltKey [keyWords]u32
+	for i := 0; i < saltWords; i++ {
+		salted[i] = u32(salt[4*i])<<24 | u32(salt[4*i+1])<<16 | u32(salt[4*i+2])<<8 | u32(salt[4*i+3])
+	}
+
+	for i := 0; i < keyWords; i++ {
+		saltKey[i] = salted[i%saltWords]
+	}
+
+	none := [saltWords]u32{}
+	blowfish := blowfish{keys: initialKeys, boxes: initialBoxes}
+	blowfish.expand(ref salted, password)
+	for round := 0; round < 1<<cost; round++ {
+		blowfish.expand(ref none, password)
+		blowfish.expand(ref none, ref saltKey)
+	}
+
+	return blowfish
+}

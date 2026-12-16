@@ -1,0 +1,97 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package blake2b
+
+import "crypto/secret"
+
+// wordBytes is how many bytes a word of the hash is.
+const wordBytes = 8
+
+// byteBits is how many bits a byte is.
+const byteBits = 8
+
+// oneAfterAnother is the part of the parameter block, RFC 7693 section
+// 2.5, that says the message is hashed one block after another, and as
+// no tree: a fanout and a depth of 1.
+const oneAfterAnother u64 = 0x01010000
+
+// A state is BLAKE2b's over the bytes written so far. A block that is
+// full is held until more is written, since the last is hashed another
+// way.
+struct state impl Clone, Drop {
+	words   [8]u64          // the hash value after the blocks so far
+	pending [BlockSize]byte // the bytes of the block not yet hashed
+	held    int             // how many of pending have been written
+	length  u64             // how many bytes the blocks hashed held
+}
+
+// Clone returns a copy, which goes on from the same bytes.
+func (s ref state) Clone() state {
+	return state{words: s.words, pending: s.pending, held: s.held, length: s.length}
+}
+
+// Drop wipes the hash value and the bytes held, which may be of a
+// secret.
+func (s mut state) Drop() {
+	secret.Zeroize(mut s.words[:])
+	secret.Zeroize(mut s.pending[:])
+}
+
+// write adds data to the message.
+func (s mut state) write(data ref []byte) {
+	var from = 0
+	for from < len(data) {
+		if s.held == BlockSize {
+			s.length += u64(BlockSize)
+			s.hash(false)
+			s.held = 0
+		}
+
+		taken := (mut s.pending[s.held:]).Copy(data[from:])
+		s.held += taken
+		from += taken
+	}
+}
+
+// end hashes the last block, filled with zeros, and returns the whole
+// hash, of which as many bytes are the message's as the state was made
+// for.
+func (s mut state) end() [Size]byte {
+	s.length += u64(s.held)
+	for i := s.held; i < BlockSize; i++ {
+		s.pending[i] = 0
+	}
+
+	s.hash(true)
+	var hash [Size]byte
+	for i := 0; i < Size; i++ {
+		hash[i] = byte(s.words[i/wordBytes] >> u64(byteBits*(i%wordBytes)))
+	}
+
+	return hash
+}
+
+// hash mixes the block held into the hash value, last when it is the
+// message's last.
+func (s mut state) hash(last bool) {
+	var block [16]u64
+	for i := 0; i < len(block); i++ {
+		at := i * wordBytes
+		block[i] = u64(s.pending[at]) | u64(s.pending[at+1])<<8 | u64(s.pending[at+2])<<16 | u64(s.pending[at+3])<<24 | u64(s.pending[at+4])<<32 | u64(s.pending[at+5])<<40 | u64(s.pending[at+6])<<48 | u64(s.pending[at+7])<<56
+	}
+
+	compress(mut s.words, ref block, s.length, last)
+}
+
+// newState returns the state of no bytes, for a hash of size bytes under
+// key, at most Size bytes, which may be empty for none: the key, filled
+// with zeros, is the first block of the message.
+func newState(size int, key ref []byte) state {
+	var words = initial
+	words[0] ^= oneAfterAnother ^ u64(len(key))<<8 ^ u64(size)
+	var pending [BlockSize]byte
+	held := if (mut pending[:]).Copy(key) > 0 { BlockSize } else { 0 }
+	return state{words: words, pending: pending, held: held, length: 0}
+}

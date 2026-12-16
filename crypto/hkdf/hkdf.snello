@@ -1,0 +1,92 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package hkdf derives keys from a secret, as RFC 5869 defines HKDF,
+// over HMAC with any hash of x/crypto/digest: the secret two sides
+// agreed on, or one key from which many are made.
+//
+//	key := hkdf.Key<sha256.Hash256>(ref shared, ref salt, "session: from client".Bytes(), 32)?
+//
+// The secret is strong already, if not evenly so, random bytes or what a
+// key agreement gives. A password is not: a guess costs one of these and
+// not many, and x/crypto/argon2 is what makes keys of those.
+//
+// Each key made from one secret has its own info, which says what it is
+// for: two of two infos tell nothing of each other, and two of one info
+// are one key. The salt may be known to all, and may be empty; random,
+// it makes the derivation stronger, RFC 5869 section 3.1. It is never
+// one that someone else could have chosen or changed, section 3.4:
+// numbers two sides sent each other are a salt only once they are known
+// to be theirs.
+package hkdf
+
+import (
+	"crypto/secret"
+
+	"crypto/digest"
+	"crypto/hmac"
+)
+
+// mostBlocks is the most blocks, each a hash long, the keys made from
+// one may be, RFC 5869 section 2.3: a block's number is one byte.
+const mostBlocks = 255
+
+// An Error says what RFC 5869 does not allow.
+enum Error impl Error, Copy, Clone, Eq {
+	// Length is a length below 1, or past 255 hashes.
+	Length
+}
+
+// Error returns what is wrong.
+func (e ref Error) Error() string {
+	return match *e {
+		Length => "hkdf: the key's length is not from 1 to 255 hashes".Clone(),
+	}
+}
+
+// Key returns the key of length bytes made from shared, a secret, with
+// salt and for info: Extract then Expand. An Error is for a length RFC
+// 5869 does not allow.
+func Key<D: digest.Digest>(shared ref []byte, salt ref []byte, info ref []byte, length int) Result<[]byte, Error> {
+	extracted := Extract<D>(shared, salt)
+	key := Expand<D>(ref extracted, info, length)
+	secret.Zeroize(mut extracted)
+	return key
+}
+
+// Extract returns an even key, a hash long, of shared, a secret that
+// may be uneven, and salt, RFC 5869 section 2.2. It is for a program
+// that makes many keys of one secret: each is then Expand's alone.
+func Extract<D: digest.Digest>(shared ref []byte, salt ref []byte) []byte {
+	return hmac.Sum<D>(salt, shared)
+}
+
+// Expand returns the key of length bytes that key makes for info, RFC
+// 5869 section 2.3. key is an even one, Extract's or random bytes, at
+// least as many as the hash has.
+func Expand<D: digest.Digest>(key ref []byte, info ref []byte, length int) Result<[]byte, Error> {
+	if length < 1 || (length-1)/D.Size() >= mostBlocks {
+		return Err(Length)
+	}
+
+	output := make([]byte, 0, length+D.Size())
+	block := make([]byte, 0, D.Size())
+	code := hmac.New<D>(key)
+	var number byte = 0
+	for len(output) < length {
+		number++
+		code.Reset()
+		code.Write(ref block).Ok()
+		code.Write(info).Ok()
+		code.Write(ref []byte{number}).Ok()
+		block.Clear()
+		code.AppendSum(mut block)
+		output.Extend(ref block)
+	}
+
+	secret.Zeroize(mut block)
+	secret.Zeroize(mut output[length:])
+	output.Truncate(length)
+	return Ok(output)
+}

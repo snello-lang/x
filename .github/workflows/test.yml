@@ -90,6 +90,43 @@ jobs:
       - name: a release holds what a build needs and builds the examples
         run: sh _release/verify.sh 0.0.0
 
+  crypto:
+    # x/crypto checked from outside, by .github/ci/crypto/run.sh: held to
+    # OpenSSL's answers on questions that are new in each run, run under
+    # valgrind, which reports a branch or an address that depends on a
+    # secret, in the machine code of both processors, and its memory
+    # searched for a key after its use.
+    name: x/crypto from outside (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: snello-lang/snello
+          ref: main
+          path: snello-src
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: snello-src/go.mod
+          cache-dependency-path: snello-src/go.mod
+      - name: Build Snello from main
+        run: |
+          mv snello-src "$RUNNER_TEMP/snello-src"
+          (cd "$RUNNER_TEMP/snello-src" && go build -o "$RUNNER_TEMP/bin/snello" ./cmd/snello)
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: valgrind
+        run: sudo apt-get update -q && sudo apt-get install -q -y --no-install-recommends valgrind
+      - name: compare, memcheck and wiped
+        run: sh .github/ci/crypto/run.sh
+
   postgres:
     # x/sql/postgres's tests against a real server, of each major version
     # PostgreSQL supports, provisioned on the runner by

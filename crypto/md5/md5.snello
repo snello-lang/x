@@ -1,0 +1,144 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package md5 computes MD5, RFC 1321, which is broken: two messages of
+// one hash are made in seconds. It is here for the formats that name
+// it, a UUID of version 3, an old login of PostgreSQL's, a checksum
+// beside a download that guards against a fault of the line and not
+// against a person, and for nothing new: x/crypto/sha256 takes its
+// place, as RFC 6151 asks.
+//
+//	sum := md5.Sum(ref data)
+package md5
+
+import (
+	"crypto/secret"
+	"io"
+)
+
+// Size is how many bytes MD5 gives.
+const Size = 16
+
+// BlockSize is how many bytes it takes at a time.
+const BlockSize = 64
+
+// wordBytes is how many bytes a word of the hash is.
+const wordBytes = 4
+
+// lengthBytes is how many bytes the length of a message is written in,
+// at the end of its last block.
+const lengthBytes = 8
+
+// paddingStart is the byte a message is padded with first: a bit of one,
+// then zeros.
+const paddingStart byte = 0x80
+
+// byteBits is how many bits a byte is.
+const byteBits = 8
+
+// A Hash is the MD5 of the bytes written to it so far. It is an
+// io.Writer, so a file is hashed as it is read. It is no digest.Digest,
+// so that no code and no key is made with it.
+struct Hash impl io.Writer, Clone, Drop {
+	words   [4]u32          // the hash value after the whole blocks so far
+	pending [BlockSize]byte // the bytes of the block not yet whole
+	held    int             // how many of pending have been written
+	length  u64             // how many bytes have been written in all
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash) Write(data ref []byte) Result<int, io.Error> {
+	h.write(data)
+	return Ok(len(data))
+}
+
+// Sum returns the hash of the bytes written so far, and changes nothing:
+// more may be written after it.
+func (h ref Hash) Sum() [Size]byte {
+	ended := h.Clone()
+	return ended.end()
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash) Reset() {
+	*h = New()
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref Hash) Clone() Hash {
+	return Hash{words: h.words, pending: h.pending, held: h.held, length: h.length}
+}
+
+// Drop wipes the hash value and the bytes held, which may be of a
+// secret.
+func (h mut Hash) Drop() {
+	secret.Zeroize(mut h.words[:])
+	secret.Zeroize(mut h.pending[:])
+}
+
+// write adds data to the message. The block begun before is made whole
+// first; the whole blocks of data are hashed where they are; and what is
+// left is held for the next write.
+func (h mut Hash) write(data ref []byte) {
+	h.length += u64(len(data))
+	var from = 0
+	if h.held > 0 {
+		from = (mut h.pending[h.held:]).Copy(data)
+		h.held += from
+		if h.held < BlockSize {
+			return
+		}
+
+		compress(mut h.words, ref h.pending[:])
+		h.held = 0
+	}
+
+	whole := from + (len(data)-from)/BlockSize*BlockSize
+	compress(mut h.words, data[from:whole])
+	if whole < len(data) {
+		h.held = (mut h.pending[:]).Copy(data[whole:])
+	}
+}
+
+// end pads the message, RFC 1321 section 3.1: a bit of one, zeros, and
+// its length in bits, least significant byte first; hashes the one or
+// two blocks that makes, and returns the hash.
+func (h mut Hash) end() [Size]byte {
+	h.pending[h.held] = paddingStart
+	for i := h.held + 1; i < BlockSize; i++ {
+		h.pending[i] = 0
+	}
+
+	if h.held >= BlockSize-lengthBytes {
+		compress(mut h.words, ref h.pending[:])
+		h.pending = [BlockSize]byte{}
+	}
+
+	bitLength := h.length * u64(byteBits)
+	for i := 0; i < lengthBytes; i++ {
+		h.pending[BlockSize-lengthBytes+i] = byte(bitLength >> u64(byteBits*i))
+	}
+
+	compress(mut h.words, ref h.pending[:])
+	var hash [Size]byte
+	for i := 0; i < Size; i++ {
+		hash[i] = byte(h.words[i/wordBytes] >> u32(byteBits*(i%wordBytes)))
+	}
+
+	return hash
+}
+
+// New returns the hash of no bytes, ready to be written to.
+func New() Hash {
+	return Hash{words: initial, pending: [BlockSize]byte{}, held: 0, length: 0}
+}
+
+// Sum returns the MD5 of data.
+func Sum(data ref []byte) [Size]byte {
+	hash := New()
+	hash.write(data)
+	return hash.end()
+}

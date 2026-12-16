@@ -1,0 +1,158 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package blake2b
+
+import (
+	"encoding/hex"
+	"expect"
+
+	"crypto/digest"
+)
+
+// twoBlocks is the longer message of the standards' examples.
+const twoBlocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+
+// sweepLengths is how many lengths of message, from none, the sweeps
+// hash: past two blocks, so that every place one may end in its last is
+// met.
+const sweepLengths = 300
+
+// BLAKE2b-512 gives what RFC 7693's appendix A and its reference do,
+// and of a message of each length of the sweep, all hashed together,
+// what another implementation makes of them.
+func TestSum512() {
+	sum0 := Sum512("".Bytes())
+	expectHex(ref sum0[:], "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce")
+	sum1 := Sum512("abc".Bytes())
+	expectHex(ref sum1[:], "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+	sum2 := Sum512(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "7285ff3e8bd768d69be62b3bf18765a325917fa9744ac2f582a20850bc2b1141ed1b3e4528595acc90772bdf2d37dc8a47130b44f33a02e8730e5ad8e166e888")
+	all := New512()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum512(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum3 := all.Sum512()
+	expectHex(ref sum3[:], "402d926a8c9f178449c22b2ba7aac17fbacc44f1563afe8fe13d12134233cf76fec0a6a70bd3ba667b91c69e3a38b95b57db03991b609eba3c26c440a4ded4c5")
+}
+
+// BLAKE2b-256 gives what RFC 7693's appendix A and its reference do,
+// and of a message of each length of the sweep, all hashed together,
+// what another implementation makes of them.
+func TestSum256() {
+	sum0 := Sum256("".Bytes())
+	expectHex(ref sum0[:], "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8")
+	sum1 := Sum256("abc".Bytes())
+	expectHex(ref sum1[:], "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319")
+	sum2 := Sum256(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "5f7a93da9c5621583f22e49e8e91a40cbba37536622235a380f434b9f68e49c4")
+	all := New256()
+	for length := 0; length < sweepLengths; length++ {
+		sum := Sum256(ref counted(length))
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum3 := all.Sum256()
+	expectHex(ref sum3[:], "05720b14c0ff91cb763270888c4abd5a530f0c5d903328323afc3d2017054d74")
+}
+
+// A message written in pieces of any length hashes as when it is written
+// whole; reading the hash ends nothing; and a clone and a Reset go their
+// own ways.
+func TestPieces() {
+	message := counted(3*BlockSize + 5)
+	whole := Sum512(ref message)
+	hash := New512()
+	for piece := 1; piece <= len(message); piece++ {
+		for at := 0; at < len(message); at += piece {
+			hash.Write(message[at:min(at+piece, len(message))]).Ok()
+			if at == piece {
+				_ = hash.Clone().Sum512()
+			}
+		}
+
+		sum0 := hash.Sum512()
+		expectHex(ref sum0[:], ref hex.EncodeToString(ref whole[:]))
+		hash.Reset()
+	}
+}
+
+// Both hashes without a key are a digest.Digest, of a block of 128
+// bytes.
+func TestDigest() {
+	sum512, sum256 := Sum512("abc".Bytes()), Sum256("abc".Bytes())
+	expectDigest<Hash512>(128, ref sum512[:])
+	expectDigest<Hash256>(128, ref sum256[:])
+}
+
+// Hashes of every length under keys of every length, all hashed
+// together, are what another implementation makes of them, and Verify
+// takes the whole hash and nothing else.
+func TestKeyed() {
+	all := New512()
+	for length := 0; length < sweepLengths; length++ {
+		hash := New(length%Size+1, ref counted(length%(Size+1))).Expect("a hash")
+		hash.Write(ref counted(length)).Ok()
+		code := hash.Sum()
+		expect.Equal(len(code), hash.Size())
+		expect.True(hash.Verify(ref code))
+		expect.False(hash.Verify(code[:len(code)-1]))
+		code[0] ^= 1
+		expect.False(hash.Verify(ref code))
+		hash.Reset()
+		hash.Write(ref counted(length)).Ok()
+		hash.Finish(mut code)
+		all.Write(code[sizeOf(length):]).Ok()
+	}
+
+	sum0 := all.Sum512()
+	expectHex(ref sum0[:], "9cce68363f46609d222ffe30f94b9965bad500ec31c9e749acbd8249c333eac632a7d77edafcb2415be52845fe2c02dad14cd4afb84c6ba1e420331c875e0939")
+}
+
+// sizeOf returns the length of the hash of the sweep's length.
+func sizeOf(length int) int {
+	return length%Size + 1
+}
+
+// Lengths RFC 7693 does not allow are refused.
+func TestRefused() {
+	expect.Equal(ref New(0, ref []byte{}).Err(), ref Some(Length))
+	expect.Equal(ref New(65, ref []byte{}).Err(), ref Some(Length))
+	expect.Equal(ref New(32, ref counted(65)).Err(), ref Some(KeyLength))
+	expect.EqualText(ref KeyLength.Error(), "blake2b: a key is at most 64 bytes")
+}
+
+// expectDigest checks D as a digest.Digest, the way HMAC uses it: its
+// BlockSize, and that after a Reset it gives the hash of abc, appended
+// after what is there, and again as it is finished.
+func expectDigest<D: digest.Digest>(blockSize int, want ref []byte) {
+	hash := D.New()
+	hash.Write("to be forgotten".Bytes()).Ok()
+	hash.Reset()
+	hash.Write("abc".Bytes()).Ok()
+	output := []byte{9}
+	hash.AppendSum(mut output)
+	hash.Finish(mut output)
+	expect.Equal(D.BlockSize(), blockSize)
+	expect.Equal(len(want), D.Size())
+	expect.Equal(output[0], 9)
+	expect.EqualText(ref hex.EncodeToString(output[1:]), ref (hex.EncodeToString(want) + hex.EncodeToString(want)))
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}
+
+// expectHex checks that got is the bytes want writes in hexadecimal.
+func expectHex(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}

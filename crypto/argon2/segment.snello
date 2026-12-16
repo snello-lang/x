@@ -1,0 +1,113 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package argon2
+
+import "sync"
+
+// addressWords is how many references a block of addresses gives, a word
+// each.
+const addressWords = 128
+
+// fillSegment fills the segment of a lane in a slice of a pass, block
+// after block, RFC 9106 section 3.4: each of the block before it and of
+// one the rules choose among those already filled, and from the second
+// pass of what was there.
+func fillSegment(m ref matrix, pass int, slice int, lane int) {
+	held := m.segments[lane*slices+slice].Clone()
+	own := held.Get().Write()
+	segment := own.Get()
+	filled := []sync.ReadGuard<[]u64>?{} // the lane's other segments, held throughout; another lane's is held for a block
+	for at := 0; at < slices; at++ {
+		filled.Push(if at == slice { None } else { Some(m.segments[lane*slices+at].Get().Read()) })
+	}
+
+	independent := pass == 0 && slice < slices/2 // the half whose references do not depend on the password
+	addresses := newAddresses(m, pass, slice, lane)
+	from := if pass == 0 && slice == 0 { 2 } else { 0 } // after the two blocks that are made of the start
+	var work work
+	for index := from; index < m.blocks; index++ {
+		if index > 0 {
+			work.start(segment[(index-1)*blockWords : index*blockWords])
+		} else if before := ref filled[(slice+slices-1)%slices] { // the last block of the segment before
+			words := before.Get()
+			work.start(words[len(words)-blockWords:])
+		}
+
+		number := if independent { addresses.at(index) } else { work.before[0] }
+		of, block := m.reference(number, pass, slice, lane, index)
+		into := index * blockWords
+		chosen := block * blockWords
+		if of == lane*slices+slice {
+			work.combine(segment[chosen : chosen+blockWords])
+		} else if of/slices != lane {
+			other := m.segments[of].Get().Read()
+			work.combine(other.Get()[chosen : chosen+blockWords])
+		} else if earlier := ref filled[of%slices] {
+			work.combine(earlier.Get()[chosen : chosen+blockWords])
+		}
+
+		work.finish(mut segment[into:into+blockWords], pass > 0)
+	}
+
+	work.wipe()
+}
+
+// reference returns the segment and the block in it a number chooses for
+// the block at index of a lane, RFC 9106 section 3.4.1.1 and 3.4.2: the
+// high half of the number chooses the lane, and the low half one of the
+// blocks there that are filled, the latest the likeliest.
+func (m ref matrix) reference(number u64, pass int, slice int, lane int, index int) (int, int) {
+	of := if pass == 0 && slice == 0 { lane } else { int((number >> 32) % u64(m.parameters.Parallelism)) }
+	finished := if pass == 0 { slice } else { slices - 1 } // whole slices that may be read
+	more := match {
+		of == lane => index - 1, // and those of this one, but the block before
+		index == 0 => -1,
+		_ => 0,
+	}
+
+	area := u64(finished*m.blocks + more)
+	low := u64(u32(number))
+	back := area * (low * low >> 32) >> 32
+	start := if pass == 0 { 0 } else { (slice + 1) % slices * m.blocks }
+	position := (start + int(area-1-back)) % (slices * m.blocks)
+	return (of*slices+position/m.blocks, position%m.blocks)
+}
+
+// An addresses gives the references of the blocks that do not depend on
+// the password, RFC 9106 section 3.4.1.2: made, 128 at a time, of where
+// the segment is and of a count.
+struct addresses {
+	input [blockWords]u64
+	words [addressWords]u64
+	made  int               // which 128 words are, from 1, or 0 before any
+}
+
+// at returns the number that chooses the reference of the block at
+// index.
+func (a mut addresses) at(index int) u64 {
+	wanted := index/addressWords + 1
+	if a.made != wanted {
+		a.made = wanted
+		a.input[6] = u64(wanted)
+		zeros := [blockWords]u64{}
+		var once [blockWords]u64
+		compress(ref zeros[:], ref a.input[:], mut once[:])
+		compress(ref zeros[:], ref once[:], mut a.words[:])
+	}
+
+	return a.words[index%addressWords]
+}
+
+// newAddresses returns the addresses of a segment, none made yet.
+func newAddresses(m ref matrix, pass int, slice int, lane int) addresses {
+	var input [blockWords]u64
+	input[0] = u64(pass)
+	input[1] = u64(lane)
+	input[2] = u64(slice)
+	input[3] = u64(m.blocks * slices * m.parameters.Parallelism)
+	input[4] = u64(m.parameters.Iterations)
+	input[5] = u64(kind)
+	return addresses{input: input, words: [addressWords]u64{}, made: 0}
+}

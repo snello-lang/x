@@ -1,0 +1,116 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"crypto/secret"
+	"math/bits"
+)
+
+// polyBlock is how many bytes Poly1305 takes at a time.
+const polyBlock = 16
+
+// clampLow is the bits of the low word of r that may be ones, RFC 8439
+// section 2.5.
+const clampLow u64 = 0x0ffffffc0fffffff
+
+// clampHigh is those of its high word.
+const clampHigh u64 = 0x0ffffffc0ffffffc
+
+// A poly1305 is the Poly1305 of the whole blocks written so far, RFC 8439
+// section 2.5, in words of 64 bits: a number that each block is added to
+// and that is then multiplied by r, modulo 2 to the power 130 less 5.
+struct poly1305 impl Drop {
+	sum [3]u64 // the number so far, the least significant word first
+	r   [2]u64 // what it is multiplied by
+	s   [2]u64 // what is added at the end
+}
+
+// Drop wipes the number and the key.
+func (p mut poly1305) Drop() {
+	secret.Zeroize(mut p.sum[:])
+	secret.Zeroize(mut p.r[:])
+	secret.Zeroize(mut p.s[:])
+}
+
+// write adds data, its last block filled with zeros, as RFC 8439 section
+// 2.8 has both parts of an AEAD filled.
+func (p mut poly1305) write(data ref []byte) {
+	r0, r1 := p.r[0], p.r[1]
+	var h0, h1, h2 = p.sum[0], p.sum[1], p.sum[2]
+	var at = 0
+	for ; at+polyBlock <= len(data); at += polyBlock {
+		block := data[at : at+polyBlock]
+		h0, h1, h2 = multiplied(h0, h1, h2, wordAt(block, 0), wordAt(block, 8), r0, r1)
+	}
+
+	if at < len(data) {
+		var last [polyBlock]byte
+		(mut last[:]).Copy(data[at:])
+		h0, h1, h2 = multiplied(h0, h1, h2, wordAt(ref last[:], 0), wordAt(ref last[:], 8), r0, r1)
+	}
+
+	p.sum = [3]u64{h0, h1, h2}
+}
+
+// writeLengths adds the block RFC 8439 section 2.8 ends with: how many
+// bytes the associated data are and how many the message is.
+func (p mut poly1305) writeLengths(additional int, message int) {
+	h0, h1, h2 := multiplied(p.sum[0], p.sum[1], p.sum[2], u64(additional), u64(message), p.r[0], p.r[1])
+	p.sum = [3]u64{h0, h1, h2}
+}
+
+// end returns the tag: the number, less the modulus when it is as much,
+// plus s. Which of the two it is, is chosen with no branch.
+func (p mut poly1305) end() [TagSize]byte {
+	less0, carry0 := bits.Add64(p.sum[0], 5, 0)
+	less1, carry1 := bits.Add64(p.sum[1], 0, carry0)
+	isLess := (p.sum[2]+carry1)>>2 - 1 // all ones when the number is below the modulus
+	t0, carry2 := bits.Add64(p.sum[0]&isLess|less0&^isLess, p.s[0], 0)
+	t1, _ := bits.Add64(p.sum[1]&isLess|less1&^isLess, p.s[1], carry2)
+	var tag [TagSize]byte
+	for i := 0; i < TagSize/2; i++ {
+		tag[i] = byte(t0 >> u64(8*i))
+		tag[TagSize/2+i] = byte(t1 >> u64(8*i))
+	}
+
+	return tag
+}
+
+// newPoly1305 returns the Poly1305 of nothing under a key, r and s.
+func newPoly1305(r [2]u64, s [2]u64) poly1305 {
+	return poly1305{sum: [3]u64{}, r: [2]u64{r[0] & clampLow, r[1] & clampHigh}, s: s}
+}
+
+// multiplied returns a number with a block added, its low word and its
+// high and the bit past its end, and multiplied by r, modulo 2 to the
+// power 130 less 5 but not brought below it: its third word is below 8.
+func multiplied(first u64, second u64, third u64, low u64, high u64, r0 u64, r1 u64) (u64, u64, u64) {
+	h0, carry0 := bits.Add64(first, low, 0)
+	h1, carry1 := bits.Add64(second, high, carry0)
+	h2 := third + 1 + carry1
+	folded := r1 + r1>>2
+
+	// The product, of which what r's high word makes past bit 128 is brought
+	// down at once: r1 is a multiple of 4, so 2 to the power 128 times r1 is
+	// five fourths of it. h2 is below 8 and r's words below 2 to the power
+	// 60, so what h2 makes fits in a word.
+	high00, low00 := bits.Mul64(h0, r0)
+	high11, low11 := bits.Mul64(h1, folded)
+	high01, low01 := bits.Mul64(h0, r1)
+	high10, low10 := bits.Mul64(h1, r0)
+	t0, carry2 := bits.Add64(low00, low11, 0)
+	lower := high00 + high11 + carry2
+	middleLow, carry3 := bits.Add64(low01, low10, 0)
+	middleHigh := high01 + high10 + carry3
+	t1, carry4 := bits.Add64(middleLow, lower+h2*folded, 0)
+	t2 := middleHigh + h2*r0 + carry4
+
+	// What is left past bit 130, times 4 as it stands, is worth five fourths
+	// of it.
+	s0, carry5 := bits.Add64(t0, t2&^3+t2>>2, 0)
+	s1, carry6 := bits.Add64(t1, 0, carry5)
+	return (s0, s1, t2&3+carry6)
+}

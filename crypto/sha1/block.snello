@@ -1,0 +1,138 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha1
+
+import "math/bits"
+
+// initial is the words SHA-1 starts with, FIPS 180-4 section 5.3.1.
+var initial = [5]u32{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0}
+
+// roundConstant1 is the constant of the first twenty rounds, section
+// 4.2.1: the first bits of the square root of 2.
+const roundConstant1 u32 = 0x5a827999
+
+// roundConstant2 is that of the second twenty: the square root of 3.
+const roundConstant2 u32 = 0x6ed9eba1
+
+// roundConstant3 is that of the third twenty: the square root of 5.
+const roundConstant3 u32 = 0x8f1bbcdc
+
+// roundConstant4 is that of the last twenty: the square root of 10.
+const roundConstant4 u32 = 0xca62c1d6
+
+// compress hashes the blocks of data into hash, the hash value so far,
+// as FIPS 180-4 section 6.1.2 has each hashed: a message schedule of
+// eighty words is made of the block, and eighty rounds mix them into
+// the hash value. What is past the last whole block is not read.
+func compress(hash mut [5]u32, data ref []byte) {
+	var schedule [80]u32
+	for start := 0; start+BlockSize <= len(data); start += BlockSize {
+		block := data[start : start+BlockSize]
+		for t := 0; t < 16; t++ {
+			schedule[t] = wordAt(block, t*wordBytes)
+		}
+
+		extend(mut schedule, 16)
+		var a = hash[0]
+		var b = hash[1]
+		var c = hash[2]
+		var d = hash[3]
+		var e = hash[4]
+		for t := 0; t < 20; t += 5 {
+			e += bits.RotateLeft32(a, 5) + choose(b, c, d) + roundConstant1 + schedule[t]
+			b = bits.RotateLeft32(b, 30)
+			d += bits.RotateLeft32(e, 5) + choose(a, b, c) + roundConstant1 + schedule[t+1]
+			a = bits.RotateLeft32(a, 30)
+			c += bits.RotateLeft32(d, 5) + choose(e, a, b) + roundConstant1 + schedule[t+2]
+			e = bits.RotateLeft32(e, 30)
+			b += bits.RotateLeft32(c, 5) + choose(d, e, a) + roundConstant1 + schedule[t+3]
+			d = bits.RotateLeft32(d, 30)
+			a += bits.RotateLeft32(b, 5) + choose(c, d, e) + roundConstant1 + schedule[t+4]
+			c = bits.RotateLeft32(c, 30)
+		}
+
+		for t := 20; t < 40; t += 5 {
+			extend(mut schedule, t)
+			e += bits.RotateLeft32(a, 5) + parity(b, c, d) + roundConstant2 + schedule[t]
+			b = bits.RotateLeft32(b, 30)
+			d += bits.RotateLeft32(e, 5) + parity(a, b, c) + roundConstant2 + schedule[t+1]
+			a = bits.RotateLeft32(a, 30)
+			c += bits.RotateLeft32(d, 5) + parity(e, a, b) + roundConstant2 + schedule[t+2]
+			e = bits.RotateLeft32(e, 30)
+			b += bits.RotateLeft32(c, 5) + parity(d, e, a) + roundConstant2 + schedule[t+3]
+			d = bits.RotateLeft32(d, 30)
+			a += bits.RotateLeft32(b, 5) + parity(c, d, e) + roundConstant2 + schedule[t+4]
+			c = bits.RotateLeft32(c, 30)
+		}
+
+		for t := 40; t < 60; t += 5 {
+			extend(mut schedule, t)
+			e += bits.RotateLeft32(a, 5) + majority(b, c, d) + roundConstant3 + schedule[t]
+			b = bits.RotateLeft32(b, 30)
+			d += bits.RotateLeft32(e, 5) + majority(a, b, c) + roundConstant3 + schedule[t+1]
+			a = bits.RotateLeft32(a, 30)
+			c += bits.RotateLeft32(d, 5) + majority(e, a, b) + roundConstant3 + schedule[t+2]
+			e = bits.RotateLeft32(e, 30)
+			b += bits.RotateLeft32(c, 5) + majority(d, e, a) + roundConstant3 + schedule[t+3]
+			d = bits.RotateLeft32(d, 30)
+			a += bits.RotateLeft32(b, 5) + majority(c, d, e) + roundConstant3 + schedule[t+4]
+			c = bits.RotateLeft32(c, 30)
+		}
+
+		for t := 60; t < 80; t += 5 {
+			extend(mut schedule, t)
+			e += bits.RotateLeft32(a, 5) + parity(b, c, d) + roundConstant4 + schedule[t]
+			b = bits.RotateLeft32(b, 30)
+			d += bits.RotateLeft32(e, 5) + parity(a, b, c) + roundConstant4 + schedule[t+1]
+			a = bits.RotateLeft32(a, 30)
+			c += bits.RotateLeft32(d, 5) + parity(e, a, b) + roundConstant4 + schedule[t+2]
+			e = bits.RotateLeft32(e, 30)
+			b += bits.RotateLeft32(c, 5) + parity(d, e, a) + roundConstant4 + schedule[t+3]
+			d = bits.RotateLeft32(d, 30)
+			a += bits.RotateLeft32(b, 5) + parity(c, d, e) + roundConstant4 + schedule[t+4]
+			c = bits.RotateLeft32(c, 30)
+		}
+
+		hash[0] += a
+		hash[1] += b
+		hash[2] += c
+		hash[3] += d
+		hash[4] += e
+	}
+}
+
+// extend makes five words of the message schedule, from the one at from
+// on, each of four words before it. It is called beside the rounds, so
+// that the processor does both at once.
+func extend(schedule mut [80]u32, from int) {
+	for t := from; t < from+5; t++ {
+		schedule[t] = bits.RotateLeft32(schedule[t-3]^schedule[t-8]^schedule[t-14]^schedule[t-16], 1)
+	}
+}
+
+// wordAt returns the word of data that starts at byte at, its most
+// significant byte first.
+func wordAt(data ref []byte, at int) u32 {
+	return u32(data[at])<<24 | u32(data[at+1])<<16 | u32(data[at+2])<<8 | u32(data[at+3])
+}
+
+// choose returns a word whose each bit is y's where x has a one and z's
+// where it has a zero: the function Ch of section 4.1.1, written with
+// one operation fewer than there.
+func choose(x u32, y u32, z u32) u32 {
+	return z ^ (x & (y ^ z))
+}
+
+// parity returns a word whose each bit is a one where an odd number of
+// the three words have one: the function Parity.
+func parity(x u32, y u32, z u32) u32 {
+	return x ^ y ^ z
+}
+
+// majority returns a word whose each bit is the one at least two of the
+// three words have: the function Maj.
+func majority(x u32, y u32, z u32) u32 {
+	return (x & y) | (z & (x | y))
+}

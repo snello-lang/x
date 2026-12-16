@@ -1,0 +1,182 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package argon2
+
+import (
+	"crypto/secret"
+	"math/bits"
+)
+
+// A work is what one block is made in: the block before it, and then
+// that exclusive-ored with the one it refers to, mixed.
+struct work {
+	before [blockWords]u64
+	mixed  [blockWords]u64
+}
+
+// start begins a block with the one before it.
+func (w mut work) start(before ref []u64) {
+	(mut w.before[:]).Copy(before)
+}
+
+// combine exclusive-ors the block referred to into it.
+func (w mut work) combine(referred ref []u64) {
+	for i := 0; i < blockWords; i++ {
+		word := w.before[i] ^ referred[i]
+		w.before[i] = word
+		w.mixed[i] = word
+	}
+}
+
+// finish mixes it, and writes it to into, over what is there, or onto it
+// from the second pass.
+func (w mut work) finish(into mut []u64, onto bool) {
+	mix(mut w.mixed)
+	if onto {
+		for i := 0; i < blockWords; i++ {
+			into[i] ^= w.mixed[i] ^ w.before[i]
+		}
+	} else {
+		for i := 0; i < blockWords; i++ {
+			into[i] = w.mixed[i] ^ w.before[i]
+		}
+	}
+}
+
+// wipe wipes both.
+func (w mut work) wipe() {
+	secret.Zeroize(mut w.before[:])
+	secret.Zeroize(mut w.mixed[:])
+}
+
+// compress writes to into the function G, RFC 9106 section 3.5, of two
+// blocks.
+func compress(first ref []u64, second ref []u64, into mut []u64) {
+	var work work
+	work.start(first)
+	work.combine(second)
+	work.finish(into, false)
+}
+
+// mix runs the permutation P over the eight rows of a block and then
+// over its eight columns, each sixteen words, section 3.5.
+func mix(block mut [blockWords]u64) {
+	for row := 0; row < 8; row++ {
+		permute(block, row*16, 2)
+	}
+
+	for column := 0; column < 8; column++ {
+		permute(block, column*2, 16)
+	}
+}
+
+// permute is P, section 3.6, over sixteen words of block: eight pairs,
+// the first at start and each stride words after the one before.
+func permute(block mut [blockWords]u64, start int, stride int) {
+	var v0 = block[start]
+	var v1 = block[start+1]
+	var v2 = block[start+1*stride]
+	var v3 = block[start+1*stride+1]
+	var v4 = block[start+2*stride]
+	var v5 = block[start+2*stride+1]
+	var v6 = block[start+3*stride]
+	var v7 = block[start+3*stride+1]
+	var v8 = block[start+4*stride]
+	var v9 = block[start+4*stride+1]
+	var v10 = block[start+5*stride]
+	var v11 = block[start+5*stride+1]
+	var v12 = block[start+6*stride]
+	var v13 = block[start+6*stride+1]
+	var v14 = block[start+7*stride]
+	var v15 = block[start+7*stride+1]
+	v0 = add(v0, v4)
+	v12 = bits.RotateLeft64(v12^v0, -32)
+	v8 = add(v8, v12)
+	v4 = bits.RotateLeft64(v4^v8, -24)
+	v0 = add(v0, v4)
+	v12 = bits.RotateLeft64(v12^v0, -16)
+	v8 = add(v8, v12)
+	v4 = bits.RotateLeft64(v4^v8, -63)
+	v1 = add(v1, v5)
+	v13 = bits.RotateLeft64(v13^v1, -32)
+	v9 = add(v9, v13)
+	v5 = bits.RotateLeft64(v5^v9, -24)
+	v1 = add(v1, v5)
+	v13 = bits.RotateLeft64(v13^v1, -16)
+	v9 = add(v9, v13)
+	v5 = bits.RotateLeft64(v5^v9, -63)
+	v2 = add(v2, v6)
+	v14 = bits.RotateLeft64(v14^v2, -32)
+	v10 = add(v10, v14)
+	v6 = bits.RotateLeft64(v6^v10, -24)
+	v2 = add(v2, v6)
+	v14 = bits.RotateLeft64(v14^v2, -16)
+	v10 = add(v10, v14)
+	v6 = bits.RotateLeft64(v6^v10, -63)
+	v3 = add(v3, v7)
+	v15 = bits.RotateLeft64(v15^v3, -32)
+	v11 = add(v11, v15)
+	v7 = bits.RotateLeft64(v7^v11, -24)
+	v3 = add(v3, v7)
+	v15 = bits.RotateLeft64(v15^v3, -16)
+	v11 = add(v11, v15)
+	v7 = bits.RotateLeft64(v7^v11, -63)
+	v0 = add(v0, v5)
+	v15 = bits.RotateLeft64(v15^v0, -32)
+	v10 = add(v10, v15)
+	v5 = bits.RotateLeft64(v5^v10, -24)
+	v0 = add(v0, v5)
+	v15 = bits.RotateLeft64(v15^v0, -16)
+	v10 = add(v10, v15)
+	v5 = bits.RotateLeft64(v5^v10, -63)
+	v1 = add(v1, v6)
+	v12 = bits.RotateLeft64(v12^v1, -32)
+	v11 = add(v11, v12)
+	v6 = bits.RotateLeft64(v6^v11, -24)
+	v1 = add(v1, v6)
+	v12 = bits.RotateLeft64(v12^v1, -16)
+	v11 = add(v11, v12)
+	v6 = bits.RotateLeft64(v6^v11, -63)
+	v2 = add(v2, v7)
+	v13 = bits.RotateLeft64(v13^v2, -32)
+	v8 = add(v8, v13)
+	v7 = bits.RotateLeft64(v7^v8, -24)
+	v2 = add(v2, v7)
+	v13 = bits.RotateLeft64(v13^v2, -16)
+	v8 = add(v8, v13)
+	v7 = bits.RotateLeft64(v7^v8, -63)
+	v3 = add(v3, v4)
+	v14 = bits.RotateLeft64(v14^v3, -32)
+	v9 = add(v9, v14)
+	v4 = bits.RotateLeft64(v4^v9, -24)
+	v3 = add(v3, v4)
+	v14 = bits.RotateLeft64(v14^v3, -16)
+	v9 = add(v9, v14)
+	v4 = bits.RotateLeft64(v4^v9, -63)
+	block[start] = v0
+	block[start+1] = v1
+	block[start+1*stride] = v2
+	block[start+1*stride+1] = v3
+	block[start+2*stride] = v4
+	block[start+2*stride+1] = v5
+	block[start+3*stride] = v6
+	block[start+3*stride+1] = v7
+	block[start+4*stride] = v8
+	block[start+4*stride+1] = v9
+	block[start+5*stride] = v10
+	block[start+5*stride+1] = v11
+	block[start+6*stride] = v12
+	block[start+6*stride+1] = v13
+	block[start+7*stride] = v14
+	block[start+7*stride+1] = v15
+}
+
+// add is the addition of P: BLAKE2b's, with twice the product of the
+// low halves added, which costs hardware made for guessing as much as
+// it costs a processor.
+func add(x u64, y u64) u64 {
+	product := u64(u32(x)) * u64(u32(y)) // of 32 bits by 32, which a processor does in one step
+	return x + y + product + product
+}

@@ -1,0 +1,132 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import "crypto/secret"
+
+// laneBytes is how many bytes a lane of the state is.
+const laneBytes = 8
+
+// stateBytes is how many bytes the state is, its twenty-five lanes.
+const stateBytes = 200
+
+// byteBits is how many bits a byte is.
+const byteBits = 8
+
+// hashSuffix is the bits that follow the message of a hash, 01, and the
+// first bit of the padding after them, FIPS 202 section B.2.
+const hashSuffix byte = 0x06
+
+// outputSuffix is those that follow the message of a SHAKE, 1111, and the
+// first bit of its padding, so that no hash is an output of a SHAKE.
+const outputSuffix byte = 0x1f
+
+// paddingEnd is the last bit of the padding, in the last byte of a
+// block.
+const paddingEnd byte = 0x80
+
+// A sponge is the construction the hashes of FIPS 202 are one with,
+// section 4: a message is mixed into the first rate bytes of the state,
+// which is permuted each time they are full, and the output read from
+// there the same way. The rest of the state, never written to nor read
+// from outside, is what its strength comes of.
+struct sponge impl Clone, Drop {
+	lanes  [25]u64
+	rate   int     // how many bytes are mixed in, or read, between permutations
+	at     int     // how many of them have been since the last
+	suffix byte
+}
+
+// Clone returns a copy, which goes on from the same place.
+func (s ref sponge) Clone() sponge {
+	return sponge{lanes: s.lanes, rate: s.rate, at: s.at, suffix: s.suffix}
+}
+
+// Drop wipes the state, which may be of a secret.
+func (s mut sponge) Drop() {
+	secret.Zeroize(mut s.lanes[:])
+}
+
+// absorb mixes data into the state. Whole lanes are mixed a word at a
+// time.
+func (s mut sponge) absorb(data ref []byte) {
+	var from = 0
+	for from < len(data) {
+		if s.at%laneBytes == 0 && len(data)-from >= laneBytes {
+			end := from + min(s.rate-s.at, (len(data)-from)/laneBytes*laneBytes)
+			for from < end {
+				s.lanes[s.at/laneBytes] ^= laneAt(data, from)
+				from += laneBytes
+				s.at += laneBytes
+			}
+		} else {
+			s.mix(s.at, data[from])
+			from++
+			s.at++
+		}
+
+		if s.at == s.rate {
+			permute(mut s.lanes)
+			s.at = 0
+		}
+	}
+}
+
+// end ends the message: the suffix and the padding fill its last block,
+// and the state is made ready to be read from.
+func (s mut sponge) end() {
+	s.mix(s.at, s.suffix)
+	s.mix(s.rate-1, paddingEnd)
+	permute(mut s.lanes)
+	s.at = 0
+}
+
+// squeeze fills output with the next bytes of the output.
+func (s mut sponge) squeeze(output mut []byte) {
+	for i := 0; i < len(*output); i++ {
+		if s.at == s.rate {
+			permute(mut s.lanes)
+			s.at = 0
+		}
+
+		output[i] = byte(s.lanes[s.at/laneBytes] >> u64(byteBits*(s.at%laneBytes)))
+		s.at++
+	}
+}
+
+// hash ends the message and returns the first N bytes of the output,
+// which is never longer than a block.
+func (s mut sponge) hash<N: int>() [N]byte {
+	s.end()
+	var hash [N]byte
+	for i := 0; i < N; i++ {
+		hash[i] = byte(s.lanes[i/laneBytes] >> u64(byteBits*(i%laneBytes)))
+	}
+
+	return hash
+}
+
+// mix exclusive-ors value into byte at of the state.
+func (s mut sponge) mix(at int, value byte) {
+	s.lanes[at/laneBytes] ^= u64(value) << u64(byteBits*(at%laneBytes))
+}
+
+// newSponge returns a sponge nothing was mixed into.
+func newSponge(rate int, suffix byte) sponge {
+	return sponge{lanes: [25]u64{}, rate: rate, at: 0, suffix: suffix}
+}
+
+// rateOf returns the rate of the function whose strength against a
+// message of a given hash is strength bytes: the state less twice that
+// many.
+func rateOf(strength int) int {
+	return stateBytes - 2*strength
+}
+
+// laneAt returns the lane of data that starts at byte at, its least
+// significant byte first.
+func laneAt(data ref []byte, at int) u64 {
+	return u64(data[at]) | u64(data[at+1])<<8 | u64(data[at+2])<<16 | u64(data[at+3])<<24 | u64(data[at+4])<<32 | u64(data[at+5])<<40 | u64(data[at+6])<<48 | u64(data[at+7])<<56
+}

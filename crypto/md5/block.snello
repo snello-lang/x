@@ -1,0 +1,104 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package md5
+
+import "math/bits"
+
+// initial is the words MD5 starts with, RFC 1321 section 3.3.
+var initial = [4]u32{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476}
+
+// roundConstants is the constant of each step, section 3.4: the whole
+// part of 4294967296 times the absolute sine of 1 to 64 radians.
+var roundConstants = [64]u32{
+	0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+	0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+	0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+	0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+	0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+	0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+	0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+	0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+}
+
+// compress hashes the blocks of data into hash, the hash value so far,
+// as RFC 1321 section 3.4 has each hashed: four rounds of sixteen
+// steps, each round with its own function and its own order of the
+// block's words. What is past the last whole block is not read.
+func compress(hash mut [4]u32, data ref []byte) {
+	var words [16]u32
+	for start := 0; start+BlockSize <= len(data); start += BlockSize {
+		block := data[start : start+BlockSize]
+		for t := 0; t < 16; t++ {
+			words[t] = wordAt(block, t*wordBytes)
+		}
+
+		var a = hash[0]
+		var b = hash[1]
+		var c = hash[2]
+		var d = hash[3]
+		for t := 0; t < 16; t += 4 {
+			a = b + bits.RotateLeft32(a+first(b, c, d)+roundConstants[t]+words[t], 7)
+			d = a + bits.RotateLeft32(d+first(a, b, c)+roundConstants[t+1]+words[t+1], 12)
+			c = d + bits.RotateLeft32(c+first(d, a, b)+roundConstants[t+2]+words[t+2], 17)
+			b = c + bits.RotateLeft32(b+first(c, d, a)+roundConstants[t+3]+words[t+3], 22)
+		}
+
+		for t := 0; t < 16; t += 4 {
+			a = b + bits.RotateLeft32(a+second(b, c, d)+roundConstants[16+t]+words[(5*t+1)%16], 5)
+			d = a + bits.RotateLeft32(d+second(a, b, c)+roundConstants[16+t+1]+words[(5*(t+1)+1)%16], 9)
+			c = d + bits.RotateLeft32(c+second(d, a, b)+roundConstants[16+t+2]+words[(5*(t+2)+1)%16], 14)
+			b = c + bits.RotateLeft32(b+second(c, d, a)+roundConstants[16+t+3]+words[(5*(t+3)+1)%16], 20)
+		}
+
+		for t := 0; t < 16; t += 4 {
+			a = b + bits.RotateLeft32(a+third(b, c, d)+roundConstants[32+t]+words[(3*t+5)%16], 4)
+			d = a + bits.RotateLeft32(d+third(a, b, c)+roundConstants[32+t+1]+words[(3*(t+1)+5)%16], 11)
+			c = d + bits.RotateLeft32(c+third(d, a, b)+roundConstants[32+t+2]+words[(3*(t+2)+5)%16], 16)
+			b = c + bits.RotateLeft32(b+third(c, d, a)+roundConstants[32+t+3]+words[(3*(t+3)+5)%16], 23)
+		}
+
+		for t := 0; t < 16; t += 4 {
+			a = b + bits.RotateLeft32(a+fourth(b, c, d)+roundConstants[48+t]+words[7*t%16], 6)
+			d = a + bits.RotateLeft32(d+fourth(a, b, c)+roundConstants[48+t+1]+words[7*(t+1)%16], 10)
+			c = d + bits.RotateLeft32(c+fourth(d, a, b)+roundConstants[48+t+2]+words[7*(t+2)%16], 15)
+			b = c + bits.RotateLeft32(b+fourth(c, d, a)+roundConstants[48+t+3]+words[7*(t+3)%16], 21)
+		}
+
+		hash[0] += a
+		hash[1] += b
+		hash[2] += c
+		hash[3] += d
+	}
+}
+
+// wordAt returns the word of data that starts at byte at, its least
+// significant byte first, as MD5 reads a message.
+func wordAt(data ref []byte, at int) u32 {
+	return u32(data[at]) | u32(data[at+1])<<8 | u32(data[at+2])<<16 | u32(data[at+3])<<24
+}
+
+// first is the function of the first round, F of section 3.4: each bit is
+// y's where x has a one and z's where it has a zero.
+func first(x u32, y u32, z u32) u32 {
+	return z ^ (x & (y ^ z))
+}
+
+// second is that of the second round, G: each bit is x's where z has a
+// one and y's where it has a zero.
+func second(x u32, y u32, z u32) u32 {
+	return y ^ (z & (x ^ y))
+}
+
+// third is that of the third round, H: each bit is a one where an odd
+// number of the three words have one.
+func third(x u32, y u32, z u32) u32 {
+	return x ^ y ^ z
+}
+
+// fourth is that of the fourth round, I: y's bit, turned where x has a
+// one or z has a zero.
+func fourth(x u32, y u32, z u32) u32 {
+	return y ^ (x | ^z)
+}

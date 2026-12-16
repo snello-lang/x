@@ -1,0 +1,126 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package scrypt makes a key of a password, as RFC 7914 defines scrypt:
+// a function that needs memory as well as time, so that guessing many
+// passwords at once on hardware made for it costs as much more as the
+// memory does.
+//
+//	salt := make([]byte, 16)
+//	rand.Read(mut salt)?
+//	key := scrypt.Key(password.Bytes(), ref salt, scrypt.Parameters{}, 32)?
+//
+// It is here for what names it. A password kept today is
+// x/crypto/argon2's, which RFC 9106 defines for it; and
+// x/crypto/pbkdf2's where a standard asks for that.
+//
+// The salt is random bytes of crypto/rand, new for each password, 16 of
+// them or more. The salt and the parameters are kept beside the key,
+// since each use needs the same; the key is checked with
+// crypto/subtle's EqualBytes. Parameters that come from outside the
+// program are held to a bound of its own before they come here, since
+// they choose how much memory and time are spent.
+//
+// A key once begun is made to its end: neither a deadline nor a
+// cancelled task cuts it short.
+//
+// Which memory is read depends on the password, RFC 7914 section 1, so
+// one who shares the processor and watches its cache may learn of it,
+// where the first half of Argon2id's first pass keeps that from them.
+package scrypt
+
+import (
+	"crypto/secret"
+
+	"crypto/pbkdf2"
+	"crypto/sha256"
+)
+
+// blockBytes is how many bytes of a block R counts.
+const blockBytes = 128
+
+// mostMemory is the most memory a key is made with, 4 GiB: past it the
+// system is likelier to end the program than to give it.
+const mostMemory = 4294967296
+
+// workBlocks is how many blocks the mixing works in, beside the N of its
+// memory and the P it mixes.
+const workBlocks = 3
+
+// nBits is how many bits N may have for each R, RFC 7914 section 2,
+// which has it below 2 to the power 128 times R over 8.
+const nBits = 16
+
+// wideBlock is the R from which that is more than an N here can be.
+const wideBlock = 4
+
+// mostBlocks is the bound RFC 7914 section 6 has on R times P.
+const mostBlocks = 1073741824
+
+// mostHashes is the most hashes long a key may be, RFC 7914 section 2.
+const mostHashes = 4294967295
+
+// Parameters are what a key costs to make, RFC 7914 section 2: 128
+// times N times R bytes of memory, written and then read P times over.
+// The defaults are those OWASP asks for a password kept today: 128 MiB.
+struct Parameters impl Copy, Clone, Eq {
+	N int = 131072 // how many blocks of memory, a power of 2
+	R int = 8      // how large a block is, in pieces of 128 bytes
+	P int = 1      // how many times the work is done, one after another
+}
+
+// An Error says what of the parameters or the length cannot be.
+enum Error impl Error, Copy, Clone, Eq {
+	// Cost is an N that is no power of 2 above 1, or that is too large for
+	// its R: 65,536 or more for an R of 1.
+	Cost
+	// Blocks is an R or a P below 1, or the two of them a product past
+	// 1,073,741,823.
+	Blocks
+	// Memory is parameters that ask for more than 4 GiB.
+	Memory
+	// Length is a length of key below 1, or past 4,294,967,295 hashes.
+	Length
+}
+
+// Error returns what is wrong.
+func (e ref Error) Error() string {
+	return match *e {
+		Cost => "scrypt: N is not a power of 2 above 1, or is too large for R".Clone(),
+		Blocks => "scrypt: R and P are not from 1, with a product below 1073741824".Clone(),
+		Memory => "scrypt: the parameters ask for more than 4 GiB".Clone(),
+		Length => "scrypt: the key's length is not from 1 to 4294967295 hashes".Clone(),
+	}
+}
+
+// Key returns the key of length bytes that password and salt make with
+// the parameters, or an Error for what cannot be. The same four always
+// make the same key. The memory it was made with is wiped.
+func Key(password ref []byte, salt ref []byte, parameters Parameters, length int) Result<[]byte, Error> {
+	if refused := refusal(parameters) {
+		return Err(refused)
+	}
+
+	if length < 1 || (length-1)/sha256.Size >= mostHashes {
+		return Err(Length)
+	}
+
+	blocks := pbkdf2.Key<sha256.Hash256>(password, salt, 1, parameters.P*parameters.R*blockBytes) ?? return Err(Blocks)
+	secret.Do(func() { mixAll(mut blocks, parameters) })
+	key := pbkdf2.Key<sha256.Hash256>(password, ref blocks, 1, length)
+	secret.Zeroize(mut blocks)
+	return key.MapErr(func(_ pbkdf2.Error) Error { return Length })
+}
+
+// refusal returns what of the parameters cannot be, or None. It is asked
+// before memory is taken.
+func refusal(parameters Parameters) Error? {
+	n, r, p := parameters.N, parameters.R, parameters.P
+	return match {
+		r < 1 || p < 1 || r >= mostBlocks || p >= mostBlocks || r*p >= mostBlocks => Some(Blocks),
+		n < 2 || n&(n-1) != 0 || r < wideBlock && n >= 1<<(nBits*r) => Some(Cost),
+		n > mostMemory || n+p+workBlocks > mostMemory/blockBytes/r => Some(Memory),
+		_ => None,
+	}
+}

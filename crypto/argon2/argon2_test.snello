@@ -1,0 +1,99 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package argon2
+
+import (
+	"encoding/hex"
+	"expect"
+	"task"
+
+	"crypto/sha256"
+)
+
+// The Argon2id test vector of RFC 9106 section 5.3, with its secret and
+// its data.
+func TestRFC9106() {
+	key := derive(ref repeated(1, 32), ref repeated(2, 16), ref repeated(3, 8), ref repeated(4, 12), Parameters{Memory: 32, Iterations: 3, Parallelism: 4}, 32).Expect("a key")
+	expect.EqualText(ref hex.EncodeToString(ref key), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+}
+
+// Keys of many parameters and lengths, all hashed together, are what
+// another implementation makes: of one lane to five, of memory that is
+// no whole number of segments, and of keys shorter and longer than a
+// BLAKE2b.
+func TestParameters() {
+	all := sha256.New()
+	for i := 0; i < 40; i++ {
+		lanes := i%5 + 1
+		parameters := Parameters{Memory: 8*lanes + i*i*3, Iterations: i%3 + 1, Parallelism: lanes}
+		all.Write(ref Key(ref counted(i*4), ref counted(i+8), parameters, i*5+4).Expect("a key")).Ok()
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), "928ef44799166424c8882d12c761ae03e53b40feb5373832716a65253495a78b")
+}
+
+// The defaults are RFC 9106's second recommended option.
+func TestDefaults() {
+	key := Key("correct horse".Bytes(), "a salt of 16 b..".Bytes(), Parameters{}, 32).Expect("a key")
+	expect.EqualText(ref hex.EncodeToString(ref key), "b0e2d7ae832e6acc375e562fe883214ba1b596a15d7465126d07b7f66880aa51")
+}
+
+// A key is made to its end past a deadline, and is the same one.
+func TestDeadline() {
+	parameters := Parameters{Memory: 1024}
+	want := Key("password".Bytes(), "a salt".Bytes(), parameters, 32).Expect("a key")
+	_ = task.Within<()>(0, func() {
+		expect.True(task.Cancelled())
+		expect.EqualSlice(ref Key("password".Bytes(), "a salt".Bytes(), parameters, 32).Expect("a key"), ref want)
+	})
+}
+
+// Parameters and lengths RFC 9106 does not allow are refused before
+// memory is taken.
+func TestRefused() {
+	for _, memory := range []int{0, -1, 31, 4194305, 1 << 62} {
+		expect.Equal(ref refused(Parameters{Memory: memory}, 32), ref Some(Memory))
+	}
+
+	for _, iterations := range []int{0, -1, 1 << 32} {
+		expect.Equal(ref refused(Parameters{Iterations: iterations}, 32), ref Some(Iterations))
+	}
+
+	for _, lanes := range []int{0, -1, 1 << 24, 1 << 62} {
+		expect.Equal(ref refused(Parameters{Parallelism: lanes}, 32), ref Some(Parallelism))
+	}
+
+	for _, length := range []int{3, 0, -1, 1 << 32} {
+		expect.Equal(ref refused(Parameters{Memory: 32}, length), ref Some(Length))
+	}
+
+	expect.EqualText(ref Iterations.Error(), "argon2: the iterations are not from 1 to 4294967295")
+}
+
+// refused returns why no key is made.
+func refused(parameters Parameters, length int) Error? {
+	return Key("p".Bytes(), "s".Bytes(), parameters, length).Err()
+}
+
+// repeated returns count bytes of value.
+func repeated(value byte, count int) []byte {
+	bytes := make([]byte, count)
+	for i := 0; i < count; i++ {
+		bytes[i] = value
+	}
+
+	return bytes
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}

@@ -1,0 +1,21 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package hkdf
+
+import (
+	"fmt"
+
+	"crypto/sha256"
+)
+
+// Two keys are made of one secret, one for each direction of a
+// connection.
+func ExampleKey() {
+	shared, salt := "what a key agreement gave".Bytes(), "a random salt".Bytes()
+	client := Key<sha256.Hash256>(shared, salt, "from client".Bytes(), 32) ?? return
+	server := Key<sha256.Hash256>(shared, salt, "from server".Bytes(), 32) ?? return
+	fmt.Println(len(client), len(server), client.Equal(ref server))
+	// Output: 32 32 false
+}

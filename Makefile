@@ -39,6 +39,13 @@
 # removed when the tests end; the volume x-test-postgres-cache keeps
 # the builds' caches.
 #
+# make test-crypto checks x/crypto from outside in a container of
+# SNELLO_IMAGE, as CI does on its runners: against OpenSSL on random
+# questions, under valgrind for a branch or an address that depends on a
+# secret, and for a key left in memory. CHECKS names some of them alone,
+# and timing, which measures whether the time taken tells of a secret and
+# which CI does not run (make test-crypto CHECKS=timing).
+#
 # make examples builds and runs each program of _examples, a module of
 # its own that uses x's packages as a program does, and holds what each
 # prints to its expected.txt. make generate runs each package's
@@ -57,6 +64,7 @@ XML_SUITE_URL = https://www.w3.org/XML/Test/xmlts20130923.tar.gz
 XML_SUITE_SHA256 = 9b61db9f5dbffa545f4b8d78422167083a8568c59bd1129f94138f936cf6fc1f
 POSTGRES_VERSION ?= 17
 POSTGRES_TEST = x-test-postgres
+CHECKS ?=
 SNELLO_SOURCE ?= ../snello
 SNELLO_IMAGE ?= snello-dev
 GENERATED = $(sort $(patsubst ./%/generate,%,$(shell find . -path '*/generate' -type d -not -path './.git/*')))
@@ -64,7 +72,7 @@ GENERATED = $(sort $(patsubst ./%/generate,%,$(shell find . -path '*/generate' -
 PACKAGES = $(shell find . -name '*.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 TESTED = $(shell find . -name '*_test.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 
-.PHONY: test test-postgres check fmt examples generate bench bench-http bench-silesia xml-suite release-prepare release-dry-run
+.PHONY: test test-postgres test-crypto check fmt examples generate bench bench-http bench-silesia xml-suite release-prepare release-dry-run
 
 test:
 	@status=0; suite=""; if [ -f "$(XML_SUITE)/xmlconf.xml" ]; then suite="$(XML_SUITE)"; fi; \
@@ -94,6 +102,12 @@ test-postgres:
 		$(SNELLO_IMAGE) sh -c 'cd /snello && go build -buildvcs=false -o /cache/bin/snello ./cmd/snello && cd /x && \
 			status=0; /cache/bin/snello test -v ./sql/... > /cache/sql.txt 2>&1 || status=1; cat /cache/sql.txt; \
 			if grep -q -- "--- SKIP" /cache/sql.txt; then echo "a test skipped: its server was not reached"; status=1; fi; exit $$status'
+
+test-crypto:
+	docker run --rm --memory 4g -v "$(CURDIR)":/x -v "$(abspath $(SNELLO_SOURCE))":/snello:ro \
+		-v x-test-crypto-cache:/cache -e HOME=/cache -e GOCACHE=/cache/go -e ASKED -e SEED \
+		$(SNELLO_IMAGE) sh -c 'cd /snello && go build -buildvcs=false -o /cache/bin/snello ./cmd/snello && \
+			SNELLO=/cache/bin/snello sh /x/.github/ci/crypto/run.sh $(CHECKS)'
 
 xml-suite:
 	@set -e; directory="$$(dirname "$(XML_SUITE)")"; mkdir -p "$$directory"; cd "$$directory"; \

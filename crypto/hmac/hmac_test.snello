@@ -6,12 +6,63 @@ package hmac
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"expect"
+	"fmt"
+	"os"
 
+	"crypto/blake2b"
 	"crypto/digest"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 )
+
+// wycheproof is where Wycheproof's vectors are, from this package.
+const wycheproof = "../testdata/wycheproof/"
+
+// acvp is where NIST's ACVP cases are, from this package.
+const acvp = "../testdata/acvp/"
+
+// A suite is a file of Wycheproof's for HMAC with one hash.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteGroup is cases whose codes are of one length.
+struct suiteGroup impl Reflect {
+	tests []suiteCase
+}
+
+// A suiteCase is a message and its code, in hexadecimal, or the first
+// half of it. Its result is valid, or invalid for a code that is not the
+// message's.
+struct suiteCase impl Reflect {
+	tcId   int
+	key    string
+	msg    string
+	tag    string
+	result string
+}
+
+// An acvpSuite is a file of NIST's for HMAC with one hash.
+struct acvpSuite impl Reflect {
+	testGroups []acvpGroup
+}
+
+// An acvpGroup is a group of cases.
+struct acvpGroup impl Reflect {
+	tests []acvpCase
+}
+
+// An acvpCase is a message and the first bytes of its code, in
+// hexadecimal.
+struct acvpCase impl Reflect {
+	tcId int
+	key  string
+	msg  string
+	mac  string
+}
 
 // An rfcCase is a test case of RFC 4231: its key, its message, and the
 // codes of SHA-224, SHA-256, SHA-384 and SHA-512.
@@ -162,6 +213,49 @@ func TestVerify() {
 	expect.False(Verify<sha256.Hash256>(ref repeated(2, 32), message, ref code))
 }
 
+// Every case of Wycheproof's for each hash: a valid code, or half of one,
+// is what Sum begins with, and an invalid one is not; and Verify takes
+// the valid codes that are whole and nothing else.
+func TestWycheproof() {
+	expectSuite<sha256.Hash224>("hmac_sha224_test.json", 172)
+	expectSuite<sha256.Hash256>("hmac_sha256_test.json", 174)
+	expectSuite<sha512.Hash384>("hmac_sha384_test.json", 174)
+	expectSuite<sha512.Hash512>("hmac_sha512_test.json", 174)
+	expectSuite<sha512.Hash512_224>("hmac_sha512_224_test.json", 173)
+	expectSuite<sha512.Hash512_256>("hmac_sha512_256_test.json", 175)
+	expectSuite<sha3.Hash224>("hmac_sha3_224_test.json", 172)
+	expectSuite<sha3.Hash256>("hmac_sha3_256_test.json", 174)
+	expectSuite<sha3.Hash384>("hmac_sha3_384_test.json", 174)
+	expectSuite<sha3.Hash512>("hmac_sha3_512_test.json", 174)
+}
+
+// Every case of NIST's for each hash, 150 of them: codes cut short, of
+// keys and messages of many lengths.
+func TestACVP() {
+	expectACVP<sha256.Hash224>("HMAC-SHA2-224-2.0.json")
+	expectACVP<sha256.Hash256>("HMAC-SHA2-256-2.0.json")
+	expectACVP<sha512.Hash384>("HMAC-SHA2-384-2.0.json")
+	expectACVP<sha512.Hash512>("HMAC-SHA2-512-2.0.json")
+	expectACVP<sha512.Hash512_224>("HMAC-SHA2-512-224-2.0.json")
+	expectACVP<sha512.Hash512_256>("HMAC-SHA2-512-256-2.0.json")
+	expectACVP<sha3.Hash224>("HMAC-SHA3-224-2.0.json")
+	expectACVP<sha3.Hash256>("HMAC-SHA3-256-2.0.json")
+	expectACVP<sha3.Hash384>("HMAC-SHA3-384-2.0.json")
+	expectACVP<sha3.Hash512>("HMAC-SHA3-512-2.0.json")
+}
+
+// The codes of the hashes RFC 4231 has none for, SHA-3's and BLAKE2b's,
+// under keys of every length to past the longest block, all hashed
+// together, are what another implementation makes.
+func TestOtherHashes() {
+	expectSweep<sha3.Hash224>("7c59ba08ffa1315bb15c1e57aa46b6c1f6b6e0876c10dec7dc90857c66f869c5")
+	expectSweep<sha3.Hash256>("a107ec03670b162aff9fa4b83d8ba3721689f3c3420165d948d451dee34b1e32")
+	expectSweep<sha3.Hash384>("f552e0d47cb1fd1670782cb49cd02790f777cf3758526448996dec469eb3a743")
+	expectSweep<sha3.Hash512>("ae83ba10f87b902e7ece77cd5ee14f54900ec0c19bf56ea4ceed8e93ab841ba2")
+	expectSweep<blake2b.Hash512>("d91ee58d36dcc1a73a1d506cf0f17347c765b5aae2c34ca79ed65792323fc5ed")
+	expectSweep<blake2b.Hash256>("b4755d5a31fafd9374d22469c8060e63263834c672a1d94ac4883ef8007e84db")
+}
+
 // Reset begins another message under the same key, a clone goes its own
 // way, and Finish gives what Sum does.
 func TestReset() {
@@ -178,6 +272,60 @@ func TestReset() {
 	copied.Finish(mut ended)
 	expect.Equal(ended[0], 9)
 	expect.EqualSlice(ref ended[1:].Clone(), ref Sum<sha512.Hash512>(ref key, "first".Bytes()))
+}
+
+// expectSuite runs the cases of a file for D, which are count.
+func expectSuite<D: digest.Digest>(name ref string, count int) {
+	text := os.ReadToString(ref (wycheproof + name)).Expect("Wycheproof's file")
+	file := json.Unmarshal<suite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			key := hex.DecodeString(ref example.key).Expect("hexadecimal")
+			message := hex.DecodeString(ref example.msg).Expect("hexadecimal")
+			code := hex.DecodeString(ref example.tag).Expect("hexadecimal")
+			valid := example.result == "valid"
+			begins := hex.EncodeToString(ref Sum<D>(ref key, ref message)).HasPrefix(ref example.tag)
+			if begins != valid || Verify<D>(ref key, ref message, ref code) != (valid && len(code) == D.Size()) {
+				expect.Fail(ref fmt.Sprintf("%s, case %d is not %s", name, example.tcId, example.result))
+			}
+		}
+	}
+
+	expect.Equal(ran, count)
+}
+
+// expectACVP runs the 150 cases of a file of NIST's for D.
+func expectACVP<D: digest.Digest>(name ref string) {
+	text := os.ReadToString(ref (acvp + name)).Expect("NIST's file")
+	file := json.Unmarshal<acvpSuite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			key := hex.DecodeString(ref example.key).Expect("hexadecimal")
+			message := hex.DecodeString(ref example.msg).Expect("hexadecimal")
+			want := hex.DecodeString(ref example.mac).Expect("hexadecimal")
+			if len(want) == 0 || !hex.EncodeToString(ref Sum<D>(ref key, ref message)).HasPrefix(ref hex.EncodeToString(ref want)) {
+				expect.Fail(ref fmt.Sprintf("%s, case %d is another code", name, example.tcId))
+			}
+		}
+	}
+
+	expect.Equal(ran, 150)
+}
+
+// expectSweep checks the SHA-256 of the codes of one message under a key
+// of each length.
+func expectSweep<D: digest.Digest>(want ref string) {
+	all := sha256.New()
+	for length := 0; length < 160; length++ {
+		all.Write(ref Sum<D>(ref counted(length), "a message".Bytes())).Ok()
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), want)
 }
 
 // repeated returns count bytes of value.

@@ -1,0 +1,76 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package scrypt
+
+import (
+	"encoding/hex"
+	"expect"
+
+	"crypto/sha256"
+)
+
+// The test vectors of RFC 7914 section 12, but the last, which takes a
+// gibibyte.
+func TestRFC7914() {
+	expectKey("", "", Parameters{N: 16, R: 1, P: 1}, "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906")
+	expectKey("password", "NaCl", Parameters{N: 1024, R: 8, P: 16}, "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640")
+	expectKey("pleaseletmein", "SodiumChloride", Parameters{N: 16384, R: 8, P: 1}, "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887")
+}
+
+// Keys of many parameters and lengths, all hashed together, are what
+// another implementation makes.
+func TestParameters() {
+	all := sha256.New()
+	for i := 0; i < 40; i++ {
+		all.Write(ref Key(ref counted(i*5), ref counted(i+8), Parameters{N: 2 << (i % 8), R: i%5 + 1, P: i%3 + 1}, i*7+1).Expect("a key")).Ok()
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), "dd2131dee6eeec3488525336ad66f6d53cca9a26c837e7bb2e4ac8352d1ca5cb")
+}
+
+// Parameters and lengths that cannot be are refused before memory is
+// taken.
+func TestRefused() {
+	for _, n := range []int{0, 1, 3, 1000, -2} {
+		expect.Equal(ref refused(Parameters{N: n}, 32), ref Some(Cost))
+	}
+
+	for _, parameters := range []Parameters{Parameters{R: 0}, Parameters{P: 0}, Parameters{N: 2, R: 1 << 15, P: 1 << 15}, Parameters{N: 2, R: 1 << 62, P: 4}} {
+		expect.Equal(ref refused(parameters, 32), ref Some(Blocks))
+	}
+
+	expect.Equal(ref refused(Parameters{N: 65536, R: 1}, 32), ref Some(Cost))
+	expect.True(refused(Parameters{N: 32768, R: 1}, 32).IsNone())
+	expect.True(refused(Parameters{N: 65536, R: 2}, 32).IsNone())
+	expect.Equal(ref refused(Parameters{N: 2, R: 1 << 24, P: 2}, 32), ref Some(Memory))
+	expect.Equal(ref refused(Parameters{N: 2, R: 1 << 23, P: 2}, 32), ref Some(Memory)) // which counts the blocks it works in
+	expect.Equal(ref refused(Parameters{N: 1 << 40}, 32), ref Some(Memory))
+	expect.Equal(ref refused(Parameters{N: 1 << 62}, 32), ref Some(Memory))
+	expect.Equal(ref refused(Parameters{N: 2, R: 1, P: 1 << 29}, 32), ref Some(Memory))
+	expect.Equal(ref refused(Parameters{N: 2}, 0), ref Some(Length))
+	expect.Equal(ref refused(Parameters{N: 2}, 1<<62), ref Some(Length))
+	expect.EqualText(ref Cost.Error(), "scrypt: N is not a power of 2 above 1, or is too large for R")
+}
+
+// refused returns why no key is made.
+func refused(parameters Parameters, length int) Error? {
+	return Key("p".Bytes(), "s".Bytes(), parameters, length).Err()
+}
+
+// expectKey checks the key of 64 bytes of a password and a salt.
+func expectKey(password ref string, salt ref string, parameters Parameters, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(ref Key(password.Bytes(), salt.Bytes(), parameters, 64).Expect("a key")), want)
+}
+
+// counted returns length bytes, each telling of its place and of length.
+func counted(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + length)
+	}
+
+	return bytes
+}

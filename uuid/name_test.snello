@@ -1,0 +1,35 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import "expect"
+
+// The UUIDs of a name are RFC 9562's, appendices A.2 and A.4, and those
+// another implementation makes in the other namespaces.
+func TestNamed() {
+	name := "www.example.com".Bytes()
+	expect.EqualText(ref NewV3(NamespaceDNS, name).String(), "5df41881-3aed-3515-88a7-2f4a814cf09e")
+	expect.EqualText(ref NewV5(NamespaceDNS, name).String(), "2ed6657d-e927-568b-95e1-2665a8aea6a2")
+	expect.EqualText(ref NewV3(NamespaceURL, "caffè".Bytes()).String(), "56665658-7a04-377d-9f94-9c83bd4ccf9c")
+	expect.EqualText(ref NewV5(NamespaceURL, "caffè".Bytes()).String(), "cc264e7a-08fc-55be-9736-0e65b08f709d")
+	expect.EqualText(ref NewV3(NamespaceOID, "caffè".Bytes()).String(), "882be3e9-7070-3ca7-9dcc-ef2014d48e7b")
+	expect.EqualText(ref NewV5(NamespaceOID, "caffè".Bytes()).String(), "be5273e5-2aa7-50e0-bc1d-c3ca637895dd")
+	expect.EqualText(ref NewV3(NamespaceX500, "caffè".Bytes()).String(), "2b31e8f2-eeca-3a82-b8a9-66f0cc232b3b")
+	expect.EqualText(ref NewV5(NamespaceX500, "caffè".Bytes()).String(), "0ef34633-84b9-593e-b238-696b345cf9a6")
+	expect.EqualText(ref NewV5(Nil, "".Bytes()).String(), "e129f27c-5103-5c5c-844b-cdf0a15e160d")
+}
+
+// They say their version and variant, whatever the hash, and two names
+// or two namespaces are two UUIDs.
+func TestNamedVersions() {
+	for i := 0; i < 64; i++ {
+		name := []byte{byte(i)}
+		third, fifth := NewV3(NamespaceOID, ref name), NewV5(NamespaceOID, ref name)
+		expect.Equal(third.Version(), 3)
+		expect.Equal(fifth.Version(), 5)
+		expect.True(third.Variant() == RFC4122 && fifth.Variant() == RFC4122)
+		expect.False(fifth == NewV5(NamespaceOID, ref []byte{byte(i + 1)}) || fifth == NewV5(NamespaceURL, ref name))
+	}
+}

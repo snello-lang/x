@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"strconv"
 
+	"crypto/md5"
 	"sql"
 )
 
@@ -167,11 +168,16 @@ func sendPassword(conn mut Conn, text ref string) Result<(), sql.Error> {
 // hexadecimal MD5 of the hexadecimal MD5 of the password then the user,
 // then the salt.
 func md5Password(password ref string, user ref string, salt ref []byte) string {
-	var inner = password.Bytes().Clone()
-	inner.Extend(user.Bytes())
-	var outer = hex.EncodeToString(ref md5Sum(ref inner)).Bytes().Clone()
-	outer.Extend(salt.Clone())
-	return md5Prefix + hex.EncodeToString(ref md5Sum(ref outer))
+	inner := md5.New()
+	inner.Write(password.Bytes()).Ok()
+	inner.Write(user.Bytes()).Ok()
+	kept := inner.Sum() // what the server keeps, in hexadecimal
+
+	outer := md5.New()
+	outer.Write(hex.EncodeToString(ref kept[:]).Bytes()).Ok()
+	outer.Write(salt).Ok()
+	answer := outer.Sum()
+	return md5Prefix + hex.EncodeToString(ref answer[:])
 }
 
 // refusedLogin returns the failure of a login require_auth does not take.

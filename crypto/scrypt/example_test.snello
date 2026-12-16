@@ -1,0 +1,17 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package scrypt
+
+import (
+	"encoding/hex"
+	"fmt"
+)
+
+// A key of 16 bytes, of RFC 7914's third example.
+func ExampleKey() {
+	key := Key("pleaseletmein".Bytes(), "SodiumChloride".Bytes(), Parameters{N: 16384}, 16) ?? return
+	fmt.Println(hex.EncodeToString(ref key))
+	// Output: 7023bdcb3afd7348461c06cd81fd38eb
+}

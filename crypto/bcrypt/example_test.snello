@@ -1,0 +1,20 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bcrypt
+
+import "fmt"
+
+// A password is checked by the hash kept of it, and a text that is no
+// hash is told of.
+func ExampleVerify() {
+	stored := "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"
+	fmt.Println(Verify(stored, "U*U".Bytes()))
+	fmt.Println(Verify(stored, "U*V".Bytes()))
+	fmt.Println(Verify("plain text", "U*U".Bytes()))
+	// Output:
+	// Ok(true)
+	// Ok(false)
+	// Err("bcrypt: the text is no bcrypt hash")
+}

@@ -1,0 +1,132 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command compare answers the questions of compare.py on its standard
+// input, a function and what it is given on a line, in hexadecimal with
+// - for nothing, and writes each answer on a line.
+package main
+
+import (
+	"bufio"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+
+	"x/crypto/aead"
+	"x/crypto/argon2"
+	"x/crypto/bcrypt"
+	"x/crypto/blake2b"
+	"x/crypto/digest"
+	"x/crypto/hkdf"
+	"x/crypto/hmac"
+	"x/crypto/md5"
+	"x/crypto/pbkdf2"
+	"x/crypto/scrypt"
+	"x/crypto/sha1"
+	"x/crypto/sha256"
+	"x/crypto/sha3"
+	"x/crypto/sha512"
+)
+
+// longestLine is the most bytes a question may be.
+const longestLine = 1048576
+
+func main() {
+	input := os.Stdin()
+	questions := bufio.NewScanner(mut input)
+	questions.Buffer(longestLine)
+	for questions.Scan() {
+		question := questions.Text()
+		parts := question.Split(" ")
+		fmt.Println(answer(ref parts))
+	}
+}
+
+// answer answers one question.
+func answer(parts ref []ref string) string {
+	name := parts[1]
+	return match {
+		parts[0] == "bcrypt" => fmt.Sprint(bcrypt.Verify(name, ref bytesOf(parts[2])) ?? false),
+		parts[0] == "scrypt" => hexOf(ref scrypt.Key(ref bytesOf(name), ref bytesOf(parts[2]), scrypt.Parameters{N: number(parts[3]), R: number(parts[4]), P: number(parts[5])}, number(parts[6])).Expect("a key")),
+		parts[0] == "argon2" => hexOf(ref argon2.Key(ref bytesOf(name), ref bytesOf(parts[2]), argon2.Parameters{Memory: number(parts[3]), Iterations: number(parts[4]), Parallelism: number(parts[5])}, number(parts[6])).Expect("a key")),
+		parts[0] == "blake2b" => {
+			hash := blake2b.New(number(name), ref bytesOf(parts[2])).Expect("a hash")
+			hash.Write(ref bytesOf(parts[3])).Ok()
+			hexOf(ref hash.Sum())
+		},
+		name == "sha1" => {
+			sum := sha1.Sum(ref bytesOf(parts[2]))
+			hexOf(ref sum[:])
+		},
+		name == "md5" => {
+			sum := md5.Sum(ref bytesOf(parts[2]))
+			hexOf(ref sum[:])
+		},
+		name == "shake128" => hexOf(ref sha3.SumSHAKE128(ref bytesOf(parts[2]), number(parts[3]))),
+		name == "shake256" => hexOf(ref sha3.SumSHAKE256(ref bytesOf(parts[2]), number(parts[3]))),
+		name == "chacha20poly1305" => sealed<aead.ChaCha20Poly1305>(parts),
+		name == "aes128gcm" => sealed<aead.AES128GCM>(parts),
+		name == "aes256gcm" => sealed<aead.AES256GCM>(parts),
+		name == "sha224" => hashed<sha256.Hash224>(parts),
+		name == "sha256" => hashed<sha256.Hash256>(parts),
+		name == "sha384" => hashed<sha512.Hash384>(parts),
+		name == "sha512" => hashed<sha512.Hash512>(parts),
+		name == "sha512_224" => hashed<sha512.Hash512_224>(parts),
+		name == "sha512_256" => hashed<sha512.Hash512_256>(parts),
+		name == "sha3_224" => hashed<sha3.Hash224>(parts),
+		name == "sha3_256" => hashed<sha3.Hash256>(parts),
+		name == "sha3_384" => hashed<sha3.Hash384>(parts),
+		name == "sha3_512" => hashed<sha3.Hash512>(parts),
+		_ => "no such function",
+	}
+}
+
+// hashed answers a question about D, or about what is built on it.
+func hashed<D: digest.Digest>(parts ref []ref string) string {
+	first := bytesOf(parts[2])
+	return match {
+		parts[0] == "hash" => { // written in two pieces
+			hash := D.New()
+			hash.Write(first[:len(first)/3]).Ok()
+			hash.Write(first[len(first)/3:]).Ok()
+			sum := []byte{}
+			hash.Finish(mut sum)
+			hexOf(ref sum)
+		},
+		parts[0] == "hmac" => hexOf(ref hmac.Sum<D>(ref first, ref bytesOf(parts[3]))),
+		parts[0] == "hkdf" => hexOf(ref hkdf.Key<D>(ref first, ref bytesOf(parts[3]), ref bytesOf(parts[4]), number(parts[5])).Expect("a key")),
+		_ => hexOf(ref pbkdf2.Key<D>(ref first, ref bytesOf(parts[3]), number(parts[4]), number(parts[5])).Expect("a key")),
+	}
+}
+
+// sealed answers a question about C: what it seals, or what opens.
+func sealed<C: aead.AEAD>(parts ref []ref string) string {
+	var nonce [aead.NonceSize]byte
+	(mut nonce[:]).Copy(ref bytesOf(parts[3]))
+	cipher := C.New(ref bytesOf(parts[2])).Expect("a cipher")
+	additional, message := bytesOf(parts[4]), bytesOf(parts[5])
+	output := []byte{}
+	if parts[0] == "seal" {
+		cipher.SealWithNonce(mut output, ref nonce, ref message, ref additional).Expect("sealed")
+		return hexOf(ref output)
+	}
+
+	return if cipher.OpenWithNonce(mut output, ref nonce, ref message, ref additional).IsOk() { hexOf(ref output) } else { "refused" }
+}
+
+// bytesOf returns the bytes text writes.
+func bytesOf(text ref string) []byte {
+	return if text == "-" { []byte{} } else { hex.DecodeString(text).Expect("hexadecimal") }
+}
+
+// hexOf returns bytes as an answer writes them.
+func hexOf(bytes ref []byte) string {
+	return if len(bytes) == 0 { "-".Clone() } else { hex.EncodeToString(bytes) }
+}
+
+// number returns the number text writes.
+func number(text ref string) int {
+	return strconv.Atoi(text).Expect("a number")
+}

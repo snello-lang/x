@@ -1,0 +1,71 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package uuid
+
+import (
+	"crypto/md5"
+	"crypto/sha1"
+)
+
+// version3 is the version bits of a UUID made of a name's MD5, in place
+// in the first word.
+const version3 u64 = 0x3000
+
+// version5 is those of one made of its SHA-1.
+const version5 u64 = 0x5000
+
+// NamespaceDNS is the namespace of names that are domains, example.com,
+// RFC 9562 section 6.6.
+var NamespaceDNS = UUID{high: 0x6ba7_b810_9dad_11d1, low: 0x80b4_00c0_4fd4_30c8}
+
+// NamespaceURL is the namespace of names that are URLs.
+var NamespaceURL = UUID{high: 0x6ba7_b811_9dad_11d1, low: 0x80b4_00c0_4fd4_30c8}
+
+// NamespaceOID is the namespace of names that are ISO object
+// identifiers.
+var NamespaceOID = UUID{high: 0x6ba7_b812_9dad_11d1, low: 0x80b4_00c0_4fd4_30c8}
+
+// NamespaceX500 is the namespace of names that are X.500 distinguished
+// names.
+var NamespaceX500 = UUID{high: 0x6ba7_b814_9dad_11d1, low: 0x80b4_00c0_4fd4_30c8}
+
+// NewV5 returns the version 5 UUID of a name in a namespace, RFC 9562
+// section 5.5: the SHA-1 of the two, so that the same name is always
+// the same UUID, whoever makes it and wherever. A program with names of
+// its own makes a namespace for them once, with NewRandom, and keeps
+// it.
+//
+//	id := uuid.NewV5(uuid.NamespaceURL, page.Bytes())
+//
+// It is no secret and no proof: anyone who guesses the name makes the
+// same UUID, and SHA-1 is broken, so one who may choose both names can
+// make two of one UUID.
+func NewV5(namespace UUID, name ref []byte) UUID {
+	bytes := namespace.Bytes()
+	hash := sha1.New()
+	hash.Write(ref bytes[:]).Ok()
+	hash.Write(name).Ok()
+	sum := hash.Sum()
+	return namedOf(sum[:byteLength], version5)
+}
+
+// NewV3 returns the version 3 UUID of a name in a namespace, RFC 9562
+// section 5.3: as NewV5's, but of their MD5. It is for names that have
+// one already; the RFC prefers version 5 for any other.
+func NewV3(namespace UUID, name ref []byte) UUID {
+	bytes := namespace.Bytes()
+	hash := md5.New()
+	hash.Write(ref bytes[:]).Ok()
+	hash.Write(name).Ok()
+	sum := hash.Sum()
+	return namedOf(ref sum[:], version3)
+}
+
+// namedOf returns the UUID of the first 16 bytes of a hash, six of its
+// bits replaced by the version and the variant.
+func namedOf(hash ref []byte, version u64) UUID {
+	id := FromBytes(hash) ?? UUID{high: 0, low: 0} // a hash has 16 bytes or more
+	return UUID{high: id.high&^versionPlace | version, low: id.low&variantClear | variantBits}
+}
