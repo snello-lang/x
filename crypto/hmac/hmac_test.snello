@@ -21,6 +21,9 @@ import (
 // wycheproof is where Wycheproof's vectors are, from this package.
 const wycheproof = "../testdata/wycheproof/"
 
+// acvp is where NIST's ACVP cases are, from this package.
+const acvp = "../testdata/acvp/"
+
 // A suite is a file of Wycheproof's for HMAC with one hash.
 struct suite impl Reflect {
 	testGroups []suiteGroup
@@ -40,6 +43,25 @@ struct suiteCase impl Reflect {
 	msg    string
 	tag    string
 	result string
+}
+
+// An acvpSuite is a file of NIST's for HMAC with one hash.
+struct acvpSuite impl Reflect {
+	testGroups []acvpGroup
+}
+
+// An acvpGroup is a group of cases.
+struct acvpGroup impl Reflect {
+	tests []acvpCase
+}
+
+// An acvpCase is a message and the first bytes of its code, in
+// hexadecimal.
+struct acvpCase impl Reflect {
+	tcId int
+	key  string
+	msg  string
+	mac  string
 }
 
 // An rfcCase is a test case of RFC 4231: its key, its message, and the
@@ -207,6 +229,21 @@ func TestWycheproof() {
 	expectSuite<sha3.Hash512>("hmac_sha3_512_test.json", 174)
 }
 
+// Every case of NIST's for each hash, 150 of them: codes cut short, of
+// keys and messages of many lengths.
+func TestACVP() {
+	expectACVP<sha256.Hash224>("HMAC-SHA2-224-2.0.json")
+	expectACVP<sha256.Hash256>("HMAC-SHA2-256-2.0.json")
+	expectACVP<sha512.Hash384>("HMAC-SHA2-384-2.0.json")
+	expectACVP<sha512.Hash512>("HMAC-SHA2-512-2.0.json")
+	expectACVP<sha512.Hash512_224>("HMAC-SHA2-512-224-2.0.json")
+	expectACVP<sha512.Hash512_256>("HMAC-SHA2-512-256-2.0.json")
+	expectACVP<sha3.Hash224>("HMAC-SHA3-224-2.0.json")
+	expectACVP<sha3.Hash256>("HMAC-SHA3-256-2.0.json")
+	expectACVP<sha3.Hash384>("HMAC-SHA3-384-2.0.json")
+	expectACVP<sha3.Hash512>("HMAC-SHA3-512-2.0.json")
+}
+
 // The codes of the hashes RFC 4231 has none for, SHA-3's and BLAKE2b's,
 // under keys of every length to past the longest block, all hashed
 // together, are what another implementation makes.
@@ -257,6 +294,26 @@ func expectSuite<D: digest.Digest>(name ref string, count int) {
 	}
 
 	expect.Equal(ran, count)
+}
+
+// expectACVP runs the 150 cases of a file of NIST's for D.
+func expectACVP<D: digest.Digest>(name ref string) {
+	text := os.ReadToString(ref (acvp + name)).Expect("NIST's file")
+	file := json.Unmarshal<acvpSuite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			key := hex.DecodeString(ref example.key).Expect("hexadecimal")
+			message := hex.DecodeString(ref example.msg).Expect("hexadecimal")
+			want := hex.DecodeString(ref example.mac).Expect("hexadecimal")
+			if len(want) == 0 || !hex.EncodeToString(ref Sum<D>(ref key, ref message)).HasPrefix(ref hex.EncodeToString(ref want)) {
+				expect.Fail(ref fmt.Sprintf("%s, case %d is another code", name, example.tcId))
+			}
+		}
+	}
+
+	expect.Equal(ran, 150)
 }
 
 // expectSweep checks the SHA-256 of the codes of one message under a key

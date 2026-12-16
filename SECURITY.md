@@ -10,7 +10,7 @@ Snello's [security policy](https://github.com/snello-lang/snello/blob/main/SECUR
 
 ## Cryptography
 
-**`crypto` has had no independent audit,** and is not a module validated under FIPS 140-3. It is written from the standards its [design note](_designs/crypto.md) names, which also has its threat model: who a secret is protected from, and who it is not. CI holds it to the standards' test vectors, to Wycheproof's, to OpenSSL's answers on random input, and to machine code with no branch and no address that depends on a secret, on x86-64 and arm64. These find mistakes and do not show there are none. When it is audited, the report is published here, with the version that was read.
+**`crypto` has had no independent audit,** and is not a module validated under FIPS 140-3. It is written from the standards its [design note](_designs/crypto.md) names, which also has its threat model: who a secret is protected from, and who it is not. CI holds it to the standards' test vectors, to Wycheproof's and NIST's, to OpenSSL's answers on random input, and to machine code with no branch and no address that depends on a secret, on x86-64 and arm64. These find mistakes and do not show there are none. When it is audited, the report is published here, with the version that was read.
 
 ## Versions that get fixes
 

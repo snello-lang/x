@@ -20,6 +20,9 @@ import (
 // wycheproof is where Wycheproof's vectors are, from this package.
 const wycheproof = "../testdata/wycheproof/"
 
+// acvp is where NIST's ACVP cases are, from this package.
+const acvp = "../testdata/acvp/"
+
 // A suite is a file of Wycheproof's for PBKDF2 with one hash.
 struct suite impl Reflect {
 	testGroups []suiteGroup
@@ -39,6 +42,27 @@ struct suiteCase impl Reflect {
 	dkLen          int
 	dk             string
 	result         string
+}
+
+// An acvpSuite is NIST's file for PBKDF2.
+struct acvpSuite impl Reflect {
+	testGroups []acvpGroup
+}
+
+// An acvpGroup is cases over one hash.
+struct acvpGroup impl Reflect {
+	hmacAlg string
+	tests   []acvpCase
+}
+
+// An acvpCase is what a key is made of and the key, the salt and the key
+// in hexadecimal and the password as it is.
+struct acvpCase impl Reflect {
+	tcId           int
+	derivedKey     string
+	salt           string
+	password       string
+	iterationCount int
 }
 
 // RFC 7914 section 11's test vectors of PBKDF2 with HMAC-SHA-256, two
@@ -82,6 +106,25 @@ func TestWycheproof() {
 	expectSuite<sha256.Hash256>("pbkdf2_hmacsha256_test.json", 60)
 	expectSuite<sha512.Hash384>("pbkdf2_hmacsha384_test.json", 58)
 	expectSuite<sha512.Hash512>("pbkdf2_hmacsha512_test.json", 58)
+}
+
+// Every case of NIST's, which are over SHA-224.
+func TestACVP() {
+	text := os.ReadToString(acvp + "PBKDF-1.0.json").Expect("NIST's file")
+	file := json.Unmarshal<acvpSuite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		expect.EqualText(ref group.hmacAlg, "SHA2-224")
+		for _, example := range ref group.tests {
+			ran++
+			salt := hex.DecodeString(ref example.salt).Expect("hexadecimal")
+			want := hex.DecodeString(ref example.derivedKey).Expect("hexadecimal")
+			key := Key<sha256.Hash224>(example.password.Bytes(), ref salt, example.iterationCount, len(want)).Expect("a key")
+			expect.EqualSlice(ref key, ref want)
+		}
+	}
+
+	expect.Equal(ran, 50)
 }
 
 // Numbers RFC 8018 does not allow are refused.
