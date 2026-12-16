@@ -1,0 +1,29 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package pbkdf2
+
+import (
+	"crypto/subtle"
+	"fmt"
+
+	"crypto/sha256"
+)
+
+// A password is kept as the key it makes, with the salt and the
+// iterations, and checked by making it again.
+func ExampleKey() {
+	salt := "16 random bytes!".Bytes() // of crypto/rand, new for each password
+	const iterations = 1000            // 600,000 for a password kept today
+
+	kept := Key<sha256.Hash256>("correct horse".Bytes(), salt, iterations, sha256.Size) ?? return
+	for _, attempt := range []string{"correct horse", "correct house"} {
+		given := Key<sha256.Hash256>(attempt.Bytes(), salt, iterations, sha256.Size) ?? return
+		fmt.Println(subtle.EqualBytes(ref kept, ref given).Declassify())
+	}
+
+	// Output:
+	// true
+	// false
+}

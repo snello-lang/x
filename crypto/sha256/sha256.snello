@@ -1,0 +1,203 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package sha256 computes SHA-256 and SHA-224, the hashes of the SHA-2
+// family on words of 32 bits, as FIPS 180-4 defines them and RFC 6234
+// describes them.
+//
+//	sum := sha256.Sum256(ref data)
+//
+//	hash := sha256.New()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum256()
+//
+// The hash of a message names it: no one is known to have made two
+// messages of one hash, or a message of a given hash. It proves nothing
+// of who wrote the message, since anyone can hash it: that takes a key,
+// and is x/crypto/hmac's. It is far too quick to keep a password by,
+// which is x/crypto/pbkdf2's. Nor is the hash of a secret followed by a
+// message a proof of it: from that hash alone anyone can make the hash of
+// the same with more bytes after it, which HMAC is made to prevent.
+//
+// No branch is taken and no address read by a byte of the message, which
+// may be a secret: the time a hash takes tells how long it is. On an arm64
+// processor that adds some numbers faster than others, crypto/subtle's
+// WithDataIndependentTiming asks it not to. What a hash holds of its
+// message is wiped as it is dropped; what it leaves on the stack, the last
+// block among it, is wiped by calling it in crypto/secret's Do.
+package sha256
+
+import (
+	"io"
+
+	"crypto/digest"
+)
+
+// Size is how many bytes a SHA-256 is.
+const Size = 32
+
+// Size224 is how many bytes a SHA-224 is.
+const Size224 = 28
+
+// BlockSize is how many bytes both hashes take at a time.
+const BlockSize = 64
+
+// A Hash256 is the SHA-256 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is
+// read, and never held whole.
+//
+//	hash := sha256.New()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum256()
+struct Hash256 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash256.New returns the SHA-256 of no bytes, as New does, for code
+// that takes any digest.Digest.
+func Hash256.New() Hash256 {
+	return Hash256{state: newState(ref initial256)}
+}
+
+// Hash256.Size returns Size, how many bytes the hash is.
+func Hash256.Size() int {
+	return Size
+}
+
+// Hash256.BlockSize returns BlockSize, how many bytes the hash takes at
+// a time.
+func Hash256.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash256) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum256 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash256) Sum256() [Size]byte {
+	return h.state.sum<Size>()
+}
+
+// AppendSum appends what Sum256 returns to output, and changes nothing
+// else.
+func (h ref Hash256) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.finish()
+	output.Extend(hash[:Size])
+}
+
+// Finish appends what Sum256 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash256) Finish(output mut []byte) {
+	hash := h.state.finish()
+	output.Extend(hash[:Size])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash256) Reset() {
+	h.state = newState(ref initial256)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made: two messages with the same beginning hash it once.
+func (h ref Hash256) Clone() Hash256 {
+	return Hash256{state: h.state.Clone()}
+}
+
+// A Hash224 is the SHA-224 of the bytes written to it so far. It is an
+// io.Writer, so a file or the body of a request is hashed as it is
+// read, and never held whole. SHA-224 is SHA-256 from initial words of
+// its own, cut to 28 bytes.
+//
+//	hash := sha256.New224()
+//	io.Copy(mut hash, mut file)?
+//	sum := hash.Sum224()
+struct Hash224 impl digest.Digest, io.Writer, Clone {
+	state state
+}
+
+// Hash224.New returns the SHA-224 of no bytes, as New224 does, for code
+// that takes any digest.Digest.
+func Hash224.New() Hash224 {
+	return Hash224{state: newState(ref initial224)}
+}
+
+// Hash224.Size returns Size224, how many bytes the hash is.
+func Hash224.Size() int {
+	return Size224
+}
+
+// Hash224.BlockSize returns BlockSize, how many bytes the hash takes at
+// a time.
+func Hash224.BlockSize() int {
+	return BlockSize
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut Hash224) Write(data ref []byte) Result<int, io.Error> {
+	h.state.write(data)
+	return Ok(len(data))
+}
+
+// Sum224 returns the hash of the bytes written so far, and changes
+// nothing: more may be written after it.
+func (h ref Hash224) Sum224() [Size224]byte {
+	return h.state.sum<Size224>()
+}
+
+// AppendSum appends what Sum224 returns to output, and changes nothing
+// else.
+func (h ref Hash224) AppendSum(output mut []byte) {
+	ended := h.state.Clone()
+	hash := ended.finish()
+	output.Extend(hash[:Size224])
+}
+
+// Finish appends what Sum224 returns to output and ends the hash, which
+// costs less than AppendSum for one that is written to no more.
+func (h Hash224) Finish(output mut []byte) {
+	hash := h.state.finish()
+	output.Extend(hash[:Size224])
+}
+
+// Reset makes it the hash of no bytes again.
+func (h mut Hash224) Reset() {
+	h.state = newState(ref initial224)
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made: two messages with the same beginning hash it once.
+func (h ref Hash224) Clone() Hash224 {
+	return Hash224{state: h.state.Clone()}
+}
+
+// New returns the SHA-256 of no bytes, ready to be written to.
+func New() Hash256 {
+	return Hash256.New()
+}
+
+// New224 returns the SHA-224 of no bytes, ready to be written to.
+func New224() Hash224 {
+	return Hash224.New()
+}
+
+// Sum256 returns the SHA-256 of data.
+func Sum256(data ref []byte) [Size]byte {
+	hash := Hash256.New()
+	hash.state.write(data)
+	return hash.Sum256()
+}
+
+// Sum224 returns the SHA-224 of data.
+func Sum224(data ref []byte) [Size224]byte {
+	hash := Hash224.New()
+	hash.state.write(data)
+	return hash.Sum224()
+}

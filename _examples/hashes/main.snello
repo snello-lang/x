@@ -1,0 +1,47 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command hashes writes a file's checksum, checks a message by its code,
+// and keeps a password as the key it makes, to check it by later.
+package main
+
+import (
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"strings"
+
+	"x/crypto/hmac"
+	"x/crypto/pbkdf2"
+	"x/crypto/sha256"
+	"x/crypto/sha512"
+)
+
+// iterations is few, for the program to be quick: a password kept today
+// takes 600,000.
+const iterations = 2000
+
+func main() {
+	file := strings.NewReader("what a file holds, read a piece at a time")
+	hash := sha256.New()
+	io.Copy(mut hash, mut file) ?? return
+	sum := hash.Sum256()
+	fmt.Println("checksum", hex.EncodeToString(ref sum[:]))
+
+	key := "a key of crypto/rand's, 32 bytes".Bytes() // fixed here, for the output to be
+	message := "order 7 is paid"
+	code := hmac.Sum<sha512.Hash384>(key, message.Bytes())
+	fmt.Println("code", hex.EncodeToString(ref code))
+	for _, received := range []string{message, "order 9 is paid"} {
+		fmt.Println(received, hmac.Verify<sha512.Hash384>(key, received.Bytes(), ref code))
+	}
+
+	salt := "a salt of 16 b.."
+	kept := pbkdf2.Key<sha256.Hash256>("correct horse".Bytes(), salt.Bytes(), iterations, sha256.Size) ?? return
+	for _, attempt := range []string{"correct horse", "battery staple"} {
+		given := pbkdf2.Key<sha256.Hash256>(attempt.Bytes(), salt.Bytes(), iterations, sha256.Size) ?? return
+		fmt.Println(attempt, subtle.EqualBytes(ref kept, ref given).Declassify())
+	}
+}

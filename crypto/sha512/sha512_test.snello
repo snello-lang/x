@@ -1,0 +1,214 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha512
+
+import (
+	"encoding/hex"
+	"expect"
+)
+
+// The messages of FIPS 180-4's examples: one block, two, and for the
+// hash of longer blocks two of those.
+const oneBlock = "abc"
+const twoBlocks = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+
+// sweepLengths is how many lengths of message, from none, the sweeps
+// hash: past two blocks, so that every place a message may end in its
+// last block is met.
+const sweepLengths = 300
+
+// SHA-512 gives FIPS 180-4's examples, the empty message and a million
+// letters a.
+func TestSum512() {
+	million := make([]byte, 1000000)
+	for i := 0; i < len(million); i++ {
+		million[i] = 'a'
+	}
+
+	sum0 := Sum512("".Bytes())
+	expectHex(ref sum0[:], "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+	sum1 := Sum512(oneBlock.Bytes())
+	expectHex(ref sum1[:], "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+	sum2 := Sum512(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909")
+	sum3 := Sum512(ref million)
+	expectHex(ref sum3[:], "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b")
+}
+
+// SHA-512 of a message of each length of the sweep, all hashed together,
+// is what another implementation makes of them.
+func TestSum512Lengths() {
+	all := New()
+	for length := 0; length < sweepLengths; length++ {
+		message := make([]byte, length)
+		for i := 0; i < length; i++ {
+			message[i] = byte(i*7 + length)
+		}
+
+		sum := Sum512(ref message)
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum0 := all.Sum512()
+	expectHex(ref sum0[:], "30d6c78a55e1f152f00703601a37b39b96c6c8fa2b3e66fb9c8182466b108d39d5dd84827c69cadb4376853da7ec31ea83a0a7a0e5a713bac426e0f0ceea8424")
+}
+
+// SHA-384 gives FIPS 180-4's examples, the empty message and a million
+// letters a.
+func TestSum384() {
+	million := make([]byte, 1000000)
+	for i := 0; i < len(million); i++ {
+		million[i] = 'a'
+	}
+
+	sum0 := Sum384("".Bytes())
+	expectHex(ref sum0[:], "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+	sum1 := Sum384(oneBlock.Bytes())
+	expectHex(ref sum1[:], "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+	sum2 := Sum384(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039")
+	sum3 := Sum384(ref million)
+	expectHex(ref sum3[:], "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985")
+}
+
+// SHA-384 of a message of each length of the sweep, all hashed together,
+// is what another implementation makes of them.
+func TestSum384Lengths() {
+	all := New384()
+	for length := 0; length < sweepLengths; length++ {
+		message := make([]byte, length)
+		for i := 0; i < length; i++ {
+			message[i] = byte(i*7 + length)
+		}
+
+		sum := Sum384(ref message)
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum0 := all.Sum384()
+	expectHex(ref sum0[:], "e3a73ee7e40ce4f9bb660f1ec279e2e3145ce11a3d066daaf5ba43639ef37a5e105d92e2090d8f782a96ca4c97457b29")
+}
+
+// SHA-512/256 gives FIPS 180-4's examples, the empty message and a million
+// letters a.
+func TestSum512_256() {
+	million := make([]byte, 1000000)
+	for i := 0; i < len(million); i++ {
+		million[i] = 'a'
+	}
+
+	sum0 := Sum512_256("".Bytes())
+	expectHex(ref sum0[:], "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a")
+	sum1 := Sum512_256(oneBlock.Bytes())
+	expectHex(ref sum1[:], "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23")
+	sum2 := Sum512_256(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "3928e184fb8690f840da3988121d31be65cb9d3ef83ee6146feac861e19b563a")
+	sum3 := Sum512_256(ref million)
+	expectHex(ref sum3[:], "9a59a052930187a97038cae692f30708aa6491923ef5194394dc68d56c74fb21")
+}
+
+// SHA-512/256 of a message of each length of the sweep, all hashed together,
+// is what another implementation makes of them.
+func TestSum512_256Lengths() {
+	all := New512_256()
+	for length := 0; length < sweepLengths; length++ {
+		message := make([]byte, length)
+		for i := 0; i < length; i++ {
+			message[i] = byte(i*7 + length)
+		}
+
+		sum := Sum512_256(ref message)
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum0 := all.Sum512_256()
+	expectHex(ref sum0[:], "7284103825cd2449d0eb4ce53139220bf85b3c859a7e28c87b494f2602b801c7")
+}
+
+// SHA-512/224 gives FIPS 180-4's examples, the empty message and a million
+// letters a.
+func TestSum512_224() {
+	million := make([]byte, 1000000)
+	for i := 0; i < len(million); i++ {
+		million[i] = 'a'
+	}
+
+	sum0 := Sum512_224("".Bytes())
+	expectHex(ref sum0[:], "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4")
+	sum1 := Sum512_224(oneBlock.Bytes())
+	expectHex(ref sum1[:], "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa")
+	sum2 := Sum512_224(twoBlocks.Bytes())
+	expectHex(ref sum2[:], "23fec5bb94d60b23308192640b0c453335d664734fe40e7268674af9")
+	sum3 := Sum512_224(ref million)
+	expectHex(ref sum3[:], "37ab331d76f0d36de422bd0edeb22a28accd487b7a8453ae965dd287")
+}
+
+// SHA-512/224 of a message of each length of the sweep, all hashed together,
+// is what another implementation makes of them.
+func TestSum512_224Lengths() {
+	all := New512_224()
+	for length := 0; length < sweepLengths; length++ {
+		message := make([]byte, length)
+		for i := 0; i < length; i++ {
+			message[i] = byte(i*7 + length)
+		}
+
+		sum := Sum512_224(ref message)
+		all.Write(ref sum[:]).Ok()
+	}
+
+	sum0 := all.Sum512_224()
+	expectHex(ref sum0[:], "b303e60830c1ffb712435fd14daf3d2e7a9fe856f69b45e52991a4d1")
+}
+
+// A message written in pieces of any length hashes as when it is
+// written whole.
+func TestPieces() {
+	message := make([]byte, 3*BlockSize+5)
+	for i := 0; i < len(message); i++ {
+		message[i] = byte(i)
+	}
+
+	whole := Sum512(ref message)
+	for piece := 1; piece <= len(message); piece++ {
+		hash := New()
+		for at := 0; at < len(message); at += piece {
+			hash.Write(message[at:min(at+piece, len(message))]).Ok()
+		}
+
+		sum0 := hash.Sum512()
+		expectHex(ref sum0[:], ref hex.EncodeToString(ref whole[:]))
+	}
+}
+
+// A hash is read without being ended: more is written after it, and a
+// clone and a Reset go their own ways.
+func TestHashGoesOn() {
+	hash := New()
+	hash.Write("ab".Bytes()).Ok()
+	copied := hash.Clone()
+	appended := []byte{1}
+	hash.AppendSum(mut appended)
+	expect.Equal(len(appended), 1+Size)
+	sum0 := Sum512("ab".Bytes())
+	expectHex(appended[1:], ref hex.EncodeToString(ref sum0[:]))
+
+	hash.Write("c".Bytes()).Ok()
+	sum1 := hash.Sum512()
+	sum2 := Sum512(oneBlock.Bytes())
+	expectHex(ref sum1[:], ref hex.EncodeToString(ref sum2[:]))
+	sum3 := copied.Sum512()
+	sum4 := Sum512("ab".Bytes())
+	expectHex(ref sum3[:], ref hex.EncodeToString(ref sum4[:]))
+	hash.Reset()
+	sum5 := hash.Sum512()
+	sum6 := Sum512("".Bytes())
+	expectHex(ref sum5[:], ref hex.EncodeToString(ref sum6[:]))
+}
+
+// expectHex checks that got is the bytes want writes in hexadecimal.
+func expectHex(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}

@@ -1,0 +1,47 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package digest is what a cryptographic hash offers to what is built on
+// any of them, as a message authentication code and a key derivation
+// are. A program hashes with a hash's own package, x/crypto/sha256 for
+// one; it names this one to write something that takes whichever hash
+// it is given:
+//
+//	func fingerprint<D: digest.Digest>(data ref []byte) []byte {
+//		hash := D.New()
+//		hash.Write(data).Ok()
+//		sum := []byte{}
+//		hash.Finish(mut sum)
+//		return sum
+//	}
+package digest
+
+import "io"
+
+// A Digest is the hash of the bytes written to it so far. Write, which
+// is io.Writer's, takes them all and never fails. A clone goes on from
+// the bytes written before it was made. What it holds is wiped as it is
+// dropped, since the bytes may be a secret.
+trait Digest: io.Writer, Clone, Send {
+	// New returns the hash of no bytes.
+	func New() Self
+
+	// Size returns how many bytes the hash has.
+	func Size() int
+
+	// BlockSize returns how many bytes the hash takes at a time, the B of
+	// RFC 2104, to which HMAC pads its key.
+	func BlockSize() int
+
+	// AppendSum appends the hash of the bytes written so far to output.
+	// It changes nothing: more bytes may be written after it.
+	func (d ref Self) AppendSum(output mut []byte)
+
+	// Finish appends what AppendSum does and ends the hash, which costs
+	// less for one that is written to no more.
+	func (d Self) Finish(output mut []byte)
+
+	// Reset makes it the hash of no bytes again.
+	func (d mut Self) Reset()
+}

@@ -1,0 +1,170 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package hmac computes HMAC, the code that proves a message was written
+// by someone who holds a key and was not changed since, as RFC 2104 and
+// FIPS 198-1 define it, over any hash of x/crypto/digest.
+//
+//	code := hmac.Sum<sha256.Hash256>(ref key, ref message)
+//
+//	if !hmac.Verify<sha256.Hash256>(ref key, ref message, ref code) {
+//		// not written with the key, or changed
+//	}
+//
+// A code is checked with Verify and never by comparing bytes: the time a
+// comparison takes tells how much of a guess is right, and a code can be
+// found by it a byte at a time.
+//
+// A key is random bytes, of crypto/rand, as many as the hash has: RFC
+// 2104 section 3 finds fewer weak, and more no stronger. A password is no
+// key: x/crypto/pbkdf2 makes one of it. A key of any length is taken, an
+// empty one too, which anyone has; and since a short key is padded with
+// zeros and a long one hashed, a key and the same with a zero byte after
+// it make the same codes, which matters where others choose their keys.
+//
+// No branch is taken and no address read by a byte of the key or the
+// message. On an arm64 processor that adds some numbers faster than
+// others, crypto/subtle's WithDataIndependentTiming asks it not to. What
+// an HMAC holds is wiped as it is dropped; what it leaves on the stack,
+// the padded key among it, is wiped by calling it in crypto/secret's Do.
+package hmac
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"io"
+
+	"crypto/digest"
+)
+
+// innerPad is the byte each of the key's is mixed with for the inner
+// hash, RFC 2104 section 2.
+const innerPad byte = 0x36
+
+// outerPad is the one it is mixed with for the outer hash.
+const outerPad byte = 0x5c
+
+// An HMAC is the code of the bytes written to it so far, under the key it
+// was made with. It is an io.Writer, so the code of a long message is made
+// as it is read.
+//
+//	code := hmac.New<sha256.Hash256>(ref key)
+//	io.Copy(mut code, mut body)?
+//	if !code.Verify(ref given) {
+//
+// It does not hold the key but what the hash has made of it, which is
+// enough to make codes with, and is wiped as it is dropped.
+struct HMAC<D: digest.Digest> impl io.Writer, Clone {
+	keyed D // the inner hash of the key alone, where each message starts
+	inner D // that of the key and the bytes so far
+	outer D // the outer hash of the key alone
+}
+
+// Write adds the bytes of data to the message. It takes them all and
+// never fails. It is io.Writer's method.
+func (h mut HMAC<D>) Write(data ref []byte) Result<int, io.Error> {
+	return h.inner.Write(data)
+}
+
+// Sum returns the code of the bytes written so far, as many as the hash
+// has, and changes nothing: more may be written after it.
+func (h ref HMAC<D>) Sum() []byte {
+	code := make([]byte, 0, D.Size())
+	h.AppendSum(mut code)
+	return code
+}
+
+// AppendSum appends what Sum returns to output, and changes nothing else.
+func (h ref HMAC<D>) AppendSum(output mut []byte) {
+	finish(h.inner.Clone(), h.outer.Clone(), output)
+}
+
+// Finish appends what Sum returns to output and ends the code, which
+// costs less than AppendSum for one that is written to no more.
+func (h HMAC<D>) Finish(output mut []byte) {
+	finish(h.inner, h.outer, output)
+}
+
+// Verify reports whether code is the whole code of the bytes written so
+// far, in a time that says nothing of how much of it is right. A code cut
+// short is refused.
+func (h ref HMAC<D>) Verify(code ref []byte) bool {
+	expected := h.Sum()
+	right := subtle.EqualBytes(ref expected, code).Declassify()
+	secret.Zeroize(mut expected) // the right code, which one who gave a wrong one wants
+	return right
+}
+
+// Reset makes it the code of no bytes again, under the same key, which
+// costs less than making another.
+func (h mut HMAC<D>) Reset() {
+	h.inner = h.keyed.Clone()
+}
+
+// Clone returns a copy, which goes on from the bytes written before it
+// was made.
+func (h ref HMAC<D>) Clone() HMAC<D> {
+	return HMAC<D>{keyed: h.keyed.Clone(), inner: h.inner.Clone(), outer: h.outer.Clone()}
+}
+
+// New returns the code of no bytes under key, ready to be written to. A
+// key of any length is taken; one longer than the hash's block is hashed
+// first, as the RFC has it.
+func New<D: digest.Digest>(key ref []byte) HMAC<D> {
+	block := make([]byte, D.BlockSize())
+	if len(key) > len(block) {
+		short := make([]byte, 0, D.Size())
+		hash := D.New()
+		hash.Write(key).Ok()
+		hash.Finish(mut short)
+		block.Copy(ref short)
+		secret.Zeroize(mut short)
+	} else {
+		block.Copy(key)
+	}
+
+	inner := D.New()
+	mix(mut block, innerPad)
+	inner.Write(ref block).Ok()
+	outer := D.New()
+	mix(mut block, innerPad^outerPad) // which takes the inner pad off and puts the outer on
+	outer.Write(ref block).Ok()
+	secret.Zeroize(mut block)
+	return HMAC<D>{keyed: inner.Clone(), inner: inner, outer: outer}
+}
+
+// Sum returns the code of message under key, as many bytes as D has.
+func Sum<D: digest.Digest>(key ref []byte, message ref []byte) []byte {
+	code := make([]byte, 0, D.Size())
+	hmac := New<D>(key)
+	hmac.Write(message).Ok()
+	hmac.Finish(mut code)
+	return code
+}
+
+// Verify reports whether code is the whole code of message under key, as
+// an HMAC's Verify does.
+func Verify<D: digest.Digest>(key ref []byte, message ref []byte, code ref []byte) bool {
+	expected := New<D>(key)
+	expected.Write(message).Ok()
+	return expected.Verify(code)
+}
+
+// finish ends both hashes and appends the code to output: the outer hash
+// of the key and of what the inner hash makes of the key and the message,
+// RFC 2104 section 2.
+func finish<D: digest.Digest>(inner D, outer D, output mut []byte) {
+	start := len(*output)
+	inner.Finish(output)
+	outer.Write(output[start:]).Ok()
+	output.Truncate(start) // the code, as long, is written over the inner hash
+	outer.Finish(output)
+}
+
+// mix exclusive-ors pad into each byte of block.
+func mix(block mut []byte, pad byte) {
+	for i := 0; i < len(block); i++ {
+		block[i] ^= pad
+	}
+}

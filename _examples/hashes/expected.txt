@@ -1,0 +1,6 @@
+checksum 2faeb24658cee778ad42ffbc6e02bd6d0229c83b847a60a5ce1b68d4b9805ac7
+code e8d5eeb107b19514605c166ad8dee7ff58bff52b1009edcd7915b3233c3e46bcf1dfe3ff47aa67d637c04505d4c644b6
+order 7 is paid true
+order 9 is paid false
+correct horse true
+battery staple false

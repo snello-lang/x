@@ -1,0 +1,72 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"testing"
+
+	"x/crypto/hmac"
+	"x/crypto/pbkdf2"
+	"x/crypto/sha256"
+	"x/crypto/sha512"
+)
+
+// The messages of the rows: a key, as a token or a chain of hashes has
+// it, and a file's part.
+const short = 32
+const long = 8192
+
+// The iterations of the key derivation's row, few enough to repeat.
+const iterations = 4096
+
+func BenchmarkSHA256Short() {
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = sha256.Sum256(ref message)[0]
+	}
+}
+
+func BenchmarkSHA256Long() {
+	message := make([]byte, long)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = sha256.Sum256(ref message)[0]
+	}
+}
+
+func BenchmarkSHA512Short() {
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = sha512.Sum512(ref message)[0]
+	}
+}
+
+func BenchmarkSHA512Long() {
+	message := make([]byte, long)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = sha512.Sum512(ref message)[0]
+	}
+}
+
+func BenchmarkHMACSHA256() {
+	key := make([]byte, short)
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = hmac.Sum<sha256.Hash256>(ref key, ref message)[0]
+	}
+}
+
+func BenchmarkPBKDF2SHA256() {
+	password := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		key := pbkdf2.Key<sha256.Hash256>(ref password, ref []byte("salt and salt and"), iterations, short).Expect("a key")
+		password[0] = key[0]
+	}
+}
