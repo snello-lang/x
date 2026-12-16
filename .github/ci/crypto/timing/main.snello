@@ -1,0 +1,153 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command timing measures whether the time a function takes tells
+// something of a secret, as dudect does (Reparaz, Balasch and
+// Verbauwhede, "Dude, is my code constant time?", 2017): it runs the
+// function over one fixed secret and over random ones, in an order
+// chosen at random, and tests with Welch's t whether the two take the
+// same time. Past 10 they do not; below 4.5 nothing was found, which
+// proves nothing. It needs a quiet machine, so CI does not run it.
+//
+//	timing [MEASUREMENTS]
+package main
+
+import (
+	"crypto/rand"
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"time"
+
+	"x/crypto/aead"
+	"x/crypto/blake2b"
+	"x/crypto/hkdf"
+	"x/crypto/hmac"
+	"x/crypto/pbkdf2"
+	"x/crypto/sha256"
+	"x/crypto/sha3"
+)
+
+// usual is how many measurements each function has.
+const usual = 200000
+
+// secretBytes is how many bytes a secret is.
+const secretBytes = 32
+
+// leaks is the t past which the two do not take the same time.
+const leaks = 10.0
+
+// unsure is the t below which nothing was found.
+const unsure = 4.5
+
+// kept is how many of ten measurements are tested, the shortest: what
+// else the machine did is in the others.
+const kept = 9
+
+func main() {
+	measurements := if len(os.Args) > 1 { strconv.Atoi(ref os.Args[1]).Expect("how many measurements") } else { usual }
+	key, message := make([]byte, secretBytes), make([]byte, 64)
+	code := hmac.Sum<sha256.Hash256>(ref key, ref message)
+	found := tested("a comparison that stops early, which leaks", measurements, ref code, func(secret ref []byte) int { return stopsEarly(secret, ref code) })
+	worst := []f64{
+		tested("sha256", measurements, ref key, func(secret ref []byte) int { return int(sha256.Sum256(secret)[0]) }),
+		tested("sha3", measurements, ref key, func(secret ref []byte) int { return int(sha3.Sum256(secret)[0]) }),
+		tested("blake2b, its key", measurements, ref key, func(secret ref []byte) int {
+			hash := blake2b.New(secretBytes, secret).Expect("a hash")
+			hash.Write(ref message).Ok()
+			return int(hash.Sum()[0])
+		}),
+		tested("hmac, its key", measurements, ref key, func(secret ref []byte) int { return int(hmac.Sum<sha256.Hash256>(secret, ref message)[0]) }),
+		tested("hmac, a code to verify", measurements, ref code, func(secret ref []byte) int { return if hmac.Verify<sha256.Hash256>(ref key, ref message, secret) { 1 } else { 0 } }),
+		tested("hkdf, its secret", measurements, ref key, func(secret ref []byte) int { return int(hkdf.Key<sha256.Hash256>(secret, ref message, ref message, secretBytes).Expect("a key")[0]) }),
+		tested("pbkdf2, its password", measurements, ref key, func(secret ref []byte) int { return int(pbkdf2.Key<sha256.Hash256>(secret, ref message, 2, secretBytes).Expect("a key")[0]) }),
+		tested("chacha20poly1305, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.ChaCha20Poly1305>(secret, ref message) }),
+		tested("aes128gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES128GCM>(secret[:secretBytes/2], ref message) }),
+		tested("aes256gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES256GCM>(secret, ref message) }),
+	}
+
+	if found <= leaks {
+		fmt.Println("the comparison that leaks was not found: measure more, on a quieter machine")
+		os.Exit(2)
+	}
+
+	for _, t := range worst {
+		if t > leaks {
+			os.Exit(1)
+		}
+	}
+}
+
+// tested returns Welch's t of the times run takes over fixed and over
+// random secrets, and prints it.
+func tested(name ref string, measurements int, fixed ref []byte, run func(secret ref []byte) int) f64 {
+	secrets := make([]byte, measurements*secretBytes)
+	isRandom := make([]byte, measurements)
+	rand.Read(mut secrets).Expect("random bytes")
+	rand.Read(mut isRandom).Expect("random bytes")
+	for i := 0; i < measurements; i++ {
+		if isRandom[i]&1 == 0 {
+			(mut secrets[i*secretBytes:]).Copy(fixed)
+		}
+	}
+
+	// Each secret is copied to one place before it is timed, so that the two
+	// kinds differ in their bytes alone.
+	secret := make([]byte, secretBytes)
+	times := make([]i64, measurements)
+	var used = 0
+	for i := 0; i < measurements; i++ {
+		secret.Copy(secrets[i*secretBytes : (i+1)*secretBytes])
+		start := time.Now()
+		used += run(ref secret)
+		times[i] = time.Since(start).Nanoseconds()
+	}
+
+	sorted := times.Clone()
+	sorted.Sort()
+	longest := sorted[measurements*kept/10-1]
+	var counts = [2]f64{}
+	var means = [2]f64{}
+	var squares = [2]f64{} // the sums of the squared distances from the means, by Welford's method
+	for i := 0; i < measurements; i++ {
+		if times[i] <= longest {
+			kind, took := int(isRandom[i]&1), f64(times[i])
+			counts[kind] += 1.0
+			distance := took - means[kind]
+			means[kind] += distance / counts[kind]
+			squares[kind] += distance * (took - means[kind])
+		}
+	}
+
+	spread := math.Sqrt(squares[0]/(counts[0]-1.0)/counts[0] + squares[1]/(counts[1]-1.0)/counts[1])
+	t := math.Abs(means[0]-means[1]) / max(spread, 0.000001)
+	says := match {
+		t > leaks => "the time depends on it",
+		t > unsure => "unsure, measure again",
+		_ => "nothing found",
+	}
+
+	fmt.Printf("%-44s fixed %7.1f ns, random %7.1f ns, t %6.2f  %s\n", name, means[0], means[1], t, says)
+	return if used == -1 { 0.0 } else { t }
+}
+
+// sealed seals a message with C under key and returns a byte of it.
+func sealed<C: aead.AEAD>(key ref []byte, message ref []byte) int {
+	output := []byte{}
+	C.New(key).Expect("a cipher").SealWithNonce(mut output, ref [aead.NonceSize]byte{1}, message, ref []byte{}).Ok()
+	return int(output[0])
+}
+
+// stopsEarly compares two codes as one must not: how long it takes says
+// how many bytes are right.
+func stopsEarly(guess ref []byte, code ref []byte) int {
+	for i := 0; i < len(code); i++ {
+		if guess[i] != code[i] {
+			return 0
+		}
+	}
+
+	return 1
+}

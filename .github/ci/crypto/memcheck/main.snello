@@ -1,0 +1,165 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command memcheck runs what its argument names over secrets: every key,
+// password and message is marked undefined, and valgrind reports each
+// branch and each address that depends on one. run.sh holds how many
+// places each may have.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"secret"
+
+	"x/crypto/aead"
+	"x/crypto/blake2b"
+	"x/crypto/digest"
+	"x/crypto/hkdf"
+	"x/crypto/hmac"
+	"x/crypto/md5"
+	"x/crypto/pbkdf2"
+	"x/crypto/sha1"
+	"x/crypto/sha256"
+	"x/crypto/sha3"
+	"x/crypto/sha512"
+)
+
+// lengths are those of the messages: none, about a vector and about the
+// blocks of every function, and past a batch of each.
+var lengths = [10]int{0, 1, 16, 63, 64, 70, 128, 137, 300, 1000}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Println("usage: memcheck WHAT")
+		os.Exit(2)
+	}
+
+	match {
+		os.Args[1] == "branch" => branch(),
+		os.Args[1] == "hashes" => hashes(),
+		os.Args[1] == "codes" => codes(),
+		os.Args[1] == "keys" => keys(),
+		os.Args[1] == "seal" => {
+			seal<aead.ChaCha20Poly1305>()
+			seal<aead.AES128GCM>()
+			seal<aead.AES256GCM>()
+		},
+		os.Args[1] == "open-chacha20poly1305" => open<aead.ChaCha20Poly1305>(),
+		os.Args[1] == "open-aes128gcm" => open<aead.AES128GCM>(),
+		os.Args[1] == "open-aes256gcm" => open<aead.AES256GCM>(),
+		_ => os.Exit(2),
+	}
+}
+
+// branch takes a branch on a secret, which has to be reported, or the
+// reports of the others say nothing.
+func branch() {
+	if hidden(20)[3] == 21 {
+		fmt.Println("a branch on a secret")
+	}
+}
+
+// hashes runs every hash.
+func hashes() {
+	for _, length := range lengths {
+		message := hidden(length)
+		hash<sha256.Hash256>(ref message)
+		hash<sha256.Hash224>(ref message)
+		hash<sha512.Hash512>(ref message)
+		hash<sha3.Hash256>(ref message)
+		hash<sha3.Hash512>(ref message)
+		hash<blake2b.Hash512>(ref message)
+		tell(ref sha3.SumSHAKE128(ref message, 200))
+		first, second := sha1.Sum(ref message), md5.Sum(ref message)
+		tell(ref first[:])
+		tell(ref second[:])
+	}
+}
+
+// codes runs every message authentication code, and the check of one.
+func codes() {
+	for _, length := range lengths {
+		message := hidden(length)
+		for _, keyLength := range []int{16, 64, 200} {
+			key := hidden(keyLength)
+			code := hmac.Sum<sha256.Hash256>(ref key, ref message)
+			fmt.Println(secret.Show(if hmac.Verify<sha256.Hash256>(ref key, ref message, ref code) { 1 } else { 0 }))
+			tell(ref code)
+			tell(ref hmac.Sum<sha512.Hash512>(ref key, ref message))
+		}
+
+		keyed := blake2b.New(32, ref hidden(32)).Expect("a hash")
+		keyed.Write(ref message).Ok()
+		code := keyed.Sum()
+		fmt.Println(secret.Show(if keyed.Verify(ref code) { 1 } else { 0 }))
+		tell(ref code)
+	}
+}
+
+// keys runs the functions that make keys but those whose memory is read
+// by the password, scrypt, Argon2id and bcrypt, as their algorithms
+// have it.
+func keys() {
+	for _, length := range lengths {
+		tell(ref hkdf.Key<sha256.Hash256>(ref hidden(32), ref hidden(16), ref hidden(length), 100).Expect("a key"))
+		tell(ref pbkdf2.Key<sha256.Hash256>(ref hidden(length), ref hidden(16), 3, 100).Expect("a key"))
+	}
+}
+
+// seal seals messages of every length with C.
+func seal<C: aead.AEAD>() {
+	cipher := C.New(ref hidden(C.KeySize())).Expect("a cipher")
+	for _, length := range lengths {
+		output := []byte{}
+		cipher.SealWithNonce(mut output, ref [aead.NonceSize]byte{1, 2, 3}, ref hidden(length), ref hidden(21)).Expect("sealed")
+		tell(ref output)
+	}
+}
+
+// open opens them again, and once one that was changed. Whether a message
+// opens is what Open answers, and the one branch there is.
+func open<C: aead.AEAD>() {
+	cipher, nonce := C.New(ref hidden(C.KeySize())).Expect("a cipher"), [aead.NonceSize]byte{1, 2, 3}
+	for _, length := range lengths {
+		sealed, opened := []byte{}, []byte{}
+		cipher.SealWithNonce(mut sealed, ref nonce, ref hidden(length), ref hidden(21)).Expect("sealed")
+		cipher.OpenWithNonce(mut opened, ref nonce, ref sealed, ref hidden(21)).Expect("opened")
+		tell(ref opened)
+		sealed[0] ^= 1
+		fmt.Println(cipher.OpenWithNonce(mut opened, ref nonce, ref sealed, ref hidden(21)).IsErr())
+	}
+}
+
+// hash hashes a message in two pieces.
+func hash<D: digest.Digest>(message ref []byte) {
+	hash := D.New()
+	hash.Write(message[:len(message)/3]).Ok()
+	hash.Write(message[len(message)/3:]).Ok()
+	sum := []byte{}
+	hash.Finish(mut sum)
+	tell(ref sum)
+}
+
+// hidden returns length secret bytes.
+func hidden(length int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(secret.Hide(u64(i * 7)))
+	}
+
+	return bytes
+}
+
+// tell prints a number made of secret bytes, shown, so that they are
+// used.
+func tell(bytes ref []byte) {
+	var sum u64 = 0
+	for i := 0; i < len(bytes); i++ {
+		sum = sum*31 + secret.Show(u64(bytes[i]))
+	}
+
+	fmt.Println(len(bytes), sum)
+}
