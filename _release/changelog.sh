@@ -13,7 +13,10 @@
 # the library it changed, in bold before it, and its pull request's
 # number kept, which GitHub links in the notes. docs, test, ci, chore
 # and refactor are left out, since they change nothing a program that
-# requires x sees.
+# requires x sees. A pull request is listed once, by its merge, which
+# carries its number: the first parents alone are read, so that the
+# commits of one merged with its own commits kept are not listed beside
+# it.
 #
 #	VERSION=0.1.0 sh _release/changelog.sh > changelogs/0.1.0.md
 #	VERSION=0.2.0 sh _release/changelog.sh v0.1.0 # the commits since v0.1.0
@@ -30,7 +33,7 @@ since=${1:-$last}
 unit=$(printf '\037')   # parts a commit's hash, subject and body
 record=$(printf '\036') # ends a commit
 
-git log --format="%h$unit%s$unit%b$record" "${since:+$since..}HEAD" |
+git log --first-parent --format="%h$unit%s$unit%b$record" "${since:+$since..}HEAD" |
     awk -v version="$version" -v date="$(date -u +%Y-%m-%d)" -v RS="$record" -F"$unit" '
     function add(heading, line) { sections[heading] = sections[heading] line "\n" }
     NF >= 2 {
