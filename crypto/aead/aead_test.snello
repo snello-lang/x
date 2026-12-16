@@ -6,13 +6,54 @@ package aead
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"expect"
 	"fmt"
+	"os"
 	"sync"
 	"task"
 
 	"crypto/sha256"
 )
+
+// wycheproof is where Wycheproof's vectors are, from this package.
+const wycheproof = "../testdata/wycheproof/"
+
+// A suite is a file of Wycheproof's for a cipher.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteGroup is cases whose keys and nonces are of one length, in
+// bits.
+struct suiteGroup impl Reflect {
+	ivSize  int
+	keySize int
+	tests   []suiteCase
+}
+
+// A suiteCase is a message and what it is sealed as, in hexadecimal. Its
+// result is valid, or invalid for what must not open.
+struct suiteCase impl Reflect {
+	tcId   int
+	key    string
+	iv     string
+	aad    string
+	msg    string
+	ct     string
+	tag    string
+	result string
+}
+
+// Every case of Wycheproof's with a nonce of 12 bytes and a key of the
+// cipher's length does what it must: a valid one opens and is sealed
+// alike, and an invalid one does not open. A key of another length is
+// refused.
+func TestWycheproof() {
+	expectSuite<ChaCha20Poly1305>("chacha20_poly1305_test.json", 316)
+	expectSuite<AES128GCM>("aes_gcm_test.json", 67)
+	expectSuite<AES256GCM>("aes_gcm_test.json", 66)
+}
 
 // What each cipher seals is what another implementation does, for every
 // length of message to past two batches of the key stream, with
@@ -180,6 +221,46 @@ func expectSweep<C: AEAD>(want ref string) {
 
 	sum := all.Sum256()
 	expect.EqualText(ref hex.EncodeToString(ref sum[:]), want)
+}
+
+// expectSuite runs the cases of a file that C takes, which are count.
+func expectSuite<C: AEAD>(name ref string, count int) {
+	text := os.ReadToString(ref (wycheproof + name)).Expect("Wycheproof's file")
+	file := json.Unmarshal<suite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			key, nonceBytes := fromHex(ref example.key), fromHex(ref example.iv)
+			if len(key) != C.KeySize() {
+				expect.True(C.New(ref key).IsErr())
+				continue
+			}
+
+			if len(nonceBytes) != NonceSize {
+				continue // which is not an array of 12 bytes, and does not compile
+			}
+
+			ran++
+			var nonce [NonceSize]byte
+			(mut nonce[:]).Copy(ref nonceBytes)
+			cipher := C.New(ref key).Expect("a cipher")
+			message, additional := fromHex(ref example.msg), fromHex(ref example.aad)
+			sealed := fromHex(ref (example.ct + example.tag))
+			opened := []byte{}
+			if cipher.OpenWithNonce(mut opened, ref nonce, ref sealed, ref additional).IsOk() != (example.result == "valid") {
+				expect.Fail(ref fmt.Sprintf("%s, case %d: opening does not give %s", name, example.tcId, example.result))
+			}
+
+			if example.result == "valid" {
+				expect.EqualSlice(ref opened, ref message)
+				again := []byte{}
+				cipher.SealWithNonce(mut again, ref nonce, ref message, ref additional).Expect("sealed")
+				expect.EqualSlice(ref again, ref sealed)
+			}
+		}
+	}
+
+	expect.Equal(ran, count)
 }
 
 // expectLong checks the SHA-256 of a message of length bytes sealed by C

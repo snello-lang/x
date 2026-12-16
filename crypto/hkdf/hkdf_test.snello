@@ -6,11 +6,40 @@ package hkdf
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"expect"
+	"fmt"
+	"os"
 
+	"crypto/digest"
 	"crypto/sha256"
 	"crypto/sha512"
 )
+
+// wycheproof is where Wycheproof's vectors are, from this package.
+const wycheproof = "../testdata/wycheproof/"
+
+// A suite is a file of Wycheproof's for HKDF with one hash.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteGroup is cases whose secrets are of one length.
+struct suiteGroup impl Reflect {
+	tests []suiteCase
+}
+
+// A suiteCase is what a key is made of and the key, in hexadecimal. Its
+// result is valid, or invalid for a size there can be no key of.
+struct suiteCase impl Reflect {
+	tcId   int
+	ikm    string
+	salt   string
+	info   string
+	size   int
+	okm    string
+	result string
+}
 
 // The three test cases of RFC 5869 with SHA-256, appendix A.1 to A.3:
 // one of short inputs, one of long, and one of no salt and no info.
@@ -33,6 +62,14 @@ func TestLengths() {
 	expect.EqualText(ref hex.EncodeToString(ref Key<sha512.Hash512>("shared".Bytes(), "salt".Bytes(), "info".Bytes(), 100).Expect("a key")), "e18d9d84f90d8759e99c25389ebba0bcfa38e9f9305f63284d986d3f0b03e58545f7a4a8b179c8eb80fb2a5d902a9593d440e7a0fc7c8f1c98c9d866627d48b7a8508fe57e7f16e475933ce0b627f5807f34e555c13b2cf19ca676acfb96684063bdf493")
 }
 
+// Every case of Wycheproof's: the valid keys are made, the longest there
+// may be among them, and the sizes past that are refused.
+func TestWycheproof() {
+	expectSuite<sha256.Hash256>("hkdf_sha256_test.json", 86)
+	expectSuite<sha512.Hash384>("hkdf_sha384_test.json", 83)
+	expectSuite<sha512.Hash512>("hkdf_sha512_test.json", 83)
+}
+
 // A length RFC 5869 does not allow is refused, and the longest it does
 // is made.
 func TestRefused() {
@@ -42,6 +79,31 @@ func TestRefused() {
 	expect.Equal(ref Expand<sha256.Hash256>(ref key, ref key, 1<<62).Err(), ref Some(Length))
 	expect.Equal(len(Expand<sha256.Hash256>(ref key, ref key, 255*32).Expect("a key")), 255*32)
 	expect.EqualText(ref Length.Error(), "hkdf: the key's length is not from 1 to 255 hashes")
+}
+
+// expectSuite runs the cases of a file for D, which are count.
+func expectSuite<D: digest.Digest>(name ref string, count int) {
+	text := os.ReadToString(ref (wycheproof + name)).Expect("Wycheproof's file")
+	file := json.Unmarshal<suite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			shared := hex.DecodeString(ref example.ikm).Expect("hexadecimal")
+			salt := hex.DecodeString(ref example.salt).Expect("hexadecimal")
+			info := hex.DecodeString(ref example.info).Expect("hexadecimal")
+			right := match Key<D>(ref shared, ref salt, ref info, example.size) {
+				Ok(key) => example.result == "valid" && hex.EncodeToString(ref key) == example.okm,
+				Err(_) => example.result == "invalid",
+			}
+
+			if !right {
+				expect.Fail(ref fmt.Sprintf("%s, case %d is not %s", name, example.tcId, example.result))
+			}
+		}
+	}
+
+	expect.Equal(ran, count)
 }
 
 // expectKey checks the even key and the key of as many bytes as want

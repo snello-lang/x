@@ -7,12 +7,39 @@ package pbkdf2
 import (
 	"crypto/secret"
 	"encoding/hex"
+	"encoding/json"
 	"expect"
+	"fmt"
+	"os"
 
 	"crypto/digest"
 	"crypto/sha256"
 	"crypto/sha512"
 )
+
+// wycheproof is where Wycheproof's vectors are, from this package.
+const wycheproof = "../testdata/wycheproof/"
+
+// A suite is a file of Wycheproof's for PBKDF2 with one hash.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteGroup is a group of cases.
+struct suiteGroup impl Reflect {
+	tests []suiteCase
+}
+
+// A suiteCase is what a key is made of and the key, in hexadecimal.
+struct suiteCase impl Reflect {
+	tcId           int
+	password       string
+	salt           string
+	iterationCount int
+	dkLen          int
+	dk             string
+	result         string
+}
 
 // RFC 7914 section 11's test vectors of PBKDF2 with HMAC-SHA-256, two
 // hashes long, of one iteration and of 80,000.
@@ -48,6 +75,15 @@ func TestLengths() {
 	expect.EqualText(ref hex.EncodeToString(ref sum[:]), "7af570fd59e649044cbb2010856a82b434cee9291e55c9959ab804787897601b")
 }
 
+// Every case of Wycheproof's: passwords that are no UTF-8, that are longer
+// than a block and that end in a zero byte among them.
+func TestWycheproof() {
+	expectSuite<sha256.Hash224>("pbkdf2_hmacsha224_test.json", 58)
+	expectSuite<sha256.Hash256>("pbkdf2_hmacsha256_test.json", 60)
+	expectSuite<sha512.Hash384>("pbkdf2_hmacsha384_test.json", 58)
+	expectSuite<sha512.Hash512>("pbkdf2_hmacsha512_test.json", 58)
+}
+
 // Numbers RFC 8018 does not allow are refused.
 func TestRefused() {
 	expect.Equal(ref Key<sha256.Hash256>("p".Bytes(), "s".Bytes(), 0, 32).Err(), ref Some(Iterations))
@@ -67,6 +103,27 @@ func TestKeyInto() {
 	key := secret.New<u8, 32>()
 	expect.IsOk(KeyInto<sha256.Hash256>(mut key.ExposeMut()[:], "passwd".Bytes(), "salt".Bytes(), 1))
 	expect.EqualText(ref hex.EncodeToString(ref key.Expose()[:]), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc")
+}
+
+// expectSuite runs the cases of a file for D, which are count and all
+// valid.
+func expectSuite<D: digest.Digest>(name ref string, count int) {
+	text := os.ReadToString(ref (wycheproof + name)).Expect("Wycheproof's file")
+	file := json.Unmarshal<suite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			password := hex.DecodeString(ref example.password).Expect("hexadecimal")
+			salt := hex.DecodeString(ref example.salt).Expect("hexadecimal")
+			key := Key<D>(ref password, ref salt, example.iterationCount, example.dkLen).Expect("a key")
+			if example.result != "valid" || hex.EncodeToString(ref key) != example.dk {
+				expect.Fail(ref fmt.Sprintf("%s, case %d is another key", name, example.tcId))
+			}
+		}
+	}
+
+	expect.Equal(ran, count)
 }
 
 // expectKey checks the key of length bytes of a password and a salt.

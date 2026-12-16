@@ -1,4 +1,4 @@
-// The benchmarks' module: x/uuid measured on the rows its README lists,
+// The benchmarks' module: x/crypto measured on the rows its design lists,
 // requiring x from this checkout, three directories up.
 module cryptobench
 

@@ -6,7 +6,10 @@ package hmac
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"expect"
+	"fmt"
+	"os"
 
 	"crypto/blake2b"
 	"crypto/digest"
@@ -14,6 +17,30 @@ import (
 	"crypto/sha3"
 	"crypto/sha512"
 )
+
+// wycheproof is where Wycheproof's vectors are, from this package.
+const wycheproof = "../testdata/wycheproof/"
+
+// A suite is a file of Wycheproof's for HMAC with one hash.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteGroup is cases whose codes are of one length.
+struct suiteGroup impl Reflect {
+	tests []suiteCase
+}
+
+// A suiteCase is a message and its code, in hexadecimal, or the first
+// half of it. Its result is valid, or invalid for a code that is not the
+// message's.
+struct suiteCase impl Reflect {
+	tcId   int
+	key    string
+	msg    string
+	tag    string
+	result string
+}
 
 // An rfcCase is a test case of RFC 4231: its key, its message, and the
 // codes of SHA-224, SHA-256, SHA-384 and SHA-512.
@@ -164,6 +191,22 @@ func TestVerify() {
 	expect.False(Verify<sha256.Hash256>(ref repeated(2, 32), message, ref code))
 }
 
+// Every case of Wycheproof's for each hash: a valid code, or half of one,
+// is what Sum begins with, and an invalid one is not; and Verify takes
+// the valid codes that are whole and nothing else.
+func TestWycheproof() {
+	expectSuite<sha256.Hash224>("hmac_sha224_test.json", 172)
+	expectSuite<sha256.Hash256>("hmac_sha256_test.json", 174)
+	expectSuite<sha512.Hash384>("hmac_sha384_test.json", 174)
+	expectSuite<sha512.Hash512>("hmac_sha512_test.json", 174)
+	expectSuite<sha512.Hash512_224>("hmac_sha512_224_test.json", 173)
+	expectSuite<sha512.Hash512_256>("hmac_sha512_256_test.json", 175)
+	expectSuite<sha3.Hash224>("hmac_sha3_224_test.json", 172)
+	expectSuite<sha3.Hash256>("hmac_sha3_256_test.json", 174)
+	expectSuite<sha3.Hash384>("hmac_sha3_384_test.json", 174)
+	expectSuite<sha3.Hash512>("hmac_sha3_512_test.json", 174)
+}
+
 // The codes of the hashes RFC 4231 has none for, SHA-3's and BLAKE2b's,
 // under keys of every length to past the longest block, all hashed
 // together, are what another implementation makes.
@@ -192,6 +235,28 @@ func TestReset() {
 	copied.Finish(mut ended)
 	expect.Equal(ended[0], 9)
 	expect.EqualSlice(ref ended[1:].Clone(), ref Sum<sha512.Hash512>(ref key, "first".Bytes()))
+}
+
+// expectSuite runs the cases of a file for D, which are count.
+func expectSuite<D: digest.Digest>(name ref string, count int) {
+	text := os.ReadToString(ref (wycheproof + name)).Expect("Wycheproof's file")
+	file := json.Unmarshal<suite>(ref text).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			key := hex.DecodeString(ref example.key).Expect("hexadecimal")
+			message := hex.DecodeString(ref example.msg).Expect("hexadecimal")
+			code := hex.DecodeString(ref example.tag).Expect("hexadecimal")
+			valid := example.result == "valid"
+			begins := hex.EncodeToString(ref Sum<D>(ref key, ref message)).HasPrefix(ref example.tag)
+			if begins != valid || Verify<D>(ref key, ref message, ref code) != (valid && len(code) == D.Size()) {
+				expect.Fail(ref fmt.Sprintf("%s, case %d is not %s", name, example.tcId, example.result))
+			}
+		}
+	}
+
+	expect.Equal(ran, count)
 }
 
 // expectSweep checks the SHA-256 of the codes of one message under a key
