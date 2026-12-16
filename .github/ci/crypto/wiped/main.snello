@@ -52,11 +52,17 @@ const windowBytes = 1048576
 // pageBytes is how many bytes a page is.
 const pageBytes u64 = 4096
 
-// entryBytes is how many bytes the map of pages has for each, and
-// inMemory the bits of the last that say the page is in memory or was
-// written out.
+// entryBytes is how many bytes the map of pages has for each.
 const entryBytes = 8
+
+// inMemory is the bits of an entry's last byte that say the page is in
+// memory, or was written out of it.
 const inMemory byte = 0xc0
+
+// isGuard is the bit that says the page is a guard, MADV_GUARD_INSTALL's,
+// which the C library puts under a thread's stack: it holds nothing and
+// no one can read it.
+const isGuard byte = 0x04
 
 // A pattern is bytes the key is kept as somewhere, covered.
 struct pattern {
@@ -182,7 +188,8 @@ func look(patterns ref []pattern) int {
 			size := min(windowBytes, int((until-page)/pageBytes)*entryBytes)
 			got := pages.ReadAt(mut entries[:size], page/pageBytes*u64(entryBytes)).Expect("the pages")
 			for entry := 0; entry < got; entry += entryBytes {
-				if entries[entry+entryBytes-1]&inMemory == 0 {
+				state := entries[entry+entryBytes-1]
+				if state&inMemory == 0 || state&isGuard != 0 {
 					found += read(ref memory, start, page, patterns, line)
 					start = page + pageBytes
 				}

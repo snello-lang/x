@@ -33,37 +33,62 @@ compare() {
 	python3 compare/compare.py "$programs/compare" "$asked" ${SEED:-}
 }
 
-# reported runs memcheck over $1 and holds how many places of the program
-# it reports to $2: each is a branch on a secret or an address made of one.
-# Its search for leaks is off, which would read all the memory the
-# runtime reserves. What else it says is left out: crypto/secret's Do writes zeros
-# below the stack pointer, where the secret was, which it reports as well.
+# reported runs memcheck over $1 and lists the places of the program it
+# reports, a line for each with the function it is in: a branch on a
+# secret or an address made of one. Its search for leaks is off, which
+# would read all the memory the runtime reserves. What else it says is
+# left out: crypto/secret's Do writes zeros below the stack pointer, where
+# the secret was, which it reports as well.
 reported() {
-	status=0
-	valgrind --quiet --leak-check=no "$programs/memcheck" "$1" >"$programs/out" 2>"$programs/report" || status=$?
-	places=$(awk '
+	valgrind --quiet --leak-check=no "$programs/memcheck" "$1" >"$programs/out" 2>"$programs/report" || return 1
+	awk '
 		/uninitialised value/ { wanted = 1; next }
-		wanted { if (!seen[$3]++) count++; wanted = 0 }
-		END { print count + 0 }
-	' "$programs/report")
-	if [ "$status" -ne 0 ] || [ "$places" -ne "$2" ]; then
-		echo "FAIL memcheck $1: ended with $status, $places places reported, not $2"
-		grep -A 3 'uninitialised value' "$programs/report" || true
-		return 1
+		wanted { if (!seen[$3]++) print $3, $4; wanted = 0 }
+	' "$programs/report" >"$programs/places"
+}
+
+# says prints whether the check $1 is as it must be, which $2, true or
+# false, tells.
+says() {
+	if [ "$2" = true ]; then
+		echo "ok   memcheck $1: $3"
+		return 0
 	fi
-	echo "ok   memcheck $1: $places places reported"
+	echo "FAIL memcheck $1: $3"
+	grep -A 3 'uninitialised value' "$programs/report" || true
+	return 1
+}
+
+# silent holds $1 to have no place reported.
+silent() {
+	right=false
+	if reported "$1" && [ ! -s "$programs/places" ]; then right=true; fi
+	says "$1" $right "$(grep -c . "$programs/places" || true) places, of 0"
+}
+
+# answered holds $1 to have the one branch there may be, on whether the tag
+# was right: once where decrypt asks it, and once more in what called it,
+# where the compiler did not make the two one function.
+answered() {
+	right=false
+	if reported "$1" && [ -s "$programs/places" ] &&
+		awk '$2 !~ /(_decrypt|_OpenWithNonce)$/ || seen[$2]++ { exit 1 }' "$programs/places"; then
+		right=true
+	fi
+	says "$1" $right "asked in $(awk '{ sub(/.*_/, "", $2); printf "%s%s", comma, $2; comma = ", " }' "$programs/places"), once each"
 }
 
 memcheck() {
 	build memcheck || return 1
 	failed=0
-	reported branch 1 || failed=1 # a branch on a secret, or the checks below say nothing
-	reported hashes 0 || failed=1
-	reported codes 0 || failed=1
-	reported keys 0 || failed=1
-	reported seal 0 || failed=1
+	right=false # a branch on a secret has to be found, or the checks below say nothing
+	if reported branch && [ "$(grep -c . "$programs/places")" -eq 1 ]; then right=true; fi
+	says branch $right "the branch on a secret that is there to be found" || failed=1
+	for what in hashes codes keys seal; do
+		silent "$what" || failed=1
+	done
 	for cipher in chacha20poly1305 aes128gcm aes256gcm; do
-		reported "open-$cipher" 1 || failed=1 # whether the message opens, which is the answer
+		answered "open-$cipher" || failed=1
 	done
 	return $failed
 }
