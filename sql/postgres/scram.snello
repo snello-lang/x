@@ -6,9 +6,14 @@ package postgres
 
 import (
 	"crypto/rand"
+	"crypto/secret"
+	"crypto/subtle"
 	"encoding/base64"
 	"strconv"
 
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/sha256"
 	"sql"
 )
 
@@ -115,19 +120,23 @@ func (s mut scram) finalMessage(serverFirst ref string) Result<string, sql.Error
 		Err(_) => return Err(scramError("the salt is not base64")),
 	}
 
-	salted := pbkdf2SHA256(ref s.password, ref saltBytes, iterations)
-	clientKey := hmacSHA256(ref salted, ref clientKeyText.Bytes())
-	storedKey := sha256Sum(ref clientKey)
+	salted := pbkdf2.Key<sha256.Hash256>(ref s.password, ref saltBytes, iterations, sha256.Size) ?? return Err(scramError("the iteration count makes no key"))
+	clientKey := hmac.Sum<sha256.Hash256>(ref salted, clientKeyText.Bytes())
+	storedKey := sha256.Sum256(ref clientKey)
 	withoutProof := attribute(bindingAttribute, ref base64.Std.EncodeToString(ref gs2Header.Bytes())) + attributeSeparator + attribute(nonceAttribute, ref nonce)
 	s.authMessage = s.firstBare + attributeSeparator + serverFirst + attributeSeparator + withoutProof
-	clientSignature := hmacSHA256(ref storedKey, ref s.authMessage.Bytes())
+	clientSignature := hmac.Sum<sha256.Hash256>(ref storedKey[:], s.authMessage.Bytes())
 	var proof = clientKey.Clone()
 	for i := 0; i < len(proof); i++ {
 		proof[i] ^= clientSignature[i]
 	}
 
-	serverKey := hmacSHA256(ref salted, ref serverKeyText.Bytes())
-	s.serverSignature = hmacSHA256(ref serverKey, ref s.authMessage.Bytes())
+	serverKey := hmac.Sum<sha256.Hash256>(ref salted, serverKeyText.Bytes())
+	s.serverSignature = hmac.Sum<sha256.Hash256>(ref serverKey, s.authMessage.Bytes())
+	for _, key := range []mut []byte{mut salted, mut clientKey, mut serverKey} { // each proves one side to the other, as the password does
+		secret.Zeroize(key)
+	}
+
 	return Ok(withoutProof + attributeSeparator + attribute(proofAttribute, ref base64.Std.EncodeToString(ref proof)))
 }
 
@@ -161,7 +170,7 @@ func (s ref scram) verify(serverFinal ref string) Result<(), sql.Error> {
 		Err(_) => return Err(scramError("the server's signature is not base64")),
 	}
 
-	if !sameBytes(ref signature, ref s.serverSignature) {
+	if !subtle.EqualBytes(ref signature, ref s.serverSignature).Declassify() {
 		return Err(scramError("the server's signature is wrong: it does not know the password"))
 	}
 
@@ -180,22 +189,6 @@ func scramNonce() Result<string, sql.Error> {
 // escapeUsername writes a username as SCRAM writes it: = and , escaped.
 func escapeUsername(user ref string) string {
 	return user.ReplaceAll(usernameEquals, escapedEquals).ReplaceAll(usernameComma, escapedComma)
-}
-
-// sameBytes reports whether a and b are the same bytes, looking at
-// every byte whatever the first difference, so that a signature's check
-// takes the same time however much of it is right.
-func sameBytes(a ref []byte, b ref []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-
-	var difference byte = 0
-	for i := 0; i < len(a); i++ {
-		difference |= a[i] ^ b[i]
-	}
-
-	return difference == 0
 }
 
 // scramError returns a failure of the login.
