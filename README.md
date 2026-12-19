@@ -42,7 +42,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | [`xml`](xml/)                   | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       | [xml.md](_designs/xml.md)              |
 | [`yaml`](yaml/)                 | YAML 1.2.2: streams read into structs and written from them, or read as trees of nodes that keep their comments           | [yaml.md](_designs/yaml.md)            |
 
-The libraries to come are planned in [this repository's issues](https://github.com/snello-lang/x/issues), in the order Snello's [Roadmap](https://github.com/snello-lang/snello/issues/122) gives.
+The libraries to come are planned in [this repository's issues](https://github.com/snello-lang/x/issues), in the order the roadmap of Snello's next release gives, a pinned issue named *Roadmap to X.Y.Z* in Snello's repository ([the open one](https://github.com/snello-lang/snello/issues?q=is%3Aissue%20is%3Aopen%20%22Roadmap%20to%22%20in%3Atitle)).
 
 ## Using a package
 

@@ -4,7 +4,7 @@ Snello's [contributing guide](https://github.com/snello-lang/snello/blob/main/CO
 
 ## Finding work
 
-The work on `x` is planned in [this repository's issues](https://github.com/snello-lang/x/issues), one a library, in the order the pinned [Roadmap](https://github.com/snello-lang/snello/issues/122) of Snello's repository gives; a gap a library meets in the core is an issue in Snello's repository. Comment on an issue before starting it.
+The work on `x` is planned in [this repository's issues](https://github.com/snello-lang/x/issues), one a library, in the order the roadmap of Snello's next release gives, a pinned issue named *Roadmap to X.Y.Z* in Snello's repository ([the open one](https://github.com/snello-lang/snello/issues?q=is%3Aissue%20is%3Aopen%20%22Roadmap%20to%22%20in%3Atitle)); a gap a library meets in the core is an issue in Snello's repository. Comment on an issue before starting it.
 
 ## Setting up
 
