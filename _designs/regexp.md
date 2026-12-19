@@ -165,13 +165,13 @@ The alternative is to make the scratch memory a value the program owns, a `Match
 
 ## What it needs from the core
 
-These are the gaps the design meets, each closed in the core before the package depends on it. The first two were issue #239 in the core and are on its main branch:
+These are the gaps the design meets, each closed in the core before the package depends on it. The first two are closed in the core:
 
 1. **Unicode's ranges.** A program over bytes needs each category's and script's code points as sorted ranges, so that `\p{Greek}` compiles into byte ranges. `unicode.CategoryRanges(name)` and `unicode.ScriptRanges(name)` give them as `([]Range)?`, `None` for a name Unicode does not have, with names matched loosely as Unicode's own rule for property values says.
 2. **Case-fold orbits.** `(?i)k` must match `k`, `K` and U+212A KELVIN SIGN. Compiling a class needs every code point that folds with a given one, Unicode's simple case-fold orbit. `unicode.SimpleFold(r)` gives the next code point in it, so a class walks the orbit until it is back at `r`.
 3. **A method's borrow tied to an argument.** A method can return a borrow of its receiver alone, and a function of its one borrowed parameter, so `re.FindAll(ref text)` cannot return an iterator that borrows `text`, nor `Captures` the text of its match. `FindAll`, `CapturesAll` and `Split` return slices until the language can say which argument a returned borrow is tied to.
 4. **The core's byte search.** A search for a literal that is not in the text reads the whole text for its rarest byte with the core's byte search, the system's `memchr`, which on an Apple M1 reads about half as fast as Go's own: the one row of the measurements below behind Go, 0.76 of its speed. Closing it is a faster byte search in the core's runtime, or SIMD (issue #238), not a change here.
-5. **SIMD, not needed yet.** Teddy would need SIMD vectors (issue #238); no measured row asks for it.
+5. **SIMD, not needed yet.** Teddy would need SIMD vectors; no measured row asks for it.
 
 ## Testing
 
@@ -183,7 +183,7 @@ These are the gaps the design meets, each closed in the core before the package 
 - **Table tests** of every form of the syntax and of every refusal, each refusal by its `Kind`.
 - **The linear guarantee:** `(a*)*b` against thirty `a`s and no `b`, `(x+x+)+y` against long runs of `x`, and a pattern nested 1000 deep, each matched in time proportional to its input, by a test that measures it.
 - **Engine agreement**, as above: each engine against the Pike VM on every pattern and text of RE2's tests, from every place: the DFAs on the span, the backtracker and the one-pass table on the groups.
-- **Fuzzing**, once `snello test` can fuzz (issue #235 in the core): the engines against each other on random patterns and texts.
+- **Fuzzing**, once `snello test` can fuzz: the engines against each other on random patterns and texts.
 
 ## The example
 
