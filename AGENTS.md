@@ -7,7 +7,7 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 ## Read first
 
 1. Snello's [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.md), and the design notes it lists, `05-standard-library.md` and `08-packages.md` above all.
-2. [Chapter 27 of the book](https://github.com/snello-lang/snello/blob/main/_docs/book/27-writing-snello.md): how Snello code is written.
+2. [Chapter 27 of the book](https://snello-lang.org/book/27-writing-snello/): how Snello code is written.
 3. [CONTRIBUTING.md](CONTRIBUTING.md): what a library of `x` must be.
 4. The package's design note, `_designs/<package>.md`: its design, which the code follows.
 5. The issue of the task, in this repository; a gap a library meets in the core is an issue in Snello's repository.
