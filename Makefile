@@ -7,7 +7,7 @@
 # files: snello test and snello check take one package at a time.
 # make release-prepare VERSION=X.Y.Z writes a release's changelog for
 # the pull request that prepares it, and make release-dry-run does what
-# the release workflow does on a tag, publishing nothing; _release/README.md
+# the release workflow does on a tag, publishing nothing; scripts/README.md
 # is the procedure.
 #
 # The benchmarks set each library beside its counterpart in Go, run on
@@ -46,7 +46,7 @@
 # and timing, which measures whether the time taken tells of a secret and
 # which CI does not run (make test-crypto CHECKS=timing).
 #
-# make examples builds and runs each program of _examples, a module of
+# make examples builds and runs each program of examples, a module of
 # its own that uses x's packages as a program does, and holds what each
 # prints to its expected.txt. make generate runs each package's
 # generate program, which writes its table.snello from the data pinned
@@ -134,10 +134,10 @@ generate:
 
 examples:
 	@status=0; \
-	for dir in _examples/*/; do \
+	for dir in examples/*/; do \
 		name=$$(basename "$$dir"); \
-		if (cd _examples && $(SNELLO) run "./$$name" 2>&1) | cmp -s - "$$dir/expected.txt"; then echo "ok   _examples/$$name"; \
-		else echo "FAIL _examples/$$name printed:"; (cd _examples && $(SNELLO) run "./$$name" 2>&1); status=1; fi; \
+		if (cd examples && $(SNELLO) run "./$$name" 2>&1) | cmp -s - "$$dir/expected.txt"; then echo "ok   examples/$$name"; \
+		else echo "FAIL examples/$$name printed:"; (cd examples && $(SNELLO) run "./$$name" 2>&1); status=1; fi; \
 	done; \
 	exit $$status
 
@@ -160,7 +160,7 @@ bench-silesia:
 	cd compress/bench/silesia/go && go run . "$(abspath $(SILESIA))" $(SILESIA_FILES) $(SILESIA_LEVELS) $(COUNT)
 
 release-prepare:
-	sh _release/prepare.sh "$(VERSION)"
+	sh scripts/prepare.sh "$(VERSION)"
 
 release-dry-run:
-	SNELLO=$(SNELLO) sh _release/dry-run.sh $(VERSION)
+	SNELLO=$(SNELLO) sh scripts/dry-run.sh $(VERSION)

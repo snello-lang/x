@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package mimebench measures Go's mime packages on the rows
-// _designs/mime.md lists.
+// docs/mime.md lists.
 package mimebench
 
 import (

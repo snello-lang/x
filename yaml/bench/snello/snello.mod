@@ -1,5 +1,5 @@
 // The benchmarks' module: x/yaml measured on the rows
-// _designs/yaml.md lists, requiring x from this checkout, three
+// docs/yaml.md lists, requiring x from this checkout, three
 // directories up.
 module yamlbench
 

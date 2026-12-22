@@ -1,4 +1,4 @@
-// The benchmarks' module: x/log measured on the rows _designs/log.md
+// The benchmarks' module: x/log measured on the rows docs/log.md
 // lists, requiring x from this checkout, three directories up.
 module logbench
 

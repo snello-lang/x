@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package sqlbench measures Go's database/sql on the rows
-// _designs/sql.md lists, through a driver that holds its rows in memory
+// docs/sql.md lists, through a driver that holds its rows in memory
 // and does nothing else, the same driver sql/bench/snello measures x/sql
 // through; it implements QueryerContext and ExecerContext, so
 // database/sql prepares no statement.

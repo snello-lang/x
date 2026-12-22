@@ -1,4 +1,4 @@
-// The benchmarks' module: x/sql measured on the rows _designs/sql.md
+// The benchmarks' module: x/sql measured on the rows docs/sql.md
 // lists, requiring x from this checkout, three directories up.
 module sqlbench
 

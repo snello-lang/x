@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package bench measures x/log on the rows _designs/log.md lists, each
+// Package bench measures x/log on the rows docs/log.md lists, each
 // line written to a writer that discards it; log/bench/go measures
 // zerolog and Go's slog on the same rows.
 package bench

@@ -80,7 +80,7 @@ jobs:
           make generate
           git diff --exit-code -- '*/table.snello'
       - name: a release holds what a build needs and builds the examples
-        run: sh _release/verify.sh 0.0.0
+        run: sh scripts/verify.sh 0.0.0
 
   crypto:
     # x/crypto checked from outside, by .github/ci/crypto/run.sh: held to

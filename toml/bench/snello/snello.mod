@@ -1,5 +1,5 @@
 // The benchmarks' module: x/toml measured on the rows
-// _designs/toml.md lists, requiring x from this checkout, three
+// docs/toml.md lists, requiring x from this checkout, three
 // directories up.
 module tomlbench
 

@@ -2,6 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package bench measures x/xml on the rows _designs/xml.md lists;
+// Package bench measures x/xml on the rows docs/xml.md lists;
 // xml/bench/go measures Go's encoding/xml on the same text.
 package bench

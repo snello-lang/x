@@ -502,4 +502,4 @@ Every row is ahead, on time, allocations and bytes alike. Most of a row's time i
 
 ### What follows
 
-A program in `_examples` against PostgreSQL in a container, `docker compose` starting it, as the owner set the order: the driver first, then the example.
+A program in `examples` against PostgreSQL in a container, `docker compose` starting it, as the owner set the order: the driver first, then the example.

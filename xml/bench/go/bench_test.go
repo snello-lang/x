@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package xmlbench measures Go's encoding/xml on the rows of
-// _designs/xml.md, over the same document.
+// docs/xml.md, over the same document.
 package xmlbench
 
 import (

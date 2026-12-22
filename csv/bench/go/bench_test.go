@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package csvbench measures Go's encoding/csv on the rows
-// _designs/csv.md lists, over the same text; encoding/csv maps no
+// docs/csv.md lists, over the same text; encoding/csv maps no
 // struct, so the Decode and Encode rows convert each field by hand, as
 // a Go program without a library does.
 package csvbench
