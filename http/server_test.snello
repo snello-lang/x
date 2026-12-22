@@ -14,7 +14,7 @@ import (
 
 // The body the large write sends in one call: more than the socket's
 // buffers hold, so that the write waits on the client's reading.
-const largeBodySize = 8 << 20
+const largeBodySize = 24 << 20
 
 // A handler of the tests: it answers with the request's method and path.
 struct echoPath impl Handler {}
@@ -561,15 +561,20 @@ func (l ref largeBody) Serve(request mut Request, respond Responder) Result<Sent
 
 // A body sent in one call to a client that keeps reading it, if more
 // slowly than the write timeout allows the whole, is written to its end:
-// the timeout bounds each slice of the write.
+// the timeout bounds each slice of the write. The body is several
+// times what the sockets buffer, so that writing it outlasts the
+// timeout, and is read fast enough that no wait for room, a third of the
+// send buffer on Linux, comes near it.
 func TestLargeWriteToSteadyReader() {
-	server, port := startServer(largeBody{}, Settings{WriteTimeout: 200 * time.Millisecond})
+	timeout := 200 * time.Millisecond
+	server, port := startServer(largeBody{}, Settings{WriteTimeout: timeout})
 	connection := net.Dial("127.0.0.1", port).Expect("a connection")
 	connection.WriteString("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").Expect("sent")
 	buffer := make([]byte, 262144)
 	total := 0
+	started := time.Now()
 	for {
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 		connection.SetReadDeadline(time.Now().Add(2 * time.Second)).Expect("a deadline")
 		match connection.Read(mut buffer) {
 			Ok(0) => break,
@@ -579,6 +584,7 @@ func TestLargeWriteToSteadyReader() {
 	}
 
 	expect.True(total > largeBodySize)
+	expect.True(time.Since(started) > timeout)
 	server.Close()
 }
 
