@@ -3,6 +3,6 @@
 // directories up.
 module regexpbench
 
-snello 0.1.0-rc.0
+snello 0.1.0-rc.3
 
 require x ../../..

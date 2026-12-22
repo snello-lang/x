@@ -11,7 +11,7 @@ The work on `x` is planned in [this repository's issues](https://github.com/snel
 `x` is built and tested with the Snello release `SNELLO_VERSION` names in `.github/workflows/test.yml` and `release.yml`, installed as a developer installs it:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=v0.1.0-rc.0 sh
+curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=v0.1.0-rc.3 sh
 git clone https://github.com/snello-lang/x
 cd x
 make test
