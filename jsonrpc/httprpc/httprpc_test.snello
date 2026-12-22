@@ -5,7 +5,9 @@
 package httprpc
 
 import (
+	"encoding/json"
 	"expect"
+	"os"
 
 	"http"
 	"http/httptest"
@@ -32,6 +34,59 @@ func TestCallAndNotify() {
 		jsonrpc.Remote(e) => expect.Equal(ref e.Code, ref jsonrpc.MethodNotFound),
 		_ => expect.Fail("not the server's error"),
 	}
+}
+
+// The parameters of subtract.
+struct subtraction impl Reflect {
+	minuend    int
+	subtrahend int
+}
+
+func subtract(args subtraction) Result<int, jsonrpc.Error> {
+	return Ok(args.minuend - args.subtrahend)
+}
+
+func sum(values []int) Result<int, jsonrpc.Error> {
+	total := 0
+	for _, value := range values {
+		total += value
+	}
+
+	return Ok(total)
+}
+
+func data(_ json.Text) Result<[]string, jsonrpc.Error> {
+	return Ok([]string{"hello", "5"})
+}
+
+// Every example of the specification's section 7 is answered as it is
+// there, batches too, and what is owed no reply with 204 and no body.
+func TestSpecification() {
+	var methods = jsonrpc.NewMethods()
+	methods.Add("subtract", jsonrpc.Method(subtract))
+	methods.Add("sum", jsonrpc.Method(sum))
+	methods.Add("update", jsonrpc.Method(sum))
+	methods.Add("notify_hello", jsonrpc.Method(sum))
+	methods.Add("get_data", jsonrpc.Method(data))
+	running := httptest.NewServer(Handler(methods, jsonrpc.Settings{})).Expect("a server")
+	client := http.NewClient(http.ClientSettings{})
+	text := string(expect.IsOk(os.ReadFile("../testdata/specification.txt")))
+	lines := text.Split("\n")
+	requests := 0
+	for i, line := range lines {
+		request := line.CutPrefix("--> ") ?? continue
+		requests += 1
+		response := client.Post(ref running.URL()).Body("application/json", request.Bytes()).Send().Expect("a response")
+		if reply := lines[i+1].CutPrefix("<-- ") {
+			expect.Equal(ref response.StatusCode(), ref http.StatusOK)
+			expect.EqualText(ref response.Text().Expect("a body"), reply)
+		} else {
+			expect.Equal(ref response.StatusCode(), ref http.StatusNoContent)
+			expect.EqualText(ref response.Text().Expect("a body"), "")
+		}
+	}
+
+	expect.Equal(ref requests, ref 16)
 }
 
 func TestOnlyPost() {

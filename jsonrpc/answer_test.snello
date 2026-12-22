@@ -7,6 +7,7 @@ package jsonrpc
 import (
 	"encoding/json"
 	"expect"
+	"math/rand"
 	"strings"
 )
 
@@ -119,7 +120,8 @@ func TestBatchPastItsLimit() {
 	expect.EqualText(ref got, `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}`)
 }
 
-// Random bytes are answered or passed over, never a stop.
+// A message cut at any byte, or nested past any depth, is answered or
+// passed over, never a stop.
 func TestBrokenInput() {
 	methods := examples()
 	whole := `[{"jsonrpc":"2.0","method":"sum","params":[1,2],"id":1}]`
@@ -131,4 +133,64 @@ func TestBrokenInput() {
 	deep := strings.Repeat("[", 100_000) ?? ""
 	_ = expect.IsSome(methods.Answer(ref deep, DefaultMaxBatch))
 	_ = json.Parse(ref deep).Err()
+}
+
+// Random bytes, and messages changed at random, are answered with one
+// line of JSON or passed over, never a stop; the seed is fixed, so that
+// a failure comes back.
+func TestRandomInput() {
+	methods := examples()
+	var random = rand.New(20, 26)
+	for i := 0; i < 20_000; i++ {
+		text := if i%2 == 0 { noise(mut random, 200) } else { damaged(mut random) }
+		if reply := methods.Answer(ref text, DefaultMaxBatch) {
+			expect.True(json.Parse(ref reply).IsOk())
+			expect.False(reply.Contains("\n"))
+		}
+
+		_ = DecodeResponse(ref text)
+	}
+}
+
+// noise returns up to most random bytes, half the time only those that
+// JSON and the framings give a meaning.
+func noise(random mut rand.Rand, most int) string {
+	const meant = "{}[]\",:\\0123456789-+.eEtrufalsn \r\nContent-Length: jsonrpcmethodparamsid"
+	output := make([]byte, random.IntN(most+1) ?? 0)
+	plain := random.IntN(2) ?? 0
+	for i := 0; i < len(output); i++ {
+		output[i] = if plain == 0 { byte(random.IntN(256) ?? 0) } else { meant[random.IntN(len(meant)) ?? 0] }
+	}
+
+	return string(output)
+}
+
+// damaged returns a message of one kind or another, damaged.
+func damaged(random mut rand.Rand) string {
+	messages := []string{
+		`{"jsonrpc":"2.0","method":"subtract","params":{"minuend":42,"subtrahend":23},"id":1}`,
+		`{"jsonrpc":"2.0","method":"sum","params":[1,-2.5e3,4],"id":"\u00e9\n"}`,
+		`{"jsonrpc":"2.0","result":[null,true,{"a":"b"}],"id":7}`,
+		`{"jsonrpc":"2.0","error":{"code":-32000,"message":"no","data":[1]},"id":null}`,
+		`[{"jsonrpc":"2.0","method":"get_data","id":"9"},{"jsonrpc":"2.0","method":"update","params":[7]},{"jsonrpc":"2.0","result":1,"id":2}]`,
+	}
+
+	return damage(ref messages[random.IntN(len(messages)) ?? 0], random)
+}
+
+// damage returns text with one to four of its bytes changed, cut out or
+// doubled.
+func damage(text ref string, random mut rand.Rand) string {
+	output := text.Bytes().Clone()
+	changes := 1 + (random.IntN(4) ?? 0)
+	for i := 0; i < changes; i++ {
+		at := random.IntN(len(output)) ?? 0
+		match random.IntN(3) ?? 0 {
+			0 => output[at] = byte(random.IntN(256) ?? 0),
+			1 => _ = output.Remove(at),
+			_ => output.Insert(at, output[at]),
+		}
+	}
+
+	return string(output)
 }

@@ -8,13 +8,23 @@ import (
 	"bufio"
 	"expect"
 	"io"
+	"math/rand"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"task"
 	"time"
 )
+
+// The callers of each side under load, as many as the other side serves
+// at once, and the calls each makes.
+const loadCallers = defaultMaxInFlight
+const loadCalls = 100
+
+// How long a test waits for what should come at once.
+const patience = 20 * time.Second
 
 // One end of a connection of the tests.
 struct end {
@@ -52,11 +62,18 @@ func broken(values []int) Result<int, Error> {
 	return Ok(values[len(values)])
 }
 
+// late answers as increment does, after other calls have been.
+func late(values []int) Result<int, Error> {
+	time.Sleep(time.Millisecond)
+	return increment(values)
+}
+
 // basic names the methods the tests call.
 func basic() Methods {
 	var methods = NewMethods()
 	methods.Add("increment", Method(increment))
 	methods.Add("slow", Method(slow))
+	methods.Add("late", Method(late))
 	methods.Add("broken", Method(broken))
 	return methods
 }
@@ -80,6 +97,34 @@ func TestBothSidesCall() {
 	}
 }
 
+// Every example of the specification's section 7 is answered over each
+// framing as it is there, and a notification not at all: the next reply
+// read is the next request's.
+func TestSpecification() {
+	for _, framing := range []Framing{Lines, Headers} {
+		near, far := pair(framing, Settings{})
+		spawn serve(near.conn, near.reader, examples())
+		peer := far.conn.Clone()
+		var source = far.reader
+		_ = source.SetReadDeadline(time.Now().Add(patience))
+		var reader = bufio.NewReader(mut source)
+		replies := 0
+		lines := string(expect.IsOk(os.ReadFile("testdata/specification.txt")))
+		for _, line := range lines.Split("\n") {
+			if request := line.CutPrefix("--> ") {
+				expect.IsOk(peer.write(request, None))
+			}
+
+			if reply := line.CutPrefix("<-- ") {
+				expect.EqualText(ref expect.IsSome(expect.IsOk(readMessage(mut reader, framing, 4096))), reply)
+				replies += 1
+			}
+		}
+
+		expect.Equal(ref replies, ref 13)
+	}
+}
+
 func TestRemoteError() {
 	near, _ := start(Lines, Settings{})
 	match expect.IsErr(near.Call("missing", ref []int{1})) {
@@ -100,6 +145,47 @@ func TestConcurrentCalls() {
 
 	group.Wait()
 	expect.Equal(ref wrong.Get().Load(), ref 0)
+}
+
+// Both sides call at once, as many at a time as the other side serves,
+// some of them slow so that replies come out of order: each caller gets
+// its own reply, and none is lost.
+func TestBothSidesUnderLoad() {
+	for _, framing := range []Framing{Lines, Headers} {
+		near, far := start(framing, Settings{})
+		right := sync.NewArc(sync.NewCounter(0))
+		callers := []task.Handle<()>{}
+		for i := 0; i < loadCallers; i++ {
+			callers.Push(spawn callMany(near.Clone(), i*loadCalls, right.Clone()))
+			callers.Push(spawn callMany(far.Clone(), 1_000_000+i*loadCalls, right.Clone()))
+		}
+
+		for _, caller := range callers {
+			caller.Join().Expect("a task that ends")
+		}
+
+		expect.Equal(ref right.Get().Load(), ref 2*loadCallers*loadCalls)
+	}
+}
+
+// callMany calls the other side with loadCalls numbers from first on and
+// counts the replies that are the call's own, until its patience ends.
+func callMany(conn Conn<net.ConnWriter>, first int, right sync.Arc<sync.Counter>) {
+	_ = task.Within(patience, func() bool {
+		for value := first; value < first+loadCalls; value++ {
+			slowly := value%16 == 0
+			reply := conn.Call(if slowly { "late" } else { "increment" }, ref []int{value}) ?? ""
+			if reply == strconv.Itoa(value+1) {
+				_ = right.Get().Add(1)
+			}
+
+			if value%8 == 0 {
+				_ = conn.Notify("increment", ref []int{value})
+			}
+		}
+
+		return true
+	})
 }
 
 func callIncrement(conn Conn<net.ConnWriter>, value int, wrong sync.Arc<sync.Counter>, group sync.WaitGroup) {
@@ -187,6 +273,38 @@ func TestStrayInput() {
 	expect.IsOk(stray.write("not json", None))
 	expect.EqualText(ref nextMessage(mut reader), `{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}`)
 	_ = caller
+}
+
+// Random and damaged messages, framed as they should be, leave the
+// connection serving: a request after them is answered. The sender waits
+// for no reply, so the requests at once are not bounded here.
+func TestRandomMessages() {
+	for _, framing := range []Framing{Lines, Headers} {
+		near, far := pair(framing, Settings{MaxInFlight: 10_000})
+		spawn serve(near.conn, near.reader, examples())
+		spawn sendRandom(far.conn.Clone())
+		var source = far.reader
+		_ = source.SetReadDeadline(time.Now().Add(patience))
+		var reader = bufio.NewReader(mut source)
+		for {
+			reply := expect.IsSome(expect.IsOk(readMessage(mut reader, framing, defaultMaxMessageBytes)))
+			if reply.Contains("after") {
+				expect.EqualText(ref reply, `{"jsonrpc":"2.0","result":19,"id":"after"}`)
+				break
+			}
+		}
+	}
+}
+
+// sendRandom sends random messages and then a request.
+func sendRandom(conn Conn<net.ConnWriter>) {
+	var random = rand.New(7, 38)
+	for i := 0; i < 2_000; i++ {
+		text := if i%2 == 0 { noise(mut random, 200) } else { damaged(mut random) }
+		expect.IsOk(conn.write(ref text, None))
+	}
+
+	expect.IsOk(conn.write(`{"jsonrpc":"2.0","method":"subtract","params":[42,23],"id":"after"}`, None))
 }
 
 // nextMessage reads the next line of a test's own end.
