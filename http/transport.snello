@@ -33,8 +33,9 @@ const basicScheme = "Basic "
 const httpPort = 80
 const httpScheme = "http"
 
-// The bytes a client reads a response's head into first, and the most
-// interim 1xx responses it reads before the final one.
+// The bytes a client reads a response's head into first, which each
+// connection keeps for its next response, and the most interim 1xx
+// responses it reads before the final one.
 const responseBufferSize = 4096
 const mostInterimResponses = 16
 
@@ -50,7 +51,7 @@ struct clientShared {
 // acquire returns an idle connection to key, the newest one not idle too
 // long, or reserves the room for a new one, None; it fails when key has
 // as many connections as the settings allow.
-func (c ref clientShared) acquire(key ref string) Result<net.Conn?, io.Error> {
+func (c ref clientShared) acquire(key ref string) Result<clientConnection?, io.Error> {
 	guard := c.pool.Lock()
 	pool := guard.Get()
 	pool.sweep(time.Now(), c.settings.IdleTimeout)
@@ -74,7 +75,7 @@ func (c ref clientShared) acquire(key ref string) Result<net.Conn?, io.Error> {
 
 // reserveNew reserves the room for a new connection to key, as acquire
 // does when no idle one is left.
-func (c ref clientShared) reserveNew(key ref string) Result<net.Conn?, io.Error> {
+func (c ref clientShared) reserveNew(key ref string) Result<clientConnection?, io.Error> {
 	guard := c.pool.Lock()
 	pool := guard.Get()
 	if c.settings.MaxConnsPerHost > 0 && pool.count(key) >= c.settings.MaxConnsPerHost {
@@ -86,14 +87,20 @@ func (c ref clientShared) reserveNew(key ref string) Result<net.Conn?, io.Error>
 }
 
 // release gives a connection back to the pool, idle, when it may carry
-// another request, or closes it and frees its room.
-func (c ref clientShared) release(key ref string, connection net.Conn, reusable bool) {
+// another request, or closes it and frees its room. A buffer that grew
+// for a large head is not kept.
+func (c ref clientShared) release(key ref string, connection clientConnection, reusable bool) {
+	kept := connection
+	if reusable && len(kept.buffer) > responseBufferSize {
+		kept.buffer = make([]byte, responseBufferSize)
+	}
+
 	guard := c.pool.Lock()
 	pool := guard.Get()
 	now := time.Now()
 	pool.sweep(now, c.settings.IdleTimeout)
 	if reusable {
-		pool.idle.Push(idleConnection{key: key.Clone(), connection: connection, since: now})
+		pool.idle.Push(idleConnection{key: key.Clone(), connection: kept, since: now})
 		return
 	}
 
@@ -163,8 +170,15 @@ func (p mut connectionPool) forget(key ref string) {
 // An idleConnection is a connection waiting in the pool, and since when.
 struct idleConnection {
 	key        string
-	connection net.Conn
+	connection clientConnection
 	since      time.Time
+}
+
+// A clientConnection is a connection and the buffer its responses' heads
+// are read into, one after the other.
+struct clientConnection {
+	socket net.Conn
+	buffer []byte
 }
 
 // A hostCount is how many connections a key has.
@@ -242,9 +256,9 @@ func send(shared ref sync.Arc<clientShared>, request ref outgoing, route ref req
 		}
 
 		if deadlineSet := deadline {
-			connection.SetDeadline(deadlineSet).Ok()
+			connection.socket.SetDeadline(deadlineSet).Ok()
 		} else {
-			connection.SetDeadline(time.Time{}).Ok()
+			connection.socket.SetDeadline(time.Time{}).Ok()
 		}
 
 		match exchangeOn(connection, ref output, request, route, shared.Clone()) {
@@ -262,28 +276,30 @@ func send(shared ref sync.Arc<clientShared>, request ref outgoing, route ref req
 }
 
 // dial opens a connection to route, before deadline when there is one.
-func dial(route ref requestRoute, deadline time.Time?) Result<net.Conn, io.Error> {
-	return match deadline {
-		Some(moment) => net.DialTimeout(ref route.host, route.port, moment.Sub(time.Now())),
-		None => net.Dial(ref route.host, route.port),
+func dial(route ref requestRoute, deadline time.Time?) Result<clientConnection, io.Error> {
+	socket := match deadline {
+		Some(moment) => net.DialTimeout(ref route.host, route.port, moment.Sub(time.Now()))?,
+		None => net.Dial(ref route.host, route.port)?,
 	}
+
+	return Ok(clientConnection{socket: socket, buffer: make([]byte, responseBufferSize)})
 }
 
 // exchangeOn writes the request's bytes on connection and reads the
 // response's head; the response takes the connection.
-func exchangeOn(connection net.Conn, output ref []byte, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
+func exchangeOn(connection clientConnection, output ref []byte, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
 	owned := connection
-	owned.Write(output)?
+	owned.socket.Write(output)?
 	return readResponse(owned, request, route, shared)
 }
 
 // readResponse reads a response's head from connection: its status line
 // and fields, interim 1xx responses passed over, and what its fields say
 // of its body, RFC 9112 section 6.3.
-func readResponse(connection net.Conn, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
-	owned := connection
+func readResponse(connection clientConnection, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
+	socket := connection.socket
+	buffer := connection.buffer
 	settings := ref shared.Get().settings
-	buffer := make([]byte, responseBufferSize)
 	filled := 0
 	start := 0
 	scanned := 0 // where the search for the head's end goes on from, so that each byte is searched once
@@ -311,7 +327,7 @@ func readResponse(connection net.Conn, request ref outgoing, route ref requestRo
 				continue
 			}
 
-			return responseOf(owned, buffer, filled, start, end, fields, status, minor, request, route, shared.Clone())
+			return responseOf(clientConnection{socket: socket, buffer: buffer}, filled, start, end, fields, status, minor, request, route, shared.Clone())
 		}
 
 		scanned = max(start, filled-3)
@@ -326,7 +342,7 @@ func readResponse(connection net.Conn, request ref outgoing, route ref requestRo
 			}
 		}
 
-		count := match owned.Read(mut buffer[filled:]) {
+		count := match socket.Read(mut buffer[filled:]) {
 			Ok(read) => read,
 			Err(cause) => return Err(if filled > 0 && staleFailure(cause.Kind()) { malformedResponse("the connection ended in the response's head") } else { cause }),
 		}
@@ -343,12 +359,11 @@ func readResponse(connection net.Conn, request ref outgoing, route ref requestRo
 	}
 }
 
-// responseOf makes the response whose head is buffer from start to end,
-// its body framed by its fields.
-func responseOf(connection net.Conn, buffer []byte, filled int, start int, end int, fields []field, status int, minor int, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
-	text := buffer
-	header := Header{text: text[0:end].Clone(), fields: fields}
-	buffered := text[end:filled].Clone()
+// responseOf makes the response whose head is connection's buffer from
+// start to end, its body framed by its fields; the buffer's bytes from
+// end to filled are the body's first.
+func responseOf(connection clientConnection, filled int, start int, end int, fields []field, status int, minor int, request ref outgoing, route ref requestRoute, shared sync.Arc<clientShared>) Result<Response, io.Error> {
+	header := Header{text: connection.buffer[0:end].Clone(), fields: fields}
 	isHead := request.method == MethodHead
 	kind, length, framed := responseFraming(ref header, status, isHead, minor)?
 	reusable := framed && status != StatusSwitchingProtocols // after 101 the connection speaks another protocol
@@ -362,7 +377,7 @@ func responseOf(connection net.Conn, buffer []byte, filled int, start int, end i
 		status: status,
 		minor: minor,
 		header: header,
-		raw: rawBody{connection: Some(connection), buffered: buffered, spare: []byte{}, state: newFramingState(kind, length, 0)},
+		raw: rawBody{connection: Some(connection), from: end, to: filled, spare: []byte{}, state: newFramingState(kind, length, 0)},
 		decoded: decoded,
 		reusable: reusable,
 		target: request.target.Clone(),

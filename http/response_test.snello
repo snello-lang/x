@@ -42,3 +42,78 @@ func TestResponseCookies() {
 	expect.Equal(ref response.Proto(), ref "HTTP/1.1")
 	server.Close()
 }
+
+// A body comes back whole and in order whatever its length is beside
+// the blocks it is read into, for each of the three framings.
+func TestResponseBodySizes() {
+	client := NewClient(ClientSettings{})
+	for _, size := range []int{0, 1, 4095, 4096, 4097, 6144, 65535, 65536, 65537, 98304, 300000, 3000000} {
+		body := numbered(size)
+		length := "HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(size) + "\r\n\r\n" + body
+		closed := "HTTP/1.1 200 OK\r\n\r\n" + body
+		chunked := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + inChunks(ref body, 1000) + "0\r\n\r\n"
+		port := cannedReplies([]string{length, closed, chunked})
+		for i := 0; i < 3; i++ {
+			expect.True(client.Get(ref (base(port) + "/")).Send().Expect("a response").Text().Expect("a body") == body)
+		}
+	}
+}
+
+// A length the server gives and does not send is a problem, and is not
+// taken as the room to allocate.
+func TestResponseFalseLength() {
+	client := NewClient(ClientSettings{MaxBodyBytes: 0})
+	port := cannedReplies([]string{"HTTP/1.1 200 OK\r\nContent-Length: 900000000000000\r\n\r\nshort"})
+	expect.Equal(client.Get(ref (base(port) + "/")).Send().Expect("a response").Bytes().Err().Expect("a problem").Status, StatusBadGateway)
+}
+
+// A body of exactly MaxBodyBytes is read and one byte more is refused,
+// whether its length is known or not.
+func TestResponseBodyLimitExact() {
+	client := NewClient(ClientSettings{MaxBodyBytes: 5000})
+	for _, size := range []int{5000, 5001} {
+		body := numbered(size)
+		length := "HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(size) + "\r\n\r\n" + body
+		closed := "HTTP/1.1 200 OK\r\n\r\n" + body
+		port := cannedReplies([]string{length, closed})
+		for i := 0; i < 2; i++ {
+			read := client.Get(ref (base(port) + "/")).Send().Expect("a response").Bytes()
+			expect.Equal(read.IsOk(), size == 5000)
+		}
+	}
+}
+
+// An error whose body is cut short keeps what came of it.
+func TestErrorForStatusCutShort() {
+	port := cannedReplies([]string{"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\nthe disk is full"})
+	problem := Get(ref (base(port) + "/")).Send().Expect("a response").ErrorForStatus().Err().Expect("a problem")
+	expect.Equal(problem.Status, 500)
+	expect.Equal(ref problem.Detail, ref "the disk is full")
+}
+
+// numbered returns size bytes in which a misplaced block shows.
+func numbered(size int) string {
+	output := []byte{}
+	for i := 0; len(output) < size; i++ {
+		output.Extend(strconv.Itoa(i).Bytes())
+		output.Push(' ')
+	}
+
+	output.Truncate(size)
+	return string(output)
+}
+
+// inChunks writes body in chunks of size bytes, the last one shorter,
+// without the chunk that ends it.
+func inChunks(body ref string, size int) string {
+	output := []byte{}
+	for start := 0; start < body.Len(); start += size {
+		end := min(start+size, body.Len())
+		output.Extend((strconv.FormatInt(end-start, 16) ?? "").Bytes())
+		output.Extend("\r\n".Bytes())
+		output.Extend(body.Bytes()[start:end])
+		output.Extend("\r\n".Bytes())
+	}
+
+	return string(output)
+}

@@ -7,6 +7,7 @@ package http
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"sync"
 
@@ -18,6 +19,13 @@ import (
 // the detail, and the most of an error's body it reads at all.
 const problemDetailLimit = 512
 const errorBodyLimit = 65536
+
+// The bytes a body read whole is first given room for: what is left of
+// it, up to firstBodyBlock, or unknownBodyBlock when its length is not
+// known; and the most it is given at once after that.
+const firstBodyBlock i64 = 65536
+const unknownBodyBlock i64 = 4096
+const largestBodyBlock i64 = 1048576
 
 // A Response is a server's answer to a client's request: its status, its
 // fields and its body, which is read as it comes, decoded from its
@@ -212,11 +220,23 @@ func (b mut ResponseBody) Read(buffer mut []byte) Result<int, io.Error> {
 	return Ok(0)
 }
 
+// remaining returns how many bytes are left of the body when its framing
+// tells, and None for one that only its end tells.
+func (b ref ResponseBody) remaining() i64? {
+	raw := ref b.plain ?? return None
+	return match raw.state.kind {
+		noBody => Some(0),
+		lengthBody => Some(raw.state.remaining),
+		_ => None,
+	}
+}
+
 // A rawBody is a response's body as the connection carries it: what was
 // read past its head, then the connection, decoded from its framing.
 struct rawBody impl io.Reader {
-	connection net.Conn?
-	buffered   []byte
+	connection clientConnection?
+	from       int               // what the connection's buffer holds of the body, from and to
+	to         int
 	spare      []byte
 	state      framingState
 }
@@ -230,7 +250,7 @@ func (b mut rawBody) Read(buffer mut []byte) Result<int, io.Error> {
 	}
 
 	state := replace(mut b.state, newFramingState(noBody, 0, 0))
-	body := Body{source: fromConnection(connection), buffered: ref b.buffered, spare: mut b.spare, state: state, timeout: 0} // the client's deadline bounds the whole request
+	body := Body{source: fromConnection(mut connection.socket), buffered: connection.buffer[b.from:b.to], spare: mut b.spare, state: state, timeout: 0} // the client's deadline bounds the whole request
 	result := body.Read(buffer)
 	b.state = body.state
 	return result
@@ -249,35 +269,79 @@ func (b ref rawBody) ended() bool {
 // readAtMost reads body to its end, or fails past limit bytes, zero or
 // less being no limit.
 func readAtMost(body mut ResponseBody, limit i64) Result<[]byte, Problem> {
-	output := []byte{}
-	buffer := make([]byte, 16384)
-	for {
-		count := body.Read(mut buffer).MapErr(problemOfTransport)?
-		if count == 0 {
-			return Ok(output)
-		}
-
-		if limit > 0 && i64(len(output)+count) > limit {
-			return Err(ProblemOf(StatusBadGateway, "the response's body is larger than the client takes"))
-		}
-
-		output.Extend(buffer[:count])
+	limited := limit > 0 && limit < math.MaxInt64
+	output, failure := readUpTo(body, if limited { limit + 1 } else { math.MaxInt64 }) // one byte past the limit tells a larger body
+	if limited && i64(len(output)) > limit {
+		return Err(ProblemOf(StatusBadGateway, "the response's body is larger than the client takes"))
 	}
+
+	if cause := failure {
+		return Err(problemOfTransport(cause))
+	}
+
+	return Ok(output)
 }
 
 // readPrefix reads body up to limit bytes and keeps what it read, for a
 // body whose first bytes are what is wanted, an error's.
 func readPrefix(body mut ResponseBody, limit int) []byte {
-	output := []byte{}
-	buffer := make([]byte, 16384)
-	for len(output) < limit {
-		count := body.Read(mut buffer[:min(len(buffer), limit-len(output))]).UnwrapOr(0)
-		if count == 0 {
-			return output
+	output, _ := readUpTo(body, i64(limit))
+	return output
+}
+
+// readUpTo reads body to its end or to most bytes, and returns what it
+// read and the failure that stopped it, if one did. A body whose length
+// the response gives, up to firstBodyBlock since a server may give a
+// false one, is read straight into the result. A longer one, or one of
+// no known length, is read into blocks, each half of what those before
+// it hold, up to largestBodyBlock, and joined once at the end.
+func readUpTo(body mut ResponseBody, most i64) ([]byte, io.Error?) {
+	blocks := [][]byte{} // the full ones, before block
+	block := []byte{}
+	filled := 0
+	var total i64 = 0
+	var next = if body.remaining().IsSome() { firstBodyBlock } else { unknownBodyBlock }
+	var failure io.Error? = None
+	for {
+		if filled == len(block) {
+			left := min(body.remaining() ?? math.MaxInt64, most-total)
+			if left == 0 {
+				break
+			}
+
+			full := replace(mut block, make([]byte, int(min(left, next))))
+			if filled > 0 {
+				blocks.Push(full)
+			}
+
+			next = min((total+i64(len(block)))/2, largestBodyBlock)
+			filled = 0
 		}
 
-		output.Extend(buffer[:count])
+		match body.Read(mut block[filled:]) {
+			Ok(0) => break,
+			Ok(count) => {
+				filled += count
+				total += i64(count)
+			},
+			Err(cause) => {
+				failure = Some(cause)
+				break
+			},
+		}
 	}
 
-	return output
+	block.Truncate(filled)
+	if len(blocks) == 0 {
+		return (block, failure)
+	}
+
+	output := []byte{}
+	output.Grow(int(total))
+	for _, full := range ref blocks {
+		output.Extend(full)
+	}
+
+	output.Extend(ref block)
+	return (output, failure)
 }
