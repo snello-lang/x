@@ -9,12 +9,12 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 1. Snello's [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.md), and the design notes it lists, `05-standard-library.md` and `08-packages.md` above all.
 2. [Chapter 27 of the book](https://snello-lang.org/book/27-writing-snello/): how Snello code is written.
 3. [CONTRIBUTING.md](CONTRIBUTING.md): what a library of `x` must be.
-4. The package's design note, `_designs/<package>.md`: its design, which the code follows.
+4. The package's design note, `docs/<package>.md`: its design, which the code follows.
 5. The issue of the task, in this repository; a gap a library meets in the core is an issue in Snello's repository.
 
 ## How work is done here
 
-- **The design wins.** A library's design note, `_designs/<package>.md`, is reviewed before its code, and the code follows it; when they disagree, report it, do not silently change either.
+- **The design wins.** A library's design note, `docs/<package>.md`, is reviewed before its code, and the code follows it; when they disagree, report it, do not silently change either.
 - **One slice at a time.** Land one small, runnable, tested piece, explain it, and stop so the owner can read it.
 - **A package of a program's own.** Snello alone, no C, no function without a body, nothing the standard library is privileged to. A gap in the core is reported to the owner, to be closed in Snello's repository.
 - **Never a panic** on a caller's input, and no recursion on a path a task runs, since one recursive function gives every task a large stack: walk a tree with a stack of indices.
@@ -28,7 +28,7 @@ Snello's own [AGENTS.md](https://github.com/snello-lang/snello/blob/main/AGENTS.
 make test     # snello test over every package with tests
 make check    # snello check over every package, and snello fmt -l
 make fmt      # snello fmt over every Snello file
-make examples # build and run each program of _examples, held to its expected.txt
+make examples # build and run each program of examples, held to its expected.txt
 make test-postgres POSTGRES_VERSION=17 # x/sql's tests against a real PostgreSQL, the server and the tests in Docker
 make test-crypto # x/crypto against OpenSSL, under valgrind, and its memory searched for keys, in Docker; CHECKS=timing measures its timing
 make generate # each package's generate program, which writes its table.snello
@@ -59,11 +59,11 @@ make release-dry-run                 # what the release workflow does on a tag, 
 | `uuid/` | UUIDs as RFC 9562 defines them: `example_test.snello` its use, `bench/` Snello's rows and their Go twins, Google's `uuid` |
 | `xml/` | XML 1.0 and its namespaces, read and written: `example_test.snello` its use, `bench/` Snello's rows and their Go twins, Go's `encoding/xml`; the W3C XML Conformance Test Suite its tests read is not kept here: `make xml-suite` fetches it, its archive checked by its SHA-256 |
 | `yaml/` | YAML 1.2.2, read and written: `example_test.snello` its use, `testdata/yaml-test-suite` the cases of the official `yaml-test-suite`, `bench/` Snello's rows and their Go twins, `gopkg.in/yaml.v3` |
-| `_designs/` | Each package's design note, `<package>.md`: what it is for, its API and the algorithms it follows, what it covers and leaves out, its conformance, how it is tested, and its measurements, reviewed before the code |
-| `_examples/` | A program for each package, a module of its own that uses the packages as a program does, each with the output it must print in `expected.txt`; `make examples` runs them against this checkout, and `_release/verify.sh` against a release fetched by version |
+| `docs/` | Each package's design note, `<package>.md`: what it is for, its API and the algorithms it follows, what it covers and leaves out, its conformance, how it is tested, and its measurements, reviewed before the code |
+| `examples/` | A program for each package, a module of its own that uses the packages as a program does, each with the output it must print in `expected.txt`; `make examples` runs them against this checkout, and `scripts/verify.sh` against a release fetched by version |
 | `Makefile` | The commands above, over every package |
 | `.gitattributes` | LF line endings everywhere, the bytes of `mime/testdata` kept as they are, GitHub's highlighting of Snello, and `export-ignore` on all a program fetching `x` does not need to build: a release holds `snello.mod`, `LICENSE` and the packages' Snello files, and nothing else, no README, design note, script, `testdata` directory, benchmark or example |
-| `_assets/` | Snello's logo, light and dark, which the README shows |
-| `_release/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `_release/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
+| `.github/assets/` | Snello's logo, light and dark, which the README shows |
+| `scripts/`, `CHANGELOG.md`, `changelogs/` | How a release is made, `scripts/README.md` the procedure: the changelog a release is prepared with, the proof that a program can require `x` by version, the notes and the dry run |
 | `.github/ci/` | The services a package's tests run against in CI, a directory each, `postgres/` the first: its `setup.sh` provisions the service on the runner and writes the variables the tests read; and `crypto/`, the programs that check `x/crypto` from outside; its README lists them |
-| `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names and runs `make check`, `make test`, `make examples`, the check that each table is what its generator writes, and `_release/verify.sh`; the `postgres` job runs `x/sql`'s tests against each supported major version of PostgreSQL, provisioned by `.github/ci/postgres`, and fails on a test that skips; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |
+| `.github/workflows/` | `test.yml` installs the Snello release `SNELLO_VERSION` names and runs `make check`, `make test`, `make examples`, the check that each table is what its generator writes, and `scripts/verify.sh`; the `postgres` job runs `x/sql`'s tests against each supported major version of PostgreSQL, provisioned by `.github/ci/postgres`, and fails on a test that skips; `release.yml` checks and publishes a release on its tag, and is a dry run when started by hand; `commitlint.yml` and `pr-title-checker.yml` hold commits and titles to Conventional Commits |

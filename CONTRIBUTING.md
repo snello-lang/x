@@ -11,7 +11,7 @@ The work on `x` is planned in [this repository's issues](https://github.com/snel
 `x` is built and tested with the Snello release `SNELLO_VERSION` names in `.github/workflows/test.yml` and `release.yml`, installed as a developer installs it:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=v0.1.0-rc.0 sh
+curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=v0.1.0-rc.3 sh
 git clone https://github.com/snello-lang/x
 cd x
 make test
@@ -34,7 +34,7 @@ The tests of `sql/postgres` that need a server skip without one. `make test-post
 
 ## A library
 
-- **Design first.** A library starts as its design note, `_designs/<package>.md`: what it is for, its API, the algorithms it follows, each named after its source, how it keeps memory safety without a garbage collector, how it is tested and measured. The design is reviewed before any code.
+- **Design first.** A library starts as its design note, `docs/<package>.md`: what it is for, its API, the algorithms it follows, each named after its source, how it keeps memory safety without a garbage collector, how it is tested and measured. The design is reviewed before any code.
 - **Documented in the package.** Its overview is the package's doc comment, and its use is examples in `example_test.snello`, each ending in the output `snello test` checks; `snello doc` shows both. A package has no README.
 - **A package of a program's own.** Snello alone: no function without a body, no C, nothing the standard library is privileged to. A capability the core lacks is a gap to close in Snello's repository, in an issue of its own, not a workaround here.
 - **No library binds C.** The standard library and every library of `x` bind no C; a program may, through the binding [chapter 15 of the book](https://snello-lang.org/book/15-binding-c/) describes, as it is. What a library needs of the system becomes a primitive of the standard library instead, asked for in an issue in Snello's repository: one native that makes one call of the system, its logic in Snello, in the shape `os.Open` and `net.Listen` have, a `Result` for what can fail, an owned value with a `Drop` for what must be given back, and no descriptor, handle or address handed to the program.
@@ -44,6 +44,6 @@ The tests of `sql/postgres` that need a server skip without one. `make test-post
 
 ## Releasing
 
-The maintainers decide what is released and when. A release is prepared in a pull request, `make release-prepare VERSION=X.Y.Z`, which writes its changelog; after its merge and a dry run, a maintainer pushes the tag `vX.Y.Z`, and `.github/workflows/release.yml` checks it, proves that a program can require `x` at it, and publishes it. The steps, with the reason for each, are in [_release/README.md](_release/README.md).
+The maintainers decide what is released and when. A release is prepared in a pull request, `make release-prepare VERSION=X.Y.Z`, which writes its changelog; after its merge and a dry run, a maintainer pushes the tag `vX.Y.Z`, and `.github/workflows/release.yml` checks it, proves that a program can require `x` at it, and publishes it. The steps, with the reason for each, are in [scripts/README.md](scripts/README.md).
 
 Contributors working with AI tools also follow [AGENTS.md](AGENTS.md).

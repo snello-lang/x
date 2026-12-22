@@ -2,6 +2,6 @@
 // module two directories up from regexp/, and imports x/regexp.
 module grep
 
-snello 0.1.0-rc.0
+snello 0.1.0-rc.3
 
 require x ../../..

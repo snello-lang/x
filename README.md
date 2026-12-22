@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="_assets/logo-dark.png">
-    <img alt="Snello" src="_assets/logo-light.png" width="220">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.png">
+    <img alt="Snello" src=".github/assets/logo-light.png" width="220">
   </picture>
 </p>
 
@@ -26,21 +26,21 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 
 | Package                         | Description                                                                                                               | Design                                 |
 |---------------------------------|---------------------------------------------------------------------------------------------------------------------------|----------------------------------------|
-| [`compress`](compress/)         | DEFLATE, gzip and zlib: streaming readers and writers at every level                                                      | [compress.md](_designs/compress.md)    |
-| [`crypto`](crypto/)             | Encryption (ChaCha20-Poly1305, AES-GCM), hashes, HMAC, HKDF, and keys of passwords: Argon2id, scrypt, PBKDF2, bcrypt      | [crypto.md](_designs/crypto.md)        |
-| [`csv`](csv/)                   | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            | [csv.md](_designs/csv.md)              |
-| [`html`](html/)                 | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      | [html.md](_designs/html.md)            |
-| [`http`](http/)                 | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` | [http.md](_designs/http.md)            |
-| [`log`](log/)                   | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      | [log.md](_designs/log.md)              |
-| [`mime`](mime/)                 | Media types, types by extension, multipart forms, quoted-printable and encoded words                                      | [mime.md](_designs/mime.md)            |
-| [`regexp`](regexp/)             | Regular expressions in time linear in the text, RE2's syntax                                                              | [regexp.md](_designs/regexp.md)        |
-| [`sql`](sql/)                   | SQL databases as the SQL standard defines them: a pool, statements read into structs, transactions, batches, `sqltest`    | [sql.md](_designs/sql.md)              |
-| [`sql/postgres`](sql/postgres/) | The PostgreSQL driver of `sql`, its protocol in Snello: SCRAM and MD5 logins, pipelines, binary types, `LISTEN`, `COPY`   | [sql.md](_designs/sql.md#xsqlpostgres) |
-| [`toml`](toml/)                 | TOML 1.0.0, the whole of it: documents read into structs and written from them, and read as a tree of values              | [toml.md](_designs/toml.md)            |
-| [`url`](url/)                   | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              | [url.md](_designs/url.md)              |
-| [`uuid`](uuid/)                 | UUIDs as RFC 9562 defines them: read and written in every form, versions 4 and 7, and 3 and 5 of a name                   | [uuid.md](_designs/uuid.md)            |
-| [`xml`](xml/)                   | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       | [xml.md](_designs/xml.md)              |
-| [`yaml`](yaml/)                 | YAML 1.2.2: streams read into structs and written from them, or read as trees of nodes that keep their comments           | [yaml.md](_designs/yaml.md)            |
+| [`compress`](compress/)         | DEFLATE, gzip and zlib: streaming readers and writers at every level                                                      | [compress.md](docs/compress.md)    |
+| [`crypto`](crypto/)             | Encryption (ChaCha20-Poly1305, AES-GCM), hashes, HMAC, HKDF, and keys of passwords: Argon2id, scrypt, PBKDF2, bcrypt      | [crypto.md](docs/crypto.md)        |
+| [`csv`](csv/)                   | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            | [csv.md](docs/csv.md)              |
+| [`html`](html/)                 | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      | [html.md](docs/html.md)            |
+| [`http`](http/)                 | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` | [http.md](docs/http.md)            |
+| [`log`](log/)                   | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      | [log.md](docs/log.md)              |
+| [`mime`](mime/)                 | Media types, types by extension, multipart forms, quoted-printable and encoded words                                      | [mime.md](docs/mime.md)            |
+| [`regexp`](regexp/)             | Regular expressions in time linear in the text, RE2's syntax                                                              | [regexp.md](docs/regexp.md)        |
+| [`sql`](sql/)                   | SQL databases as the SQL standard defines them: a pool, statements read into structs, transactions, batches, `sqltest`    | [sql.md](docs/sql.md)              |
+| [`sql/postgres`](sql/postgres/) | The PostgreSQL driver of `sql`, its protocol in Snello: SCRAM and MD5 logins, pipelines, binary types, `LISTEN`, `COPY`   | [sql.md](docs/sql.md#xsqlpostgres) |
+| [`toml`](toml/)                 | TOML 1.0.0, the whole of it: documents read into structs and written from them, and read as a tree of values              | [toml.md](docs/toml.md)            |
+| [`url`](url/)                   | URLs as RFC 3986 defines them, read, resolved and written, and query strings                                              | [url.md](docs/url.md)              |
+| [`uuid`](uuid/)                 | UUIDs as RFC 9562 defines them: read and written in every form, versions 4 and 7, and 3 and 5 of a name                   | [uuid.md](docs/uuid.md)            |
+| [`xml`](xml/)                   | XML 1.0 and its namespaces: a streaming reader of tokens that never reads an external entity, a writer, and structs       | [xml.md](docs/xml.md)              |
+| [`yaml`](yaml/)                 | YAML 1.2.2: streams read into structs and written from them, or read as trees of nodes that keep their comments           | [yaml.md](docs/yaml.md)            |
 
 The libraries to come are planned in [this repository's issues](https://github.com/snello-lang/x/issues), in the order the roadmap of Snello's next release gives, a pinned issue named *Roadmap to X.Y.Z* in Snello's repository.
 
@@ -60,7 +60,7 @@ import (
 )
 ```
 
-The releases so far are pre-releases, which `snello add` takes only by their version; `x` 0.1.0-rc.0 needs Snello 0.1.0-rc.0. Each library's documentation is in its package, its doc comments and its examples, which `snello doc x/<package>` shows; its design, what it covers and leaves out, and its measurements are its note in [_designs/](_designs/).
+The releases so far are pre-releases, which `snello add` takes only by their version; `x` 0.1.0-rc.0 needs Snello 0.1.0-rc.0. Each library's documentation is in its package, its doc comments and its examples, which `snello doc x/<package>` shows; its design, what it covers and leaves out, and its measurements are its note in [docs/](docs/).
 
 ## Contributing
 

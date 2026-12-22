@@ -18,18 +18,18 @@
 # commits of one merged with its own commits kept are not listed beside
 # it.
 #
-#	VERSION=0.1.0 sh _release/changelog.sh > changelogs/0.1.0.md
-#	VERSION=0.2.0 sh _release/changelog.sh v0.1.0 # the commits since v0.1.0
+#	VERSION=0.1.0 sh scripts/changelog.sh > changelogs/0.1.0.md
+#	VERSION=0.2.0 sh scripts/changelog.sh v0.1.0 # the commits since v0.1.0
 set -eu
 
 version=${VERSION:-}
-[ -n "$version" ] || { echo "_release/changelog.sh: set VERSION, the version the changelog is for" >&2; exit 1; }
+[ -n "$version" ] || { echo "scripts/changelog.sh: set VERSION, the version the changelog is for" >&2; exit 1; }
 case $version in
     *-*) last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true) ;;
     *) last=$(git tag -l 'v*' | grep -v -- - | sort -V | tail -1) ;;
 esac
 since=${1:-$last}
-[ "$(git rev-list --count "${since:+$since..}HEAD")" != 0 ] || echo "_release/changelog.sh: no commit since ${since:-the start}: the changelog is empty" >&2
+[ "$(git rev-list --count "${since:+$since..}HEAD")" != 0 ] || echo "scripts/changelog.sh: no commit since ${since:-the start}: the changelog is empty" >&2
 unit=$(printf '\037')   # parts a commit's hash, subject and body
 record=$(printf '\036') # ends a commit
 

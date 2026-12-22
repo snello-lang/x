@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package yamlbench measures Go's gopkg.in/yaml.v3 on the rows of
-// _designs/yaml.md, over the same document.
+// docs/yaml.md, over the same document.
 package yamlbench
 
 import (

@@ -1,4 +1,4 @@
-// The benchmarks' module: x/url measured on the rows _designs/url.md lists,
+// The benchmarks' module: x/url measured on the rows docs/url.md lists,
 // requiring x from this checkout, three directories up.
 module urlbench
 

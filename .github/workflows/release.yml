@@ -4,7 +4,7 @@
 # file as its notes and the line snello.lock records for it. Started by
 # hand from the Actions page, on main or any branch, it is a dry run:
 # the same checks on the tree as it stands, the notes kept as the run's
-# artifact, and nothing published. _release/README.md is the procedure.
+# artifact, and nothing published. scripts/README.md is the procedure.
 name: Release
 
 on:
@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  SNELLO_VERSION: 0.1.0-rc.0 # the Snello release a release of x is checked with; raised to 0.1.0 when it is out, which x 0.1.0 waits for
+  SNELLO_VERSION: 0.1.0-rc.3 # the Snello release a release of x is checked with; raised to 0.1.0 when it is out, which x 0.1.0 waits for
 
 concurrency:
   group: release-${{ github.ref }}
@@ -74,10 +74,10 @@ jobs:
           # the notes carry its commit and hash; in a dry run, the tree as
           # it stands, tagged in a repository made for the run.
           case "$GITHUB_REF" in
-            refs/tags/v*) sh _release/verify.sh "$VERSION" "https://github.com/$GITHUB_REPOSITORY" | tee verify.txt ;;
-            *) sh _release/verify.sh "$VERSION" | tee verify.txt ;;
+            refs/tags/v*) sh scripts/verify.sh "$VERSION" "https://github.com/$GITHUB_REPOSITORY" | tee verify.txt ;;
+            *) sh scripts/verify.sh "$VERSION" | tee verify.txt ;;
           esac
-          sh _release/notes.sh "$VERSION" "$(tail -1 verify.txt)" > notes.md
+          sh scripts/notes.sh "$VERSION" "$(tail -1 verify.txt)" > notes.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notes

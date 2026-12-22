@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package logbench measures Go's slog on the rows _designs/log.md
+// Package logbench measures Go's slog on the rows docs/log.md
 // lists, each line written as JSON to a writer that discards it.
 package logbench
 

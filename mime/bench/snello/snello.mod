@@ -1,4 +1,4 @@
-// The benchmarks' module: x/mime measured on the rows _designs/mime.md
+// The benchmarks' module: x/mime measured on the rows docs/mime.md
 // lists, requiring x from this checkout, three directories up.
 module mimebench
 

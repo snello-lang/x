@@ -17,7 +17,7 @@ The maintainers decide what is released and when. **Nothing is released by a pus
 | `CHANGELOG.md`, `changelogs/` | the index of every release, newest first, and one file per release in the Keep a Changelog form, which is the release's notes |
 | `prepare.sh` | `make release-prepare VERSION=X.Y.Z`: writes the release's changelog into `changelogs/X.Y.Z.md` through `changelog.sh`, and its line into the index |
 | `changelog.sh` | writes a release's changelog from the Conventional Commits since the last release, each under the library it changed |
-| `verify.sh` | the proof a release is usable: the grep of `regexp/examples/grep`, in a module of its own, requires `x` at the version, is built and run, and prints what the system's `grep` prints; the module cache's copy of the release holds `snello.mod`, `LICENSE` and the packages' Snello files and nothing else; and every program of `_examples` is built and run against the release and prints its `expected.txt`; it gives the line `snello.lock` records |
+| `verify.sh` | the proof a release is usable: the grep of `regexp/examples/grep`, in a module of its own, requires `x` at the version, is built and run, and prints what the system's `grep` prints; the module cache's copy of the release holds `snello.mod`, `LICENSE` and the packages' Snello files and nothing else; and every program of `examples` is built and run against the release and prints its `expected.txt`; it gives the line `snello.lock` records |
 | `notes.sh` | writes the release's notes: its changelog, how to require it, and its lock line |
 | `dry-run.sh` | `make release-dry-run`: what the workflow does on a tag, on the tree as it stands, publishing nothing |
 | `.github/workflows/release.yml` | on a tag, checks and publishes the release; started by hand, a dry run |
@@ -43,4 +43,4 @@ A maintainer's part is steps 1 to 4; the rest is the workflow's, in a few minute
 
 ## The compiler a release is checked with
 
-`x` is checked with the Snello release `SNELLO_VERSION` names in `release.yml` and `test.yml`, `0.1.0-rc.0` today, installed by that release's own install script, so a release of `x` is checked against a compiler its users can install. A new Snello release that `x` needs is taken by raising `SNELLO_VERSION` in both, in a pull request of its own, before the release of `x` that needs it; the release's notes say which Snello it needs.
+`x` is checked with the Snello release `SNELLO_VERSION` names in `release.yml` and `test.yml`, `0.1.0-rc.3` today, installed by that release's own install script, so a release of `x` is checked against a compiler its users can install. A new Snello release that `x` needs is taken by raising `SNELLO_VERSION` in both, in a pull request of its own, before the release of `x` that needs it; the release's notes say which Snello it needs.

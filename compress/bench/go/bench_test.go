@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package compressbench measures Go's compress packages on the rows
-// _designs/compress.md lists.
+// docs/compress.md lists.
 package compressbench
 
 import (
