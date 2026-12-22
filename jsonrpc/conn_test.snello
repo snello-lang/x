@@ -1,0 +1,407 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"bufio"
+	"expect"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+// One end of a connection of the tests.
+struct end {
+	conn   Conn<net.ConnWriter>
+	reader net.ConnReader
+}
+
+// pair returns both ends of one connection over loopback.
+func pair(framing Framing, settings Settings) (end, end) {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	dialled := net.Dial("127.0.0.1", listener.Port()).Expect("a connection")
+	accepted := listener.Accept().Expect("the other end")
+	nearReader, nearWriter := dialled.Split()
+	farReader, farWriter := accepted.Split()
+	near := end{conn: NewConn(nearWriter, framing, settings), reader: nearReader}
+	far := end{conn: NewConn(farWriter, framing, settings), reader: farReader}
+	return (near, far)
+}
+
+// serve runs one end until its stream ends.
+func serve<W: io.Writer + Send>(conn Conn<W>, reader net.ConnReader, methods Methods) {
+	_ = conn.Serve(reader, methods)
+}
+
+func increment(values []int) Result<int, Error> {
+	return Ok(values[0] + 1)
+}
+
+func slow(values []int) Result<int, Error> {
+	time.Sleep(time.Duration(values[0]) * time.Millisecond)
+	return Ok(values[0])
+}
+
+func broken(values []int) Result<int, Error> {
+	return Ok(values[len(values)])
+}
+
+// basic names the methods the tests call.
+func basic() Methods {
+	var methods = NewMethods()
+	methods.Add("increment", Method(increment))
+	methods.Add("slow", Method(slow))
+	methods.Add("broken", Method(broken))
+	return methods
+}
+
+// start serves both ends and returns the handles that call.
+func start(framing Framing, settings Settings) (Conn<net.ConnWriter>, Conn<net.ConnWriter>) {
+	near, far := pair(framing, settings)
+	nearConn := near.conn.Clone()
+	farConn := far.conn.Clone()
+	spawn serve(near.conn, near.reader, basic())
+	spawn serve(far.conn, far.reader, basic())
+	return (nearConn, farConn)
+}
+
+func TestBothSidesCall() {
+	for _, framing := range []Framing{Lines, Headers} {
+		near, far := start(framing, Settings{})
+		expect.EqualText(ref expect.IsOk(near.Call("increment", ref []int{1})), "2")
+		expect.EqualText(ref expect.IsOk(far.Call("increment", ref []int{2})), "3")
+		expect.IsOk(near.Notify("increment", ref []int{1}))
+	}
+}
+
+func TestRemoteError() {
+	near, _ := start(Lines, Settings{})
+	match expect.IsErr(near.Call("missing", ref []int{1})) {
+		Remote(e) => expect.Equal(ref e.Code, ref MethodNotFound),
+		_ => expect.Fail("not the other side's error"),
+	}
+}
+
+// Many calls at once, each given its own reply.
+func TestConcurrentCalls() {
+	near, _ := start(Lines, Settings{MaxInFlight: 256})
+	wrong := sync.NewArc(sync.NewCounter(0))
+	group := sync.NewWaitGroup()
+	for i := 0; i < 100; i++ {
+		_ = group.Add(1)
+		spawn callIncrement(near.Clone(), i, wrong.Clone(), group.Clone())
+	}
+
+	group.Wait()
+	expect.Equal(ref wrong.Get().Load(), ref 0)
+}
+
+func callIncrement(conn Conn<net.ConnWriter>, value int, wrong sync.Arc<sync.Counter>, group sync.WaitGroup) {
+	reply := conn.Call("increment", ref []int{value}) ?? ""
+	if reply != strconv.Itoa(value+1) {
+		_ = wrong.Get().Add(1)
+	}
+
+	_ = group.Done()
+}
+
+func TestHandlerBugIsAnInternalError() {
+	near, _ := start(Lines, Settings{})
+	match expect.IsErr(near.Call("broken", ref []int{1})) {
+		Remote(e) => expect.Equal(ref e.Code, ref InternalError),
+		_ => expect.Fail("not the other side's error"),
+	}
+
+	expect.EqualText(ref expect.IsOk(near.Call("increment", ref []int{1})), "2")
+}
+
+func TestBusy() {
+	near, _ := start(Lines, Settings{MaxInFlight: 1})
+	spawn callSlow(near.Clone())
+	time.Sleep(50 * time.Millisecond)
+	match expect.IsErr(near.Call("increment", ref []int{1})) {
+		Remote(e) => expect.Equal(ref e.Code, ref ServerBusy),
+		_ => expect.Fail("not refused"),
+	}
+}
+
+func callSlow(conn Conn<net.ConnWriter>) {
+	_ = conn.Call("slow", ref []int{200})
+}
+
+func TestDeadline() {
+	near, _ := start(Lines, Settings{})
+	cut := task.Within(20*time.Millisecond, func() Result<string, Failure> {
+		return near.Call("slow", ref []int{200})
+	})
+
+	match cut {
+		Some(outcome) => match expect.IsErr(outcome) {
+			Cancelled => {},
+			_ => expect.Fail("not cancelled"),
+		},
+		None => {},
+	}
+
+	expect.EqualText(ref expect.IsOk(near.Call("increment", ref []int{1})), "2")
+}
+
+func TestClosedStream() {
+	near, far := pair(Lines, Settings{})
+	caller := near.conn.Clone()
+	spawn serve(near.conn, near.reader, basic())
+	spawn hangUp(far)
+	match expect.IsErr(caller.Call("increment", ref []int{1})) {
+		Closed => {},
+		_ => expect.Fail("not closed"),
+	}
+
+	match expect.IsErr(caller.Call("increment", ref []int{1})) {
+		Closed => {},
+		_ => expect.Fail("not closed after the end"),
+	}
+}
+
+// hangUp reads one message and drops the connection.
+func hangUp(far end) {
+	var reader = far.reader
+	buffer := make([]byte, 64)
+	_ = reader.Read(mut buffer)
+}
+
+// A reply for no call, and text that is no message, end nothing.
+func TestStrayInput() {
+	near, far := pair(Lines, Settings{})
+	caller := near.conn.Clone()
+	spawn serve(near.conn, near.reader, basic())
+	var source = far.reader
+	var reader = bufio.NewReader(mut source)
+	stray := far.conn.Clone()
+	expect.IsOk(stray.write(`{"jsonrpc":"2.0","result":1,"id":99}`, None))
+	expect.IsOk(stray.write("not json", None))
+	expect.EqualText(ref nextMessage(mut reader), `{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}`)
+	_ = caller
+}
+
+// nextMessage reads the next line of a test's own end.
+func nextMessage(reader mut bufio.Reader<net.ConnReader>) string {
+	return expect.IsSome(expect.IsOk(readMessage(reader, Lines, 4096)))
+}
+
+// An array of replies is delivered and never answered: the next thing
+// written is the reply to the request behind it.
+func TestRepliesAreNotAnswered() {
+	near, far := pair(Lines, Settings{})
+	caller := near.conn.Clone()
+	spawn serve(near.conn, near.reader, basic())
+	var source = far.reader
+	var reader = bufio.NewReader(mut source)
+	other := far.conn.Clone()
+	call := spawn callOne(caller)
+	expect.EqualText(ref nextMessage(mut reader), `{"jsonrpc":"2.0","method":"increment","params":[1],"id":1}`)
+	expect.IsOk(other.write(`[{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}]`, None))
+	expect.IsOk(other.write(`[{"jsonrpc":"2.0","result":2,"id":1}]`, None))
+	expect.EqualText(ref call.Join().Expect("a task that ends"), "2")
+	expect.IsOk(other.write(`{"jsonrpc":"2.0","method":"increment","params":[4],"id":"a"}`, None))
+	expect.EqualText(ref nextMessage(mut reader), `{"jsonrpc":"2.0","result":5,"id":"a"}`)
+}
+
+func callOne(conn Conn<net.ConnWriter>) string {
+	return conn.Call("increment", ref []int{1}) ?? "no reply"
+}
+
+// A lingering writer returns some time after the other side can have
+// read what it wrote.
+struct lingering impl io.Writer {
+	stream net.ConnWriter
+}
+
+func (l mut lingering) Write(data ref []byte) Result<int, io.Error> {
+	written := l.stream.Write(data)?
+	time.Sleep(20 * time.Millisecond)
+	return Ok(written)
+}
+
+// A caller that waits for each reply before its next call is within a
+// bound of one, however late the write of the reply returns.
+func TestReplyFreesItsSlot() {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	dialled := net.Dial("127.0.0.1", listener.Port()).Expect("a connection")
+	accepted := listener.Accept().Expect("the other end")
+	nearReader, nearWriter := dialled.Split()
+	farReader, farWriter := accepted.Split()
+	near := NewConn(nearWriter, Lines, Settings{})
+	far := NewConn(lingering{stream: farWriter}, Lines, Settings{MaxInFlight: 1})
+	spawn serve(near.Clone(), nearReader, basic())
+	spawn serve(far, farReader, basic())
+	for i := 0; i < 5; i++ {
+		expect.EqualText(ref expect.IsOk(near.Call("increment", ref []int{i})), ref strconv.Itoa(i+1))
+	}
+}
+
+// A failing writer takes the first taken bytes of its first message and
+// fails, then takes all it is given.
+struct failing impl io.Writer {
+	seen   sync.Arc<sync.Mutex<strings.Builder>>
+	taken  int
+	failed bool
+}
+
+func (f mut failing) Write(data ref []byte) Result<int, io.Error> {
+	var guard = f.seen.Get().Lock()
+	if !f.failed {
+		f.failed = true
+		_ = guard.Get().Write(data[:f.taken])
+		return Err(io.NewError("write", "test".Clone(), "cut".Clone(), io.Other).WithWritten(f.taken))
+	}
+
+	_ = guard.Get().Write(data)
+	return Ok(len(data))
+}
+
+// Nothing is written after a write that failed, above all not after half
+// a message, which would be read as the rest of it.
+func TestFailedWriteEndsTheConnection() {
+	for _, taken := range []int{0, 5} {
+		expectEnded(taken)
+	}
+}
+
+// expectEnded expects a connection whose first write fails after taken
+// bytes to have ended.
+func expectEnded(taken int) {
+	seen := sync.NewArc(sync.NewMutex(strings.Builder{}))
+	conn := NewConn(failing{seen: seen.Clone(), taken: taken, failed: false}, Lines, Settings{})
+	match expect.IsErr(conn.Notify("first", ref []int{1})) {
+		Transport(_) => {},
+		_ => expect.Fail("not the stream's failure"),
+	}
+
+	match expect.IsErr(conn.Notify("second", ref []int{2})) {
+		Closed => {},
+		_ => expect.Fail("written after half a message"),
+	}
+
+	match expect.IsErr(conn.Call("third", ref []int{3})) {
+		Closed => {},
+		_ => expect.Fail("a call that cannot be answered"),
+	}
+
+	match expect.IsErr(conn.Serve(strings.NewReader("{}\n".Clone()), basic())) {
+		Closed => {},
+		_ => expect.Fail("read on with no way to answer"),
+	}
+
+	var guard = seen.Get().Lock()
+	expect.EqualText(ref guard.Get().String(), `{"jso`[:taken])
+}
+
+// A stalled writer takes nothing of its first message for as long as it
+// is let, then takes all it is given.
+struct stalled impl io.Writer {
+	seen    sync.Arc<sync.Mutex<strings.Builder>>
+	started bool
+}
+
+func (s mut stalled) Write(data ref []byte) Result<int, io.Error> {
+	if !s.started {
+		s.started = true
+		time.Sleep(10 * time.Second)
+		return Err(io.NewError("write", "test".Clone(), "cancelled".Clone(), io.Other))
+	}
+
+	var guard = s.seen.Get().Lock()
+	_ = guard.Get().Write(data)
+	return Ok(len(data))
+}
+
+// A task cancelled before the stream took any of its message ends
+// nothing, and the messages behind it are sent.
+func TestCancelledWriteLosesNothing() {
+	seen := sync.NewArc(sync.NewMutex(strings.Builder{}))
+	conn := NewConn(stalled{seen: seen.Clone(), started: false}, Lines, Settings{})
+	first := spawn notifyWithin(conn.Clone(), 60*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	expect.IsOk(conn.Notify("second", ref []int{2}))
+	expect.True(first.Join().Expect("a task that ends"))
+	var guard = seen.Get().Lock()
+	expect.True(guard.Get().String().HasSuffix("{\"jsonrpc\":\"2.0\",\"method\":\"second\",\"params\":[2]}\n"))
+}
+
+// notifyWithin reports whether a notification was cut by its deadline.
+func notifyWithin(conn Conn<stalled>, limit time.Duration) bool {
+	return task.Within(limit, func() bool {
+		return match conn.Notify("first", ref []int{1}) {
+			Err(Cancelled) => true,
+			_ => false,
+		}
+	}) ?? true
+}
+
+// A deadline that passes within a write to a side that does not read.
+func TestDeadlineWithinAWrite() {
+	near, far := pair(Lines, Settings{})
+	big := []string{strings.Repeat("a", 30_000_000) ?? ""}
+	_ = task.Within(50*time.Millisecond, func() bool {
+		return near.conn.Notify("big", ref big).IsOk()
+	})
+
+	match expect.IsErr(near.conn.Notify("next", ref []int{1})) {
+		Closed => {},
+		_ => expect.Fail("written after half a message"),
+	}
+
+	_ = far
+}
+
+// twice doubles what the other side of back answers.
+func twice(back ref Conn<net.ConnWriter>, values []int) Result<int, Error> {
+	reply := back.Call("increment", ref values) ?? return Err(NewError(1, "no reply"))
+	return Ok((strconv.Atoi(ref reply) ?? 0) * 2)
+}
+
+// A handler calls the other side back while its own call waits.
+func TestHandlerCallsBack() {
+	near, far := pair(Lines, Settings{})
+	caller := near.conn.Clone()
+	back := far.conn.Clone()
+	var methods = NewMethods()
+	methods.Add("twice", MethodWith(back, twice))
+	spawn serve(near.conn, near.reader, basic())
+	spawn serve(far.conn, far.reader, methods)
+	expect.EqualText(ref expect.IsOk(caller.Call("twice", ref []int{1})), "4")
+}
+
+// store keeps its parameter in kept, slowly.
+func store(kept ref sync.Arc<sync.Counter>, values []int) Result<int, Error> {
+	time.Sleep(time.Millisecond)
+	kept.Get().Store(values[0])
+	return Ok(0)
+}
+
+// load answers with what kept holds.
+func load(kept ref sync.Arc<sync.Counter>, _ []int) Result<int, Error> {
+	return Ok(kept.Get().Load())
+}
+
+// A notification has run before the request sent after it.
+func TestNotificationsRunInOrder() {
+	near, far := pair(Lines, Settings{})
+	caller := near.conn.Clone()
+	last := sync.NewArc(sync.NewCounter(0))
+	var methods = NewMethods()
+	methods.Add("set", MethodWith(last.Clone(), store))
+	methods.Add("get", MethodWith(last, load))
+	spawn serve(near.conn, near.reader, basic())
+	spawn serve(far.conn, far.reader, methods)
+	for i := 1; i <= 20; i++ {
+		expect.IsOk(caller.Notify("set", ref []int{i}))
+		expect.EqualText(ref expect.IsOk(caller.Call("get", ref []int{})), ref strconv.Itoa(i))
+	}
+}

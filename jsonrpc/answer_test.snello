@@ -1,0 +1,134 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/json"
+	"expect"
+	"strings"
+)
+
+// The parameters of subtract.
+struct subtraction impl Reflect {
+	minuend    int
+	subtrahend int
+}
+
+// The parameters of a method that takes none.
+struct nothing impl Reflect {}
+
+func subtract(args subtraction) Result<int, Error> {
+	return Ok(args.minuend - args.subtrahend)
+}
+
+func sum(values []int) Result<int, Error> {
+	total := 0
+	for _, value := range values {
+		total += value
+	}
+
+	return Ok(total)
+}
+
+func accept(values []int) Result<int, Error> {
+	return Ok(len(values))
+}
+
+func data(_ nothing) Result<[]string, Error> {
+	return Ok([]string{"hello", "5"})
+}
+
+// The methods of the specification's examples.
+func examples() Methods {
+	var methods = NewMethods()
+	methods.Add("subtract", Method(subtract))
+	methods.Add("sum", Method(sum))
+	methods.Add("update", Method(accept))
+	methods.Add("notify_hello", Method(accept))
+	methods.Add("get_data", Method(data))
+	return methods
+}
+
+// expectAnswer expects request to be answered with reply.
+func expectAnswer(request ref string, reply ref string) {
+	methods := examples()
+	got := expect.IsSome(methods.Answer(request, DefaultMaxBatch))
+	expect.EqualText(ref got, reply)
+}
+
+// expectSilence expects request to be owed nothing.
+func expectSilence(request ref string) {
+	methods := examples()
+	expect.True(methods.Answer(request, DefaultMaxBatch).IsNone())
+}
+
+func TestPositionalParams() {
+	expectAnswer(`{"jsonrpc": "2.0", "method": "subtract", "params": [42, 23], "id": 1}`, `{"jsonrpc":"2.0","result":19,"id":1}`)
+	expectAnswer(`{"jsonrpc": "2.0", "method": "subtract", "params": [23, 42], "id": 2}`, `{"jsonrpc":"2.0","result":-19,"id":2}`)
+}
+
+func TestNamedParams() {
+	expectAnswer(`{"jsonrpc": "2.0", "method": "subtract", "params": {"subtrahend": 23, "minuend": 42}, "id": 3}`, `{"jsonrpc":"2.0","result":19,"id":3}`)
+	expectAnswer(`{"jsonrpc": "2.0", "method": "subtract", "params": {"minuend": 42, "subtrahend": 23}, "id": 4}`, `{"jsonrpc":"2.0","result":19,"id":4}`)
+}
+
+func TestNotificationsAreNotAnswered() {
+	expectSilence(`{"jsonrpc": "2.0", "method": "update", "params": [1,2,3,4,5]}`)
+	expectSilence(`{"jsonrpc": "2.0", "method": "foobar"}`)
+}
+
+func TestUnknownMethod() {
+	expectAnswer(`{"jsonrpc": "2.0", "method": "foobar", "id": "1"}`, `{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":"1"}`)
+}
+
+func TestInvalidJSON() {
+	expectAnswer(`{"jsonrpc": "2.0", "method": "foobar, "params": "bar", "baz]`, `{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}`)
+	expectAnswer(`[{"jsonrpc": "2.0", "method": "sum", "params": [1,2,4], "id": "1"},{"jsonrpc": "2.0", "method"]`, `{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}`)
+}
+
+func TestInvalidRequest() {
+	invalid := `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}`
+	expectAnswer(`{"jsonrpc": "2.0", "method": 1, "params": "bar"}`, ref invalid)
+	expectAnswer(`[]`, ref invalid)
+	expectAnswer(`[1]`, ref ("[" + invalid + "]"))
+	expectAnswer(`[1,2,3]`, ref ("[" + invalid + "," + invalid + "," + invalid + "]"))
+	expectAnswer(`{"jsonrpc": "1.0", "method": "sum", "id": null}`, ref invalid)
+	expectAnswer(`{"jsonrpc": "2.0", "method": "sum", "id": {}}`, ref invalid)
+	expectAnswer(`{"jsonrpc": "2.0", "result": 1, "id": 9}`, ref invalid)
+}
+
+func TestBatch() {
+	request := `[
+		{"jsonrpc": "2.0", "method": "sum", "params": [1,2,4], "id": "1"},
+		{"jsonrpc": "2.0", "method": "notify_hello", "params": [7]},
+		{"jsonrpc": "2.0", "method": "subtract", "params": [42,23], "id": "2"},
+		{"foo": "boo"},
+		{"jsonrpc": "2.0", "method": "foo.get", "params": {"name": "myself"}, "id": "5"},
+		{"jsonrpc": "2.0", "method": "get_data", "id": "9"}
+	]`
+	reply := `[{"jsonrpc":"2.0","result":7,"id":"1"},{"jsonrpc":"2.0","result":19,"id":"2"},{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null},{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":"5"},{"jsonrpc":"2.0","result":["hello","5"],"id":"9"}]`
+	expectAnswer(request, ref reply)
+	expectSilence(`[{"jsonrpc": "2.0", "method": "notify_sum", "params": [1,2,4]},{"jsonrpc": "2.0", "method": "notify_hello", "params": [7]}]`)
+}
+
+func TestBatchPastItsLimit() {
+	methods := examples()
+	got := expect.IsSome(methods.Answer(`[1,2,3]`, 2))
+	expect.EqualText(ref got, `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}`)
+}
+
+// Random bytes are answered or passed over, never a stop.
+func TestBrokenInput() {
+	methods := examples()
+	whole := `[{"jsonrpc":"2.0","method":"sum","params":[1,2],"id":1}]`
+	for i := 0; i <= len(whole); i++ {
+		_ = methods.Answer(ref whole[:i].Clone(), DefaultMaxBatch)
+		_ = methods.Answer(ref whole[i:].Clone(), DefaultMaxBatch)
+	}
+
+	deep := strings.Repeat("[", 100_000) ?? ""
+	_ = expect.IsSome(methods.Answer(ref deep, DefaultMaxBatch))
+	_ = json.Parse(ref deep).Err()
+}

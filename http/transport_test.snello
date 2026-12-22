@@ -6,6 +6,8 @@ package http
 
 import (
 	"expect"
+	"net"
+	"strings"
 	"sync"
 )
 
@@ -59,4 +61,53 @@ func TestWriteRequest() {
 	expect.Equal(ref direct.Text(), ref "POST /p?q=1 HTTP/1.1\r\nHost: a.test:8080\r\nX-Trace: t\r\nContent-Type: text/plain\r\nUser-Agent: snello-http-client/1.1\r\nContent-Length: 2\r\n\r\nxy")
 	proxied := writeRequest(ref shared, ref request, ref requestRoute{host: "proxy", port: 3128, key: "proxy", proxied: true})
 	expect.HasPrefix(ref proxied.Text(), "POST http://a.test:8080/p?q=1 HTTP/1.1\r\n")
+}
+
+// A kept connection reads its next response's head into the same buffer:
+// nothing of a longer response shows in a shorter one after it, and a
+// buffer that grew for a large head is not kept.
+func TestConnectionKeepsBuffer() {
+	padding := strings.Repeat("p", 6000).Expect("a run")
+	port := keptReplies([]string{
+		"HTTP/1.1 200 OK\r\nX-Long: a long field\r\nContent-Length: 22\r\n\r\nthe longer body of two",
+		"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+		"HTTP/1.1 200 OK\r\nX-Padding: " + padding + "\r\nContent-Length: 3\r\n\r\nbig",
+		"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlast",
+	})
+
+	client := NewClient(ClientSettings{})
+	address := base(port) + "/"
+	expect.Equal(ref client.Get(ref address).Send().Expect("a response").Text().Expect("a body"), ref "the longer body of two")
+
+	short := client.Get(ref address).Send().Expect("a response")
+	expect.True(short.Header().Get("X-Long").IsNone())
+	expect.Equal(ref short.Text().Expect("a body"), ref "ok")
+
+	large := client.Get(ref address).Send().Expect("a response")
+	expect.Equal((large.Header().Get("X-Padding") ?? "").Len(), 6000)
+	expect.Equal(ref large.Text().Expect("a body"), ref "big")
+	{
+		pool := client.shared.Get().pool.Lock()
+		expect.Equal(len(pool.Get().idle), 1)
+		expect.Equal(len(pool.Get().idle[0].connection.buffer), responseBufferSize)
+	}
+
+	expect.Equal(ref client.Get(ref address).Send().Expect("a response").Text().Expect("a body"), ref "last")
+}
+
+// keptReplies serves one connection, a reply for each request it reads,
+// and returns its port.
+func keptReplies(replies []string) int {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	port := listener.Port()
+	spawn func(owned net.Listener, answers []string) {
+		connection := owned.Accept().Expect("a connection")
+		buffer := make([]byte, 4096)
+		for _, answer := range ref answers {
+			connection.Read(mut buffer).UnwrapOr(0)
+			connection.WriteString(answer).Ok()
+		}
+	}(listener, replies)
+
+	return port
 }

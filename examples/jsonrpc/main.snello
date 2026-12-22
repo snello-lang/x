@@ -1,0 +1,68 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command jsonrpc calls a method with x/jsonrpc twice: over a TCP
+// connection of its own, one message a line, and over HTTP with
+// x/jsonrpc/httprpc through x/http/httptest.
+package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+
+	"x/http/httptest"
+	"x/jsonrpc"
+	"x/jsonrpc/httprpc"
+)
+
+// The parameters of subtract.
+struct Operands impl Reflect {
+	minuend    int
+	subtrahend int
+}
+
+func main() {
+	if run().IsNone() {
+		fmt.Println("a step failed")
+		os.Exit(1)
+	}
+}
+
+// run serves subtract and calls it; None when a step fails.
+func run() ()? {
+	listener := net.Listen("127.0.0.1", 0).Ok()?
+	dialled := net.Dial("127.0.0.1", listener.Port()).Ok()?
+	accepted := listener.Accept().Ok()?
+	nearReader, nearWriter := dialled.Split()
+	farReader, farWriter := accepted.Split()
+
+	server := jsonrpc.NewConn(farWriter, jsonrpc.Lines, jsonrpc.Settings{})
+	spawn serve(server, farReader, methods())
+	client := jsonrpc.NewConn(nearWriter, jsonrpc.Lines, jsonrpc.Settings{})
+	spawn serve(client.Clone(), nearReader, jsonrpc.NewMethods())
+	fmt.Println("over a stream:", client.Call("subtract", ref Operands{minuend: 42, subtrahend: 23}).Ok()?)
+
+	web := httptest.NewServer(httprpc.Handler(methods(), jsonrpc.Settings{})).Ok()?
+	overHTTP := httprpc.NewClient(ref web.URL())
+	fmt.Println("over HTTP:", overHTTP.Call("subtract", ref []int{23, 42}).Ok()?)
+	return Some(())
+}
+
+// methods returns the server's one method.
+func methods() jsonrpc.Methods {
+	var served = jsonrpc.NewMethods()
+	served.Add("subtract", jsonrpc.Method(subtract))
+	return served
+}
+
+// subtract takes the subtrahend from the minuend.
+func subtract(operands Operands) Result<int, jsonrpc.Error> {
+	return Ok(operands.minuend - operands.subtrahend)
+}
+
+// serve runs one end until its stream ends.
+func serve(conn jsonrpc.Conn<net.ConnWriter>, reader net.ConnReader, served jsonrpc.Methods) {
+	_ = conn.Serve(reader, served)
+}

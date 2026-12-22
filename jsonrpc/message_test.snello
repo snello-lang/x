@@ -1,0 +1,70 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/json"
+	"expect"
+)
+
+// The parameters of a request.
+struct addition impl Reflect {
+	left  int
+	right int
+}
+
+func TestEncodesARequest() {
+	text := expect.IsOk(EncodeRequest("add", ref addition{left: 1, right: 2}, Some(7)))
+	expect.EqualText(ref text, `{"jsonrpc":"2.0","method":"add","params":{"left":1,"right":2},"id":7}`)
+}
+
+func TestEncodesANotification() {
+	text := expect.IsOk(EncodeRequest("seen", ref []int{1}, None))
+	expect.EqualText(ref text, `{"jsonrpc":"2.0","method":"seen","params":[1]}`)
+}
+
+func TestRefusesScalarParams() {
+	one := 1
+	match expect.IsErr(EncodeRequest("add", ref one, None)) {
+		Invalid(_) => {},
+		_ => expect.Fail("a number is no params"),
+	}
+}
+
+func TestDecodesAResponse() {
+	expect.EqualText(ref expect.IsOk(DecodeResponse(`{"jsonrpc":"2.0","result":{"a":1},"id":1}`)), `{"a":1}`)
+}
+
+func TestDecodesAnError() {
+	match expect.IsErr(DecodeResponse(`{"jsonrpc":"2.0","error":{"code":5,"message":"no","data":[1]},"id":1}`)) {
+		Remote(e) => {
+			expect.Equal(ref e.Code, ref 5)
+			expect.EqualText(ref e.Message, "no")
+			expect.EqualText(expect.IsSome(e.Data).JSON(), "[1]")
+		},
+		_ => expect.Fail("not the other side's error"),
+	}
+}
+
+func TestRefusesWhatIsNoResponse() {
+	for _, text := range []string{"nonsense", `{"jsonrpc":"2.0","method":"a"}`, `{"jsonrpc":"2.0","id":1}`} {
+		match expect.IsErr(DecodeResponse(ref text)) {
+			Invalid(_) => {},
+			_ => expect.Fail("taken for a response"),
+		}
+	}
+}
+
+// Some servers write a null error beside a result.
+func TestNullErrorIsNone() {
+	expect.EqualText(ref expect.IsOk(DecodeResponse(`{"jsonrpc":"2.0","result":5,"error":null,"id":1}`)), "5")
+	_ = expect.IsErr(DecodeResponse(`{"jsonrpc":"2.0","error":null,"id":1}`))
+}
+
+// Data its program laid out over lines is sent on one.
+func TestErrorDataIsOneLine() {
+	failure := Error{Code: 1, Message: "no".Clone(), Data: json.Text.Of("{\n  \"a\": 1\n}").Ok()}
+	expect.EqualText(ref errorText("1", ref failure), `{"jsonrpc":"2.0","error":{"code":1,"message":"no","data":{"a":1}},"id":1}`)
+}

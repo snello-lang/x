@@ -1,0 +1,101 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+// ParseError is the code of a message that is not JSON.
+const ParseError = -32700
+
+// InvalidRequest is the code of JSON that is not a request.
+const InvalidRequest = -32600
+
+// MethodNotFound is the code of a call of a method nobody added.
+const MethodNotFound = -32601
+
+// InvalidParams is the code of parameters the method cannot read.
+const InvalidParams = -32602
+
+// InternalError is the code of a handler that failed to answer, as one
+// that panicked or returned a result that is not JSON.
+const InternalError = -32603
+
+// ServerBusy is the code, of the range left to servers, of a request past
+// Settings.MaxInFlight.
+const ServerBusy = -32000
+
+// The message of ParseError.
+const parseMessage = "Parse error"
+
+// The message of InvalidRequest.
+const requestMessage = "Invalid Request"
+
+// The message of MethodNotFound.
+const methodMessage = "Method not found"
+
+// The message of InvalidParams.
+const paramsMessage = "Invalid params"
+
+// The message of InternalError.
+const internalMessage = "Internal error"
+
+// The message of ServerBusy.
+const busyMessage = "Server busy"
+
+// An Error is the failure a method answers a call with.
+struct Error impl Error {
+	// What kind of failure: one of the codes above, or a program's own.
+	Code int
+	// One short sentence saying what failed.
+	Message string
+	// More about it, any JSON value, or None.
+	Data json.Text?
+}
+
+// Error returns the code and the message.
+func (e ref Error) Error() string {
+	return fmt.Sprintf("jsonrpc: %d: %s", e.Code, e.Message)
+}
+
+// NewError returns an Error of code with message.
+func NewError(code int, message ref string) Error {
+	return Error{Code: code, Message: message.Clone(), Data: None}
+}
+
+// A Failure is why a call or a connection failed.
+enum Failure impl Error {
+	// The other side answered with an Error.
+	Remote(Error)
+	// The connection ended before the reply.
+	Closed
+	// The caller's scope ended before the reply.
+	Cancelled
+	// The stream or the HTTP request under the call failed, and why.
+	Transport(string)
+	// What was to be sent, or what was received, is not the protocol's,
+	// and why.
+	Invalid(string)
+}
+
+// Error says what failed.
+func (f ref Failure) Error() string {
+	return match f {
+		Remote(e) => e.Error(),
+		Closed => "jsonrpc: the connection is closed".Clone(),
+		Cancelled => "jsonrpc: the call was cancelled".Clone(),
+		Transport(reason) => "jsonrpc: " + reason,
+		Invalid(reason) => "jsonrpc: " + reason,
+	}
+}
+
+// withReason returns the error with reason as its data.
+func (e Error) withReason(reason ref string) Error {
+	var carried = e
+	carried.Data = json.Text.Of(ref json.Marshal(reason) ?? return carried).Ok()
+	return carried
+}

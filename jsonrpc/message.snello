@@ -1,0 +1,217 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/json"
+	"strconv"
+)
+
+// The member that names the protocol version.
+const versionKey = "jsonrpc"
+
+// The member that names the method.
+const methodKey = "method"
+
+// The member that holds the parameters.
+const paramsKey = "params"
+
+// The member that ties a response to its request.
+const idKey = "id"
+
+// The member that holds a result.
+const resultKey = "result"
+
+// The member that holds an error object.
+const errorKey = "error"
+
+// The member of an error's code.
+const codeKey = "code"
+
+// The member of an error's message.
+const messageKey = "message"
+
+// The member of an error's data.
+const dataKey = "data"
+
+// How every message written begins.
+const opening = "{\"" + versionKey + "\":\"" + version + "\","
+
+// EncodeRequest writes a request of method with params, which the
+// protocol wants an object or an array, and a notification when id is
+// None.
+func EncodeRequest<P>(method ref string, params ref P, id int?) Result<string, Failure> {
+	text := match json.Marshal(params) {
+		Ok(written) => written,
+		Err(e) => return Err(Invalid(e.Error())),
+	}
+
+	if len(text) == 0 || text[0] != '{' && text[0] != '[' {
+		return Err(Invalid("params must be a struct, a map or a slice".Clone()))
+	}
+
+	return Ok(requestText(method, ref text, id))
+}
+
+// DecodeResponse reads a response's text into the result's text, or the
+// Failure it carries.
+func DecodeResponse(text ref string) Result<string, Failure> {
+	doc := match json.Parse(text) {
+		Ok(parsed) => parsed,
+		Err(e) => return Err(Invalid(e.Error())),
+	}
+
+	return match classify(ref doc, doc.Root()) {
+		Response(_, outcome) => outcome.MapErr(remote),
+		_ => Err(Invalid("not a response".Clone())),
+	}
+}
+
+// A message is one object of the protocol, read. An id is kept as the
+// JSON text it was written in, so it is answered unchanged.
+enum message {
+	// A call, or a notification when id is None, with the JSON text of
+	// its parameters.
+	Request(method string, id string?, params string?)
+	// The reply to a call: the result's JSON text, or the error.
+	Response(id string, outcome Result<string, Error>)
+	// Neither: the error to answer it with, and the id to answer it by,
+	// null when none could be read.
+	Unreadable(id string, failure Error)
+}
+
+// A received is what one text held.
+enum received {
+	// One message.
+	One(message)
+	// The messages of a batch, at least one.
+	Many([]message)
+}
+
+// readText reads the message or the batch of text. A batch of none or of
+// more than maxBatch is one message that cannot be read.
+func readText(text ref string, maxBatch int) received {
+	doc := match json.Parse(text) {
+		Ok(parsed) => parsed,
+		Err(_) => return One(Unreadable(nullID.Clone(), NewError(ParseError, parseMessage))),
+	}
+
+	root := doc.Root()
+	if doc.Kind(root) != json.ArrayKind {
+		return One(classify(ref doc, root))
+	}
+
+	count := doc.Len(root)
+	if count == 0 || count > maxBatch {
+		return One(unreadable(None))
+	}
+
+	items := make([]message, 0, count)
+	for element := range doc.Elements(root) {
+		items.Push(classify(ref doc, element))
+	}
+
+	return Many(items)
+}
+
+// classify reads the object at node.
+func classify(doc ref json.Doc, node json.Node) message {
+	if doc.Kind(node) != json.ObjectKind {
+		return unreadable(None)
+	}
+
+	var id string? = None
+	if found := doc.Get(node, idKey) {
+		match doc.Kind(found) {
+			StringKind | NumberKind => id = Some(doc.Text(found).Clone()),
+			NullKind => id = Some(nullID.Clone()),
+			_ => return unreadable(None),
+		}
+	}
+
+	named := match doc.Get(node, versionKey) {
+		Some(found) => (doc.String(found) ?? "") == version,
+		None => false,
+	}
+
+	if !named {
+		return unreadable(id)
+	}
+
+	if method := doc.Get(node, methodKey) {
+		name := doc.String(method) ?? return unreadable(id)
+		found := doc.Get(node, paramsKey) ?? return Request(name, id, None)
+		return match doc.Kind(found) {
+			ArrayKind | ObjectKind => Request(name, id, Some(doc.Text(found).Clone())),
+			_ => unreadable(id),
+		}
+	}
+
+	answered := id ?? return unreadable(None)
+	if failure := doc.Get(node, errorKey) {
+		// Some servers write "error":null beside a result.
+		if doc.Kind(failure) != json.NullKind {
+			return Response(answered, Err(readError(doc, failure)))
+		}
+	}
+
+	if result := doc.Get(node, resultKey) {
+		return Response(answered, Ok(doc.Text(result).Clone()))
+	}
+
+	return unreadable(Some(answered))
+}
+
+// readError reads an error object, one without a code or a message
+// given those it lacks.
+func readError(doc ref json.Doc, node json.Node) Error {
+	code := match doc.Get(node, codeKey) {
+		Some(found) => doc.Int(found) ?? InternalError,
+		None => InternalError,
+	}
+
+	text := match doc.Get(node, messageKey) {
+		Some(found) => doc.String(found) ?? "",
+		None => "",
+	}
+
+	var data json.Text? = None
+	if found := doc.Get(node, dataKey) {
+		data = json.Text.Of(doc.Text(found)).Ok()
+	}
+
+	return Error{Code: code, Message: text, Data: data}
+}
+
+// unreadable is an object that is no message, answered by its id when it
+// has one.
+func unreadable(id string?) message {
+	return Unreadable(id ?? nullID.Clone(), NewError(InvalidRequest, requestMessage))
+}
+
+// requestText writes a request, a notification when id is None.
+func requestText(method ref string, params ref string, id int?) string {
+	name := json.Marshal(method).Ok() ?? nullID.Clone()
+	number := id ?? return opening + "\"method\":" + name + ",\"params\":" + params + "}"
+	return opening + "\"method\":" + name + ",\"params\":" + params + ",\"id\":" + strconv.Itoa(number) + "}"
+}
+
+// resultText writes the response of a result.
+func resultText(id ref string, result ref string) string {
+	return opening + "\"result\":" + result + ",\"id\":" + id + "}"
+}
+
+// errorText writes the response of an error.
+func errorText(id ref string, failure ref Error) string {
+	text := json.Marshal(ref failure.Message).Ok() ?? "\"\"".Clone()
+	var data = ""
+	if value := failure.Data {
+		if written := json.Marshal(value).Ok() {
+			data = ",\"data\":" + written
+		}
+	}
+
+	return opening + "\"error\":{\"code\":" + strconv.Itoa(failure.Code) + ",\"message\":" + text + data + "},\"id\":" + id + "}"
+}

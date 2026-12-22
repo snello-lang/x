@@ -1,0 +1,63 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"bufio"
+	"expect"
+	"io"
+	"strings"
+	"testing/iotest"
+)
+
+// The limit of the tests' messages.
+const testLimit = 64
+
+// readAll returns the messages of stream, read a byte at a time.
+func readAll(stream ref string, framing Framing) Result<[]string, io.Error> {
+	var source = strings.NewReader(stream.Clone())
+	var slow = iotest.OneByteReader(mut source)
+	var reader = bufio.NewReader(mut slow)
+	messages := []string{}
+	for {
+		found := readMessage(mut reader, framing, testLimit)?
+		message := found ?? return Ok(messages)
+		messages.Push(message)
+	}
+}
+
+func TestLines() {
+	got := expect.IsOk(readAll("{}\r\n\n[1]\nlast", Lines))
+	expect.EqualSlice(ref got, ref []string{"{}", "[1]", "last"})
+}
+
+func TestHeaders() {
+	var framed strings.Builder
+	Headers.frame("{}", mut framed)
+	stream := framed.String() + "content-type: a\r\ncontent-length:  3\r\n\r\n[1]"
+	got := expect.IsOk(readAll(ref stream, Headers))
+	expect.EqualSlice(ref got, ref []string{"{}", "[1]"})
+}
+
+func TestPastTheLimit() {
+	long := strings.Repeat("x", testLimit+1) ?? ""
+	_ = expect.IsErr(readAll(ref long, Lines))
+	_ = expect.IsErr(readAll("Content-Length: 65\r\n\r\n", Headers))
+}
+
+func TestBrokenHeaders() {
+	for _, stream := range []string{"\r\n\r\n", "Content-Length: a\r\n\r\n", "Content-Length: -1\r\n\r\n", "Content-Length: 5\r\n\r\nab", "Content-Length: 5\r\n"} {
+		_ = expect.IsErr(readAll(ref stream, Headers))
+	}
+}
+
+// A line longer than the reader's buffer is read whole.
+func TestLongLine() {
+	long := (strings.Repeat("y", 10_000) ?? "") + "\n"
+	var source = strings.NewReader(long.Clone())
+	var reader = bufio.NewReader(mut source)
+	got := expect.IsSome(expect.IsOk(readMessage(mut reader, Lines, 20_000)))
+	expect.Equal(ref len(got), ref 10_000)
+}

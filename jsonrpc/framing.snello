@@ -1,0 +1,148 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"bufio"
+	"io"
+	"strconv"
+	"strings"
+)
+
+// The header that names a message's size, compared by its lower case.
+const lengthHeader = "content-length"
+
+// Framing is how messages are told apart on a stream. Both sides of a
+// connection must use the same one.
+enum Framing impl Copy, Clone {
+	// One message a line, blank lines skipped.
+	Lines
+	// A Content-Length header and a blank line before each message, as
+	// in the Language Server Protocol.
+	Headers
+}
+
+// frame writes text to out as the stream carries it.
+func (f Framing) frame(text ref string, out mut strings.Builder) {
+	match f {
+		Lines => {
+			out.WriteString(text)
+			out.WriteString("\n")
+		},
+		Headers => {
+			out.WriteString("Content-Length: ")
+			out.WriteString(ref strconv.Itoa(len(text)))
+			out.WriteString("\r\n\r\n")
+			out.WriteString(text)
+		},
+	}
+}
+
+// readMessage reads the next message, None at the end of the stream,
+// and fails past limit bytes.
+func readMessage<R: io.Reader>(reader mut bufio.Reader<R>, framing Framing, limit int) Result<string?, io.Error> {
+	return match framing {
+		Lines => readLine(reader, limit),
+		Headers => readFramed(reader, limit),
+	}
+}
+
+// readLine reads the next line that is not blank, without the space
+// around it.
+func readLine<R: io.Reader>(reader mut bufio.Reader<R>, limit int) Result<string?, io.Error> {
+	var start = []byte{} // the line's first part, when the reader's buffer does not hold it whole
+	for {
+		match reader.ReadSlice('\n') {
+			Ok(found) => {
+				piece := found ?? {
+					if len(start) == 0 {
+						return Ok(None)
+					}
+
+					return Ok(Some(string(start.TrimSpace())))
+				}
+
+				if len(start) > 0 {
+					start.Extend(piece)
+				}
+
+				line := if len(start) > 0 { start.TrimSpace() } else { piece.TrimSpace() }
+				if len(line) > limit {
+					return Err(tooLarge())
+				}
+
+				if len(line) > 0 {
+					return Ok(Some(string(line)))
+				}
+
+				start.Clear()
+			},
+			Err(e) => {
+				if reader.Buffered() < reader.Size() {
+					return Err(e)
+				}
+
+				start.Extend(reader.Peek(reader.Buffered())?)
+				_ = reader.Discard(reader.Buffered())?
+				if len(start) > limit {
+					return Err(tooLarge())
+				}
+			},
+		}
+	}
+}
+
+// readFramed reads a message behind its headers.
+func readFramed<R: io.Reader>(reader mut bufio.Reader<R>, limit int) Result<string?, io.Error> {
+	var length = -1
+	var started = false
+	for {
+		found := reader.ReadSlice('\n')?
+		line := found ?? {
+			if started {
+				return Err(malformed("the stream ends within a message's headers"))
+			}
+
+			return Ok(None)
+		}
+
+		started = true
+		header := line.TrimSpace()
+		if len(header) == 0 {
+			break
+		}
+
+		colon := header.Find(ref []byte(":")) ?? continue
+		if string(header[:colon]).ToLower() == lengthHeader {
+			value := string(header[colon+1:].TrimSpace())
+			length = strconv.Atoi(ref value) ?? -1
+		}
+	}
+
+	if length < 0 {
+		return Err(malformed("a message without a Content-Length"))
+	}
+
+	if length > limit {
+		return Err(tooLarge())
+	}
+
+	body := make([]byte, length)
+	if io.ReadFull(mut reader, mut body)? < length {
+		return Err(malformed("the stream ends within a message"))
+	}
+
+	return Ok(Some(string(body)))
+}
+
+// malformed is a stream that does not keep its framing.
+func malformed(reason ref string) io.Error {
+	return io.NewError("read", "jsonrpc".Clone(), reason.Clone(), io.Other)
+}
+
+// tooLarge is a message past the limit.
+func tooLarge() io.Error {
+	return malformed("the message is too large")
+}

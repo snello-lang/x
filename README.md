@@ -31,6 +31,7 @@ Each library is written as a package of a program's own: Snello alone, and nothi
 | [`csv`](csv/)                   | Comma-separated values as RFC 4180 defines them, streamed, and records read into structs and written from them            | [csv.md](docs/csv.md)              |
 | [`html`](html/)                 | Escaping text for HTML and unescaping every character reference of the HTML Standard                                      | [html.md](docs/html.md)            |
 | [`http`](http/)                 | HTTP/1.1, the server and the client: routes as URI templates, problems as errors, files, compression, cookies, `httptest` | [http.md](docs/http.md)            |
+| [`jsonrpc`](jsonrpc/)           | JSON-RPC 2.0 over a stream, both ways on one connection, and over HTTP: typed methods, batches, cancellation              | [jsonrpc.md](docs/jsonrpc.md)      |
 | [`log`](log/)                   | Structured logging: levels, typed fields, groups and contexts, as text or JSON lines                                      | [log.md](docs/log.md)              |
 | [`mime`](mime/)                 | Media types, types by extension, multipart forms, quoted-printable and encoded words                                      | [mime.md](docs/mime.md)            |
 | [`regexp`](regexp/)             | Regular expressions in time linear in the text, RE2's syntax                                                              | [regexp.md](docs/regexp.md)        |

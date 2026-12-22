@@ -213,6 +213,8 @@ The design rests on these:
 - **The head stays where it was read.** Bytes past it, the start of a body or of the next pipelined request, are moved to the front of the buffer once the request ends.
 - **Pipelined requests** are answered in order. The output is flushed when no complete request is left in the buffer, so a batch of requests costs one write, as Larder writes a batch of replies.
 - **A response is one write:** head and body together when they fit.
+- **A client's connection** keeps the 4 KiB buffer its responses' heads are read into, from one response to the next and while it waits in the pool; one that grew for a large head is not kept. The first bytes of a body, read with the head, are served from it.
+- **A body read whole** by `Bytes`, `Text` or `JSON` goes straight into the result when its length is known and at most 64 KiB. A longer one, or one of no known length, is read into blocks that are joined once at the end, so a server that gives a false length makes the client allocate for the bytes it sends, not for those it announces.
 - **Dates are written from Unix seconds** by Hinnant's civil-from-days algorithm, straight into the buffer, not through a formatted string. The three forms RFC 9110 section 5.6.7 lets a recipient receive are parsed the same way.
 - **Borrows** keep it safe without a collector. The `Request` lends the connection's buffer and reader; the `Responder` lends its output buffer and writer, the two halves `net.Split` gives. Neither outlives the call to the handler, and the checker proves it. No buffer is shared between tasks.
 

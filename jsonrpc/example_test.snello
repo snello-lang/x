@@ -1,0 +1,38 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import "fmt"
+
+// The parameters of subtract.
+struct Operands impl Reflect {
+	minuend    int
+	subtrahend int
+}
+
+// difference answers subtract.
+func difference(operands Operands) Result<int, Error> {
+	return Ok(operands.minuend - operands.subtrahend)
+}
+
+// A message served with no stream: the parameters by name, by position,
+// and a method there is not.
+func ExampleMethods_Answer() {
+	var methods = NewMethods()
+	methods.Add("subtract", Method(difference))
+	requests := []string{
+		`{"jsonrpc":"2.0","method":"subtract","params":{"subtrahend":23,"minuend":42},"id":1}`,
+		`{"jsonrpc":"2.0","method":"subtract","params":[23,42],"id":2}`,
+		`{"jsonrpc":"2.0","method":"add","id":3}`,
+	}
+
+	for _, request := range ref requests {
+		fmt.Println(methods.Answer(request, DefaultMaxBatch) ?? "nothing to send")
+	}
+	// Output:
+	// {"jsonrpc":"2.0","result":19,"id":1}
+	// {"jsonrpc":"2.0","result":-19,"id":2}
+	// {"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":3}
+}

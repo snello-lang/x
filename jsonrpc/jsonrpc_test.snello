@@ -1,0 +1,14 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import "expect"
+
+func TestSettingsTakeDefaults() {
+	got := Settings{MaxMessageBytes: 0, MaxBatch: -1, MaxInFlight: 3}.bounded()
+	expect.Equal(ref got.MaxMessageBytes, ref defaultMaxMessageBytes)
+	expect.Equal(ref got.MaxBatch, ref DefaultMaxBatch)
+	expect.Equal(ref got.MaxInFlight, ref 3)
+}

@@ -1,0 +1,71 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package jsonrpc is JSON-RPC 2.0: calls and notifications between two
+// programs over any stream, in both directions on one connection. It
+// is the protocol beneath the Language Server Protocol and the Model
+// Context Protocol.
+//
+// A program names its methods, each a function from its parameters to
+// a result or an Error:
+//
+//	methods := jsonrpc.NewMethods()
+//	methods.Add("subtract", jsonrpc.Method(subtract))
+//
+// A connection is a handle on a stream. One task serves it, and any
+// task holding a clone calls through it:
+//
+//	conn := jsonrpc.NewConn(writer, jsonrpc.Lines, jsonrpc.Settings{})
+//	spawn serve(conn.Clone(), reader, methods)
+//	reply := conn.Call("subtract", ref Args{42, 23})?
+//	difference := json.Unmarshal<int>(ref reply)?
+//
+// The specification gives no framing, so the program chooses Lines, one
+// message a line, or Headers, a Content-Length before each. Parameters
+// are read by name, or by position into a struct's fields in the order
+// they are declared. A call stops with its task's scope. Sizes of a
+// message and of a batch and the requests served at once are bounded.
+// Package x/jsonrpc/httprpc carries the same over HTTP. Nothing
+// panics.
+package jsonrpc
+
+// The protocol version every message names.
+const version = "2.0"
+
+// The id of a reply to a message whose own id cannot be read.
+const nullID = "null"
+
+// The size of a message read when Settings names none.
+const defaultMaxMessageBytes = 4 << 20
+
+// The requests served at once when Settings names none.
+const defaultMaxInFlight = 64
+
+// DefaultMaxBatch is the entries of a batch served when Settings names
+// none.
+const DefaultMaxBatch = 100
+
+// Settings bound what a peer can make a program do. A value below 1
+// stands for its default, so Settings{} is the usual choice.
+struct Settings impl Copy, Clone {
+	// The bytes of a message read, 4 MiB by default. A longer one ends
+	// the connection.
+	MaxMessageBytes int = defaultMaxMessageBytes
+	// The entries of a batch, 100 by default. A longer batch is
+	// answered with Invalid Request.
+	MaxBatch int = DefaultMaxBatch
+	// The requests a connection serves at once, 64 by default. One more
+	// is answered with ServerBusy.
+	MaxInFlight int = defaultMaxInFlight
+}
+
+// bounded returns the settings with each value below 1 replaced by its
+// default.
+func (s ref Settings) bounded() Settings {
+	return Settings{
+		MaxMessageBytes: if s.MaxMessageBytes < 1 { defaultMaxMessageBytes } else { s.MaxMessageBytes },
+		MaxBatch: if s.MaxBatch < 1 { DefaultMaxBatch } else { s.MaxBatch },
+		MaxInFlight: if s.MaxInFlight < 1 { defaultMaxInFlight } else { s.MaxInFlight },
+	}
+}
