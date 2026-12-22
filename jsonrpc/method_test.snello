@@ -1,0 +1,55 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/json"
+	"expect"
+)
+
+func double(values []int) Result<int, Error> {
+	return Ok(values[0] * 2)
+}
+
+func refuse(_ []int) Result<int, Error> {
+	return Err(NewError(1, "refused"))
+}
+
+func TestAddAndCall() {
+	var methods = NewMethods()
+	methods.Add("double", Method(double))
+	methods.Add("refuse", Method(refuse))
+	expect.EqualText(ref expect.IsOk(methods.call("double", Some("[21]".Clone()))), "42")
+	refused := expect.IsErr(methods.call("refuse", Some("[21]".Clone())))
+	expect.Equal(ref refused.Code, ref 1)
+	unknown := expect.IsErr(methods.call("halve", Some("[21]".Clone())))
+	expect.Equal(ref unknown.Code, ref MethodNotFound)
+}
+
+// indented returns its parameters laid out over lines.
+func indented(params json.Text) Result<json.Text, Error> {
+	return json.Text.Of(ref json.Indent(params.JSON(), "", "  ") ?? "").MapErr(unwritable)
+}
+
+// A function over JSON of its own is given its parameters as they came,
+// and its result is sent on one line, whatever lines it has.
+func TestRawJSON() {
+	var methods = NewMethods()
+	methods.Add("indented", Method(indented))
+	for _, params := range []string{`[1,2]`, `{"a":1}`} {
+		request := `{"jsonrpc":"2.0","method":"indented","params":` + params + `,"id":1}`
+		reply := expect.IsSome(methods.Answer(ref request, DefaultMaxBatch))
+		expect.EqualText(ref reply, ref `{"jsonrpc":"2.0","result":`+params+`,"id":1}`)
+	}
+}
+
+// A handler's bug fails its own call of a batch and no other.
+func TestBugWithinABatch() {
+	var methods = NewMethods()
+	methods.Add("double", Method(double))
+	request := `[{"jsonrpc":"2.0","method":"double","params":[],"id":1},{"jsonrpc":"2.0","method":"double","params":[]},{"jsonrpc":"2.0","method":"double","params":[4],"id":2}]`
+	reply := expect.IsSome(methods.Answer(request, DefaultMaxBatch))
+	expect.EqualText(ref reply, `[{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":1},{"jsonrpc":"2.0","result":8,"id":2}]`)
+}

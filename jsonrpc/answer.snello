@@ -1,0 +1,54 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import "strings"
+
+// Answer serves one message, a request, a notification or a batch of
+// them, and returns the text to send back, None when nothing is owed.
+// The calls of a batch run one after another, in its order, and
+// maxBatch bounds how many it may hold.
+func (m ref Methods) Answer(text ref string, maxBatch int) string? {
+	return m.answer(readText(text, maxBatch))
+}
+
+// answer serves what one text held.
+func (m ref Methods) answer(input received) string? {
+	match input {
+		One(item) => return m.answerOne(item),
+		Many(items) => {
+			var out strings.Builder
+			for _, item := range items {
+				if reply := m.answerOne(item) {
+					out.WriteString(if out.Len() == 0 { "[" } else { "," })
+					out.WriteString(ref reply)
+				}
+			}
+
+			if out.Len() == 0 {
+				return None
+			}
+
+			out.WriteString("]")
+			return Some(out.String())
+		},
+	}
+}
+
+// answerOne serves one message.
+func (m ref Methods) answerOne(item message) string? {
+	match item {
+		Request(method, id, params) => {
+			outcome := m.call(ref method, params)
+			answered := id ?? return None
+			return Some(match outcome {
+				Ok(result) => resultText(ref answered, ref result),
+				Err(e) => errorText(ref answered, ref e),
+			})
+		},
+		Response(_, _) => return Some(errorText(nullID, ref NewError(InvalidRequest, requestMessage))),
+		Unreadable(id, failure) => return Some(errorText(ref id, ref failure)),
+	}
+}

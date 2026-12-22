@@ -1,0 +1,70 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import "encoding/json"
+
+// The text a method without parameters is read from.
+const noParamsText = "{}"
+
+// A position is how far a parameter array has been read.
+struct position {
+	// The array's elements.
+	elements []json.Node
+	// The index of the first one not yet read.
+	next int
+}
+
+// decodeParams reads a call's parameters as a P: an object by name, an
+// array into a struct's fields in their order, and any other array, or a
+// type that reads its own JSON, as P reads it.
+func decodeParams<P>(params string?) Result<P, Error> {
+	text := params ?? noParamsText.Clone()
+	return match P {
+		json.Text | json.Unmarshaler => json.Unmarshal<P>(ref text).MapErr(invalidParams),
+		struct => if text.HasPrefix("[") { decodePositional<P>(ref text) } else { json.Unmarshal<P>(ref text).MapErr(invalidParams) },
+		_ => json.Unmarshal<P>(ref text).MapErr(invalidParams),
+	}
+}
+
+// invalidParams answers parameters that could not be read.
+func invalidParams(failure json.Error) Error {
+	return NewError(InvalidParams, paramsMessage).withReason(ref failure.Error())
+}
+
+// decodePositional fills a struct's fields from an array's elements.
+func decodePositional<T>(text ref string) Result<T, Error> {
+	doc := json.Parse(text).MapErr(invalidParams)?
+	elements := []json.Node{}
+	for element := range doc.Elements(doc.Root()) {
+		elements.Push(element)
+	}
+
+	var reading = position{elements: elements, next: 0}
+	value := match T {
+		struct => T{ for f := range fields(T) {
+			[f]: match reading.next < len(reading.elements) {
+				true => readElement<f.type>(ref doc, mut reading)?,
+				false => match f.type {
+					E? => None,
+					_ => f.default ?? return Err(NewError(InvalidParams, paramsMessage).withReason("too few")),
+				},
+			}
+		} },
+	}
+
+	if reading.next < len(reading.elements) {
+		return Err(NewError(InvalidParams, paramsMessage).withReason("too many"))
+	}
+
+	return Ok(value)
+}
+
+// readElement reads the next element as a T.
+func readElement<T>(doc ref json.Doc, reading mut position) Result<T, Error> {
+	node := reading.elements[reading.next]
+	reading.next += 1
+	return doc.Decode<T>(node).MapErr(invalidParams)
+}

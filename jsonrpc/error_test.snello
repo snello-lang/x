@@ -1,0 +1,20 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import "expect"
+
+func TestErrorText() {
+	failure := NewError(InvalidParams, "Invalid params")
+	expect.EqualText(ref failure.Error(), "jsonrpc: -32602: Invalid params")
+	carried := failure.withReason("too few")
+	expect.EqualText(expect.IsSome(carried.Data).JSON(), "\"too few\"")
+}
+
+func TestFailureText() {
+	expect.EqualText(ref Closed.Error(), "jsonrpc: the connection is closed")
+	expect.EqualText(ref Cancelled.Error(), "jsonrpc: the call was cancelled")
+	expect.EqualText(ref Transport("gone".Clone()).Error(), "jsonrpc: gone")
+}

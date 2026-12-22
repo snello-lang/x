@@ -1,0 +1,347 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"bufio"
+	"io"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+)
+
+// The largest buffer a connection keeps from one write to the next.
+const maxKeptBytes = 64 << 10
+
+// A Conn is a handle on one stream, both ways: a clone is the same
+// connection. One task serves it, and any holding a clone calls through
+// it. The writer is written whole messages, so it is not a buffered one.
+struct Conn<W: io.Writer + Send> impl Clone {
+	// The stream's writing side, locked for one write at a time.
+	writer sync.Arc<sync.Mutex<output<W>>>
+	// The messages the next write sends.
+	handed sync.Arc<sync.Mutex<messages>>
+	// The calls awaiting their replies.
+	calls sync.Arc<sync.Mutex<calls>>
+	// How messages are told apart on the stream.
+	framing Framing
+	// The bounds on what the other side can ask.
+	settings Settings
+}
+
+// Clone returns another handle on the connection.
+func (c ref Conn<W>) Clone() Conn<W> {
+	return Conn<W>{writer: c.writer.Clone(), handed: c.handed.Clone(), calls: c.calls.Clone(), framing: c.framing, settings: c.settings}
+}
+
+// Call calls method with params and waits for its reply, returning the
+// result's JSON text. Serve delivers the reply, so a task must be
+// running it. A call cut by its deadline while its message is being
+// written ends the connection, since the other side holds half of it.
+func (c ref Conn<W>) Call<P>(method ref string, params ref P) Result<string, Failure> {
+	answer := make(chan Result<string, Error>, 1)
+	sender := answer.Clone()
+	var receiver <-chan Result<string, Error> = answer
+	id := c.register(sender)?
+	if failure := c.send(method, params, Some(id)).Err() {
+		c.forget(id)
+		return Err(failure)
+	}
+
+	outcome := <-receiver ?? {
+		c.forget(id)
+		return Err(if task.Cancelled() { Cancelled } else { Closed })
+	}
+
+	return outcome.MapErr(remote)
+}
+
+// Notify calls method with params and waits for nothing.
+func (c ref Conn<W>) Notify<P>(method ref string, params ref P) Result<(), Failure> {
+	return c.send(method, params, None)
+}
+
+// Serve reads the stream until it ends, serving methods and delivering
+// the replies of calls, and returns once the handlers have ended. It is
+// called once.
+func (c ref Conn<W>) Serve<R: io.Reader + Send>(reader R, methods Methods) Result<(), Failure> {
+	queue := make(chan received, c.settings.bounded().MaxInFlight)
+	incoming := queue.Clone()
+	var waiting <-chan received = queue
+	dispatcher := spawn dispatch<W>(c.Clone(), sync.NewArc(methods), waiting)
+	var source = reader
+	var buffered = bufio.NewReader(mut source)
+	ended := c.read(mut buffered, incoming)
+	c.close()
+
+	// It returns nothing, and a handler's bug ends the handler's own task:
+	// Join only waits for the requests being served.
+	_ = dispatcher.Join()
+	return ended
+}
+
+// NewConn returns a connection that writes to writer and frames as
+// framing says.
+func NewConn<W: io.Writer + Send>(writer W, framing Framing, settings Settings) Conn<W> {
+	table := calls{
+		waiting: map[int]chan<- Result<string, Error>{},
+		last: 0,
+		closed: false,
+	}
+
+	return Conn<W>{
+		writer: sync.NewArc(sync.NewMutex(output<W>{stream: Some(writer), unsent: strings.Builder{}})),
+		handed: sync.NewArc(sync.NewMutex(messages{text: strings.Builder{}, slots: []sync.Permit{}})),
+		calls: sync.NewArc(sync.NewMutex(table)),
+		framing: framing,
+		settings: settings,
+	}
+}
+
+// read hands each message on until the stream ends.
+func (c ref Conn<W>) read<R: io.Reader>(reader mut bufio.Reader<R>, queue chan<- received) Result<(), Failure> {
+	limits := c.settings.bounded()
+	for !c.ended() {
+		found := readMessage(reader, c.framing, limits.MaxMessageBytes).MapErr(transport)?
+		text := found ?? return Ok(())
+		if next := c.deliver(readText(ref text, limits.MaxBatch)) {
+			queue <- next
+		}
+	}
+
+	return Err(Closed)
+}
+
+// deliver gives each reply of input to the call that waits for it, and
+// returns the rest to be served. A reply is never answered, or two
+// connections could answer each other for ever.
+func (c ref Conn<W>) deliver(input received) received? {
+	match input {
+		One(item) => return Some(One(c.deliverOne(item)?)),
+		Many(items) => {
+			rest := []message{}
+			for _, item := range items {
+				if other := c.deliverOne(item) {
+					rest.Push(other)
+				}
+			}
+
+			return if len(rest) == 0 { None } else { Some(Many(rest)) }
+		},
+	}
+}
+
+// deliverOne gives a reply to its call, and returns any other message.
+func (c ref Conn<W>) deliverOne(item message) message? {
+	match item {
+		Response(id, outcome) => {
+			c.complete(ref id, outcome)
+			return None
+		},
+		other => return Some(other),
+	}
+}
+
+// complete sends an outcome to the call of id, if one waits.
+func (c ref Conn<W>) complete(id ref string, outcome Result<string, Error>) {
+	number := strconv.Atoi(id) ?? return
+	var table = c.calls.Get().Lock()
+	if sender := table.Get().waiting.Remove(ref number) {
+		sender <- outcome
+	}
+}
+
+// register reserves an id for a call that waits on sender.
+func (c ref Conn<W>) register(sender chan<- Result<string, Error>) Result<int, Failure> {
+	var table = c.calls.Get().Lock()
+	if table.Get().closed {
+		return Err(Closed)
+	}
+
+	table.Get().last += 1
+	id := table.Get().last
+	table.Get().waiting.Insert(id, sender)
+	return Ok(id)
+}
+
+// forget drops the call of id.
+func (c ref Conn<W>) forget(id int) {
+	var table = c.calls.Get().Lock()
+	_ = table.Get().waiting.Remove(ref id)
+}
+
+// ended reports whether the connection has ended.
+func (c ref Conn<W>) ended() bool {
+	var table = c.calls.Get().Lock()
+	return table.Get().closed
+}
+
+// close ends the waiting calls: their senders are dropped.
+func (c ref Conn<W>) close() {
+	var table = c.calls.Get().Lock()
+	table.Get().closed = true
+	table.Get().waiting = map[int]chan<- Result<string, Error>{}
+}
+
+// send writes a request or a notification.
+func (c ref Conn<W>) send<P>(method ref string, params ref P, id int?) Result<(), Failure> {
+	text := EncodeRequest(method, params, id)?
+	return c.write(ref text, None)
+}
+
+// write sends one message, together with any that others hand over while
+// it waits for its turn, so that many callers share one write. It returns
+// once the message is sent. A write that fails ends the connection,
+// unless its task was cancelled before the stream took any of it: the
+// messages then stay for the next writer, which each of the others is.
+func (c ref Conn<W>) write(text ref string, slot sync.Permit?) Result<(), Failure> {
+	c.hand(text, slot)
+	var guard = c.writer.Get().Lock()
+	out := guard.Get()
+	out.gather(c.handed.Get())
+	stream := match out.stream {
+		Some(open) => open,
+		None => {
+			out.unsent.Reset()
+			return Err(Closed)
+		},
+	}
+
+	if out.unsent.Len() == 0 {
+		return Ok(())
+	}
+
+	if failure := stream.Write(out.unsent.Bytes()).Err() {
+		cancelled := task.Cancelled()
+		if failure.Written() > 0 || !cancelled {
+			out.stream = None
+			c.close()
+		}
+
+		return Err(if cancelled { Cancelled } else { transport(failure) })
+	}
+
+	empty(mut out.unsent)
+	return Ok(())
+}
+
+// hand adds one message to those the next write sends.
+func (c ref Conn<W>) hand(text ref string, slot sync.Permit?) {
+	var guard = c.handed.Get().Lock()
+	waiting := guard.Get()
+	c.framing.frame(text, mut waiting.text)
+	if held := slot {
+		waiting.slots.Push(held)
+	}
+}
+
+// The calls a connection has made and not yet had answered.
+struct calls {
+	// Where each one's reply is sent, by its id.
+	waiting map[int]chan<- Result<string, Error>
+	// The id last given out.
+	last int
+	// Set when the stream ends: no further call can be answered.
+	closed bool
+}
+
+// Messages handed over are framed and wait for the next write.
+struct messages {
+	// Their text as the stream carries it.
+	text strings.Builder
+	// The places of the replies among them under MaxInFlight. They are
+	// given back as the write begins: before the other side can have read
+	// a reply and sent its next request, and not while a reply waits
+	// behind a slow reader.
+	slots []sync.Permit
+}
+
+// An output is a stream's writing side.
+struct output<W> {
+	// The stream, None once the connection cannot be written to.
+	stream W?
+	// What the stream has yet to take.
+	unsent strings.Builder
+}
+
+// gather takes the messages handed over, and gives back their slots.
+func (o mut output<W>) gather(handed ref sync.Mutex<messages>) {
+	var guard = handed.Lock()
+	waiting := guard.Get()
+	_ = o.unsent.Write(waiting.text.Bytes())
+	empty(mut waiting.text)
+	waiting.slots.Clear()
+}
+
+// empty empties a buffer, and keeps its memory unless it is large.
+func empty(buffer mut strings.Builder) {
+	if buffer.Len() > maxKeptBytes {
+		*buffer = strings.Builder{}
+	} else {
+		buffer.Reset()
+	}
+}
+
+// dispatch serves the messages in order: a notification to its end
+// before the next, a request in a task of its own.
+func dispatch<W: io.Writer + Send>(conn Conn<W>, methods sync.Arc<Methods>, queue <-chan received) {
+	slots := sync.NewSemaphore(conn.settings.bounded().MaxInFlight) ?? return
+	running := sync.NewWaitGroup()
+	for next := range queue {
+		if isNotification(ref next) {
+			_ = methods.Get().answer(next)
+			continue
+		}
+
+		slot := slots.TryAcquire(1) ?? {
+			refused := errorText(replyID(ref next), ref NewError(ServerBusy, busyMessage))
+			_ = conn.write(ref refused, None)
+			continue
+		}
+
+		_ = running.Add(1)
+		spawn serveOne<W>(conn.Clone(), methods.Clone(), next, slot, running.Clone())
+	}
+
+	running.Wait()
+}
+
+// isNotification reports whether input is one notification.
+func isNotification(input ref received) bool {
+	return match input {
+		One(Request(_, None, _)) => true,
+		_ => false,
+	}
+}
+
+// replyID is the id a refusal of input is sent with, null for a batch.
+func replyID(input ref received) ref string {
+	return match input {
+		One(Request(_, Some(id), _)) => id,
+		One(Unreadable(id, _)) => id,
+		_ => nullID,
+	}
+}
+
+// serveOne answers one message, holding slot until the answer is
+// written.
+func serveOne<W: io.Writer + Send>(conn Conn<W>, methods sync.Arc<Methods>, next received, slot sync.Permit, running sync.WaitGroup) {
+	if reply := methods.Get().answer(next) {
+		_ = conn.write(ref reply, Some(slot))
+	}
+
+	_ = running.Done()
+}
+
+// remote is the other side's error as a Failure.
+func remote(failure Error) Failure {
+	return Remote(failure)
+}
+
+// transport is a stream's failure as a Failure.
+func transport(failure io.Error) Failure {
+	return Transport(failure.Error())
+}

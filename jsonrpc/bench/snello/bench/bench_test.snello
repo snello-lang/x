@@ -1,0 +1,101 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bench
+
+import (
+	"encoding/json"
+	"net"
+	"sync"
+	"testing"
+
+	"x/jsonrpc"
+)
+
+// How many tasks call at once where many do.
+const callers = 64
+
+// The parameters of subtract.
+struct Operands impl Reflect {
+	minuend    int
+	subtrahend int
+}
+
+func subtract(operands Operands) Result<int, jsonrpc.Error> {
+	return Ok(operands.minuend - operands.subtrahend)
+}
+
+// methods returns the server's one method.
+func methods() jsonrpc.Methods {
+	var served = jsonrpc.NewMethods()
+	served.Add("subtract", jsonrpc.Method(subtract))
+	return served
+}
+
+// serve runs one end until its stream ends.
+func serve(conn jsonrpc.Conn<net.ConnWriter>, reader net.ConnReader) {
+	_ = conn.Serve(reader, methods())
+}
+
+// connect returns one end of a loopback connection, the other served.
+func connect() jsonrpc.Conn<net.ConnWriter> {
+	listener := net.Listen("127.0.0.1", 0).Expect("a listener")
+	dialled := net.Dial("127.0.0.1", listener.Port()).Expect("a connection")
+	accepted := listener.Accept().Expect("the other end")
+	nearReader, nearWriter := dialled.Split()
+	farReader, farWriter := accepted.Split()
+	near := jsonrpc.NewConn(nearWriter, jsonrpc.Lines, jsonrpc.Settings{})
+	far := jsonrpc.NewConn(farWriter, jsonrpc.Lines, jsonrpc.Settings{})
+	spawn serve(near.Clone(), nearReader)
+	spawn serve(far, farReader)
+	return near
+}
+
+// number reads a call's result.
+func number(reply Result<string, jsonrpc.Failure>) int {
+	return json.Unmarshal<int>(ref reply.Expect("a reply")).Expect("a number")
+}
+
+// repeat makes count calls, each after the reply to the one before.
+func repeat(conn jsonrpc.Conn<net.ConnWriter>, count int, group sync.WaitGroup) {
+	for i := 0; i < count; i++ {
+		_ = number(conn.Call("subtract", ref Operands{minuend: i, subtrahend: 1}))
+	}
+
+	_ = group.Done()
+}
+
+// One request answered from its text, with no stream.
+func BenchmarkAnswer() {
+	served := methods()
+	request := `{"jsonrpc":"2.0","method":"subtract","params":{"minuend":42,"subtrahend":23},"id":1}`
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = served.Answer(request, jsonrpc.DefaultMaxBatch)
+	}
+}
+
+// One caller over loopback, a call after the reply to the last.
+func BenchmarkCall() {
+	conn := connect()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = number(conn.Call("subtract", ref Operands{minuend: 42, subtrahend: 23}))
+	}
+}
+
+// Many callers on one connection, a hundred calls each to a round.
+func BenchmarkCalls64() {
+	conn := connect()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		group := sync.NewWaitGroup()
+		_ = group.Add(callers)
+		for i := 0; i < callers; i++ {
+			spawn repeat(conn.Clone(), 100, group.Clone())
+		}
+
+		group.Wait()
+	}
+}

@@ -1,0 +1,123 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package httprpc carries JSON-RPC 2.0 over HTTP with x/http: a handler
+// that serves a program's methods at a route, and a client of a server's.
+//
+//	router.Post("/rpc", httprpc.Handler(methods, jsonrpc.Settings{}))?
+//
+//	client := httprpc.NewClient("http://127.0.0.1:8080/rpc")
+//	reply := client.Call("subtract", ref Args{42, 23})?
+//
+// Each message is one POST. A call's reply is the response's body, and a
+// notification is answered 204 No Content.
+package httprpc
+
+import (
+	"http"
+	"jsonrpc"
+	"mime"
+)
+
+// The header that names a body's type.
+const contentTypeField = "Content-Type"
+
+// The type of every body sent either way.
+const jsonType = "application/json"
+
+// The id of a client's call: each POST carries one, so it needs no other.
+const callID = 1
+
+// Handler serves methods, its batches bounded by settings. The server's
+// own settings bound the size of a body and the requests at once.
+func Handler(methods jsonrpc.Methods, settings jsonrpc.Settings) http.Handler {
+	batch := if settings.MaxBatch < 1 { jsonrpc.DefaultMaxBatch } else { settings.MaxBatch }
+	return server{methods: methods, batch: batch}
+}
+
+// A Client calls the methods of a server at one URL.
+struct Client impl Clone {
+	// Where each message is posted.
+	url string
+	// The HTTP client, whose connections are reused.
+	http http.Client
+}
+
+// Clone returns another handle on the client, its connections shared.
+func (c ref Client) Clone() Client {
+	return Client{url: c.url.Clone(), http: c.http.Clone()}
+}
+
+// Call calls method with params and returns the result's JSON text.
+func (c ref Client) Call<P>(method ref string, params ref P) Result<string, jsonrpc.Failure> {
+	text := jsonrpc.EncodeRequest(method, params, Some(callID))?
+	var response = c.post(ref text)?
+	if !isJSON(response.Header()) {
+		response = response.ErrorForStatus().MapErr(failed)?
+	}
+
+	// Some servers send an error with a status of its own, so the body
+	// is read first and the status counts only when it is no reply.
+	status := response.StatusCode()
+	reply := response.Text().MapErr(failed)?
+	return match jsonrpc.DecodeResponse(ref reply) {
+		Err(jsonrpc.Invalid(_)) if status >= http.StatusMultipleChoices => Err(failed(http.ProblemOf(status, "the body is no JSON-RPC reply"))),
+		outcome => outcome,
+	}
+}
+
+// Notify calls method with params and waits only for the request to be
+// taken.
+func (c ref Client) Notify<P>(method ref string, params ref P) Result<(), jsonrpc.Failure> {
+	text := jsonrpc.EncodeRequest(method, params, None)?
+	_ = c.post(ref text)?.ErrorForStatus().MapErr(failed)?
+	return Ok(())
+}
+
+// NewClient returns a client of the server at url.
+func NewClient(url ref string) Client {
+	return Client{url: url.Clone(), http: http.NewClient(http.ClientSettings{})}
+}
+
+// post sends one message and returns the response, whatever its status.
+func (c ref Client) post(text ref string) Result<http.Response, jsonrpc.Failure> {
+	return c.http.Post(ref c.url).Body(jsonType, text.Bytes()).Send().MapErr(failed)
+}
+
+// A server answers each POST with the reply to its message.
+struct server impl http.Handler {
+	// The methods served.
+	methods jsonrpc.Methods
+	// The entries of a batch served.
+	batch int
+}
+
+// Serve answers the message the request's body holds.
+func (s ref server) Serve(request mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	if *request.Method() != http.MethodPost {
+		return Err(http.ProblemOf(http.StatusMethodNotAllowed, "JSON-RPC is sent with POST"))
+	}
+
+	// A browser asks before it sends JSON to another site, and does not
+	// before it sends text: a page could otherwise call a local server.
+	if !isJSON(request.Header()) {
+		return Err(http.UnsupportedType("JSON-RPC is sent as application/json"))
+	}
+
+	body := request.Text()?
+	reply := s.methods.Answer(ref body, s.batch) ?? return Ok(respond.With(http.StatusNoContent).Empty())
+	return Ok(respond.With(http.StatusOK).Header(contentTypeField, jsonType).Text(ref reply))
+}
+
+// isJSON reports whether header names a body of JSON.
+func isJSON(header ref http.Header) bool {
+	value := header.Get(contentTypeField) ?? return false
+	kind := mime.ParseMediaType(value).Ok() ?? return false
+	return *kind.Type() == jsonType
+}
+
+// failed is a request that could not be made or answered.
+func failed(problem http.Problem) jsonrpc.Failure {
+	return jsonrpc.Transport(problem.Error())
+}

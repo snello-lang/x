@@ -1,0 +1,48 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/json"
+	"expect"
+)
+
+// A struct with fields a shorter array may leave out.
+struct optional impl Reflect {
+	first  int
+	second int     = 7
+	third  string?
+}
+
+// read reads text's params field as a P.
+func read<P>(text ref string) Result<P, Error> {
+	doc := expect.IsOk(json.Parse(text))
+	params := doc.Get(doc.Root(), "params") ?? return decodeParams<P>(None)
+	return decodeParams<P>(Some(doc.Text(params).Clone()))
+}
+
+func TestPositionTakesDefaults() {
+	got := expect.IsOk(read<optional>(`{"params":[1]}`))
+	expect.Equal(ref got.first, ref 1)
+	expect.Equal(ref got.second, ref 7)
+	expect.True(got.third.IsNone())
+}
+
+func TestTooFewAndTooMany() {
+	few := expect.IsErr(read<optional>(`{"params":[]}`))
+	expect.Equal(ref few.Code, ref InvalidParams)
+	many := expect.IsErr(read<optional>(`{"params":[1,2,"a",4]}`))
+	expect.Equal(ref many.Code, ref InvalidParams)
+}
+
+func TestWrongType() {
+	wrong := expect.IsErr(read<optional>(`{"params":{"first":"one"}}`))
+	expect.Equal(ref wrong.Code, ref InvalidParams)
+}
+
+func TestAbsentParams() {
+	missing := expect.IsErr(read<optional>(`{}`))
+	expect.Equal(ref missing.Code, ref InvalidParams)
+}

@@ -1,0 +1,100 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/json"
+	"sync"
+)
+
+// A Handler answers one method. Method and MethodWith make one of a
+// function, and nothing else does, so that every result sent is JSON
+// written by encoding/json. A function that takes or returns a json.Text
+// reads or writes that JSON itself.
+trait Handler: Send {
+	// handle answers one call. params is the JSON text of its parameters,
+	// or None when the message has none. It returns the result as JSON
+	// text on one line, or the Error the call is answered with. A
+	// notification runs it too, and its outcome is dropped. Calls of one
+	// Handler may run at once.
+	func (h ref Self) handle(params string?) Result<string, Error>
+}
+
+// Methods are the methods a program serves, by name. They are filled
+// before they are served.
+struct Methods {
+	// The Handler of each method name, shared with the tasks that run it.
+	handlers map[string]sync.Arc<Handler>
+}
+
+// Add names handler as name, replacing one of that name.
+func (m mut Methods) Add(name ref string, handler Handler) {
+	m.handlers.Insert(name.Clone(), sync.NewArc(handler))
+}
+
+// NewMethods returns no methods.
+func NewMethods() Methods {
+	return Methods{handlers: map[string]sync.Arc<Handler>{}}
+}
+
+// Method makes a Handler of a function of one method's parameters.
+func Method<P: Send, R: Send>(call func(P) Result<R, Error>) Handler {
+	return typed<P, R>{call: call}
+}
+
+// MethodWith makes a Handler of a function that needs a state, such as
+// a connection to call back on or a value shared under a lock, since a
+// closure that is kept cannot capture one. Calls of the method may run
+// at once, so a state that changes guards itself.
+func MethodWith<S: Send, P: Send, R: Send>(state S, call func(ref S, P) Result<R, Error>) Handler {
+	return stateful<S, P, R>{state: state, call: call}
+}
+
+// call runs the handler of name in a task of its own, so that a bug in
+// it is that call's internal error and ends nothing else.
+func (m ref Methods) call(name ref string, params string?) Result<string, Error> {
+	handler := m.handlers.Get(name) ?? return Err(NewError(MethodNotFound, methodMessage))
+	running := spawn run(handler.Clone(), params)
+	return running.Join() ?? Err(NewError(InternalError, internalMessage))
+}
+
+// A typed handler calls a function on parameters read into its type.
+struct typed<P: Send, R: Send> impl Handler {
+	// The method's function.
+	call func(P) Result<R, Error>
+}
+
+// handle reads the parameters, calls the function and writes its result.
+func (h ref typed<P, R>) handle(params string?) Result<string, Error> {
+	read := decodeParams<P>(params)?
+	result := h.call(read)?
+	return json.Marshal(ref result).MapErr(unwritable)
+}
+
+// A stateful handler calls a function on a state of its own and the
+// parameters read into its type.
+struct stateful<S: Send, P: Send, R: Send> impl Handler {
+	// What the function is given on every call.
+	state S
+	// The method's function.
+	call func(ref S, P) Result<R, Error>
+}
+
+// handle reads the parameters, calls the function and writes its result.
+func (h ref stateful<S, P, R>) handle(params string?) Result<string, Error> {
+	read := decodeParams<P>(params)?
+	result := h.call(ref h.state, read)?
+	return json.Marshal(ref result).MapErr(unwritable)
+}
+
+// unwritable answers a result that cannot be written as JSON.
+func unwritable(failure json.Error) Error {
+	return NewError(InternalError, internalMessage).withReason(ref failure.Error())
+}
+
+// run answers one call.
+func run(handler sync.Arc<Handler>, params string?) Result<string, Error> {
+	return handler.Get().handle(params)
+}

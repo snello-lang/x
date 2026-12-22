@@ -1,0 +1,110 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package httprpc
+
+import (
+	"expect"
+
+	"http"
+	"http/httptest"
+	"jsonrpc"
+)
+
+func increment(values []int) Result<int, jsonrpc.Error> {
+	return Ok(values[0] + 1)
+}
+
+// served returns a server of the tests' one method.
+func served() httptest.Server<http.Handler> {
+	var methods = jsonrpc.NewMethods()
+	methods.Add("increment", jsonrpc.Method(increment))
+	return httptest.NewServer(Handler(methods, jsonrpc.Settings{})).Expect("a server")
+}
+
+func TestCallAndNotify() {
+	running := served()
+	client := NewClient(ref running.URL()).Clone()
+	expect.EqualText(ref expect.IsOk(client.Call("increment", ref []int{1})), "2")
+	expect.IsOk(client.Notify("increment", ref []int{1}))
+	match expect.IsErr(client.Call("missing", ref []int{1})) {
+		jsonrpc.Remote(e) => expect.Equal(ref e.Code, ref jsonrpc.MethodNotFound),
+		_ => expect.Fail("not the server's error"),
+	}
+}
+
+func TestOnlyPost() {
+	running := served()
+	response := http.Get(ref running.URL()).Send().Expect("a response")
+	expect.Equal(ref response.StatusCode(), ref http.StatusMethodNotAllowed)
+}
+
+func TestNoServer() {
+	match expect.IsErr(NewClient("http://127.0.0.1:1/").Call("increment", ref []int{1})) {
+		jsonrpc.Transport(_) => {},
+		_ => expect.Fail("not a transport failure"),
+	}
+}
+
+// A type a browser sends to another site unasked runs nothing.
+func TestOnlyJSON() {
+	running := served()
+	client := http.NewClient(http.ClientSettings{})
+	message := `{"jsonrpc":"2.0","method":"increment","params":[1],"id":1}`
+	for _, refused := range []string{"text/plain", "application/x-www-form-urlencoded", "text/plain; a=application/json", ""} {
+		response := client.Post(ref running.URL()).Body(ref refused, message.Bytes()).Send().Expect("a response")
+		expect.Equal(ref response.StatusCode(), ref http.StatusUnsupportedMediaType)
+	}
+
+	response := client.Post(ref running.URL()).Body("Application/JSON; charset=utf-8", message.Bytes()).Send().Expect("a response")
+	expect.Equal(ref response.StatusCode(), ref http.StatusOK)
+}
+
+// A replying server answers every request with one status, type and body.
+struct replying impl http.Handler {
+	status int
+	kind   string
+	body   string
+}
+
+func (r ref replying) Serve(_ mut http.Request, respond http.Responder) Result<http.Sent, http.Problem> {
+	return Ok(respond.With(r.status).Header("Content-Type", ref r.kind).Text(ref r.body))
+}
+
+// callOf calls a server that replies so, and says what the call gave.
+func callOf(status int, kind ref string, body ref string) string {
+	running := httptest.NewServer(replying{status: status, kind: kind.Clone(), body: body.Clone()}).Expect("a server")
+	return match NewClient(ref running.URL()).Call("increment", ref []int{1}) {
+		Ok(result) => result,
+		Err(jsonrpc.Remote(e)) => "remote " + e.Message,
+		Err(jsonrpc.Transport(reason)) => "transport " + reason,
+		Err(_) => "invalid".Clone(),
+	}
+}
+
+// An error object is read whatever status carries it, and a status that
+// carries none is the failure.
+func TestErrorBehindAStatus() {
+	failure := `{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}`
+	expect.EqualText(ref callOf(http.StatusNotFound, "application/json", failure), "remote Method not found")
+	expect.EqualText(ref callOf(http.StatusInternalServerError, "application/json", failure), "remote Method not found")
+	expect.True(callOf(http.StatusForbidden, "application/json", `{"message":"no"}`).HasPrefix("transport "))
+	expect.True(callOf(http.StatusBadGateway, "text/html", "<p>down</p>").HasPrefix("transport "))
+	expect.EqualText(ref callOf(http.StatusOK, "application/json", `{"message":"no"}`), "invalid")
+}
+
+func broken(values []int) Result<int, jsonrpc.Error> {
+	return Ok(values[len(values)])
+}
+
+// A handler's bug is the call's internal error over HTTP as well.
+func TestHandlerBug() {
+	var methods = jsonrpc.NewMethods()
+	methods.Add("broken", jsonrpc.Method(broken))
+	running := httptest.NewServer(Handler(methods, jsonrpc.Settings{})).Expect("a server")
+	match expect.IsErr(NewClient(ref running.URL()).Call("broken", ref []int{1})) {
+		jsonrpc.Remote(e) => expect.Equal(ref e.Code, ref jsonrpc.InternalError),
+		_ => expect.Fail("not the server's error"),
+	}
+}
