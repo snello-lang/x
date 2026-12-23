@@ -14,4 +14,4 @@ Snello's [security policy](https://github.com/snello-lang/snello/blob/main/SECUR
 
 ## Versions that get fixes
 
-The latest minor release of `x` gets fixes, as Snello's policy sets out. The releases so far are pre-releases, and a fix comes in the next one.
+The latest minor release of `x` gets fixes, as Snello's policy sets out.
