@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"expect"
 	"io"
+	"math/rand"
 	"strings"
 	"testing/iotest"
 )
@@ -60,4 +61,25 @@ func TestLongLine() {
 	var reader = bufio.NewReader(mut source)
 	got := expect.IsSome(expect.IsOk(readMessage(mut reader, Lines, 20_000)))
 	expect.Equal(ref len(got), ref 10_000)
+}
+
+// A stream of random bytes, or of framed messages damaged at random,
+// gives messages within the limit, and then its end or a failure, never
+// a stop.
+func TestRandomStreams() {
+	var random = rand.New(3, 14)
+	for i := 0; i < 5_000; i++ {
+		for _, framing := range []Framing{Lines, Headers} {
+			var framed strings.Builder
+			for _, message := range []string{"{}", "[1,2]", `{"jsonrpc":"2.0"}`} {
+				framing.frame(ref message, mut framed)
+			}
+
+			for _, stream := range []string{noise(mut random, 400), damage(ref framed.String(), mut random)} {
+				for _, message := range readAll(ref stream, framing).UnwrapOr([]string{}) {
+					expect.True(len(message) <= testLimit)
+				}
+			}
+		}
+	}
 }
