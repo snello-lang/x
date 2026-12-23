@@ -23,7 +23,7 @@ snello=$(sed -n 's/^  SNELLO_VERSION: \([^ ]*\).*/\1/p' .github/workflows/releas
 sed '1d' "changelogs/$version.md"
 cat <<NOTES
 
-### Using it
+## Using it
 
 Needs Snello $snello or later: it was checked with $snello.
 
