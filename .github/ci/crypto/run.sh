@@ -44,7 +44,12 @@ compare() {
 # left out: crypto/secret's Do writes zeros below the stack pointer, where
 # the secret was, which it reports as well.
 reported() {
-	LD_PRELOAD="$loaded" valgrind --quiet --leak-check=no "$programs/memcheck" "$1" >"$programs/out" 2>"$programs/report" || return 1
+	: >"$programs/places"
+	if ! LD_PRELOAD="$loaded" valgrind --quiet --leak-check=no "$programs/memcheck" "$1" >"$programs/out" 2>"$programs/report"; then
+		echo "the program did not end as it should under $(valgrind --version):"
+		grep -v 'Invalid write\|below stack pointer' "$programs/report" | tail -n 15
+		return 1
+	fi
 	awk '
 		/uninitialised value/ { wanted = 1; next }
 		wanted { if (!seen[$3]++) print $3, $4; wanted = 0 }
