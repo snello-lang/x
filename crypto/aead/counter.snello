@@ -1,0 +1,68 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "simd"
+
+// lowByte is one in the last byte of a block, which its count ends with.
+const lowByte u32 = 1 << 24
+
+// A counter gives the blocks the key stream is made of, SP 800-38D section
+// 6.5: the nonce, and a count of four bytes, the most significant first.
+struct counter {
+	start simd.Vector<u32, 4> // the nonce, with no count
+	next  simd.Vector<u32, 4> // the block of count
+	count u32
+}
+
+// Next returns the next block.
+func (c mut counter) Next() simd.Vector<u8, 16> {
+	block := c.next
+	c.count++
+	c.next = c.block(c.count)
+	return block.As<u8, 16>()
+}
+
+// Eight returns the next eight blocks. While no count carries out of its
+// last byte, which ends the block, one is added there to the block itself.
+func (c mut counter) Eight() [parallel]simd.Vector<u8, 16> {
+	one := simd.Vector<u32, 4>.FromArray([4]u32{0, 0, 0, lowByte})
+	zero := simd.Vector<u8, 16>.Splat(0)
+	var blocks = [parallel]simd.Vector<u8, 16>{zero, zero, zero, zero, zero, zero, zero, zero}
+	if c.count&0xff < u32(0x100-parallel) {
+		for i := 0; i < parallel; i++ {
+			blocks[i] = c.next.As<u8, 16>()
+			c.next = c.next + one
+		}
+	} else {
+		for i := 0; i < parallel; i++ {
+			blocks[i] = c.block(c.count + u32(i)).As<u8, 16>()
+		}
+
+		c.next = c.block(c.count + u32(parallel))
+	}
+
+	c.count += u32(parallel)
+	return blocks
+}
+
+// block returns the block of a count.
+func (c ref counter) block(count u32) simd.Vector<u32, 4> {
+	order := simd.Vector<u8, 16>.FromArray([16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 14, 13, 12})
+	return c.start.Xor(simd.Vector<u32, 4>.FromArray([4]u32{0, 0, 0, count}).As<u8, 16>().Shuffle(order).As<u32, 4>())
+}
+
+// newCounter returns the blocks of nonce from count 1 on, the one the tag
+// is encrypted with.
+func newCounter(nonce ref [NonceSize]byte) counter {
+	var words [4]u32
+	for i := 0; i < NonceSize/4; i++ {
+		words[i] = u32(nonce[4*i]) | u32(nonce[4*i+1])<<8 | u32(nonce[4*i+2])<<16 | u32(nonce[4*i+3])<<24
+	}
+
+	start := simd.Vector<u32, 4>.FromArray(words)
+	words[3] = lowByte
+	return counter{start: start, next: simd.Vector<u32, 4>.FromArray(words), count: 1}
+}

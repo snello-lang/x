@@ -4,7 +4,11 @@
 
 package aead
 
-import "simd"
+import (
+	"expect"
+	"simd"
+	"testing"
+)
 
 // FIPS 197's examples, appendices C.1 and C.3, wherever among the eight
 // blocks they are, each of which is encrypted on its own.
@@ -27,4 +31,22 @@ func expectBlock(at int, key ref string, want ref string) {
 	newAES(ref fromHex(key)).encrypt(mut blocks)
 	got := blocks[at].ToArray()
 	expectHex(ref got[:], want)
+}
+
+// Both ways to substitute a word's bytes make the same keys of the rounds,
+// of keys of both lengths.
+func TestExpandKey() {
+	instructions := simd.AES.Detect()
+	if instructions.IsNone() {
+		testing.Skip("the processor has no instructions for AES")
+		return
+	}
+
+	for _, key := range []string{"2b7e151628aed2a6abf7158809cf4f3c", "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"} {
+		var instructed [4 * (mostRounds + 1)]u32
+		var bitsliced [4 * (mostRounds + 1)]u32
+		expect.Equal(expandKey(mut instructed, ref fromHex(ref key), instructions), len(key)/8+6)
+		expect.Equal(expandKey(mut bitsliced, ref fromHex(ref key), None), len(key)/8+6)
+		expect.EqualSlice(ref instructed[:], ref bitsliced[:])
+	}
 }

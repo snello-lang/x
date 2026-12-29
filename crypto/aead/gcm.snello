@@ -4,12 +4,7 @@
 
 package aead
 
-import (
-	"crypto/secret"
-	"crypto/subtle"
-	"math/bits"
-	"simd"
-)
+import "simd"
 
 // key128 is how many bytes AES-128's key is.
 const key128 = 16
@@ -83,84 +78,40 @@ func (c ref AES256GCM) decrypt(nonce ref [NonceSize]byte, data mut []byte, addit
 	return c.gcm.decrypt(nonce, data, additional, tag)
 }
 
-// A gcm is AES-GCM under a key of either length.
-struct gcm {
-	cipher  aes
-	hashKey secret.Box<u64, hashKeyWords>
+// A gcm is AES-GCM under a key of either length, in the way the processor
+// has for it.
+enum gcm {
+	// ByInstructions is by its instructions for AES and for a product with
+	// no carries.
+	ByInstructions(instructedGCM)
+	// Bitsliced is by the operations every processor has.
+	Bitsliced(bitslicedGCM)
 }
 
 // encrypt encrypts data where it is and returns the tag, SP 800-38D
 // section 7.1.
 func (g ref gcm) encrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte) [TagSize]byte {
-	var first = [parallel]simd.Vector<u8, 16>{}
-	g.stream(mut first, nonce, 1)
-	g.mask(nonce, ref first, data)
-	return g.tag(first[0], data, additional)
+	return match g {
+		ByInstructions(cipher) => cipher.encrypt(nonce, data, additional),
+		Bitsliced(cipher) => cipher.encrypt(nonce, data, additional),
+	}
 }
 
 // decrypt decrypts data where it is when tag is right, section 7.2.
 func (g ref gcm) decrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte, tag ref []byte) bool {
-	var first = [parallel]simd.Vector<u8, 16>{}
-	g.stream(mut first, nonce, 1)
-	expected := g.tag(first[0], data, additional)
-	if !subtle.EqualBytes(ref expected[:], tag).Declassify() {
-		return false
-	}
-
-	g.mask(nonce, ref first, data)
-	return true
-}
-
-// mask exclusive-ors data with the key stream from counter 2 on, of
-// which first is the blocks from counter 1.
-func (g ref gcm) mask(nonce ref [NonceSize]byte, first ref [parallel]simd.Vector<u8, 16>, data mut []byte) {
-	var at = min(len(data), (parallel-1)*aesBlock)
-	mask(mut data[:at], first, 1)
-	var stream = [parallel]simd.Vector<u8, 16>{}
-	for counter := u32(1 + parallel); at < len(data); counter += u32(parallel) {
-		end := min(len(data), at+parallel*aesBlock)
-		g.stream(mut stream, nonce, counter)
-		mask(mut data[at:end], ref stream, 0)
-		at = end
+	return match g {
+		ByInstructions(cipher) => cipher.decrypt(nonce, data, additional, tag),
+		Bitsliced(cipher) => cipher.decrypt(nonce, data, additional, tag),
 	}
 }
 
-// stream writes to blocks eight blocks of the key stream: AES of the
-// nonce and a counter after it, from counter on.
-func (g ref gcm) stream(blocks mut [parallel]simd.Vector<u8, 16>, nonce ref [NonceSize]byte, counter u32) {
-	var words [4]u32
-	for i := 0; i < NonceSize/4; i++ {
-		words[i] = u32(nonce[4*i]) | u32(nonce[4*i+1])<<8 | u32(nonce[4*i+2])<<16 | u32(nonce[4*i+3])<<24
-	}
-
-	for i := 0; i < parallel; i++ {
-		words[3] = bits.ReverseBytes32(counter + u32(i))
-		blocks[i] = simd.Vector<u32, 4>.FromArray(words).As<u8, 16>()
-	}
-
-	g.cipher.encrypt(blocks)
-}
-
-// tag returns the tag of the encrypted data and the associated data:
-// the GHASH of both and of their lengths in bits, encrypted with the
-// first block of the stream.
-func (g ref gcm) tag(first simd.Vector<u8, 16>, data ref []byte, additional ref []byte) [TagSize]byte {
-	hash := newGHASH(g.hashKey.Expose())
-	hash.write(additional)
-	hash.write(data)
-	hash.writeLengths(len(additional), len(data))
-	words := [2]u64{bits.ReverseBytes64(hash.sum[0]), bits.ReverseBytes64(hash.sum[1])}
-	return simd.Vector<u64, 2>.FromArray(words).As<u8, 16>().Xor(first).ToArray()
-}
-
-// newGCM returns AES-GCM under key, of 16 or 32 bytes. GHASH's key is
-// AES of a block of zeros.
+// newGCM returns AES-GCM under key, of 16 or 32 bytes.
 func newGCM(key ref []byte) gcm {
-	cipher := newAES(key)
-	var blocks = [parallel]simd.Vector<u8, 16>{}
-	cipher.encrypt(mut blocks)
-	words := blocks[0].As<u64, 2>().ToArray()
-	held := secret.New<u64, hashKeyWords>()
-	hashKey(held.ExposeMut(), bits.ReverseBytes64(words[0]), bits.ReverseBytes64(words[1]))
-	return gcm{cipher: cipher, hashKey: held}
+	if aes := simd.AES.Detect() {
+		if carryless := simd.CarrylessMultiply.Detect() {
+			return ByInstructions(newInstructedGCM(aes, carryless, key))
+		}
+	}
+
+	return Bitsliced(newBitslicedGCM(key))
 }

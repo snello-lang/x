@@ -1,0 +1,96 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"math/bits"
+	"simd"
+)
+
+// A bitslicedGCM is AES-GCM under a key of either length, for a processor
+// without the instructions: AES bitsliced, and GHASH by multiplications of
+// integers.
+struct bitslicedGCM {
+	cipher  aes
+	hashKey secret.Box<u64, hashKeyWords>
+}
+
+// encrypt encrypts data where it is and returns the tag, SP 800-38D
+// section 7.1.
+func (g ref bitslicedGCM) encrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte) [TagSize]byte {
+	var first = [parallel]simd.Vector<u8, 16>{}
+	g.stream(mut first, nonce, 1)
+	g.mask(nonce, ref first, data)
+	return g.tag(first[0], data, additional)
+}
+
+// decrypt decrypts data where it is when tag is right, section 7.2.
+func (g ref bitslicedGCM) decrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte, tag ref []byte) bool {
+	var first = [parallel]simd.Vector<u8, 16>{}
+	g.stream(mut first, nonce, 1)
+	expected := g.tag(first[0], data, additional)
+	if !subtle.EqualBytes(ref expected[:], tag).Declassify() {
+		return false
+	}
+
+	g.mask(nonce, ref first, data)
+	return true
+}
+
+// mask exclusive-ors data with the key stream from counter 2 on, of
+// which first is the blocks from counter 1.
+func (g ref bitslicedGCM) mask(nonce ref [NonceSize]byte, first ref [parallel]simd.Vector<u8, 16>, data mut []byte) {
+	var at = min(len(data), (parallel-1)*aesBlock)
+	mask(mut data[:at], first, 1)
+	var stream = [parallel]simd.Vector<u8, 16>{}
+	for counter := u32(1 + parallel); at < len(data); counter += u32(parallel) {
+		end := min(len(data), at+parallel*aesBlock)
+		g.stream(mut stream, nonce, counter)
+		mask(mut data[at:end], ref stream, 0)
+		at = end
+	}
+}
+
+// stream writes to blocks eight blocks of the key stream: AES of the
+// nonce and a counter after it, from counter on.
+func (g ref bitslicedGCM) stream(blocks mut [parallel]simd.Vector<u8, 16>, nonce ref [NonceSize]byte, counter u32) {
+	var words [4]u32
+	for i := 0; i < NonceSize/4; i++ {
+		words[i] = u32(nonce[4*i]) | u32(nonce[4*i+1])<<8 | u32(nonce[4*i+2])<<16 | u32(nonce[4*i+3])<<24
+	}
+
+	for i := 0; i < parallel; i++ {
+		words[3] = bits.ReverseBytes32(counter + u32(i))
+		blocks[i] = simd.Vector<u32, 4>.FromArray(words).As<u8, 16>()
+	}
+
+	g.cipher.encrypt(blocks)
+}
+
+// tag returns the tag of the encrypted data and the associated data:
+// the GHASH of both and of their lengths in bits, encrypted with the
+// first block of the stream.
+func (g ref bitslicedGCM) tag(first simd.Vector<u8, 16>, data ref []byte, additional ref []byte) [TagSize]byte {
+	hash := newGHASH(g.hashKey.Expose())
+	hash.write(additional)
+	hash.write(data)
+	hash.writeLengths(len(additional), len(data))
+	words := [2]u64{bits.ReverseBytes64(hash.sum[0]), bits.ReverseBytes64(hash.sum[1])}
+	return simd.Vector<u64, 2>.FromArray(words).As<u8, 16>().Xor(first).ToArray()
+}
+
+// newBitslicedGCM returns AES-GCM under key, of 16 or 32 bytes. GHASH's key is
+// AES of a block of zeros.
+func newBitslicedGCM(key ref []byte) bitslicedGCM {
+	cipher := newAES(key)
+	var blocks = [parallel]simd.Vector<u8, 16>{}
+	cipher.encrypt(mut blocks)
+	words := blocks[0].As<u64, 2>().ToArray()
+	held := secret.New<u64, hashKeyWords>()
+	hashKey(held.ExposeMut(), bits.ReverseBytes64(words[0]), bits.ReverseBytes64(words[1]))
+	return bitslicedGCM{cipher: cipher, hashKey: held}
+}

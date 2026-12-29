@@ -1,0 +1,129 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "simd"
+
+// powerWords is how many words GHASH's powers are kept in: of each of the
+// first eight, two, and after them all, for each, the sum of its two, in
+// both words of a vector.
+const powerWords = 2 * parallel * vectorWords
+
+// fieldHigh is the high word of the field's polynomial in reverse, x to
+// the power 128 plus x to the 7, x squared, x and 1, whose low word is 1.
+const fieldHigh u64 = 0xc200000000000000
+
+// A products is a sum of products by powers of GHASH's key that is not
+// reduced yet, so that eight blocks take one reduction. Each product is of
+// two halves, made by Karatsuba's three multiplications.
+struct products {
+	low    simd.Vector<u64, 2> // of the low words
+	middle simd.Vector<u64, 2> // of the sums of the words, which has the other two in it as well
+	high   simd.Vector<u64, 2> // of the high words
+}
+
+// add adds factor times the key to the power i+1.
+func (p mut products) add(carryless simd.CarrylessMultiply, factor simd.Vector<u64, 2>, powers ref [powerWords]u64, i int) {
+	power := pairAt(ref powers[:], i)
+	p.low = p.low.Xor(carryless.Low(factor, power))
+	p.high = p.high.Xor(carryless.High(factor, power))
+	p.middle = p.middle.Xor(carryless.Low(folded(factor), pairAt(ref powers[:], parallel+i)))
+}
+
+// reduced returns the sum in the field: its low word is cleared by a
+// multiple of the field's polynomial, twice (Gueron and Kounavis, "Intel
+// Carry-Less Multiplication Instruction and its Usage for Computing the
+// GCM Mode", 2014).
+func (p ref products) reduced(carryless simd.CarrylessMultiply) simd.Vector<u64, 2> {
+	polynomial := simd.Vector<u64, 2>.FromArray([2]u64{1, fieldHigh})
+	middle := p.middle.Xor(p.low).Xor(p.high)
+	above := middle.Xor(turned(p.low)).Xor(carryless.LowHigh(p.low, polynomial))
+	return p.high.Xor(turned(above)).Xor(carryless.LowHigh(above, polynomial))
+}
+
+// newProducts returns the sum of no products.
+func newProducts() products {
+	zero := simd.Vector<u64, 2>.Splat(0)
+	return products{low: zero, middle: zero, high: zero}
+}
+
+// hashBlocks returns the GHASH of data after what sum is the GHASH of,
+// data's last block filled with zeros, as SP 800-38D section 7.1 has both
+// parts filled.
+func hashBlocks(carryless simd.CarrylessMultiply, powers ref [powerWords]u64, sum simd.Vector<u64, 2>, data ref []byte) simd.Vector<u64, 2> {
+	var hash = sum
+	var at = 0
+	for ; at+parallel*aesBlock <= len(data); at += parallel * aesBlock {
+		eight := data[at : at+parallel*aesBlock]
+		var added = newProducts()
+		added.add(carryless, reversed(blockAt(eight, 0)).Xor(hash), powers, 7)
+		for i := 1; i < parallel; i++ {
+			added.add(carryless, reversed(blockAt(eight, i)), powers, parallel-1-i)
+		}
+
+		hash = added.reduced(carryless)
+	}
+
+	for ; at+aesBlock <= len(data); at += aesBlock {
+		hash = timesKey(carryless, powers, hash.Xor(reversed(blockAt(data[at:at+aesBlock], 0))))
+	}
+
+	if at < len(data) {
+		var last [aesBlock]byte
+		(mut last[:]).Copy(data[at:])
+		hash = timesKey(carryless, powers, hash.Xor(reversed(simd.Vector<u8, 16>.FromArray(last))))
+	}
+
+	return hash
+}
+
+// timesKey returns factor times GHASH's key.
+func timesKey(carryless simd.CarrylessMultiply, powers ref [powerWords]u64, factor simd.Vector<u64, 2>) simd.Vector<u64, 2> {
+	var product = newProducts()
+	product.add(carryless, factor, powers, 0)
+	return product.reduced(carryless)
+}
+
+// raise writes to powers what GHASH multiplies by: the first eight powers
+// of key, its block in reverse, each times x, which makes up for the bits
+// of a block being in the reverse of their powers' order.
+func raise(carryless simd.CarrylessMultiply, powers mut [powerWords]u64, key simd.Vector<u64, 2>) {
+	carry := key[1] >> 63
+	var power = simd.Vector<u64, 2>.FromArray([2]u64{key[0]<<1 ^ carry, key[1]<<1 ^ key[0]>>63 ^ (0-carry)&fieldHigh})
+	for i := 0; i < parallel; i++ {
+		if i > 0 {
+			power = timesKey(carryless, ref *powers, power)
+		}
+
+		_ = power.Store(mut powers[:], i*vectorWords)
+		_ = folded(power).Store(mut powers[:], (parallel+i)*vectorWords)
+	}
+}
+
+// reversed returns the bytes of a block in the other order, as two words,
+// which is the form a product takes them in.
+func reversed(block simd.Vector<u8, 16>) simd.Vector<u64, 2> {
+	return block.Shuffle(simd.Vector<u8, 16>.FromArray([16]u8{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0})).As<u64, 2>()
+}
+
+// turned returns two words the other way round.
+func turned(words simd.Vector<u64, 2>) simd.Vector<u64, 2> {
+	return words.As<u8, 16>().Shuffle(simd.Vector<u8, 16>.FromArray([16]u8{8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7})).As<u64, 2>()
+}
+
+// folded returns the sum of two words, in place of each.
+func folded(words simd.Vector<u64, 2>) simd.Vector<u64, 2> {
+	return words.Xor(turned(words))
+}
+
+// pairAt returns the vector of words at place i, of those that are there.
+func pairAt(words ref []u64, i int) simd.Vector<u64, 2> {
+	return simd.Vector<u64, 2>.Load(words, i*vectorWords) ?? simd.Vector<u64, 2>.Splat(0)
+}
+
+// blockAt returns block i of data, of those that are there.
+func blockAt(data ref []byte, i int) simd.Vector<u8, 16> {
+	return simd.Vector<u8, 16>.Load(data, i*aesBlock) ?? simd.Vector<u8, 16>.Splat(0)
+}

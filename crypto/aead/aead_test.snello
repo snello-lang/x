@@ -196,7 +196,8 @@ func TestPrinted() {
 
 	expect.False(fmt.Sprint(ChaCha20Poly1305.New(ref key).Expect("a cipher")).Contains("171"))
 	expect.EqualText(ref fmt.Sprint(ChaCha20Poly1305.New(ref key).Expect("a cipher")), "{secret.Box}")
-	expect.EqualText(ref fmt.Sprint(AES256GCM.New(ref key).Expect("a cipher")), "{{{secret.Box 14} secret.Box}}")
+	expect.False(fmt.Sprint(AES256GCM.New(ref key).Expect("a cipher")).Contains("171"))
+	expect.True(fmt.Sprint(AES256GCM.New(ref key).Expect("a cipher")).Contains("secret.Box"))
 }
 
 // Tasks share one cipher.
