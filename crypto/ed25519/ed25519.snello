@@ -1,0 +1,273 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package ed25519 signs messages and verifies signatures with Ed25519, as
+// RFC 8032 and FIPS 186-5 define it. The holder of a private key signs a
+// message, and anyone who has the public key can verify it.
+//
+//	key := ed25519.Generate()?
+//	signature := key.Sign("pay 10 to Ada".Bytes())
+//
+//	public := ed25519.ReadPublicKey(ref received)?
+//	if !public.Verify("pay 10 to Ada".Bytes(), ref signature[:]) {
+//		// not signed with the key, or changed
+//	}
+//
+// A signature proves that the holder of the key signed these bytes, and
+// nothing more. What the message is for and when it was signed belong in
+// the message, or it can be sent a second time, or used where another was
+// meant. And a program has to know whose key it verifies with: anyone can
+// sign with a key of their own.
+//
+// Signing uses no randomness, so the same message has the same signature
+// each time, and a weak generator cannot give the key away. A public key
+// made dishonestly can have one signature that verifies for many
+// messages, so a signature does not settle which message its signer meant
+// when the signer is the one distrusted.
+//
+// No branch and no address depends on a private key. The key is wiped as
+// it is dropped; what signing leaves on the stack is wiped by calling
+// Sign in crypto/secret's Do.
+package ed25519
+
+import (
+	"crypto/rand"
+	"crypto/secret"
+	"encoding/hex"
+	"fmt"
+	"io"
+
+	"crypto/edwards25519"
+	"crypto/sha512"
+)
+
+// SeedSize is the bytes of a private key, which RFC 8032 derives the rest
+// from.
+const SeedSize = 32
+
+// PublicKeySize is the bytes of a public key.
+const PublicKeySize = 32
+
+// SignatureSize is the bytes of a signature.
+const SignatureSize = 64
+
+// scalarSize is the bytes of the scalar a seed is hashed to, and of the
+// prefix that follows it in the hash, RFC 8032 section 5.1.5.
+const scalarSize = 32
+
+// Where the scalar and the prefix are in what a PrivateKey holds, after
+// the seed, and where it ends.
+const scalarStart = SeedSize
+const prefixStart = scalarStart + scalarSize
+const heldSize = prefixStart + scalarSize
+
+// privateName is the text a PrivateKey prints as, whatever it holds.
+const privateName = "ed25519.PrivateKey"
+
+// An Error says why a key was not made.
+//
+//	if e := ed25519.ReadPublicKey("short".Bytes()).Err() {
+//		fmt.Println(e) // ed25519: the key is not 32 bytes
+//	}
+enum Error impl Error, Clone {
+	// KeyLength says that the bytes are not 32.
+	KeyLength
+	// Random says that the system's generator failed, and holds its error.
+	Random(cause io.Error)
+	// InvalidPublicKey says that the bytes encode no point of the curve, or
+	// not in the one way RFC 8032 section 5.1.2 encodes it.
+	InvalidPublicKey
+}
+
+// Error returns the message, which begins with the package's name.
+//
+//	fmt.Println(ed25519.KeyLength.Error()) // ed25519: the key is not 32 bytes
+func (e ref Error) Error() string {
+	return match *e {
+		KeyLength => "ed25519: the key is not 32 bytes".Clone(),
+		Random(cause) => "ed25519: " + cause.Error(),
+		InvalidPublicKey => "ed25519: the public key is no point of the curve".Clone(),
+	}
+}
+
+// A PrivateKey signs messages. It has no Clone and no ==, prints as its
+// type's name, and is wiped as it is dropped.
+//
+//	key := ed25519.Generate()?
+//	fmt.Println(key) // ed25519.PrivateKey (never the bytes)
+struct PrivateKey impl fmt.Formatter {
+	held   secret.Box<byte, heldSize> // the seed, and the scalar and the prefix it is hashed to
+	public PublicKey
+}
+
+// Public lends the public key, which verifies what this key signs.
+//
+//	publish(key.Public().Bytes())
+func (k ref PrivateKey) Public() ref PublicKey {
+	return ref k.public
+}
+
+// Sign returns the signature of message, as RFC 8032 section 5.1.6
+// computes it.
+//
+//	signature := key.Sign("pay 10 to Ada".Bytes())
+//	fmt.Println(key.Public().Verify("pay 10 to Ada".Bytes(), ref signature[:])) // true
+func (k ref PrivateKey) Sign(message ref []byte) [SignatureSize]byte {
+	var hash = hashOf(k.held.Expose()[prefixStart:], ref []byte{}, message)
+	once := edwards25519.ReduceScalar(ref hash) // the RFC's r, from which the key can be computed
+	var onceBytes = once.Bytes()
+	point := edwards25519.MultiplyBase(ref onceBytes).Bytes()
+	secret.Zeroize(mut hash[:])
+	secret.Zeroize(mut onceBytes[:])
+	challenge := edwards25519.ReduceScalar(ref hashOf(ref point[:], ref k.public.bytes[:], message))
+	var scalar = arrayOf(k.held.Expose()[scalarStart:prefixStart])
+	answer := challenge.TimesPlus(ref scalar, ref once).Bytes()
+	secret.Zeroize(mut scalar[:])
+	var signature [SignatureSize]byte
+	(mut signature[:]).Copy(ref point[:])
+	(mut signature[len(point):]).Copy(ref answer[:])
+	return signature
+}
+
+// Expose lends the key's 32-byte seed, which is the private key of RFC
+// 8032, to be stored where only the program can read it. ReadPrivateKey
+// reads it back.
+//
+//	again := ed25519.ReadPrivateKey(key.Expose())?
+//	fmt.Println(again.Public() == key.Public()) // true
+func (k ref PrivateKey) Expose() ref []byte {
+	return k.held.Expose()[:SeedSize]
+}
+
+// Format writes the type's name, for every verb, so that a key is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", key) // ed25519.PrivateKey
+func (k ref PrivateKey) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(privateName)
+}
+
+// A PublicKey verifies what its private key signed. It may be sent to
+// anyone, is compared with ==, and prints as its bytes in hexadecimal.
+//
+//	public := ed25519.ReadPublicKey(ref received)?
+//	fmt.Println(public.Verify(ref message, ref signature))
+struct PublicKey impl Copy, Clone, Eq, fmt.Stringer {
+	bytes   [PublicKeySize]byte
+	negated edwards25519.Point  // the point the bytes encode, negated, as Verify adds it
+}
+
+// Verify returns whether signature is this key's signature of message, as
+// RFC 8032 section 5.1.7 verifies it. A signature that is not 64 bytes is
+// not one. How long it takes depends on what it is given, none of which
+// is secret.
+//
+//	signature := key.Sign("pay 10 to Ada".Bytes())
+//	fmt.Println(key.Public().Verify("pay 90 to Ada".Bytes(), ref signature[:])) // false
+func (k ref PublicKey) Verify(message ref []byte, signature ref []byte) bool {
+	// The RFC allows two equations. This is the one that is not multiplied by
+	// 8, and the signature's point is compared by its bytes.
+	if len(signature) != SignatureSize {
+		return false
+	}
+
+	point := signature[:PublicKeySize]
+	answer := edwards25519.ReadScalar(ref arrayOf(signature[PublicKeySize:])) ?? return false
+	challenge := edwards25519.ReduceScalar(ref hashOf(point, ref k.bytes[:], message))
+	expected := edwards25519.MultiplyBoth(ref challenge, ref k.negated, ref answer).Bytes()
+	return point.Equal(ref expected[:])
+}
+
+// Bytes lends the key's 32 bytes, in the encoding of RFC 8032 section
+// 5.1.5.
+//
+//	fmt.Println(len(key.Public().Bytes())) // 32
+func (k ref PublicKey) Bytes() ref []byte {
+	return k.bytes[:]
+}
+
+// Eq returns whether both keys have the same bytes. It is what == calls.
+//
+//	fmt.Println(key.Public() == key.Public()) // true
+func (k ref PublicKey) Eq(other ref PublicKey) bool {
+	return k.Bytes().Equal(other.Bytes())
+}
+
+// String returns the key's bytes in hexadecimal, which is how a key is
+// printed.
+//
+//	fmt.Println(len(key.Public().String())) // 64
+func (k ref PublicKey) String() string {
+	return hex.EncodeToString(k.Bytes())
+}
+
+// Generate returns a new private key, from the system's secure generator,
+// or Random when that failed.
+//
+//	key := ed25519.Generate()?
+func Generate() Result<PrivateKey, Error> {
+	held := secret.New<byte, heldSize>()
+	rand.Read(mut held.ExposeMut()[:SeedSize])?
+	return Ok(newPrivateKey(held))
+}
+
+// ReadPrivateKey returns the private key of a 32-byte seed, as Expose
+// lent it, or KeyLength.
+//
+//	key := ed25519.ReadPrivateKey(ref stored)?
+func ReadPrivateKey(seed ref []byte) Result<PrivateKey, Error> {
+	if len(seed) != SeedSize {
+		return Err(KeyLength)
+	}
+
+	held := secret.New<byte, heldSize>()
+	(mut held.ExposeMut()[:SeedSize]).Copy(seed)
+	return Ok(newPrivateKey(held))
+}
+
+// ReadPublicKey returns the public key that bytes encode, or KeyLength or
+// InvalidPublicKey.
+//
+//	public := ed25519.ReadPublicKey(ref received)?
+func ReadPublicKey(bytes ref []byte) Result<PublicKey, Error> {
+	if len(bytes) != PublicKeySize {
+		return Err(KeyLength)
+	}
+
+	key := arrayOf(bytes)
+	point := edwards25519.ReadPoint(ref key) ?? return Err(InvalidPublicKey)
+	return Ok(PublicKey{bytes: key, negated: point.Negated()})
+}
+
+// newPrivateKey returns the private key whose seed held begins with, and
+// writes the scalar and the prefix after it, RFC 8032 section 5.1.5.
+func newPrivateKey(held secret.Box<byte, heldSize>) PrivateKey {
+	var parts = held
+	var hash = sha512.Sum512(parts.Expose()[:SeedSize])
+	var scalar = arrayOf(ref hash[:scalarSize])
+	edwards25519.Clamp(mut scalar)
+	(mut hash[:scalarSize]).Copy(ref scalar[:])
+	(mut parts.ExposeMut()[scalarStart:]).Copy(ref hash[:])
+	point := edwards25519.MultiplyBase(ref scalar)
+	secret.Zeroize(mut hash[:])
+	secret.Zeroize(mut scalar[:])
+	return PrivateKey{held: parts, public: PublicKey{bytes: point.Bytes(), negated: point.Negated()}}
+}
+
+// arrayOf returns a copy of 32 bytes as an array. A copy of a secret is
+// the caller's to wipe.
+func arrayOf(bytes ref []byte) [32]byte {
+	var array [32]byte
+	(mut array[:]).Copy(bytes)
+	return array
+}
+
+// hashOf returns the SHA-512 of three parts written one after another.
+func hashOf(first ref []byte, second ref []byte, third ref []byte) [sha512.Size]byte {
+	hash := sha512.New()
+	hash.Write(first).Ok()
+	hash.Write(second).Ok()
+	hash.Write(third).Ok()
+	return hash.Sum512()
+}

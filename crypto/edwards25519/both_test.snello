@@ -1,0 +1,89 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// zeroText and oneText are 0 and 1, as a scalar is written.
+const zeroText = "0000000000000000000000000000000000000000000000000000000000000000"
+const oneText = "0100000000000000000000000000000000000000000000000000000000000000"
+
+// A factors is the scalars of a point and of the base point.
+struct factors {
+	point string
+	base  string
+}
+
+// edges are those at the ends of what a scalar may be.
+var edges = [4]factors{
+	factors{point: zeroText, base: zeroText},
+	factors{point: lastText, base: lastText},
+	factors{point: zeroText, base: oneText},
+	factors{point: oneText, base: zeroText},
+}
+
+// Two multiplications at once give what another program makes of each, for
+// points with a part of small order too, and for scalars of 0, 1 and the
+// order less 1.
+func TestMultiplyBoth() {
+	numbers := numbers{state: 4}
+	small := ReadPoint(ref scalarOf(order8Text)).Expect("a point")
+	all := sha256.New()
+	for i := 0; i < 200; i++ {
+		var scalar = numbers.next32()
+		scalar[31] = 0
+		var point = MultiplyBase(ref scalar)
+		for j := 0; j < i%8; j++ {
+			point = point.plus(ref small.prepared()).point()
+		}
+
+		var a, b = ReduceScalar(ref numbers.next64()), ReduceScalar(ref numbers.next64())
+		if i < len(edges) {
+			a, b = scalarText(edges[i].point), scalarText(edges[i].base)
+		}
+
+		both := MultiplyBoth(ref a, ref point, ref b).Bytes()
+		all.Write(ref both[:]).Ok()
+	}
+
+	digest := all.Sum256()
+	expectText(ref digest[:], "71b64b4d18714eb8af4ed26e308b180d5db54490ea4e0a5e026ca13c55e9c60e")
+}
+
+// The digits of a scalar are 0 or odd, within their width, with zeros
+// after each, and make it again.
+func TestOddDigits() {
+	numbers := numbers{state: 11}
+	for i := 0; i < 100; i++ {
+		scalar := ReduceScalar(ref numbers.next64())
+		for _, width := range []int{pointWidth, baseWidth} {
+			places := oddDigits(ref scalar, width)
+			var last = -width
+			var carry = 0
+			for at := 0; at < scalarBits; at++ {
+				digit := int(places[at])
+				if digit != 0 {
+					expect.True(digit%2 != 0 && abs(digit) < 1<<(width-1) && at-last >= width)
+					last = at
+				}
+
+				total := digit + carry
+				expect.Equal(u64(total&1), scalar.words[at/64]>>u64(at%64)&1)
+				carry = total >> 1
+			}
+
+			expect.Equal(carry, 0)
+		}
+	}
+}
+
+// scalarText returns the scalar text writes.
+func scalarText(text ref string) Scalar {
+	return ReadScalar(ref scalarOf(text)).Expect("a scalar")
+}

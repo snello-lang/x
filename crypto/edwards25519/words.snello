@@ -1,0 +1,24 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+// wordAt returns the word of data that starts at byte at, its least
+// significant byte first.
+func wordAt(data ref []byte, at int) u64 {
+	bytes := data[at : at+8]
+	return u64(bytes[0]) | u64(bytes[1])<<8 | u64(bytes[2])<<16 | u64(bytes[3])<<24 | u64(bytes[4])<<32 | u64(bytes[5])<<40 | u64(bytes[6])<<48 | u64(bytes[7])<<56
+}
+
+// bytesOf returns four words in 32 bytes, the least significant first.
+func bytesOf(words ref [4]u64) [32]byte {
+	var bytes [32]byte
+	for i := 0; i < 4; i++ {
+		for j := 0; j < 8; j++ {
+			bytes[8*i+j] = byte(words[i] >> u64(8*j))
+		}
+	}
+
+	return bytes
+}

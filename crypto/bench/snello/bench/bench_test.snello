@@ -11,6 +11,8 @@ import (
 	"x/crypto/argon2"
 	"x/crypto/bcrypt"
 	"x/crypto/blake2b"
+	"x/crypto/ecdh"
+	"x/crypto/ed25519"
 	"x/crypto/hmac"
 	"x/crypto/md5"
 	"x/crypto/pbkdf2"
@@ -271,5 +273,64 @@ func BenchmarkNewAES256GCM() {
 	testing.ReportAllocs()
 	for testing.Loop() {
 		_ = aead.AES256GCM.New(ref key)
+	}
+}
+
+func BenchmarkX25519Generate() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		key := ecdh.Generate<ecdh.X25519>().Expect("a key")
+		_ = key.Public()
+	}
+}
+
+func BenchmarkX25519Agree() {
+	mine := ecdh.Generate<ecdh.X25519>().Expect("a key")
+	other := ecdh.Generate<ecdh.X25519>().Expect("a key")
+	theirs := other.Public()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = mine.Agree(theirs)
+	}
+}
+
+func BenchmarkEd25519Generate() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = ed25519.Generate()
+	}
+}
+
+func BenchmarkEd25519Sign() {
+	key := ed25519.Generate().Expect("a key")
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = key.Sign(ref message)[0]
+	}
+}
+
+// The public key is read each time, so that the row does the same work as
+// the one it stands beside, whose function takes the key as bytes.
+func BenchmarkEd25519Verify() {
+	key := ed25519.Generate().Expect("a key")
+	message := make([]byte, short)
+	signature := key.Sign(ref message)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		public := ed25519.ReadPublicKey(key.Public().Bytes()).Expect("a key")
+		_ = public.Verify(ref message, ref signature[:])
+	}
+}
+
+// A program that verifies many signatures of one key reads it once.
+func BenchmarkEd25519VerifyKeyKept() {
+	key := ed25519.Generate().Expect("a key")
+	message := make([]byte, short)
+	signature := key.Sign(ref message)
+	public := key.Public()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = public.Verify(ref message, ref signature[:])
 	}
 }

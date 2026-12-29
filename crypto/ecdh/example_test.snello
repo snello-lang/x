@@ -1,0 +1,29 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdh
+
+import (
+	"fmt"
+
+	"crypto/hkdf"
+	"crypto/sha256"
+)
+
+// Two sides make one key: each sends its public key, and each makes the
+// key of what they share, with both public keys in what it is for.
+func ExamplePrivateKey() {
+	client, server := Generate<X25519>() ?? return, Generate<X25519>() ?? return
+
+	info := []byte("chat 1: from client")
+	info.Extend(client.Public().Bytes())
+	info.Extend(server.Public().Bytes())
+
+	ofClient, ofServer := client.Agree(server.Public()) ?? return, server.Agree(client.Public()) ?? return
+	first := hkdf.Key<sha256.Hash256>(ofClient.Expose(), ref []byte{}, ref info, 32) ?? return
+	second := hkdf.Key<sha256.Hash256>(ofServer.Expose(), ref []byte{}, ref info, 32) ?? return
+
+	fmt.Println(len(first), first.Equal(ref second))
+	// Output: 32 true
+}

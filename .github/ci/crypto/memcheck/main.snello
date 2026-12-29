@@ -18,6 +18,9 @@ import (
 	"x/crypto/aead"
 	"x/crypto/blake2b"
 	"x/crypto/digest"
+	"x/crypto/ecdh"
+	"x/crypto/ed25519"
+	"x/crypto/edwards25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
 	"x/crypto/md5"
@@ -44,6 +47,9 @@ func main() {
 		os.Args[1] == "hashes" => hashes(),
 		os.Args[1] == "codes" => codes(),
 		os.Args[1] == "keys" => keys(),
+		os.Args[1] == "sign" => sign(),
+		os.Args[1] == "x25519" => x25519(),
+		os.Args[1] == "agree" => shareSecret(),
 		os.Args[1] == "seal" => {
 			seal<aead.ChaCha20Poly1305>()
 			seal<aead.AES128GCM>()
@@ -125,6 +131,42 @@ func keys() {
 		tell(ref hkdf.Key<sha256.Hash256>(ref hidden(32), ref hidden(16), ref hidden(length), 100).Expect("a key"))
 		tell(ref pbkdf2.Key<sha256.Hash256>(ref hidden(length), ref hidden(16), 3, 100).Expect("a key"))
 	}
+}
+
+// sign makes a key of Ed25519 and signs messages of every length. The
+// public key and the signatures are for all to see, and stay marked: no
+// branch may be taken on them either.
+func sign() {
+	key := ed25519.ReadPrivateKey(ref hidden(ed25519.SeedSize)).Expect("a key")
+	tell(key.Public().Bytes())
+	for _, length := range lengths {
+		signature := key.Sign(ref hidden(length))
+		tell(ref signature[:])
+	}
+}
+
+// x25519 makes a key of X25519 with its public one, and multiplies a point
+// by a scalar, both secret, which is all that an agreement does with them
+// but for its answer.
+func x25519() {
+	const size = 32
+	tell(ecdh.ReadPrivateKey<ecdh.X25519>(ref hidden(size)).Expect("a key").Public().Bytes())
+	scalar, point, shared := [size]byte{}, [size]byte{}, [size]byte{}
+	(mut scalar[:]).Copy(ref hidden(size))
+	(mut point[:]).Copy(ref hidden(size))
+	edwards25519.Clamp(mut scalar)
+	edwards25519.X25519(ref scalar, ref point, mut shared)
+	tell(ref shared[:])
+}
+
+// shareSecret makes a key of X25519 and agrees with another. Whether what
+// they share is a secret is what Agree answers, and all that is asked: by
+// Agree, and by Expect of what it returned. run.sh knows it by its name.
+func shareSecret() {
+	mine := ecdh.ReadPrivateKey<ecdh.X25519>(ref hidden(32)).Expect("a key")
+	tell(mine.Public().Bytes())
+	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref hidden(32)).Expect("a key")
+	tell(mine.Agree(ref theirs).Expect("a secret").Expose())
 }
 
 // seal seals messages of every length with C.

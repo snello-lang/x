@@ -23,6 +23,8 @@ import (
 
 	"x/crypto/aead"
 	"x/crypto/blake2b"
+	"x/crypto/ecdh"
+	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
 	"x/crypto/pbkdf2"
@@ -55,6 +57,7 @@ func main() {
 	measurements := if len(os.Args) > 1 { strconv.Atoi(ref os.Args[1]).Expect("how many measurements") } else { usual }
 	key, message, blocks := make([]byte, secretBytes), make([]byte, 64), make([]byte, blocksBytes)
 	code := hmac.Sum<sha256.Hash256>(ref key, ref message)
+	theirs := ecdh.Generate<ecdh.X25519>().Expect("a key")
 	found := tested("a comparison that stops early, which leaks", measurements, ref code, func(secret ref []byte) int { return stopsEarly(secret, ref code) })
 	worst := []f64{
 		tested("sha256", measurements, ref key, func(secret ref []byte) int { return int(sha256.Sum256(secret)[0]) }),
@@ -70,6 +73,9 @@ func main() {
 		tested("hmac, a code to verify", measurements, ref code, func(secret ref []byte) int { return if hmac.Verify<sha256.Hash256>(ref key, ref message, secret) { 1 } else { 0 } }),
 		tested("hkdf, its secret", measurements, ref key, func(secret ref []byte) int { return int(hkdf.Key<sha256.Hash256>(secret, ref message, ref message, secretBytes).Expect("a key")[0]) }),
 		tested("pbkdf2, its password", measurements, ref key, func(secret ref []byte) int { return int(pbkdf2.Key<sha256.Hash256>(secret, ref message, 2, secretBytes).Expect("a key")[0]) }),
+		tested("x25519, a public key", measurements, ref key, func(secret ref []byte) int { return int(ecdh.ReadPrivateKey<ecdh.X25519>(secret).Expect("a key").Public().Bytes()[0]) }),
+		tested("x25519, an agreement", measurements, ref key, func(secret ref []byte) int { return int(ecdh.ReadPrivateKey<ecdh.X25519>(secret).Expect("a key").Agree(theirs.Public()).Expect("a secret").Expose()[0]) }),
+		tested("ed25519, a key and a signature", measurements, ref key, func(secret ref []byte) int { return int(ed25519.ReadPrivateKey(secret).Expect("a key").Sign(ref message)[0]) }),
 		tested("chacha20poly1305, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.ChaCha20Poly1305>(secret, ref message) }),
 		tested("aes128gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES128GCM>(secret[:secretBytes/2], ref message) }),
 		tested("aes256gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES256GCM>(secret, ref message) }),

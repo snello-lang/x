@@ -1,0 +1,61 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+// The curve's d is its numerator, less than zero, divided by its
+// denominator, RFC 8032 section 5.1.
+const numerator u64 = 121665
+const denominator u64 = 121666
+
+// A point is one of the curve -x*x + y*y = 1 + d*x*x*y*y.
+struct point impl Copy, Clone {
+	x [numberWords]u64
+	y [numberWords]u64
+}
+
+// curveConstant returns d.
+func curveConstant() [numberWords]u64 {
+	modulus := fieldModulus()
+	return times(ref minus(ref small(0), ref small(numerator), ref modulus), ref inverse(ref small(denominator)), ref modulus)
+}
+
+// rootOfMinusOne returns 2 to the power (p-1)/4.
+func rootOfMinusOne() [numberWords]u64 {
+	modulus := fieldModulus()
+	return power(ref small(2), ref halved(ref halved(ref modulus)), ref modulus)
+}
+
+// basePoint returns the point whose y is 4/5 and whose x is even, RFC 8032
+// section 5.1. Its x is a root of (y*y-1)/(d*y*y+1), found as section
+// 5.1.3 finds one: to the power (p+3)/8, and times the root of -1 if that
+// is not one.
+func basePoint() point {
+	modulus := fieldModulus()
+	y := times(ref small(4), ref inverse(ref small(5)), ref modulus)
+	square := times(ref y, ref y, ref modulus)
+	below := plus(ref times(ref curveConstant(), ref square, ref modulus), ref one(), ref modulus)
+	wanted := times(ref minus(ref square, ref one(), ref modulus), ref inverse(ref below), ref modulus)
+
+	// (p+3)/8 is (p-5)/8 plus 1, and p-5 is a multiple of 8.
+	exponent := plus(ref halved(ref halved(ref halved(ref modulus))), ref one(), ref modulus)
+	var x = power(ref wanted, ref exponent, ref modulus)
+	if !same(ref times(ref x, ref x, ref modulus), ref wanted) {
+		x = times(ref x, ref rootOfMinusOne(), ref modulus)
+	}
+
+	return point{x: if bitOf(ref x, 0) == 1 { minus(ref small(0), ref x, ref modulus) } else { x }, y: y}
+}
+
+// sum returns the sum of two points, by the curve's law of addition.
+func sum(p ref point, q ref point) point {
+	modulus := fieldModulus()
+	xx, yy := times(ref p.x, ref q.x, ref modulus), times(ref p.y, ref q.y, ref modulus)
+	xy, yx := times(ref p.x, ref q.y, ref modulus), times(ref p.y, ref q.x, ref modulus)
+	all := times(ref times(ref xx, ref yy, ref modulus), ref curveConstant(), ref modulus)
+	return point{
+		x: times(ref plus(ref xy, ref yx, ref modulus), ref inverse(ref plus(ref one(), ref all, ref modulus)), ref modulus),
+		y: times(ref plus(ref yy, ref xx, ref modulus), ref inverse(ref minus(ref one(), ref all, ref modulus)), ref modulus),
+	}
+}

@@ -1,0 +1,204 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import "crypto/subtle"
+
+// signBit is the bit of a point's last byte that says whether its x is
+// odd, RFC 8032 section 5.1.2.
+const signBit byte = 0x80
+
+// A Point is a point of the curve edwards25519. ReadPoint reads one from
+// its 32 bytes, and MultiplyBase and MultiplyBoth compute one.
+//
+//	point := edwards25519.ReadPoint(ref received) ?? return None
+//	double := edwards25519.MultiplyBoth(ref two, ref point, ref zero)
+struct Point impl Copy, Clone {
+	// The extended coordinates of RFC 8032 section 5.1.4, all tight: the
+	// point's x is x/z, its y is y/z, and x times y is t/z.
+	x element
+	y element
+	z element
+	t element
+}
+
+// Bytes returns the point in 32 bytes, as RFC 8032 section 5.1.2 encodes
+// it: its y-coordinate, with the last bit saying whether x is odd.
+//
+//	one := [32]byte{1}
+//	fmt.Println(edwards25519.MultiplyBase(ref one).Bytes()[0]) // 88 (the base point's y is 4/5)
+func (p ref Point) Bytes() [32]byte {
+	inverse := p.z.inverted()
+	var bytes = p.y.times(inverse).bytes()
+	bytes[31] |= subtle.Select(p.x.times(inverse).isOdd(), signBit, byte(0))
+	return bytes
+}
+
+// U returns the u-coordinate of the same point on Curve25519, which is
+// (1+y)/(1-y) by RFC 7748 section 4.1. It is how a public key of X25519
+// is made with MultiplyBase.
+//
+//	one := [32]byte{1}
+//	fmt.Println(edwards25519.MultiplyBase(ref one).U()[0]) // 9 (the base point of X25519)
+func (p ref Point) U() [32]byte {
+	return p.z.plus(p.y).times(p.z.minus(p.y).carried().inverted()).bytes()
+}
+
+// Negated returns the point with the opposite sign, which added to this
+// one gives the neutral point. A signature is checked with the negative
+// of the public key.
+//
+//	twice := point.Negated().Negated() // point again
+func (p ref Point) Negated() Point {
+	return Point{x: zero.minus(p.x).carried(), y: p.y, z: p.z, t: zero.minus(p.t).carried()}
+}
+
+// doubled returns the point added to itself.
+func (p ref Point) doubled() sum {
+	return doubled(p.x, p.y, p.z)
+}
+
+// prepared returns the point in the form an addition takes.
+func (p ref Point) prepared() prepared {
+	return prepared{ySum: p.y.plus(p.x).carried(), yDifference: p.y.minus(p.x).carried(), z: p.z, product: p.t.times(curveDouble)}
+}
+
+// plus returns the sum of the point and another. The formulas are those
+// of RFC 8032 section 5.1.4, which hold for any two points, the same one
+// twice and the neutral one among them.
+func (p ref Point) plus(q ref prepared) sum {
+	difference := p.y.minus(p.x).times(q.yDifference)
+	total := p.y.plus(p.x).times(q.ySum)
+	product := p.t.times(q.product)
+	z := p.z.times(q.z)
+	return newSum(difference, total, product, z.plus(z).carried())
+}
+
+// plusMultiple returns the sum of the point and a point of a table.
+func (p ref Point) plusMultiple(q ref multiple) sum {
+	difference := p.y.minus(p.x).times(q.yDifference)
+	total := p.y.plus(p.x).times(q.ySum)
+	product := p.t.times(q.product)
+	return newSum(difference, total, product, p.z.plus(p.z).carried())
+}
+
+// A prepared is a point in the form an addition takes: y+x, y-x, z and
+// 2dt.
+struct prepared impl Copy, Clone {
+	ySum        element
+	yDifference element
+	z           element
+	product     element
+}
+
+// negated returns the point's negative.
+func (q ref prepared) negated() prepared {
+	return prepared{ySum: q.yDifference, yDifference: q.ySum, z: q.z, product: zero.minus(q.product).carried()}
+}
+
+// A multiple is a point of a table. Its z is 1, so it holds y+x, y-x and
+// 2dxy.
+struct multiple impl Copy, Clone {
+	ySum        element
+	yDifference element
+	product     element
+}
+
+// negated returns the point's negative.
+func (q ref multiple) negated() multiple {
+	return multiple{ySum: q.yDifference, yDifference: q.ySum, product: zero.minus(q.product).carried()}
+}
+
+// A sum is an addition or a doubling before its last products, in the E,
+// F, G and H of RFC 8032 section 5.1.4: x is E/G and y is H/F. Doubling a
+// sum needs no T, which saves a product.
+struct sum impl Copy, Clone {
+	e element
+	f element
+	g element
+	h element
+}
+
+// point returns the point the sum is.
+func (s ref sum) point() Point {
+	return Point{x: s.e.times(s.f), y: s.g.times(s.h), z: s.f.times(s.g), t: s.e.times(s.h)}
+}
+
+// doubled returns the sum added to itself.
+func (s ref sum) doubled() sum {
+	return doubled(s.e.times(s.f), s.g.times(s.h), s.f.times(s.g))
+}
+
+// ReadPoint returns the point that bytes encode, as RFC 8032 section
+// 5.1.3 decodes one, or None when they encode none: no point of the curve
+// has that y, y is not below the field's modulus, or x is 0 and marked as
+// odd. How long it takes depends on the bytes, which must not be secret.
+//
+//	two := [32]byte{2}
+//	fmt.Println(edwards25519.ReadPoint(ref two).IsNone()) // true (no point has this y)
+func ReadPoint(bytes ref [32]byte) Point? {
+	y := readElement(bytes)
+	isOdd := bytes[31]&signBit != 0
+	var canonical = y.bytes()
+	canonical[31] |= bytes[31] & signBit
+	if !subtle.EqualBytes(ref canonical[:], ref bytes[:]).Declassify() {
+		return None
+	}
+
+	// x is a square root of above/below: above times below cubed, times
+	// above times below to the seventh to the power (p-5)/8, or that times
+	// the root of -1.
+	square := y.squared()
+	above := square.minus(one).carried()
+	below := square.times(curveConstant).plus(one).carried()
+	below3 := below.squared().times(below)
+	below7 := below3.squared().times(below)
+	var x = above.times(below7).rooted().times(below3).times(above)
+	found := x.squared().times(below)
+	if !found.minus(above).carried().isZero().Declassify() {
+		if !found.plus(above).carried().isZero().Declassify() {
+			return None
+		}
+
+		x = x.times(rootOfMinusOne)
+	}
+
+	if isOdd && x.isZero().Declassify() {
+		return None
+	}
+
+	if x.isOdd().Declassify() != isOdd {
+		x = zero.minus(x).carried()
+	}
+
+	return Some(Point{x: x, y: y, z: one, t: x.times(y)})
+}
+
+// neutral returns the neutral point, which changes no point it is added
+// to.
+func neutral() Point {
+	return Point{x: zero, y: one, z: one, t: zero}
+}
+
+// newMultiple returns the point whose 15 words a table holds.
+func newMultiple(words ref []u64) multiple {
+	return multiple{ySum: newElement(words[:5]), yDifference: newElement(words[5:10]), product: newElement(words[10:15])}
+}
+
+// newSum returns the sum of two points from the four products of an
+// addition.
+func newSum(difference element, total element, product element, z element) sum {
+	return sum{e: total.minus(difference), f: z.minus(product), g: z.plus(product), h: total.plus(difference)}
+}
+
+// doubled returns the point with coordinates x, y and z added to itself.
+func doubled(x element, y element, z element) sum {
+	xSquare, ySquare, zSquare := x.squared(), y.squared(), z.squared()
+	h := xSquare.plus(ySquare).carried()
+	g := ySquare.minus(xSquare).carried()
+	e := x.plus(y).squared().minus(h)
+	f := zSquare.plus(zSquare).carried().minus(g)
+	return sum{e: e, f: f, g: g, h: h}
+}

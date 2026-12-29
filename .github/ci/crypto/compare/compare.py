@@ -19,6 +19,7 @@ import sys
 
 HASHES = ["sha224", "sha256", "sha384", "sha512", "sha512_224", "sha512_256",
           "sha3_224", "sha3_256", "sha3_384", "sha3_512"]
+X25519, ED25519 = 1034, 1087  # OpenSSL's NIDs
 CIPHERS = {"chacha20poly1305": ("EVP_chacha20_poly1305", 32),
            "aes128gcm": ("EVP_aes_128_gcm", 16),
            "aes256gcm": ("EVP_aes_256_gcm", 32)}
@@ -42,6 +43,24 @@ crypto.EVP_EncryptInit_ex.argtypes = [pointer, pointer, pointer, text, text]
 crypto.EVP_EncryptUpdate.argtypes = [pointer, text, ctypes.POINTER(integer), text, integer]
 crypto.EVP_EncryptFinal_ex.argtypes = [pointer, text, ctypes.POINTER(integer)]
 crypto.EVP_CIPHER_CTX_ctrl.argtypes = [pointer, integer, integer, text]
+crypto.EVP_PKEY_new_raw_private_key.restype = pointer
+crypto.EVP_PKEY_new_raw_private_key.argtypes = [integer, pointer, text, ctypes.c_size_t]
+crypto.EVP_PKEY_new_raw_public_key.restype = pointer
+crypto.EVP_PKEY_new_raw_public_key.argtypes = [integer, pointer, text, ctypes.c_size_t]
+crypto.EVP_PKEY_get_raw_public_key.argtypes = [pointer, text, ctypes.POINTER(ctypes.c_size_t)]
+crypto.EVP_PKEY_free.argtypes = [pointer]
+crypto.EVP_PKEY_CTX_new.restype = pointer
+crypto.EVP_PKEY_CTX_new.argtypes = [pointer, pointer]
+crypto.EVP_PKEY_CTX_free.argtypes = [pointer]
+crypto.EVP_PKEY_derive_init.argtypes = [pointer]
+crypto.EVP_PKEY_derive_set_peer.argtypes = [pointer, pointer]
+crypto.EVP_PKEY_derive.argtypes = [pointer, text, ctypes.POINTER(ctypes.c_size_t)]
+crypto.EVP_MD_CTX_new.restype = pointer
+crypto.EVP_MD_CTX_free.argtypes = [pointer]
+crypto.EVP_DigestSignInit.argtypes = [pointer, pointer, pointer, pointer, pointer]
+crypto.EVP_DigestSign.argtypes = [pointer, text, ctypes.POINTER(ctypes.c_size_t), text, ctypes.c_size_t]
+crypto.EVP_DigestVerifyInit.argtypes = [pointer, pointer, pointer, pointer, pointer]
+crypto.EVP_DigestVerify.argtypes = [pointer, text, ctypes.c_size_t, text, ctypes.c_size_t]
 for evp, _ in CIPHERS.values():
     getattr(crypto, evp).restype = pointer
 if system_crypt:
@@ -63,6 +82,47 @@ def seal(cipher, key, nonce, additional, message):
     assert crypto.EVP_CIPHER_CTX_ctrl(context, GET_TAG, TAG_SIZE, tag) == 1
     crypto.EVP_CIPHER_CTX_free(context)
     return output.raw[:len(message)] + tag.raw
+
+
+def public_key(kind, private):
+    """The public key OpenSSL makes of a private one."""
+    key, output, length = crypto.EVP_PKEY_new_raw_private_key(kind, None, private, 32), ctypes.create_string_buffer(32), ctypes.c_size_t(32)
+    assert crypto.EVP_PKEY_get_raw_public_key(key, output, ctypes.byref(length)) == 1
+    crypto.EVP_PKEY_free(key)
+    return output.raw
+
+
+def agree(private, public):
+    """What the two keys of X25519 share, or refused when OpenSSL has it so."""
+    mine, theirs = crypto.EVP_PKEY_new_raw_private_key(X25519, None, private, 32), crypto.EVP_PKEY_new_raw_public_key(X25519, None, public, 32)
+    context, output, length = crypto.EVP_PKEY_CTX_new(mine, None), ctypes.create_string_buffer(32), ctypes.c_size_t(32)
+    assert crypto.EVP_PKEY_derive_init(context) == 1 and crypto.EVP_PKEY_derive_set_peer(context, theirs) == 1
+    done = crypto.EVP_PKEY_derive(context, output, ctypes.byref(length)) == 1
+    crypto.EVP_PKEY_CTX_free(context)
+    crypto.EVP_PKEY_free(mine)
+    crypto.EVP_PKEY_free(theirs)
+    return output.raw if done else "refused"
+
+
+def sign(private, message):
+    """The Ed25519 signature OpenSSL makes."""
+    key, context = crypto.EVP_PKEY_new_raw_private_key(ED25519, None, private, 32), crypto.EVP_MD_CTX_new()
+    output, length = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
+    assert crypto.EVP_DigestSignInit(context, None, None, None, key) == 1
+    assert crypto.EVP_DigestSign(context, output, ctypes.byref(length), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return output.raw
+
+
+def verify(public, message, signature):
+    """Whether OpenSSL takes an Ed25519 signature."""
+    key, context = crypto.EVP_PKEY_new_raw_public_key(ED25519, None, public, 32), crypto.EVP_MD_CTX_new()
+    assert crypto.EVP_DigestVerifyInit(context, None, None, None, key) == 1
+    right = crypto.EVP_DigestVerify(context, signature, len(signature), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return "true" if right else "false"
 
 
 def digest(name):
@@ -129,6 +189,17 @@ def questions(choose, count):
             changed = bytearray(sealed)
             changed[choose.randrange(len(sealed))] ^= 1 << choose.randrange(8)
             yield words("open", name, key, nonce, additional, bytes(changed)), "refused"
+        private, public = choose.randbytes(32), choose.randbytes(32)
+        yield words("public", "x25519", private), public_key(X25519, private)
+        yield words("agree", "x25519", private, public), agree(private, public)
+        message = some(1000)
+        signature, signer = sign(private, message), public_key(ED25519, private)
+        yield words("public", "ed25519", private), signer
+        yield words("sign", "ed25519", private, message), signature
+        yield words("verify", "ed25519", signer, message, signature), verify(signer, message, signature)
+        changed = bytearray(signature)
+        changed[choose.randrange(64)] ^= 1 << choose.randrange(8)
+        yield words("verify", "ed25519", signer, message, bytes(changed)), verify(signer, message, bytes(changed))
         password, salt, cost = some(100), some(40), 2 ** choose.randint(1, 9)
         block, parallel, length = choose.randint(1, 9), choose.randint(1, 4), choose.randint(1, 200)
         yield (words("scrypt", password, salt, cost, block, parallel, length),

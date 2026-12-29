@@ -10,9 +10,12 @@ package bench
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/pbkdf2"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha3"
@@ -163,3 +166,47 @@ func BenchmarkOpenAES128GCMLong(b *testing.B) { opening(b, 16, long) }
 func BenchmarkOpenAES256GCMShort(b *testing.B) { opening(b, 32, short) }
 
 func BenchmarkOpenAES256GCMLong(b *testing.B) { opening(b, 32, long) }
+
+func BenchmarkX25519Generate(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := ecdh.X25519().GenerateKey(rand.Reader)
+		_ = key.PublicKey()
+	}
+}
+
+func BenchmarkX25519Agree(b *testing.B) {
+	mine, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	other, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	theirs := other.PublicKey()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = mine.ECDH(theirs)
+	}
+}
+
+func BenchmarkEd25519Generate(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _, _ = ed25519.GenerateKey(rand.Reader)
+	}
+}
+
+func BenchmarkEd25519Sign(b *testing.B) {
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		message[0] = ed25519.Sign(key, message)[0]
+	}
+}
+
+func BenchmarkEd25519Verify(b *testing.B) {
+	public, key, _ := ed25519.GenerateKey(rand.Reader)
+	message := make([]byte, short)
+	signature := ed25519.Sign(key, message)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = ed25519.Verify(public, message, signature)
+	}
+}

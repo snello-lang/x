@@ -1,0 +1,60 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// The base point is multiplied as another program multiplies it, by any
+// scalar of 255 bits, those past the order among them, and by each power
+// of 2.
+func TestMultiplyBase() {
+	numbers := numbers{state: 3}
+	all := sha256.New()
+	for i := 0; i < 200; i++ {
+		var scalar = numbers.next32()
+		scalar[31] &= 0x7f
+		point := MultiplyBase(ref scalar).Bytes()
+		all.Write(ref point[:]).Ok()
+	}
+
+	for bit := 0; bit < 255; bit++ {
+		var scalar [32]byte
+		scalar[bit/8] = 1 << u8(bit%8)
+		point := MultiplyBase(ref scalar).Bytes()
+		all.Write(ref point[:]).Ok()
+	}
+
+	digest := all.Sum256()
+	expectText(ref digest[:], "9f14108302c0b3d7d1360de4bc33a891169f77a5981788ba3b1feb23cf4a76ff")
+}
+
+// The order times the base point is the neutral one, and 0 times it too.
+func TestNeutral() {
+	expectSame(ref MultiplyBase(ref scalarOf(orderText)), ref neutral())
+	expectSame(ref MultiplyBase(ref [32]byte{}), ref neutral())
+}
+
+// The digits of a scalar are from -8 to 8 and make it again.
+func TestSignedDigits() {
+	numbers := numbers{state: 10}
+	for i := 0; i < 100; i++ {
+		var scalar = numbers.next32()
+		scalar[31] &= 0x7f
+		places := signedDigits(ref scalar)
+		var carry i64 = 0
+		for at := 0; at < digits; at++ {
+			expect.True(places[at] >= -8 && places[at] <= 8)
+			total := places[at] + carry
+			expect.Equal(byte(total&15), scalar[at/2]>>u8(at%2*4)&15)
+			carry = total >> 4
+		}
+
+		expect.Equal(carry, i64(0))
+	}
+}

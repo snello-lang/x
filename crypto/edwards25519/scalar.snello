@@ -1,0 +1,148 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"math/bits"
+)
+
+// scalarWords is how many words a scalar is.
+const scalarWords = 4
+
+// A Scalar is a number modulo the order of the base point, the L of RFC
+// 8032 section 5.1. It may be secret, so it has no Clone and is wiped as
+// it is dropped.
+//
+//	hash := sha512.Sum512(ref message)
+//	scalar := edwards25519.ReduceScalar(ref hash)
+struct Scalar impl Drop {
+	words [scalarWords]u64 // the least significant first
+}
+
+// Drop wipes the scalar.
+func (s mut Scalar) Drop() {
+	secret.Zeroize(mut s.words[:])
+}
+
+// Bytes returns the scalar in 32 bytes, the least significant first. A
+// copy of a secret one is the program's to wipe.
+//
+//	five := [32]byte{5}
+//	scalar := edwards25519.ReadScalar(ref five) ?? return
+//	fmt.Println(scalar.Bytes()[0]) // 5
+func (s ref Scalar) Bytes() [32]byte {
+	return bytesOf(ref s.words)
+}
+
+// TimesPlus returns the scalar multiplied by factor, plus addend, modulo
+// the order. It computes the S of a signature, RFC 8032 section 5.1.6.
+// factor is any number of 32 bytes, the least significant first.
+//
+//	two, three := [32]byte{2}, [32]byte{3}
+//	scalar := edwards25519.ReadScalar(ref two) ?? return
+//	fmt.Println(scalar.TimesPlus(ref three, ref scalar).Bytes()[0]) // 8 (2*3 + 2)
+func (s ref Scalar) TimesPlus(factor ref [32]byte, addend ref Scalar) Scalar {
+	scaled := montgomery(ref s.words, ref orderSquare)
+	return Scalar{words: sumOf(ref montgomery(ref scalarWordsOf(ref factor[:]), ref scaled), ref addend.words)}
+}
+
+// ReadScalar returns the scalar that bytes hold, the least significant
+// first, or None when the number is not below the order.
+//
+//	var largest [32]byte
+//	largest[31] = 0xff
+//	fmt.Println(edwards25519.ReadScalar(ref largest).IsNone()) // true
+func ReadScalar(bytes ref [32]byte) Scalar? {
+	words := scalarWordsOf(ref bytes[:])
+	_, borrow := lessOrder(ref words)
+	if !subtle.FromBit(borrow).Declassify() {
+		return None
+	}
+
+	return Some(Scalar{words: words})
+}
+
+// ReduceScalar returns the number that 64 bytes hold, the least
+// significant first, modulo the order. The bytes are a hash of SHA-512,
+// which is long enough for every scalar to be as likely as another.
+//
+//	hash := sha512.Sum512(ref message)
+//	scalar := edwards25519.ReduceScalar(ref hash)
+func ReduceScalar(bytes ref [64]byte) Scalar {
+	low := montgomery(ref scalarWordsOf(ref bytes[:32]), ref orderSquare)
+	high := montgomery(ref scalarWordsOf(ref bytes[32:]), ref orderCube)
+	return Scalar{words: montgomery(ref sumOf(ref low, ref high), ref [scalarWords]u64{1, 0, 0, 0})}
+}
+
+// scalarWordsOf returns the four words that 32 bytes hold.
+func scalarWordsOf(bytes ref []byte) [scalarWords]u64 {
+	return [scalarWords]u64{wordAt(bytes, 0), wordAt(bytes, 8), wordAt(bytes, 16), wordAt(bytes, 24)}
+}
+
+// montgomery returns a times b divided by 2 to the power 256, modulo the
+// order, by Montgomery's method a word at a time, as fiat-crypto writes
+// it. b is below the order, and a any number of four words: the sum stays
+// below twice the order, so one subtraction ends it.
+func montgomery(a ref [scalarWords]u64, b ref [scalarWords]u64) [scalarWords]u64 {
+	var t0, t1, t2, t3, t4 u64 = 0, 0, 0, 0, 0
+	for i := 0; i < scalarWords; i++ {
+		t0, t1, t2, t3, t4 = plusProduct(t0, t1, t2, t3, t4, a[i], b)
+		t0, t1, t2, t3, t4 = plusProduct(t0, t1, t2, t3, t4, t0*orderInverse, ref order)
+		t0, t1, t2, t3, t4 = t1, t2, t3, t4, 0
+	}
+
+	return reducedOnce(ref [scalarWords]u64{t0, t1, t2, t3})
+}
+
+// plusProduct returns a number of five words with a word times a number
+// of four added.
+func plusProduct(t0 u64, t1 u64, t2 u64, t3 u64, t4 u64, word u64, number ref [scalarWords]u64) (u64, u64, u64, u64, u64) {
+	high0, low0 := bits.Mul64(word, number[0])
+	high1, low1 := bits.Mul64(word, number[1])
+	high2, low2 := bits.Mul64(word, number[2])
+	high3, low3 := bits.Mul64(word, number[3])
+	s0, carry0 := bits.Add64(t0, low0, 0)
+	s1, carry1 := bits.Add64(t1, low1, carry0)
+	s2, carry2 := bits.Add64(t2, low2, carry1)
+	s3, carry3 := bits.Add64(t3, low3, carry2)
+	s4 := t4 + carry3
+	r1, over1 := bits.Add64(s1, high0, 0)
+	r2, over2 := bits.Add64(s2, high1, over1)
+	r3, over3 := bits.Add64(s3, high2, over2)
+	return (s0, r1, r2, r3, s4+high3+over3)
+}
+
+// sumOf returns the sum of two numbers below the order, modulo it.
+func sumOf(a ref [scalarWords]u64, b ref [scalarWords]u64) [scalarWords]u64 {
+	s0, carry0 := bits.Add64(a[0], b[0], 0)
+	s1, carry1 := bits.Add64(a[1], b[1], carry0)
+	s2, carry2 := bits.Add64(a[2], b[2], carry1)
+	s3, _ := bits.Add64(a[3], b[3], carry2)
+	return reducedOnce(ref [scalarWords]u64{s0, s1, s2, s3})
+}
+
+// reducedOnce returns a number below twice the order modulo it.
+func reducedOnce(a ref [scalarWords]u64) [scalarWords]u64 {
+	less, borrow := lessOrder(a)
+	isLess := subtle.FromBit(borrow)
+	return [scalarWords]u64{
+		subtle.Select(isLess, a[0], less[0]),
+		subtle.Select(isLess, a[1], less[1]),
+		subtle.Select(isLess, a[2], less[2]),
+		subtle.Select(isLess, a[3], less[3]),
+	}
+}
+
+// lessOrder returns a number minus the order, and 1 when the number was
+// below it.
+func lessOrder(a ref [scalarWords]u64) ([scalarWords]u64, u64) {
+	d0, borrow0 := bits.Sub64(a[0], order[0], 0)
+	d1, borrow1 := bits.Sub64(a[1], order[1], borrow0)
+	d2, borrow2 := bits.Sub64(a[2], order[2], borrow1)
+	d3, borrow3 := bits.Sub64(a[3], order[3], borrow2)
+	return ([scalarWords]u64{d0, d1, d2, d3}, borrow3)
+}

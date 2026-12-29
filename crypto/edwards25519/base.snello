@@ -1,0 +1,77 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import "crypto/subtle"
+
+// digits is how many digits of four bits a scalar has.
+const digits = 64
+
+// rowPoints is how many points a row of baseMultiples has, and
+// multipleWords how many words each is.
+const rowPoints = 8
+const multipleWords = 15
+
+// MultiplyBase returns the base point multiplied by scalar, a number
+// below 2 to the power 255, the least significant byte first. The scalar
+// may be secret. A larger one gives a wrong point: random bytes go
+// through Clamp first.
+//
+//	edwards25519.Clamp(mut scalar)
+//	public := edwards25519.MultiplyBase(ref scalar)
+func MultiplyBase(scalar ref [32]byte) Point {
+	// The scalar is 64 digits from -8 to 8, each times a power of 16. The
+	// digits at odd places are added first and the sum doubled four times,
+	// so that one table, of the powers of 256, serves both.
+	places := signedDigits(scalar)
+	var point = neutral()
+	for i := 1; i < digits; i += 2 {
+		point = point.plusMultiple(ref multipleOf(i/2, places[i])).point()
+	}
+
+	point = point.doubled().doubled().doubled().doubled().point()
+	for i := 0; i < digits; i += 2 {
+		point = point.plusMultiple(ref multipleOf(i/2, places[i])).point()
+	}
+
+	return point
+}
+
+// signedDigits returns the 64 digits of scalar, its half bytes. One that
+// is 8 or more has 16 taken from it and 1 carried to the next.
+func signedDigits(scalar ref [32]byte) [digits]i64 {
+	var places [digits]i64
+	var carry i64 = 0
+	for i := 0; i < digits; i++ {
+		digit := i64(scalar[i/2]>>u8(i%2*4)&15) + carry
+		carry = (digit + 8) >> 4
+		places[i] = digit - carry<<4
+	}
+
+	places[digits-1] += carry << 4 // the last digit keeps its carry: it is 8 at most, since scalar is below 2 to the power 255
+	return places
+}
+
+// multipleOf returns the first point of a row of baseMultiples multiplied
+// by digit, from -8 to 8. It reads the whole row and takes no branch by
+// the digit.
+func multipleOf(row int, digit i64) multiple {
+	sign := digit >> 63 // all ones for a digit below zero
+	size := u64((digit ^ sign) - sign)
+	var words = [multipleWords]u64{1, 0, 0, 0, 0, 1} // the neutral point's, for 0
+	points := baseMultiples[row*rowPoints*multipleWords : (row+1)*rowPoints*multipleWords]
+	for i := 0; i < rowPoints; i++ {
+		subtle.Assign(subtle.Equal(size, u64(i+1)), mut words[:], points[i*multipleWords:(i+1)*multipleWords])
+	}
+
+	chosen := newMultiple(ref words[:])
+	negated := chosen.negated()
+	isNegative := subtle.FromBit(u64(sign))
+	return multiple{
+		ySum: negated.ySum.chosen(isNegative, chosen.ySum),
+		yDifference: negated.yDifference.chosen(isNegative, chosen.yDifference),
+		product: negated.product.chosen(isNegative, chosen.product),
+	}
+}

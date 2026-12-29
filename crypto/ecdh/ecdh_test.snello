@@ -1,0 +1,90 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdh
+
+import (
+	"encoding/hex"
+	"expect"
+	"fmt"
+)
+
+// smallOrder are the us of the points of small order, on the curve and on
+// its twist, and other ways to write them: with each, every private key
+// makes 0.
+var smallOrder = []string{
+	"0000000000000000000000000000000000000000000000000000000000000000",
+	"0100000000000000000000000000000000000000000000000000000000000000",
+	"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+	"5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+	"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+}
+
+// Two new keys agree, on another secret each time, and one read from its
+// bytes again is the same.
+func TestGenerate() {
+	mine, theirs := Generate<X25519>().Expect("a key"), Generate<X25519>().Expect("a key")
+	expect.True(*mine.Public() != *theirs.Public())
+	shared := mine.Agree(theirs.Public()).Expect("a secret")
+	expect.EqualSlice(shared.Expose(), theirs.Agree(mine.Public()).Expect("a secret").Expose())
+
+	again := ReadPrivateKey<X25519>(mine.Expose()).Expect("a key")
+	expect.True(*again.Public() == *mine.Public())
+	expect.EqualSlice(again.Expose(), mine.Expose())
+	expect.EqualSlice(shared.Expose(), again.Agree(theirs.Public()).Expect("a secret").Expose())
+
+	other := Generate<X25519>().Expect("a key")
+	expect.False(shared.Expose().Equal(other.Agree(theirs.Public()).Expect("a secret").Expose()))
+}
+
+// A public key that makes no secret is refused, whichever way it is
+// written and with its last bit set too.
+func TestWeakPublicKey() {
+	key := Generate<X25519>().Expect("a key")
+	for _, each := range ref smallOrder {
+		var bytes = hex.DecodeString(ref each).Expect("hexadecimal")
+		for turn := 0; turn < 2; turn++ {
+			weak := match key.Agree(ref ReadPublicKey<X25519>(ref bytes).Expect("a key")) {
+				Err(WeakPublicKey) => true,
+				_ => false,
+			}
+
+			expect.True(weak)
+			bytes[len(bytes)-1] ^= 0x80
+		}
+	}
+}
+
+// Keys of another length are refused.
+func TestKeyLength() {
+	for _, length := range []int{0, 31, 33, 64} {
+		bytes := make([]byte, length)
+		expect.True(match ReadPrivateKey<X25519>(ref bytes) {
+			Err(KeyLength) => true,
+			_ => false,
+		})
+
+		expect.True(match ReadPublicKey<X25519>(ref bytes) {
+			Err(KeyLength) => true,
+			_ => false,
+		})
+	}
+}
+
+// A private key and a secret print as their types' names, and a public
+// key as its bytes.
+func TestPrinted() {
+	key := ReadPrivateKey<X25519>(ref make([]byte, 32)).Expect("a key")
+	shared := key.Agree(key.Public()).Expect("a secret")
+	expect.EqualText(ref fmt.Sprintf("%v %x %s", key, key, shared), "ecdh.PrivateKey ecdh.PrivateKey ecdh.SharedSecret")
+	expect.EqualText(ref fmt.Sprint(*key.Public()), ref hex.EncodeToString(key.Public().Bytes()))
+}
+
+// Each failure says what is wrong.
+func TestErrors() {
+	expect.EqualText(ref KeyLength.Error(), "ecdh: the key is not as long as the curve's")
+	expect.EqualText(ref WeakPublicKey.Error(), "ecdh: the public key makes no secret")
+}

@@ -38,8 +38,8 @@ compare() {
 }
 
 # reported runs memcheck over $1 and lists the places of the program it
-# reports, a line for each with the function it is in: a branch on a
-# secret or an address made of one. Its search for leaks is off, which
+# reports, a line for each with the function it is in and what it is: a
+# branch on a secret, or an address made of one. Its search for leaks is off, which
 # would read all the memory the runtime reserves. What else it says is
 # left out: crypto/secret's Do writes zeros below the stack pointer, where
 # the secret was, which it reports as well.
@@ -51,8 +51,8 @@ reported() {
 		return 1
 	fi
 	awk '
-		/uninitialised value/ { wanted = 1; next }
-		wanted { if (!seen[$3]++) print $3, $4; wanted = 0 }
+		/uninitialised value/ { wanted = /Conditional jump or move/ ? "branch" : "address"; next }
+		wanted { if (!seen[$3]++) print $3, $4, wanted; wanted = "" }
 	' "$programs/report" >"$programs/places"
 }
 
@@ -75,16 +75,20 @@ silent() {
 	says "$1" $right "$(grep -c . "$programs/places" || true) places, of 0"
 }
 
-# answered holds $1 to have the one branch there may be, on whether the tag
-# was right: once where decrypt asks it, and once more in what called it,
-# where the compiler did not make the two one function.
+# answered holds $1 to have the one branch there may be, on what it
+# answers: whether the tag was right, or whether an agreement made a
+# secret. It is asked where the answer is made and once more in what called
+# that, so in two places at most, and in functions whose names end as $2
+# says, an expression of awk's. $3 is how many of the two may be in one
+# function: 2 where the compiler makes both of them one. An address made of
+# a secret is never one of them.
 answered() {
 	right=false
 	if reported "$1" && [ -s "$programs/places" ] &&
-		awk '$2 !~ /(_decrypt|_OpenWithNonce)$/ || seen[$2]++ { exit 1 }' "$programs/places"; then
+		awk -v names="$2" -v most="$3" '$3 != "branch" || $2 !~ names || ++seen[$2] > most || NR > 2 { exit 1 }' "$programs/places"; then
 		right=true
 	fi
-	says "$1" $right "asked in $(awk '{ sub(/.*_/, "", $2); printf "%s%s", comma, $2; comma = ", " }' "$programs/places"), once each"
+	says "$1" $right "asked in $(awk '{ sub(/.*_/, "", $2); printf "%s%s", comma, $2; comma = ", " }' "$programs/places"), of 2 places at most"
 }
 
 memcheck() {
@@ -120,20 +124,23 @@ memchecked() {
 	right=false # a branch on a secret has to be found, or the checks below say nothing
 	if reported branch && [ "$(grep -c . "$programs/places")" -eq 1 ]; then right=true; fi
 	says branch $right "the branch on a secret that is there to be found" || wrong=1
-	for what in hashes codes keys seal; do
+	for what in hashes codes keys seal sign x25519; do
 		silent "$what" || wrong=1
 	done
 	for cipher in chacha20poly1305 aes128gcm aes256gcm; do
-		answered "open-$cipher" || wrong=1
+		answered "open-$cipher" '(_decrypt|_OpenWithNonce)$' 1 || wrong=1
 	done
+	answered agree '(_ecdh_X25519_Agree|^sn__shareSecret)$' 2 || wrong=1
 	return $wrong
 }
 
 wiped() {
 	build wiped || return 1
 	failed=0
-	"$programs/wiped" held key || failed=1
-	for what in chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
+	for what in key ed25519; do
+		"$programs/wiped" held "$what" || failed=1
+	done
+	for what in x25519 ed25519 chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
 		"$programs/wiped" after "$what" || failed=1
 	done
 	return $failed

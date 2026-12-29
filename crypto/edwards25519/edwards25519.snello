@@ -1,0 +1,28 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package edwards25519 is the arithmetic X25519 and Ed25519 are made of:
+// the points of the curve edwards25519 and the numbers they are
+// multiplied by. A program that agrees on a key uses x/crypto/ecdh, and
+// one that signs uses x/crypto/ed25519; this package is for writing
+// another protocol on the same curve.
+//
+//	var scalar [32]byte
+//	rand.Read(mut scalar[:])?
+//	edwards25519.Clamp(mut scalar)
+//	public := edwards25519.MultiplyBase(ref scalar).Bytes()
+//
+// A Point is a point of the curve and a Scalar a number modulo the order
+// of its base point, as RFC 8032 section 5.1 defines both. Each is
+// written in 32 bytes, the least significant first.
+//
+// MultiplyBoth and ReadPoint are for public values: how long they take
+// depends on what they are given. Everything else here takes the same
+// steps and reads the same memory whatever the numbers are, so they may
+// be secret. ReadScalar tells whether its number was in range, and
+// nothing else of it.
+//
+// A Scalar is wiped as it is dropped. What the arithmetic leaves on the
+// stack is wiped by calling it in crypto/secret's Do.
+package edwards25519

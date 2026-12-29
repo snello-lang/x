@@ -1,12 +1,13 @@
 # NIST's ACVP test cases
 
-The files here are the National Institute of Standards and Technology's, the source of which is acknowledged: the `internalProjection.json`, questions and answers together, of twelve directories of `gen-val/json-files/` in [usnistgov/ACVP-Server](https://github.com/usnistgov/ACVP-Server), each named for its directory, at commit `c719d09ba78c58c8a2083f0967c23fafb2e088bc`, unchanged. ACVP is the protocol by which NIST validates implementations; running its cases is no validation.
+The files here are the National Institute of Standards and Technology's, the source of which is acknowledged: the `internalProjection.json`, questions and answers together, of sixteen directories of `gen-val/json-files/` in [usnistgov/ACVP-Server](https://github.com/usnistgov/ACVP-Server), each named for its directory, at commit `c719d09ba78c58c8a2083f0967c23fafb2e088bc`, unchanged. ACVP is the protocol by which NIST validates implementations; running its cases is no validation.
 
 | File | What the tests run of it |
 |---|---|
 | `HMAC-*-2.0.json` | every case, 150 for each of ten hashes: codes cut short to the length each names |
 | `PBKDF-1.0.json` | every case, 50 over SHA-224 |
 | `ACVP-AES-GCM-1.0.json` | 30 of its 60 cases, of AES-128 and an empty message: the others have nonces and tags of lengths `x/crypto/aead` does not take |
+| `EDDSA-*-1.0.json` | the cases of Ed25519: 3 of `KeyGen`, 4 of `KeyVer`, 42 of `SigGen` and 5 of `SigVer`; the others are of Ed448 and of Ed25519ph, which `x/crypto/ed25519` does not have |
 
 To update them, replace each file with the one of a newer commit, and change the commit above and the counts in the tests.
 
