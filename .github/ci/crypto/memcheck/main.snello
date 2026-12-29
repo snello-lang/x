@@ -59,12 +59,17 @@ func main() {
 // instructions says which of the processor's instructions for cryptography
 // the program finds, or none, by which run.sh knows that it hid them.
 func instructions() {
-	if simd.AES.Detect().IsNone() && simd.CarrylessMultiply.Detect().IsNone() && simd.SHA256.Detect().IsNone() {
+	aes := simd.AES.Detect().IsSome()
+	carryless := simd.CarrylessMultiply.Detect().IsSome()
+	sha256 := simd.SHA256.Detect().IsSome()
+	sha512 := simd.SHA512.Detect().IsSome()
+	sha3 := simd.SHA3.Detect().IsSome()
+	if !aes && !carryless && !sha256 && !sha512 && !sha3 {
 		fmt.Println("none")
 		return
 	}
 
-	fmt.Println("aes", simd.AES.Detect().IsSome(), "carryless", simd.CarrylessMultiply.Detect().IsSome(), "sha256", simd.SHA256.Detect().IsSome())
+	fmt.Println("aes", aes, "carryless", carryless, "sha256", sha256, "sha512", sha512, "sha3", sha3)
 }
 
 // branch takes a branch on a secret, which has to be reported, or the

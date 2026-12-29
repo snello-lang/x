@@ -1,0 +1,227 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import "simd"
+
+// noBlock is a message without a block to mix in.
+var noBlock = [0]byte{}
+
+// permuteByInstructions is permutePlain by the processor's instructions for
+// SHA-3, which sha proves it has.
+func permuteByInstructions(sha simd.SHA3, lanes mut [25]u64) {
+	absorbByInstructions(sha, lanes, ref noBlock[:], stateBytes)
+}
+
+// absorbByInstructions is absorbPlain by the processor's instructions for
+// SHA-3, which the proof says it has, for the rates of FIPS 202: 9, 13, 17,
+// 18 and 21 lanes. Where data holds no block, it permutes the lanes once.
+//
+// The instructions are an exclusive or of three values, one of two rotated,
+// and one of a value with another that has the bits of a third clear. The
+// compiler joins the operations written here into them. Each lane is in the
+// first half of a vector of its own from the first block to the last, and
+// the second half is not used.
+//
+// The order of the work keeps the lanes in registers, of which there are
+// only seven more than lanes:
+//   - The lanes are rotated and moved in the order of π's cycle, so each
+//     goes to the register that the one before it was read from.
+//   - A round ends with what the next one mixes into its columns, so that
+//     the columns are read while their lanes are still at hand.
+//
+// It takes no branch and reads no address that depends on a lane or on a
+// byte of data. The branches in it are on how many bytes a block is.
+func absorbByInstructions(_ simd.SHA3, lanes mut [25]u64, data ref []byte, rate int) {
+	var a0 = laneVector(lanes, 0)
+	var a1 = laneVector(lanes, 1)
+	var a2 = laneVector(lanes, 2)
+	var a3 = laneVector(lanes, 3)
+	var a4 = laneVector(lanes, 4)
+	var a5 = laneVector(lanes, 5)
+	var a6 = laneVector(lanes, 6)
+	var a7 = laneVector(lanes, 7)
+	var a8 = laneVector(lanes, 8)
+	var a9 = laneVector(lanes, 9)
+	var a10 = laneVector(lanes, 10)
+	var a11 = laneVector(lanes, 11)
+	var a12 = laneVector(lanes, 12)
+	var a13 = laneVector(lanes, 13)
+	var a14 = laneVector(lanes, 14)
+	var a15 = laneVector(lanes, 15)
+	var a16 = laneVector(lanes, 16)
+	var a17 = laneVector(lanes, 17)
+	var a18 = laneVector(lanes, 18)
+	var a19 = laneVector(lanes, 19)
+	var a20 = laneVector(lanes, 20)
+	var a21 = laneVector(lanes, 21)
+	var a22 = laneVector(lanes, 22)
+	var a23 = laneVector(lanes, 23)
+	var a24 = laneVector(lanes, 24)
+	var from = 0
+	for {
+		if from+rate <= len(data) {
+			block := data[from : from+rate]
+			a0 = a0.Xor(blockLane(block, 0))
+			a1 = a1.Xor(blockLane(block, 1))
+			a2 = a2.Xor(blockLane(block, 2))
+			a3 = a3.Xor(blockLane(block, 3))
+			a4 = a4.Xor(blockLane(block, 4))
+			a5 = a5.Xor(blockLane(block, 5))
+			a6 = a6.Xor(blockLane(block, 6))
+			a7 = a7.Xor(blockLane(block, 7))
+			a8 = a8.Xor(blockLane(block, 8))
+			if rate >= 13*laneBytes { // all but SHA3-512, whose block is nine lanes
+				a9 = a9.Xor(blockLane(block, 9))
+				a10 = a10.Xor(blockLane(block, 10))
+				a11 = a11.Xor(blockLane(block, 11))
+				a12 = a12.Xor(blockLane(block, 12))
+			}
+
+			if rate >= 17*laneBytes { // all but SHA3-384 too
+				a13 = a13.Xor(blockLane(block, 13))
+				a14 = a14.Xor(blockLane(block, 14))
+				a15 = a15.Xor(blockLane(block, 15))
+				a16 = a16.Xor(blockLane(block, 16))
+			}
+
+			if rate >= 18*laneBytes { // SHA3-224 and SHAKE128
+				a17 = a17.Xor(blockLane(block, 17))
+			}
+
+			if rate >= 21*laneBytes { // SHAKE128
+				a18 = a18.Xor(blockLane(block, 18))
+				a19 = a19.Xor(blockLane(block, 19))
+				a20 = a20.Xor(blockLane(block, 20))
+			}
+		}
+
+		var column0 = a0.Xor(a5).Xor(a10).Xor(a15).Xor(a20)
+		var column1 = a1.Xor(a6).Xor(a11).Xor(a16).Xor(a21)
+		var column2 = a2.Xor(a7).Xor(a12).Xor(a17).Xor(a22)
+		var column3 = a3.Xor(a8).Xor(a13).Xor(a18).Xor(a23)
+		var column4 = a4.Xor(a9).Xor(a14).Xor(a19).Xor(a24)
+		var mix0 = column4.Xor(column1.RotateLeft(1))
+		var mix1 = column0.Xor(column2.RotateLeft(1))
+		var mix2 = column1.Xor(column3.RotateLeft(1))
+		var mix3 = column2.Xor(column4.RotateLeft(1))
+		var mix4 = column3.Xor(column0.RotateLeft(1))
+		for round := 0; round < len(roundConstants); round++ {
+			b0 := a0.Xor(mix0)
+			b10 := a1.Xor(mix1).RotateLeft(1)
+			b1 := a6.Xor(mix1).RotateLeft(44)
+			b6 := a9.Xor(mix4).RotateLeft(20)
+			b9 := a22.Xor(mix2).RotateLeft(61)
+			b22 := a14.Xor(mix4).RotateLeft(39)
+			b14 := a20.Xor(mix0).RotateLeft(18)
+			b20 := a2.Xor(mix2).RotateLeft(62)
+			b2 := a12.Xor(mix2).RotateLeft(43)
+			b12 := a13.Xor(mix3).RotateLeft(25)
+			b13 := a19.Xor(mix4).RotateLeft(8)
+			b19 := a23.Xor(mix3).RotateLeft(56)
+			b23 := a15.Xor(mix0).RotateLeft(41)
+			b15 := a4.Xor(mix4).RotateLeft(27)
+			b4 := a24.Xor(mix4).RotateLeft(14)
+			b24 := a21.Xor(mix1).RotateLeft(2)
+			b21 := a8.Xor(mix3).RotateLeft(55)
+			b8 := a16.Xor(mix1).RotateLeft(45)
+			b16 := a5.Xor(mix0).RotateLeft(36)
+			b5 := a3.Xor(mix3).RotateLeft(28)
+			b3 := a18.Xor(mix3).RotateLeft(21)
+			b18 := a17.Xor(mix2).RotateLeft(15)
+			b17 := a11.Xor(mix1).RotateLeft(10)
+			b11 := a7.Xor(mix2).RotateLeft(6)
+			b7 := a10.Xor(mix0).RotateLeft(3)
+			a0 = b0.Xor(b2.AndNot(b1)).Xor(vectorOf(roundConstants[round]))
+			a1 = b1.Xor(b3.AndNot(b2))
+			a2 = b2.Xor(b4.AndNot(b3))
+			a3 = b3.Xor(b0.AndNot(b4))
+			a4 = b4.Xor(b1.AndNot(b0))
+			a5 = b5.Xor(b7.AndNot(b6))
+			a6 = b6.Xor(b8.AndNot(b7))
+			a7 = b7.Xor(b9.AndNot(b8))
+			a8 = b8.Xor(b5.AndNot(b9))
+			a9 = b9.Xor(b6.AndNot(b5))
+			a10 = b10.Xor(b12.AndNot(b11))
+			a11 = b11.Xor(b13.AndNot(b12))
+			a12 = b12.Xor(b14.AndNot(b13))
+			a13 = b13.Xor(b10.AndNot(b14))
+			a14 = b14.Xor(b11.AndNot(b10))
+			a15 = b15.Xor(b17.AndNot(b16))
+			a16 = b16.Xor(b18.AndNot(b17))
+			a17 = b17.Xor(b19.AndNot(b18))
+			a18 = b18.Xor(b15.AndNot(b19))
+			a19 = b19.Xor(b16.AndNot(b15))
+			a20 = b20.Xor(b22.AndNot(b21))
+			a21 = b21.Xor(b23.AndNot(b22))
+			a22 = b22.Xor(b24.AndNot(b23))
+			a23 = b23.Xor(b20.AndNot(b24))
+			a24 = b24.Xor(b21.AndNot(b20))
+			column0 = a0.Xor(a5).Xor(a10).Xor(a15).Xor(a20)
+			column1 = a1.Xor(a6).Xor(a11).Xor(a16).Xor(a21)
+			column2 = a2.Xor(a7).Xor(a12).Xor(a17).Xor(a22)
+			column3 = a3.Xor(a8).Xor(a13).Xor(a18).Xor(a23)
+			column4 = a4.Xor(a9).Xor(a14).Xor(a19).Xor(a24)
+			mix0 = column4.Xor(column1.RotateLeft(1))
+			mix1 = column0.Xor(column2.RotateLeft(1))
+			mix2 = column1.Xor(column3.RotateLeft(1))
+			mix3 = column2.Xor(column4.RotateLeft(1))
+			mix4 = column3.Xor(column0.RotateLeft(1))
+		}
+
+		from += rate
+		if from+rate > len(data) {
+			break
+		}
+	}
+
+	lanes[0] = a0[0]
+	lanes[1] = a1[0]
+	lanes[2] = a2[0]
+	lanes[3] = a3[0]
+	lanes[4] = a4[0]
+	lanes[5] = a5[0]
+	lanes[6] = a6[0]
+	lanes[7] = a7[0]
+	lanes[8] = a8[0]
+	lanes[9] = a9[0]
+	lanes[10] = a10[0]
+	lanes[11] = a11[0]
+	lanes[12] = a12[0]
+	lanes[13] = a13[0]
+	lanes[14] = a14[0]
+	lanes[15] = a15[0]
+	lanes[16] = a16[0]
+	lanes[17] = a17[0]
+	lanes[18] = a18[0]
+	lanes[19] = a19[0]
+	lanes[20] = a20[0]
+	lanes[21] = a21[0]
+	lanes[22] = a22[0]
+	lanes[23] = a23[0]
+	lanes[24] = a24[0]
+}
+
+// laneVector returns lane i in the first half of a vector.
+func laneVector(lanes ref [25]u64, i int) simd.Vector<u64, 2> {
+	return simd.Vector<u64, 2>.Load(ref lanes[:], i) ?? vectorOf(lanes[i]) // the last has none after it to fill the other half
+}
+
+// blockLane returns lane i of a block in the first half of a vector, its
+// least significant byte first. The last lane has none after it to fill
+// the other half, so it is read with the one before it.
+func blockLane(block ref []byte, i int) simd.Vector<u64, 2> {
+	bytes := simd.Vector<u8, 16>.Load(block, i*laneBytes) ?? {
+		last := simd.Vector<u8, 16>.Load(block, len(block)-2*laneBytes) ?? return vectorOf(0) // a block is longer than two
+		return vectorOf(last.As<u64, 2>()[1])
+	}
+
+	return bytes.As<u64, 2>()
+}
+
+// vectorOf returns a lane in a vector.
+func vectorOf(lane u64) simd.Vector<u64, 2> {
+	return simd.Vector<u64, 2>.Splat(lane)
+}

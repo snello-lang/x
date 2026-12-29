@@ -1,0 +1,83 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha512
+
+import "simd"
+
+// groupRounds is how many rounds an instruction does, with as many words
+// of the message schedule.
+const groupRounds = 2
+
+// groupBytes is how many bytes of a block those words are.
+const groupBytes = groupRounds * wordBytes
+
+// scheduledRounds is how many of a block's rounds are followed by making
+// more of its message schedule: the words of the last sixteen are made
+// beside the rounds before them.
+const scheduledRounds = rounds - blockWords
+
+// compressByInstructions is compressPlain by the processor's instructions
+// for SHA-512, which sha proves it has: two rounds each, and two words of
+// the message schedule.
+//
+// The instructions take the same time whatever is in them, so it too
+// takes no branch and reads no address that depends on a byte of data.
+func compressByInstructions(sha simd.SHA512, hash mut [stateWords]u64, data ref []byte) {
+	var state = simd.SHA512State.FromArray(*hash)
+	for start := 0; start+BlockSize <= len(data); start += BlockSize {
+		block := data[start : start+BlockSize]
+		var words0 = wordsAt(block, 0)
+		var words1 = wordsAt(block, groupBytes)
+		var words2 = wordsAt(block, 2*groupBytes)
+		var words3 = wordsAt(block, 3*groupBytes)
+		var words4 = wordsAt(block, 4*groupBytes)
+		var words5 = wordsAt(block, 5*groupBytes)
+		var words6 = wordsAt(block, 6*groupBytes)
+		var words7 = wordsAt(block, 7*groupBytes)
+		before := state
+		for t := 0; t < scheduledRounds; t += blockWords {
+			state = sha.TwoRounds(state, words0+constantsAt(t))
+			words0 = sha.Schedule(words0, words1, words4, words5, words7)
+			state = sha.TwoRounds(state, words1+constantsAt(t+groupRounds))
+			words1 = sha.Schedule(words1, words2, words5, words6, words0)
+			state = sha.TwoRounds(state, words2+constantsAt(t+2*groupRounds))
+			words2 = sha.Schedule(words2, words3, words6, words7, words1)
+			state = sha.TwoRounds(state, words3+constantsAt(t+3*groupRounds))
+			words3 = sha.Schedule(words3, words4, words7, words0, words2)
+			state = sha.TwoRounds(state, words4+constantsAt(t+4*groupRounds))
+			words4 = sha.Schedule(words4, words5, words0, words1, words3)
+			state = sha.TwoRounds(state, words5+constantsAt(t+5*groupRounds))
+			words5 = sha.Schedule(words5, words6, words1, words2, words4)
+			state = sha.TwoRounds(state, words6+constantsAt(t+6*groupRounds))
+			words6 = sha.Schedule(words6, words7, words2, words3, words5)
+			state = sha.TwoRounds(state, words7+constantsAt(t+7*groupRounds))
+			words7 = sha.Schedule(words7, words0, words3, words4, words6)
+		}
+
+		state = sha.TwoRounds(state, words0+constantsAt(scheduledRounds))
+		state = sha.TwoRounds(state, words1+constantsAt(scheduledRounds+groupRounds))
+		state = sha.TwoRounds(state, words2+constantsAt(scheduledRounds+2*groupRounds))
+		state = sha.TwoRounds(state, words3+constantsAt(scheduledRounds+3*groupRounds))
+		state = sha.TwoRounds(state, words4+constantsAt(scheduledRounds+4*groupRounds))
+		state = sha.TwoRounds(state, words5+constantsAt(scheduledRounds+5*groupRounds))
+		state = sha.TwoRounds(state, words6+constantsAt(scheduledRounds+6*groupRounds))
+		state = sha.TwoRounds(state, words7+constantsAt(scheduledRounds+7*groupRounds)) + before
+	}
+
+	*hash = state.ToArray()
+}
+
+// wordsAt returns the two words of block that start at byte at, each its
+// most significant byte first, as wordAt reads one.
+func wordsAt(block ref []byte, at int) simd.Vector<u64, 2> {
+	order := simd.Vector<u8, 16>.FromArray([16]u8{7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8})
+	bytes := simd.Vector<u8, 16>.Load(block, at) ?? simd.Vector<u8, 16>.Splat(0) // at is within the block, so there are sixteen
+	return bytes.Shuffle(order).As<u64, 2>()
+}
+
+// constantsAt returns the constants of the two rounds from round t on.
+func constantsAt(t int) simd.Vector<u64, 2> {
+	return simd.Vector<u64, 2>.Load(ref roundConstants[:], t) ?? simd.Vector<u64, 2>.Splat(0) // t is within them
+}

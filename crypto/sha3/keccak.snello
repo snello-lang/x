@@ -4,7 +4,10 @@
 
 package sha3
 
-import "math/bits"
+import (
+	"math/bits"
+	"simd"
+)
 
 // roundConstants is the constant of each round, FIPS 202 section 3.2.5,
 // made by the shift register its algorithm 5 defines.
@@ -19,13 +22,45 @@ var roundConstants = [24]u64{
 	0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
 }
 
-// permute is KECCAK-p[1600, 24], FIPS 202 section 3.3: twenty-four
-// rounds over the state's twenty-five lanes, lane x+5y the one the
-// standard writes A[x, y]. In each, θ mixes every lane with two
-// columns, ρ and π rotate each lane and move it, χ mixes each with the
-// two after it in its row, and ι adds the round's constant. It takes no
-// branch and reads no address that depends on a lane.
+// permute is KECCAK-p[1600, 24], FIPS 202 section 3.3, by the processor's
+// instructions for SHA-3 where detect says to.
 func permute(lanes mut [25]u64) {
+	match detect() {
+		Some(sha) => permuteByInstructions(sha, lanes),
+		None => permutePlain(lanes),
+	}
+}
+
+// absorbBlocks mixes each block of data, rate bytes of whole lanes, into
+// the first of lanes, and permutes them after it, by the processor's
+// instructions for SHA-3 where detect says to. Data holds a block or more,
+// and what is past the last whole one is not read.
+func absorbBlocks(lanes mut [25]u64, data ref []byte, rate int) {
+	match detect() {
+		Some(sha) => absorbByInstructions(sha, lanes, data, rate),
+		None => absorbPlain(lanes, data, rate),
+	}
+}
+
+// absorbPlain is absorbBlocks without the instructions.
+func absorbPlain(lanes mut [25]u64, data ref []byte, rate int) {
+	for at := 0; at+rate <= len(data); at += rate {
+		block := data[at : at+rate]
+		for i := 0; i < rate/laneBytes; i++ {
+			lanes[i] ^= laneAt(block, i*laneBytes)
+		}
+
+		permutePlain(lanes)
+	}
+}
+
+// permutePlain is permute without the instructions: twenty-four rounds
+// over the state's twenty-five lanes, lane x+5y the one the standard
+// writes A[x, y]. In each, θ mixes every lane with two columns, ρ and π
+// rotate each lane and move it, χ mixes each with the two after it in its
+// row, and ι adds the round's constant. It takes no branch and reads no
+// address that depends on a lane.
+func permutePlain(lanes mut [25]u64) {
 	var a0 = lanes[0]
 	var a1 = lanes[1]
 	var a2 = lanes[2]

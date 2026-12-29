@@ -1,0 +1,66 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import (
+	"expect"
+	"simd"
+	"testing"
+)
+
+// comparedBlocks is how many blocks the two ways of absorbing are held to
+// each other over, from one.
+const comparedBlocks = 5
+
+// strengthOfSHAKE128 is the strength in bytes of SHAKE128, whose block is the
+// longest.
+const strengthOfSHAKE128 = 16
+
+// noInstructions is why a test is skipped where there is nothing to test.
+const noInstructions = "the processor has no instructions for SHA-3"
+
+// The processor's instructions permute the lanes to what the code without
+// them does, time after time.
+func TestPermuteByInstructions() {
+	sha := simd.SHA3.Detect() ?? {
+		testing.Skip(noInstructions)
+		return
+	}
+
+	var plain [25]u64
+	var instructed [25]u64
+	for i := 0; i < comparedBlocks; i++ {
+		permutePlain(mut plain)
+		permuteByInstructions(sha, mut instructed)
+		expect.EqualSlice(ref instructed[:], ref plain[:])
+	}
+}
+
+// They absorb any number of blocks, of the size of any function, to what
+// the code without them does, from the lanes the blocks before left, and
+// leave what is past the last whole block unread.
+func TestAbsorbByInstructions() {
+	sha := simd.SHA3.Detect() ?? {
+		testing.Skip(noInstructions)
+		return
+	}
+
+	data := make([]byte, comparedBlocks*stateBytes)
+	for i := 0; i < len(data); i++ {
+		data[i] = byte(i*i*31 + i>>3)
+	}
+
+	for _, strength := range []int{Size512, Size384, Size256, Size224, strengthOfSHAKE128} {
+		rate := rateOf(strength)
+		var plain [25]u64
+		var instructed [25]u64
+		for blocks := 1; blocks <= comparedBlocks; blocks++ {
+			part := data[:blocks*rate+blocks-1]
+			absorbPlain(mut plain, part, rate)
+			absorbByInstructions(sha, mut instructed, part, rate)
+			expect.EqualSlice(ref instructed[:], ref plain[:])
+		}
+	}
+}
