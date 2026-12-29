@@ -1,0 +1,30 @@
+# Builds the snello command from the newest commit of Snello's main
+# branch and puts it on the PATH of the steps after it. x is developed
+# beside Snello, and uses what its main has before a release does, so a
+# change there that breaks x shows on x's next pull request. The clone is
+# outside the workspace, where make check, make test and
+# scripts/verify.sh would take its Snello files for x's own. The last
+# step prints the commit the command was built from, which tells what a
+# run was checked with. release.yml does not use this: a release of x is
+# checked with a release of Snello.
+name: Snello from main
+description: Build the snello command from Snello's main branch and put it on the PATH
+
+runs:
+  using: composite
+  steps:
+    - name: Clone Snello's main
+      shell: bash
+      run: git clone --quiet --depth 1 --branch main https://github.com/snello-lang/snello "$RUNNER_TEMP/snello"
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: ${{ runner.temp }}/snello/go.mod
+        cache: false # its key is made of files in the workspace, and the clone is outside it
+    - name: Build snello
+      shell: bash
+      run: |
+        go build -C "$RUNNER_TEMP/snello" -o "$RUNNER_TEMP/bin/snello" ./cmd/snello
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+    - name: snello version
+      shell: bash
+      run: snello version
