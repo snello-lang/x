@@ -136,8 +136,8 @@ On an Apple M1, in Docker's Linux on arm64, clang 19.1.7 and Go 1.27.2 (`crypto/
 | HMAC-SHA-256 of 32 bytes | 0.56 µs, 2 allocations | 1.10 µs, 6 | 0.58 µs, 6 |
 | PBKDF2-HMAC-SHA-256, 4,096 iterations | 0.89 ms | 2.21 ms | 1.15 ms |
 | SHA3-256 of 8 KiB | 13.4 µs | 20.8 µs | 24.1 µs |
-| SHA-1 of 8 KiB | 16.5 µs | 19.4 µs | 3.4 µs |
-| MD5 of 8 KiB | 15.8 µs | 18.9 µs | 12.4 µs |
+| SHA-1 of 8 KiB | 14.3 µs | 19.5 µs | 3.4 µs |
+| MD5 of 8 KiB | 12.5 µs | 19.0 µs | 12.6 µs, assembly |
 | ChaCha20-Poly1305 of 32 bytes, sealed | 0.26 µs | 0.32 µs | 0.32 µs, assembly |
 | ChaCha20-Poly1305 of 8 KiB, sealed | 10.7 µs | 15.9 µs | 10.8 µs, assembly |
 
@@ -152,7 +152,7 @@ Go's ChaCha20-Poly1305 is `golang.org/x/crypto`'s, the copy its standard library
 | scrypt, N 131,072, R 8, P 1 | 419 ms | 386 ms |
 | bcrypt, cost 10 | 53 ms | 55 ms |
 
-AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go 1.27.5, since Docker's virtual machine there slows the instructions for AES about four times, and those for SHA-3 are used on macOS alone, here and in Go:
+AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go 1.27.5, since AES-GCM of a long message takes about four times as long in Docker's virtual machine there, here and in Go, and the instructions for SHA-3 are used on macOS alone, here and in Go:
 
 | | x/crypto | Go, no instructions | Go, with them |
 |---|---|---|---|
@@ -166,15 +166,15 @@ AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go
 | AES-256-GCM of 8 KiB, opened | 1.41 µs | 93 µs, reading tables | 1.41 µs |
 | SHA3-256 of 8 KiB | 9.9 µs | 20.6 µs | 9.7 µs |
 
-**AES-GCM** is ahead of Go's assembly on each row, and level where a long message is opened under a key of 32 bytes. In that virtual machine it is ahead on the short messages and behind on the long, 5.8 µs to 4.6 for 8 KiB sealed. Without the instructions, there, it takes 0.40 µs for 32 bytes and 31 µs for 8 KiB.
+**AES-GCM** is ahead of Go's assembly on each row, and level where a long message is opened under a key of 32 bytes. In that virtual machine it is ahead on the short messages and behind on the long, 5.8 µs to 4.6 for 8 KiB sealed. Why both are so much slower there is not known: the instructions for AES alone run there at close to their full speed. Without the instructions, there, it takes 0.40 µs for 32 bytes and 31 µs for 8 KiB.
 
 **SHA-256** is ahead of Go's assembly on each row, both by the processor's instructions. Without them, on the same processor, it takes 224 ns for 32 bytes and 26.5 µs for 8 KiB, HMAC 1.18 µs and PBKDF2 2.25 ms: within 2% of Go's own code, and ahead of it on the short message, but for HMAC, behind by 7%. A password kept by 600,000 iterations takes about 0.13 s here and 0.17 s in Go.
 
 **SHA-512** is ahead of Go's assembly on both rows, by the instructions. Without them it takes 276 ns for 32 bytes and 16.7 µs for 8 KiB, ahead of Go's own code. **SHA-3** is ahead on Linux, where Go's assembly is behind its own code, and level on macOS: 1% ahead on a short message and 2 to 3% behind on a long one.
 
-**Behind:** SHA-1, by five times, since Go uses the processor's instructions for it and this does not yet; and MD5 of a long message by 27%, to its assembly. Both are ahead of Go's own code. ChaCha20-Poly1305 is level with Go's assembly, and AES-GCM without the instructions is 2.7 times as quick as Go's own code, which reads tables by the key. Beside C, ChaCha20-Poly1305 takes 1.8 times as long as OpenSSL's assembly, and BLAKE2b is behind by 10%, scrypt by 9% and one lane of Argon2id by 7%.
+**Behind:** SHA-1, by four times, since Go uses the processor's instructions for it and this does not yet; it is ahead of Go's own code. MD5 and ChaCha20-Poly1305 are level with Go's assembly, and AES-GCM without the instructions is 2.7 times as quick as Go's own code, which reads tables by the key. Beside C, ChaCha20-Poly1305 takes 1.8 times as long as OpenSSL's assembly, and BLAKE2b is behind by 10%, scrypt by 9% and one lane of Argon2id by 7%.
 
-**What building it changed.** ChaCha20 turns words by 16 and 8 bits with a shuffle, Poly1305 brings the part of its product past bit 128 down at once, and both hash values stay in registers over a message, which took ChaCha20-Poly1305 of 8 KiB from 13.1 µs to 10.7. SHA-1's schedule was moved beside its rounds too, from 29 µs to 16.5; scrypt reads a block and the one it is combined with at once; and Argon2id multiplies as 32 bits by 32, which took a lane from 246 ms to 206. The message schedule, made whole before the rounds at first, is made beside them, which took SHA-256 of 8 KiB from 40 µs to 28.7; eight rounds are written at a time; and `Finish` was added for what HMAC ends and reads no more. The instructions took SHA-256 of 8 KiB from 26.5 µs to 3.4, and left the work around a block as most of a short hash: a message is padded by one copy and its hash written a word at a time, HMAC reads its inner hash in place, and PBKDF2 mixes a whole code at once, which made a short hash, HMAC and PBKDF2 quicker without them too. AES-GCM by the instructions keeps eight blocks in registers, its rounds written out; a loop for each processor hashes them, after the rounds on arm64 and between them on x86-64, where the multiplication would else wait. What was learnt from SHA-256 was done for SHA-512 at once, and its instructions took 8 KiB from 16.7 µs to 5.9. SHA-3 mixes in whole blocks, and by the instructions keeps the state in registers over a message, its rotations in the order that each frees the register the next one needs, which took 8 KiB on macOS from 15.4 µs to 9.9; by the plain code, on Linux, whole blocks alone took off 4 to 10%, and a message written eight bytes at a time takes 2% longer.
+**What building it changed.** ChaCha20 turns words by 16 and 8 bits with a shuffle, Poly1305 brings the part of its product past bit 128 down at once, and both hash values stay in registers over a message, which took ChaCha20-Poly1305 of 8 KiB from 13.1 µs to 10.7. SHA-1's schedule was moved beside its rounds too, from 29 µs to 16.5 then; MD5's second round adds the two halves of its function apart, so that only one waits for the step before, which took 8 KiB from 13.1 µs to 12.5; scrypt reads a block and the one it is combined with at once; and Argon2id multiplies as 32 bits by 32, which took a lane from 246 ms to 206. The message schedule, made whole before the rounds at first, is made beside them, which took SHA-256 of 8 KiB from 40 µs to 28.7; eight rounds are written at a time; and `Finish` was added for what HMAC ends and reads no more. The instructions took SHA-256 of 8 KiB from 26.5 µs to 3.4, and left the work around a block as most of a short hash: a message is padded by one copy and its hash written a word at a time, HMAC reads its inner hash in place, and PBKDF2 mixes a whole code at once, which made a short hash, HMAC and PBKDF2 quicker without them too. AES-GCM by the instructions keeps eight blocks in registers, its rounds written out; a loop for each processor hashes them, after the rounds on arm64 and between them on x86-64, where the multiplication would else wait. What was learnt from SHA-256 was done for SHA-512 at once, and its instructions took 8 KiB from 16.7 µs to 5.9. SHA-3 mixes in whole blocks, and by the instructions keeps the state in registers over a message, its rotations in the order that each frees the register the next one needs, which took 8 KiB on macOS from 15.4 µs to 9.9; by the plain code, on Linux, whole blocks alone took off 4 to 10%, and a message written eight bytes at a time takes 2% longer.
 
 ## References
 
