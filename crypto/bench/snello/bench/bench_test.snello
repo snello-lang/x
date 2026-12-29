@@ -218,6 +218,54 @@ func BenchmarkOpenChaCha20Poly1305Long() {
 	}
 }
 
+func BenchmarkOpenAES128GCMShort() {
+	cipher := aead.AES128GCM.New(ref make([]byte, aead.AES128GCM.KeySize())).Expect("a cipher")
+	sealed, output := []byte{}, []byte{}
+	nonce := [aead.NonceSize]byte{}
+	cipher.SealWithNonce(mut sealed, ref nonce, ref make([]byte, short), ref nonce[:]).Ok()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		output.Clear()
+		cipher.OpenWithNonce(mut output, ref nonce, ref sealed, ref nonce[:]).Ok()
+	}
+}
+
+func BenchmarkOpenAES128GCMLong() {
+	cipher := aead.AES128GCM.New(ref make([]byte, aead.AES128GCM.KeySize())).Expect("a cipher")
+	sealed, output := []byte{}, []byte{}
+	nonce := [aead.NonceSize]byte{}
+	cipher.SealWithNonce(mut sealed, ref nonce, ref make([]byte, long), ref nonce[:]).Ok()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		output.Clear()
+		cipher.OpenWithNonce(mut output, ref nonce, ref sealed, ref nonce[:]).Ok()
+	}
+}
+
+func BenchmarkOpenAES256GCMShort() {
+	cipher := aead.AES256GCM.New(ref make([]byte, aead.AES256GCM.KeySize())).Expect("a cipher")
+	sealed, output := []byte{}, []byte{}
+	nonce := [aead.NonceSize]byte{}
+	cipher.SealWithNonce(mut sealed, ref nonce, ref make([]byte, short), ref nonce[:]).Ok()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		output.Clear()
+		cipher.OpenWithNonce(mut output, ref nonce, ref sealed, ref nonce[:]).Ok()
+	}
+}
+
+func BenchmarkOpenAES256GCMLong() {
+	cipher := aead.AES256GCM.New(ref make([]byte, aead.AES256GCM.KeySize())).Expect("a cipher")
+	sealed, output := []byte{}, []byte{}
+	nonce := [aead.NonceSize]byte{}
+	cipher.SealWithNonce(mut sealed, ref nonce, ref make([]byte, long), ref nonce[:]).Ok()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		output.Clear()
+		cipher.OpenWithNonce(mut output, ref nonce, ref sealed, ref nonce[:]).Ok()
+	}
+}
+
 func BenchmarkNewAES256GCM() {
 	key := make([]byte, aead.AES256GCM.KeySize())
 	testing.ReportAllocs()

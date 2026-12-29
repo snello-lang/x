@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"expect"
+	"simd"
+	"testing"
+)
+
+// comparedLength is past two runs of eight blocks, a block and a part of
+// one, and carriedLength past a count of more than two bytes.
+const comparedLength = 2*parallel*aesBlock + aesBlock + 5
+const carriedLength = 1100000
+
+// The processor's instructions seal every length to what the bitsliced
+// code does, under keys of both lengths; they open it; and with a wrong
+// tag they leave what they were given as it was.
+func TestInstructedGCM() {
+	aes := simd.AES.Detect() ?? {
+		testing.Skip("the processor has no instructions for AES")
+		return
+	}
+
+	carryless := simd.CarrylessMultiply.Detect() ?? {
+		testing.Skip("the processor has no product with no carries")
+		return
+	}
+
+	bytes := make([]byte, carriedLength)
+	for i := 0; i < len(bytes); i++ {
+		bytes[i] = byte(i*i*13 + i>>3)
+	}
+
+	for _, keySize := range []int{key128, key256} {
+		instructed := newInstructedGCM(aes, carryless, bytes[7:7+keySize])
+		bitsliced := newBitslicedGCM(bytes[7 : 7+keySize])
+		for length := 0; length <= comparedLength; length++ {
+			expectSame(ref instructed, ref bitsliced, bytes[:length], bytes[length:2*length])
+		}
+
+		expectSame(ref instructed, ref bitsliced, ref bytes, bytes[:3])
+	}
+}
+
+// expectSame seals message both ways, and opens it by the instructions.
+func expectSame(instructed ref instructedGCM, bitsliced ref bitslicedGCM, message ref []byte, additional ref []byte) {
+	nonce := [NonceSize]byte{12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}
+	sealed, want := message.Clone(), message.Clone()
+	tag := instructed.encrypt(ref nonce, mut sealed, additional)
+	wanted := bitsliced.encrypt(ref nonce, mut want, additional)
+	expect.EqualSlice(ref tag[:], ref wanted[:])
+	expect.EqualSlice(ref sealed, ref want)
+	var wrong = tag
+	wrong[TagSize-1] ^= 1
+	expect.False(instructed.decrypt(ref nonce, mut sealed, additional, ref wrong[:]))
+	expect.EqualSlice(ref sealed, ref want)
+	expect.True(instructed.decrypt(ref nonce, mut sealed, additional, ref tag[:]))
+	expect.EqualSlice(ref sealed, message)
+}

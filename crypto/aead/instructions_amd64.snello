@@ -1,0 +1,64 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "simd"
+
+// cryptEights encrypts the whole runs of eight blocks of data where they
+// are, or decrypts them when opening, and returns how many bytes that is
+// and the GHASH of them, encrypted, after what start is the GHASH of.
+//
+// Each eight are put through the rounds while the eight before them are hashed, a
+// product between two rounds: the two use different units of the
+// processor, and a multiplication takes its unit for longer than a round
+// does. The rounds and the products are written out, not looped over, so
+// that the blocks stay in registers.
+func (g ref instructedGCM) cryptEights(blocks mut counter, data mut []byte, start simd.Vector<u64, 2>, opening bool) (int, simd.Vector<u64, 2>) {
+	if len(data) < parallel*aesBlock {
+		return (0, start)
+	}
+
+	keys, powers := g.keys.Expose(), g.powers.Expose()
+	last := keyAt(keys, g.rounds)
+	var sealed = blocks.Eight() // the last eight blocks, not hashed yet
+	g.encryptRounds(mut sealed, keys)
+	g.lastRound(mut sealed, last, mut data[:parallel*aesBlock], opening)
+	var hash = start
+	var at = parallel * aesBlock
+	for ; at+parallel*aesBlock <= len(data); at += parallel * aesBlock {
+		var states = blocks.Eight()
+		var sum = newProducts()
+		whiten(mut states, keys)
+		encryptRound(g.aes, mut states, keyAt(keys, 1))
+		sum.add(g.carryless, reversed(sealed[0]).Xor(hash), powers, 7)
+		encryptRound(g.aes, mut states, keyAt(keys, 2))
+		sum.add(g.carryless, reversed(sealed[1]), powers, 6)
+		encryptRound(g.aes, mut states, keyAt(keys, 3))
+		sum.add(g.carryless, reversed(sealed[2]), powers, 5)
+		encryptRound(g.aes, mut states, keyAt(keys, 4))
+		sum.add(g.carryless, reversed(sealed[3]), powers, 4)
+		encryptRound(g.aes, mut states, keyAt(keys, 5))
+		sum.add(g.carryless, reversed(sealed[4]), powers, 3)
+		encryptRound(g.aes, mut states, keyAt(keys, 6))
+		sum.add(g.carryless, reversed(sealed[5]), powers, 2)
+		encryptRound(g.aes, mut states, keyAt(keys, 7))
+		sum.add(g.carryless, reversed(sealed[6]), powers, 1)
+		encryptRound(g.aes, mut states, keyAt(keys, 8))
+		sum.add(g.carryless, reversed(sealed[7]), powers, 0)
+		encryptRound(g.aes, mut states, keyAt(keys, 9))
+		hash = sum.reduced(g.carryless)
+		g.longKeyRounds(mut states, keys)
+		g.lastRound(mut states, last, mut data[at:at+parallel*aesBlock], opening)
+		sealed = states
+	}
+
+	var sum = newProducts()
+	sum.add(g.carryless, reversed(sealed[0]).Xor(hash), powers, 7)
+	for i := 1; i < parallel; i++ {
+		sum.add(g.carryless, reversed(sealed[i]), powers, parallel-1-i)
+	}
+
+	return (at, sum.reduced(g.carryless))
+}

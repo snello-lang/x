@@ -94,15 +94,17 @@ func (h ref Hash512) Sum512() [Size]byte {
 // else.
 func (h ref Hash512) AppendSum(output mut []byte) {
 	ended := h.state.Clone()
-	hash := ended.finish()
-	output.Extend(hash[:Size])
+	var hash [Size]byte
+	ended.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Finish appends what Sum512 returns to output and ends the hash, which
 // costs less than AppendSum for one that is written to no more.
 func (h Hash512) Finish(output mut []byte) {
-	hash := h.state.finish()
-	output.Extend(hash[:Size])
+	var hash [Size]byte
+	h.state.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Reset makes it the hash of no bytes again.
@@ -162,15 +164,17 @@ func (h ref Hash384) Sum384() [Size384]byte {
 // else.
 func (h ref Hash384) AppendSum(output mut []byte) {
 	ended := h.state.Clone()
-	hash := ended.finish()
-	output.Extend(hash[:Size384])
+	var hash [Size384]byte
+	ended.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Finish appends what Sum384 returns to output and ends the hash, which
 // costs less than AppendSum for one that is written to no more.
 func (h Hash384) Finish(output mut []byte) {
-	hash := h.state.finish()
-	output.Extend(hash[:Size384])
+	var hash [Size384]byte
+	h.state.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Reset makes it the hash of no bytes again.
@@ -231,15 +235,17 @@ func (h ref Hash512_256) Sum512_256() [Size256]byte {
 // else.
 func (h ref Hash512_256) AppendSum(output mut []byte) {
 	ended := h.state.Clone()
-	hash := ended.finish()
-	output.Extend(hash[:Size256])
+	var hash [Size256]byte
+	ended.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Finish appends what Sum512_256 returns to output and ends the hash, which
 // costs less than AppendSum for one that is written to no more.
 func (h Hash512_256) Finish(output mut []byte) {
-	hash := h.state.finish()
-	output.Extend(hash[:Size256])
+	var hash [Size256]byte
+	h.state.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Reset makes it the hash of no bytes again.
@@ -299,15 +305,17 @@ func (h ref Hash512_224) Sum512_224() [Size224]byte {
 // else.
 func (h ref Hash512_224) AppendSum(output mut []byte) {
 	ended := h.state.Clone()
-	hash := ended.finish()
-	output.Extend(hash[:Size224])
+	var hash [Size224]byte
+	ended.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Finish appends what Sum512_224 returns to output and ends the hash, which
 // costs less than AppendSum for one that is written to no more.
 func (h Hash512_224) Finish(output mut []byte) {
-	hash := h.state.finish()
-	output.Extend(hash[:Size224])
+	var hash [Size224]byte
+	h.state.finish(mut hash[:])
+	output.Extend(ref hash[:])
 }
 
 // Reset makes it the hash of no bytes again.
@@ -343,28 +351,36 @@ func New512_224() Hash512_224 {
 
 // Sum512 returns the SHA-512 of data.
 func Sum512(data ref []byte) [Size]byte {
-	hash := Hash512.New()
-	hash.state.write(data)
-	return hash.Sum512()
+	var hash [Size]byte
+	message := newState(ref initial512)
+	message.write(data)
+	message.finish(mut hash[:])
+	return hash
 }
 
 // Sum384 returns the SHA-384 of data.
 func Sum384(data ref []byte) [Size384]byte {
-	hash := Hash384.New()
-	hash.state.write(data)
-	return hash.Sum384()
+	var hash [Size384]byte
+	message := newState(ref initial384)
+	message.write(data)
+	message.finish(mut hash[:])
+	return hash
 }
 
 // Sum512_256 returns the SHA-512/256 of data.
 func Sum512_256(data ref []byte) [Size256]byte {
-	hash := Hash512_256.New()
-	hash.state.write(data)
-	return hash.Sum512_256()
+	var hash [Size256]byte
+	message := newState(ref initial512_256)
+	message.write(data)
+	message.finish(mut hash[:])
+	return hash
 }
 
 // Sum512_224 returns the SHA-512/224 of data.
 func Sum512_224(data ref []byte) [Size224]byte {
-	hash := Hash512_224.New()
-	hash.state.write(data)
-	return hash.Sum512_224()
+	var hash [Size224]byte
+	message := newState(ref initial512_224)
+	message.write(data)
+	message.finish(mut hash[:])
+	return hash
 }

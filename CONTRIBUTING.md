@@ -8,16 +8,20 @@ The work on `x` is planned in [this repository's issues](https://github.com/snel
 
 ## Setting up
 
-`x` is built and tested with the Snello release `SNELLO_VERSION` names in `.github/workflows/test.yml` and `release.yml`, installed as a developer installs it:
+`x` is developed with Snello's `main` branch, which has what `x` uses before a release does, and every pull request is tested with its newest commit. Build the compiler from source, which needs [Go](https://go.dev/dl/):
 
 ```
-curl -fsSL https://raw.githubusercontent.com/snello-lang/snello/main/release/install.sh | SNELLO_VERSION=v0.1.0 sh
+git clone https://github.com/snello-lang/snello
 git clone https://github.com/snello-lang/x
-cd x
-make test
+cd snello
+go build -o bin/snello ./cmd/snello
+cd ../x
+make test SNELLO="$PWD/../snello/bin/snello"
 ```
 
-A build needs `clang`, which `snello doctor` checks.
+Every command below takes `SNELLO` too, or finds the compiler as `snello` on the `PATH`. Pull and build Snello again when `x` does not build with the one you have: a compiler built from `main` carries the number of the last release, so its version does not tell an old one apart, and `snello version` shows the commit it was built from. A build needs `clang`, which `snello doctor` checks.
+
+A release of `x` is built and tested with a release of Snello, the one `SNELLO_VERSION` names in `.github/workflows/release.yml`.
 
 ## Testing a change
 

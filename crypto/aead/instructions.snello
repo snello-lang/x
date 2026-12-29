@@ -1,0 +1,182 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"simd"
+)
+
+// leastRounds is how many rounds AES has with its shortest key.
+const leastRounds = 10
+
+// roundKeyWords is how many words of 64 bits the keys of every round are.
+const roundKeyWords = (mostRounds + 1) * vectorWords
+
+// An instructedGCM is AES-GCM under a key of either length by the
+// processor's instructions, which aes and carryless prove it has. They
+// take the same time whatever is in them, and no branch is taken and no
+// address read by a secret.
+struct instructedGCM {
+	aes       simd.AES
+	carryless simd.CarrylessMultiply
+	rounds    int
+	keys      secret.Box<u64, roundKeyWords> // the key of each round
+	powers    secret.Box<u64, powerWords>    // of GHASH's key, as raise makes them
+}
+
+// encrypt encrypts data where it is and returns the tag, SP 800-38D
+// section 7.1.
+func (g ref instructedGCM) encrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte) [TagSize]byte {
+	var blocks = newCounter(nonce)
+	first := g.encryptBlock(blocks.Next())
+	at, eights := g.cryptEights(mut blocks, data, g.hash(simd.Vector<u64, 2>.Splat(0), additional), false)
+	g.mask(mut blocks, mut data[at:])
+	return g.tag(first, g.hash(eights, data[at:]), len(additional), len(data))
+}
+
+// decrypt decrypts data where it is when tag is right, section 7.2. The
+// message is hashed and decrypted in one pass, and encrypted again when
+// the tag is wrong, before anything of it is given: data is then as it
+// was.
+func (g ref instructedGCM) decrypt(nonce ref [NonceSize]byte, data mut []byte, additional ref []byte, tag ref []byte) bool {
+	var blocks = newCounter(nonce)
+	first := g.encryptBlock(blocks.Next())
+	at, eights := g.cryptEights(mut blocks, data, g.hash(simd.Vector<u64, 2>.Splat(0), additional), true)
+	expected := g.tag(first, g.hash(eights, data[at:]), len(additional), len(data))
+	if !subtle.EqualBytes(ref expected[:], tag).Declassify() {
+		var again = newCounter(nonce)
+		_ = again.Next() // the tag's
+		g.mask(mut again, mut data[:at])
+		return false
+	}
+
+	g.mask(mut blocks, mut data[at:])
+	return true
+}
+
+// hash returns the GHASH of data after what sum is the GHASH of.
+func (g ref instructedGCM) hash(sum simd.Vector<u64, 2>, data ref []byte) simd.Vector<u64, 2> {
+	return hashBlocks(g.carryless, g.powers.Expose(), sum, data)
+}
+
+// mask exclusive-ors data with the key stream of blocks, a block at a
+// time: what cryptEights leaves.
+func (g ref instructedGCM) mask(blocks mut counter, data mut []byte) {
+	var at = 0
+	for ; at+aesBlock <= len(data); at += aesBlock {
+		block := mut data[at : at+aesBlock]
+		_ = g.encryptBlock(blocks.Next()).Xor(blockAt(block, 0)).Store(block, 0)
+	}
+
+	if at < len(data) {
+		last := g.encryptBlock(blocks.Next()).ToArray()
+		for i := 0; at+i < len(data); i++ {
+			data[at+i] ^= last[i]
+		}
+	}
+}
+
+// encryptBlock returns a block encrypted.
+func (g ref instructedGCM) encryptBlock(block simd.Vector<u8, 16>) simd.Vector<u8, 16> {
+	keys := g.keys.Expose()
+	var state = block.Xor(keyAt(keys, 0))
+	for round := 1; round < g.rounds; round++ {
+		state = g.aes.EncryptRound(state, keyAt(keys, round))
+	}
+
+	return g.aes.EncryptLastRound(state, keyAt(keys, g.rounds))
+}
+
+// encryptRounds puts eight blocks through each round but the last. The
+// rounds are written out, not looped over, so that the blocks stay in
+// registers.
+func (g ref instructedGCM) encryptRounds(states mut [parallel]simd.Vector<u8, 16>, keys ref [roundKeyWords]u64) {
+	whiten(states, keys)
+	encryptRound(g.aes, states, keyAt(keys, 1))
+	encryptRound(g.aes, states, keyAt(keys, 2))
+	encryptRound(g.aes, states, keyAt(keys, 3))
+	encryptRound(g.aes, states, keyAt(keys, 4))
+	encryptRound(g.aes, states, keyAt(keys, 5))
+	encryptRound(g.aes, states, keyAt(keys, 6))
+	encryptRound(g.aes, states, keyAt(keys, 7))
+	encryptRound(g.aes, states, keyAt(keys, 8))
+	encryptRound(g.aes, states, keyAt(keys, 9))
+	g.longKeyRounds(states, keys)
+}
+
+// longKeyRounds puts eight blocks through the four rounds more that a key
+// of 32 bytes has.
+func (g ref instructedGCM) longKeyRounds(states mut [parallel]simd.Vector<u8, 16>, keys ref [roundKeyWords]u64) {
+	if g.rounds > leastRounds {
+		encryptRound(g.aes, states, keyAt(keys, 10))
+		encryptRound(g.aes, states, keyAt(keys, 11))
+		encryptRound(g.aes, states, keyAt(keys, 12))
+		encryptRound(g.aes, states, keyAt(keys, 13))
+	}
+}
+
+// lastRound puts eight blocks through the last round, whose key is given,
+// exclusive-ors data with them, and leaves in states the encrypted message,
+// which is hashed: what data was when opening it, and else what it now is.
+func (g ref instructedGCM) lastRound(states mut [parallel]simd.Vector<u8, 16>, key simd.Vector<u8, 16>, data mut []byte, opening bool) {
+	var before = [parallel]simd.Vector<u8, 16>{}
+	for i := 0; i < parallel; i++ {
+		before[i] = blockAt(data, i)
+		states[i] = g.aes.EncryptLastRound(states[i], key.Xor(before[i]))
+		_ = states[i].Store(data, i*aesBlock)
+	}
+
+	if opening {
+		*states = before
+	}
+}
+
+// tag returns the tag: sum, the GHASH of the associated data and the
+// message, with the block of how many bits each is, encrypted with first,
+// the first block of the key stream.
+func (g ref instructedGCM) tag(first simd.Vector<u8, 16>, sum simd.Vector<u64, 2>, additional int, message int) [TagSize]byte {
+	lengths := simd.Vector<u64, 2>.FromArray([2]u64{u64(message) * 8, u64(additional) * 8})
+	whole := timesKey(g.carryless, g.powers.Expose(), sum.Xor(lengths))
+	return reversed(whole.As<u8, 16>()).As<u8, 16>().Xor(first).ToArray()
+}
+
+// newInstructedGCM returns AES-GCM under key, of 16 or 32 bytes. GHASH's
+// key is AES of a block of zeros.
+func newInstructedGCM(aes simd.AES, carryless simd.CarrylessMultiply, key ref []byte) instructedGCM {
+	var words [4 * (mostRounds + 1)]u32
+	rounds := expandKey(mut words, key, Some(aes))
+	var keys = secret.New<u64, roundKeyWords>()
+	for i := 0; i < roundKeyWords; i++ {
+		keys.ExposeMut()[i] = u64(words[2*i]) | u64(words[2*i+1])<<32
+	}
+
+	secret.Zeroize(mut words[:])
+	var g = instructedGCM{aes: aes, carryless: carryless, rounds: rounds, keys: keys, powers: secret.New<u64, powerWords>()}
+	hashKey := reversed(g.encryptBlock(simd.Vector<u8, 16>.Splat(0)))
+	raise(carryless, g.powers.ExposeMut(), hashKey)
+	return g
+}
+
+// whiten adds the first key to eight blocks, before their rounds.
+func whiten(states mut [parallel]simd.Vector<u8, 16>, keys ref [roundKeyWords]u64) {
+	key := keyAt(keys, 0)
+	for i := 0; i < parallel; i++ {
+		states[i] = states[i].Xor(key)
+	}
+}
+
+// encryptRound puts eight blocks through the round of key.
+func encryptRound(aes simd.AES, states mut [parallel]simd.Vector<u8, 16>, key simd.Vector<u8, 16>) {
+	for i := 0; i < parallel; i++ {
+		states[i] = aes.EncryptRound(states[i], key)
+	}
+}
+
+// keyAt returns the key of a round.
+func keyAt(keys ref [roundKeyWords]u64, round int) simd.Vector<u8, 16> {
+	return pairAt(ref keys[:], round).As<u8, 16>()
+}

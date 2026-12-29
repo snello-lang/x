@@ -23,9 +23,9 @@
 // secret. A password is no key: x/crypto/argon2 makes one of it.
 //
 // ChaCha20Poly1305 is the one to choose where nothing names another:
-// it is quick on every processor. AES-GCM is for what names it, and is
-// slower here by several times, since Snello has no way yet to use the
-// processor's instructions for it.
+// it is quick on every processor. AES-GCM is for what names it: quicker
+// still on a processor with instructions for it, and several times slower
+// on one without.
 //
 // A nonce is never used twice under one key. Two messages that share
 // one tell what they differ in, and let others seal messages of their
@@ -140,8 +140,8 @@ trait AEAD: Send {
 
 	// OpenWithNonce appends to output the message SealWithNonce sealed with
 	// the same nonce. For anything else it returns Authentication, and
-	// output is as it was: nothing is decrypted before the tag is known to
-	// be right.
+	// output is as it was: nothing of the message is given before the tag is
+	// known to be right.
 	func (c ref Self) OpenWithNonce(output mut []byte, nonce ref [NonceSize]byte, sealed ref []byte, additional ref []byte) Result<(), Error> {
 		if len(sealed) < TagSize || len(sealed)-TagSize > c.mostBytes() {
 			return Err(Authentication)

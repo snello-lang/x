@@ -1,0 +1,47 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"expect"
+	"simd"
+)
+
+// Eight gives the blocks Next does, the last byte of whose count, and the
+// one before it, are carried out of at each place among the eight.
+func TestCounter() {
+	nonce := [NonceSize]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	for _, near := range []int{1, 0x100, 0x10000} {
+		for before := 0; before <= parallel+1; before++ {
+			var one = newCounter(ref nonce)
+			for i := 1; i < near-before; i++ {
+				_ = one.Next()
+			}
+
+			var eight = one
+			for turn := 0; turn < 2; turn++ {
+				blocks := eight.Eight()
+				for i := 0; i < parallel; i++ {
+					expectSameBlock(blocks[i], one.Next())
+				}
+			}
+
+			expectSameBlock(eight.Next(), one.Next())
+		}
+	}
+}
+
+// A block is the nonce and its count, the most significant byte first.
+func TestCounterBlock() {
+	var blocks = newCounter(ref [NonceSize]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+	expectSameBlock(blocks.Next(), simd.Vector<u8, 16>.FromArray([aesBlock]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 1}))
+	expectSameBlock(blocks.block(0x01020304).As<u8, 16>(), simd.Vector<u8, 16>.FromArray([aesBlock]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4}))
+}
+
+// expectSameBlock checks that a block is the one wanted.
+func expectSameBlock(got simd.Vector<u8, 16>, want simd.Vector<u8, 16>) {
+	bytes, wanted := got.ToArray(), want.ToArray()
+	expect.EqualSlice(ref bytes[:], ref wanted[:])
+}

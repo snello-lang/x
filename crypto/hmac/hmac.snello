@@ -77,13 +77,17 @@ func (h ref HMAC<D>) Sum() []byte {
 
 // AppendSum appends what Sum returns to output, and changes nothing else.
 func (h ref HMAC<D>) AppendSum(output mut []byte) {
-	finish(h.inner.Clone(), h.outer.Clone(), output)
+	start := len(*output)
+	h.inner.AppendSum(output)
+	finish(h.outer.Clone(), output, start)
 }
 
 // Finish appends what Sum returns to output and ends the code, which
 // costs less than AppendSum for one that is written to no more.
 func (h HMAC<D>) Finish(output mut []byte) {
-	finish(h.inner, h.outer, output)
+	start := len(*output)
+	h.inner.Finish(output)
+	finish(h.outer, output, start)
 }
 
 // Verify reports whether code is the whole code of the bytes written so
@@ -151,12 +155,11 @@ func Verify<D: digest.Digest>(key ref []byte, message ref []byte, code ref []byt
 	return expected.Verify(code)
 }
 
-// finish ends both hashes and appends the code to output: the outer hash
-// of the key and of what the inner hash makes of the key and the message,
-// RFC 2104 section 2.
-func finish<D: digest.Digest>(inner D, outer D, output mut []byte) {
-	start := len(*output)
-	inner.Finish(output)
+// finish makes the code of the inner hash, which is what output has from
+// start on, and leaves the code there in its place: the outer hash of the
+// key and of what the inner one made of the key and the message, RFC 2104
+// section 2.
+func finish<D: digest.Digest>(outer D, output mut []byte, start int) {
 	outer.Write(output[start:]).Ok()
 	output.Truncate(start) // the code, as long, is written over the inner hash
 	outer.Finish(output)

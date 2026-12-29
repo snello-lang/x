@@ -1,0 +1,31 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "expect"
+
+// McGrew and Viega's cases for both key lengths, by the code for a
+// processor without the instructions, whatever this one has.
+func TestBitslicedGCM() {
+	expectBitsliced("feffe9928665731c6d6a8f9467308308", "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091", "5bc94fbc3221a5db94fae95ae7121a47")
+	expectBitsliced("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662", "76fc6ece0f4e1768cddf8853bb2d551b")
+}
+
+// expectBitsliced seals the cases' message under key, and opens it.
+func expectBitsliced(key ref string, encrypted ref string, tag ref string) {
+	nonce := [NonceSize]byte{0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88}
+	message := fromHex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+	additional := fromHex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+	var cipher gcm = Bitsliced(newBitslicedGCM(ref fromHex(key))) // as the ciphers hold it
+	data := message.Clone()
+	got := cipher.encrypt(ref nonce, mut data, ref additional)
+	expectHex(ref data, encrypted)
+	expectHex(ref got[:], tag)
+	wrong := [TagSize]byte{}
+	expect.False(cipher.decrypt(ref nonce, mut data, ref additional, ref wrong[:]))
+	expectHex(ref data, encrypted)
+	expect.True(cipher.decrypt(ref nonce, mut data, ref additional, ref got[:]))
+	expect.EqualSlice(ref data, ref message)
+}

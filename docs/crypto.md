@@ -58,7 +58,7 @@ opened := cipher.Open(ref sealed, "order 7".Bytes())?
 
 - **Encryption is authenticated or it is not offered.** There is no block cipher, no mode and no bare key stream in the API: a message that was changed does not open, and a program cannot leave that out.
 - **`Seal` makes the nonce** at random, as SP 800-38D section 8.2.2 allows, and puts it before the message, the form of Go's `NewGCMWithRandomNonce` and of CryptoKit's `combined`. `SealWithNonce` takes the program's, for a protocol that counts its messages, and its documentation says what using one twice gives away. How long a message may be is each standard's limit, and a longer one is refused. How many messages one key may seal with random nonces is SP 800-38D's limit for GCM, and is held to for ChaCha20-Poly1305 too, whose nonce is as long: only a program can count them, so it is written down.
-- **One failure for every message that does not open,** `Authentication`, with no reason given, since the reason helps one who tries. Nothing is decrypted before the tag is known to be right, and the output is as it was: a program cannot use what was not checked.
+- **One failure for every message that does not open,** `Authentication`, with no reason given, since the reason helps one who tries. Nothing of a message is given before the tag is known to be right, and the output is as it was: a program cannot use what was not checked. AES-GCM by the processor's instructions hashes and decrypts in one pass, as SP 800-38D allows, and when the tag is wrong encrypts again what it decrypted before it answers; the others decrypt nothing before then.
 - **A nonce is an array,** `[12]byte`, so one of another length does not compile. A key is a slice, as HKDF and a key agreement give, and its length is checked once, in `New`.
 - **`aead.AEAD`** is the trait the three are used by where the cipher is chosen as the program runs or by a type parameter, named as RFC 5116 names them. Its steps inside are unexported, so no other package adds a cipher to it.
 - **A cipher is not copied:** it has no `Clone`, tasks share one under an `Arc`, and it prints without its key.
@@ -86,9 +86,9 @@ opened := cipher.Open(ref sealed, "order 7".Bytes())?
 
 ## Secrets
 
-- **Constant time.** No hash, no code and no key derivation but those of passwords takes a branch or reads an address by a byte of what it is given: they are additions, rotations and bitwise operations, their constants read by the round's number. CI checks it on every change, through the machine code of a release build on x86-64 and arm64, with the key, the password and the message marked as undefined memory under valgrind's memcheck (ctgrind's method): SHA-256, SHA-512, HMAC with a short and a long key, `Verify`, PBKDF2, SHA-1, MD5, SHA-3, SHAKE256, BLAKE2b with a key and its `Verify`, and HKDF reported nothing, and a branch on a byte of the key, beside them, was reported. How long a message, a key or a password is, is not hidden. Some arm64 processors take less time to add some numbers than others; `subtle.WithDataIndependentTiming`, around a program's own work on a secret, asks them not to, and costs too much to ask for each short code.
+- **Constant time.** No hash, no code and no key derivation but those of passwords takes a branch or reads an address by a byte of what it is given: they are additions, rotations and bitwise operations, their constants read by the round's number, and, for SHA-2 and SHA-3, the processor's own instructions where it has them, which take the same time whatever is in them. CI checks it on every change, through the machine code of a release build on x86-64 and arm64, with the key, the password and the message marked as undefined memory under valgrind's memcheck (ctgrind's method): SHA-256, SHA-512, HMAC with a short and a long key, `Verify`, PBKDF2, SHA-1, MD5, SHA-3, SHAKE256, BLAKE2b with a key and its `Verify`, and HKDF reported nothing, and a branch on a byte of the key, beside them, was reported. On arm64 both ways of SHA-256, SHA-512 and AES-GCM are run so, by the instructions and with them hidden from the program, which is asked each time what it finds; on x86-64 SHA-256 without them alone and AES-GCM with them alone, since those for AES are what valgrind has of that processor's. SHA-3 by the instructions, which is for macOS alone, is not run so: its time was measured. How long a message, a key or a password is, is not hidden. Some arm64 processors take less time to add some numbers than others; `subtle.WithDataIndependentTiming`, around a program's own work on a secret, asks them not to, and costs too much to ask for each short code.
 - **Where a password chooses the memory read,** one who shares the processor's cache may learn of it: in scrypt, in Argon2id after the first half of its first pass, as RFC 9106 has it, so that a guess may be told wrong there however many passes there are, and in bcrypt, whose tables are read by the password's own bytes. The algorithms are so, and each package says so.
-- **Encryption reads no table by a secret.** ChaCha20 and Poly1305 need none. AES is bitsliced, eight blocks at once with the S-box as a circuit of 115 operations on bits, and GHASH multiplies by the processor's multiplication with the carries masked out, so it is constant-time where that multiplication is, as it is on the processors Snello builds for with their data-independent timing on. The usual AES without the processor's instructions looks bytes up in a table, which tells one who shares the cache of the key, Go's own code among them. Under memcheck, with the key, the message and the associated data marked, sealing reported nothing for any of the three, and opening one branch: whether the tag was right, which `Open` answers.
+- **Encryption reads no table by a secret.** ChaCha20 and Poly1305 need none. AES and GHASH are the processor's own instructions where it has them, which take the same time whatever is in them. Where it has not, AES is bitsliced, eight blocks at once with the S-box as a circuit of 115 operations on bits, and GHASH multiplies by the processor's multiplication with the carries masked out, so it is constant-time where that multiplication is, as it is on the processors Snello builds for with their data-independent timing on. The usual AES without the processor's instructions looks bytes up in a table, which tells one who shares the cache of the key, Go's own code among them. Under memcheck, with the key, the message and the associated data marked, sealing reported nothing for any of the three, and opening one branch: whether the tag was right, which `Open` answers.
 - **Wiped.** A cipher's key is in a `secret.Box` and is wiped as it is dropped; what `New`, a seal or an opening leaves on the stack is wiped where a program calls them in `secret.Do`. A hash's state is wiped as it is dropped, the key as HMAC pads it, and the code `Verify` expected. The password functions run in `secret.Do`, which wipes the stack and the registers after them, those of Argon2id's tasks too, and the memory they filled is wiped. What HMAC and a hash leave on the stack is wiped where a program calls them in `secret.Do`, which costs about a microsecond, more than a short code does.
 
 ## Memory safety
@@ -104,7 +104,7 @@ Nothing here is outside the rules of any Snello package: every index is checked,
 - **A text form for a kept password,** `$argon2id$v=19$…`: no standard defines it. The salt, the parameters and the key are the program's to keep.
 - **XChaCha20-Poly1305,** whose longer nonce is safer at random and which no standards body has published; **AES-GCM-SIV** (RFC 8452), which forgives a nonce used twice: added when a program or a protocol asks. **AES-CBC, CTR and ECB:** not authenticated.
 - **BLAKE2s, BLAKE3, KMAC, cSHAKE:** added when a program or a protocol asks.
-- **The processor's instructions for AES, GHASH, SHA-1, SHA-2 and SHA-3.** Snello has no way to use them yet (snello-lang/snello#305). The measurements say what that costs.
+- **The processor's instructions for SHA-1.** The other hashes with instructions, AES and GHASH have theirs, by the standard library's `simd`. The measurements say what it costs. `simd` has those for SHA-512 and SHA-3 on arm64 alone, and SHA-3's are used on macOS alone: Apple's processors do them four at a time, and most arm64 servers one, where by a model of them (llvm-mca, of Neoverse N2, V1 and V2) a hash would take twice as long as without them. None is known to gain.
 - **A validation under FIPS 140-3.** The functions follow the standards, and no laboratory has tested them. They have had no independent audit.
 
 ## How it is tested
@@ -112,11 +112,12 @@ Nothing here is outside the rules of any Snello package: every index is checked,
 - **The standards' vectors:** FIPS 180-4's examples for each hash, the empty message and a million letters; every case of RFC 4231 for four hashes; RFC 7914's for PBKDF2 and, but for the one that takes a gibibyte, for scrypt; RFC 5869's three for HKDF with SHA-256; RFC 9106's for Argon2id; RFC 1321's test suite for MD5; FIPS 202's and RFC 7693's examples; RFC 8439's for ChaCha20, for Poly1305 about its modulus and for both as an AEAD; FIPS 197's for AES-128 and AES-256, in each of the eight places; McGrew and Viega's for GCM; and RFC 9562's for a UUID of a name.
 - **Another implementation's answers,** OpenSSL's, Python's `hashlib`'s and, for bcrypt, the system's `crypt`'s, for messages of every length from none to past two blocks, HMAC's keys of every length to past two, over each hash it takes, derived keys of every length to past three hashes, and 40 sets of parameters each for scrypt and Argon2id, where padding and indexing go wrong.
 - **Encryption,** against OpenSSL: messages of every length from none to past two batches of the key stream, each with its own key, nonce and associated data, for each cipher, and messages of 70,001 and 17,000,003 bytes, whose counters go past their first byte and their second. A message with any one bit changed, of it, the nonce or the associated data, cut short at any length, or under another key, does not open, and leaves the output as it was. The S-box's circuit is checked for all 256 bytes against its definition, and one carry of Poly1305 that random messages all but never have, by a message made to have it.
+- **Both ways of SHA-256 and SHA-512,** by the processor's instructions and without, are run on one processor and held to each other, over messages of none to 20 blocks, and **both ways of SHA-3** over one to five, of the size of each function. **Both ways of AES-GCM** are too, over every length to past two runs of eight blocks and one of 1.1 MB, under keys of both lengths, and a wrong tag leaves what was given as it was.
 - **Numbers out of range,** the first past RFC 8018's limit and the largest there is among them, are refused before memory is taken.
 - **Wycheproof's vectors,** which hold what implementations have failed on: every case our interface can express, 2,671 of them, for the ciphers, HMAC over ten hashes, HKDF and PBKDF2, with those that are invalid refused. The cases left out are nonces of another length than 12 bytes, which do not compile, keys of 24 bytes, which are refused, and functions over SHA-1.
 - **NIST's ACVP cases,** those its validation program asks: HMAC over ten hashes, 150 each; PBKDF2 over SHA-224, 50; and AES-128-GCM, 30, all of an empty message, since the rest of its file has nonces and tags of other lengths. Its files for SHA-2 and SHA-3 are 26 MB and left out: HMAC's cases run those hashes. Running them is no validation.
 - **From outside, on every change** (`.github/ci/crypto`, and `make test-crypto`): random questions about every function, new in each run and favouring the ends of blocks, held to the answers of OpenSSL, Python and the system's `crypt`; every function but the three whose memory the password chooses run under valgrind; and the program's whole memory searched for the key, and for the forms HMAC, ChaCha20 and AES keep it in, after each function ended in `secret.Do`, where none of it is found. Each check is held to find what is planted for it.
-- **The time taken,** by dudect's method, on a quiet machine and not in CI (`make test-crypto CHECKS=timing`): over 200,000 measurements of each on an Apple M1, no function but the three told a fixed secret from random ones, the largest t 1.7 where 10 is a leak, and a comparison that stops early, beside them, gave 176.
+- **The time taken,** by dudect's method, on a quiet machine and not in CI (`make test-crypto CHECKS=timing`): over 200,000 measurements of each on an Apple M1, no function but the three told a fixed secret from random ones, the largest t 2.0 where 10 is a leak, and a comparison that stops early, beside them, gave 197. SHA-512 and SHA-3 by the instructions were measured so on macOS, with a largest t of 1.6.
 - **`Verify`** refuses a code with any one bit changed, of any other length, under another key and of another message.
 - **The PostgreSQL driver** logs in by SCRAM-SHA-256 with these packages, against PostgreSQL itself.
 
@@ -124,24 +125,21 @@ The constants are made from their definitions, the roots of the first primes, th
 
 ## Measurements
 
-On an Apple M1, in Docker's Linux on arm64, clang 19.1.7 and Go 1.27.2 (`crypto/bench`). Go is measured twice: with `-tags purego`, its own code and no instruction for SHA-2, as here; and as it comes, with them.
+On an Apple M1, in Docker's Linux on arm64, clang 19.1.7 and Go 1.27.2 (`crypto/bench`). Go is measured twice: with `-tags purego`, its own code and none of the processor's instructions; and as it comes, with them. Here SHA-256, SHA-512, and what is built on them, have them, and the others of this table do not.
 
 | | x/crypto | Go, no instructions | Go, with them |
 |---|---|---|---|
-| SHA-256 of 32 bytes | 270 ns | 257 ns | 133 ns |
-| SHA-256 of 8 KiB | 28.3 µs | 26.1 µs | 3.6 µs |
-| SHA-512 of 32 bytes | 334 ns | 382 ns | 249 ns |
-| SHA-512 of 8 KiB | 16.5 µs | 18.0 µs | 6.1 µs |
-| HMAC-SHA-256 of 32 bytes | 1.32 µs, 2 allocations | 1.11 µs, 6 | 0.58 µs, 6 |
-| PBKDF2-HMAC-SHA-256, 4,096 iterations | 3.07 ms | 2.19 ms | 1.14 ms |
-| SHA3-256 of 8 KiB | 14.7 µs | 20.4 µs | 23.7 µs |
-| SHA-1 of 8 KiB | 16.5 µs | 19.4 µs | 3.4 µs |
-| MD5 of 8 KiB | 15.8 µs | 18.9 µs | 12.4 µs |
+| SHA-256 of 32 bytes | 61 ns | 259 ns | 133 ns |
+| SHA-256 of 8 KiB | 3.4 µs | 26.3 µs | 3.6 µs |
+| SHA-512 of 32 bytes | 141 ns | 382 ns | 249 ns |
+| SHA-512 of 8 KiB | 5.9 µs | 18.3 µs | 6.0 µs |
+| HMAC-SHA-256 of 32 bytes | 0.56 µs, 2 allocations | 1.10 µs, 6 | 0.58 µs, 6 |
+| PBKDF2-HMAC-SHA-256, 4,096 iterations | 0.89 ms | 2.21 ms | 1.15 ms |
+| SHA3-256 of 8 KiB | 13.4 µs | 20.8 µs | 24.1 µs |
+| SHA-1 of 8 KiB | 14.3 µs | 19.5 µs | 3.4 µs |
+| MD5 of 8 KiB | 12.5 µs | 19.0 µs | 12.6 µs, assembly |
 | ChaCha20-Poly1305 of 32 bytes, sealed | 0.26 µs | 0.32 µs | 0.32 µs, assembly |
 | ChaCha20-Poly1305 of 8 KiB, sealed | 10.7 µs | 15.9 µs | 10.8 µs, assembly |
-| AES-128-GCM of 32 bytes, sealed | 0.40 µs | 0.69 µs, reading tables | 0.18 µs |
-| AES-128-GCM of 8 KiB, sealed | 32 µs | 84 µs, reading tables | 4.6 µs |
-| AES-256-GCM of 8 KiB, sealed | 37 µs | 93 µs, reading tables | 4.9 µs |
 
 Go's ChaCha20-Poly1305 is `golang.org/x/crypto`'s, the copy its standard library carries. What Go does not have, and that cipher again, is measured beside OpenSSL 3.5.10 and, for bcrypt, the system's `crypt`, both C, OpenSSL's with assembly for some:
 
@@ -154,9 +152,29 @@ Go's ChaCha20-Poly1305 is `golang.org/x/crypto`'s, the copy its standard library
 | scrypt, N 131,072, R 8, P 1 | 419 ms | 386 ms |
 | bcrypt, cost 10 | 53 ms | 55 ms |
 
-**Behind:** everything where Go uses the processor's instructions, SHA-256 of a long message the most, eight times, and AES-GCM by seven; and, with none, SHA-256 by 5 to 9%, HMAC by 19% and PBKDF2 by 40%, which make and wipe copies of the hash's state for each code beside the hashing. SHA-512, SHA-1 and MD5 are ahead of Go's own code, and SHA-3 ahead of both. ChaCha20-Poly1305 is level with Go's assembly, and AES-GCM is 2.6 times as quick as Go's own code, which reads tables by the key. Beside C, ChaCha20-Poly1305 takes 1.8 times as long as OpenSSL's assembly, and BLAKE2b is behind by 10%, scrypt by 9% and one lane of Argon2id by 7%. A password kept by 600,000 iterations takes about 0.45 s here and 0.17 s in Go. The instructions close most of this.
+AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go 1.27.5, since AES-GCM of a long message takes about four times as long in Docker's virtual machine there, here and in Go, and the instructions for SHA-3 are used on macOS alone, here and in Go:
 
-**What building it changed.** ChaCha20 turns words by 16 and 8 bits with a shuffle, Poly1305 brings the part of its product past bit 128 down at once, and both hash values stay in registers over a message, which took ChaCha20-Poly1305 of 8 KiB from 13.1 µs to 10.7. SHA-1's schedule was moved beside its rounds too, from 29 µs to 16.5; scrypt reads a block and the one it is combined with at once; and Argon2id multiplies as 32 bits by 32, which took a lane from 246 ms to 206. The message schedule, made whole before the rounds at first, is made beside them, which took SHA-256 of 8 KiB from 40 µs to 28.7; eight rounds are written at a time; and `Finish` was added for what HMAC ends and reads no more.
+| | x/crypto | Go, no instructions | Go, with them |
+|---|---|---|---|
+| AES-128-GCM of 32 bytes, sealed | 45 ns | 798 ns, reading tables | 72 ns |
+| AES-128-GCM of 32 bytes, opened | 37 ns | 684 ns, reading tables | 76 ns |
+| AES-128-GCM of 8 KiB, sealed | 1.24 µs | 84 µs, reading tables | 1.29 µs |
+| AES-128-GCM of 8 KiB, opened | 1.14 µs | 84 µs, reading tables | 1.17 µs |
+| AES-256-GCM of 32 bytes, sealed | 58 ns | 746 ns, reading tables | 72 ns |
+| AES-256-GCM of 32 bytes, opened | 45 ns | 757 ns, reading tables | 77 ns |
+| AES-256-GCM of 8 KiB, sealed | 1.49 µs | 92 µs, reading tables | 1.57 µs |
+| AES-256-GCM of 8 KiB, opened | 1.41 µs | 93 µs, reading tables | 1.41 µs |
+| SHA3-256 of 8 KiB | 9.9 µs | 20.6 µs | 9.7 µs |
+
+**AES-GCM** is ahead of Go's assembly on each row, and level where a long message is opened under a key of 32 bytes. In that virtual machine it is ahead on the short messages and behind on the long, 5.8 µs to 4.6 for 8 KiB sealed. Why both are so much slower there is not known: the instructions for AES alone run there at close to their full speed. Without the instructions, there, it takes 0.40 µs for 32 bytes and 31 µs for 8 KiB.
+
+**SHA-256** is ahead of Go's assembly on each row, both by the processor's instructions. Without them, on the same processor, it takes 224 ns for 32 bytes and 26.5 µs for 8 KiB, HMAC 1.18 µs and PBKDF2 2.25 ms: within 2% of Go's own code, and ahead of it on the short message, but for HMAC, behind by 7%. A password kept by 600,000 iterations takes about 0.13 s here and 0.17 s in Go.
+
+**SHA-512** is ahead of Go's assembly on both rows, by the instructions. Without them it takes 276 ns for 32 bytes and 16.7 µs for 8 KiB, ahead of Go's own code. **SHA-3** is ahead on Linux, where Go's assembly is behind its own code, and level on macOS: 1% ahead on a short message and 2 to 3% behind on a long one.
+
+**Behind:** SHA-1, by four times, since Go uses the processor's instructions for it and this does not yet; it is ahead of Go's own code. MD5 and ChaCha20-Poly1305 are level with Go's assembly, and AES-GCM without the instructions is 2.7 times as quick as Go's own code, which reads tables by the key. Beside C, ChaCha20-Poly1305 takes 1.8 times as long as OpenSSL's assembly, and BLAKE2b is behind by 10%, scrypt by 9% and one lane of Argon2id by 7%.
+
+**What building it changed.** ChaCha20 turns words by 16 and 8 bits with a shuffle, Poly1305 brings the part of its product past bit 128 down at once, and both hash values stay in registers over a message, which took ChaCha20-Poly1305 of 8 KiB from 13.1 µs to 10.7. SHA-1's schedule was moved beside its rounds too, from 29 µs to 16.5 then; MD5's second round adds the two halves of its function apart, so that only one waits for the step before, which took 8 KiB from 13.1 µs to 12.5; scrypt reads a block and the one it is combined with at once; and Argon2id multiplies as 32 bits by 32, which took a lane from 246 ms to 206. The message schedule, made whole before the rounds at first, is made beside them, which took SHA-256 of 8 KiB from 40 µs to 28.7; eight rounds are written at a time; and `Finish` was added for what HMAC ends and reads no more. The instructions took SHA-256 of 8 KiB from 26.5 µs to 3.4, and left the work around a block as most of a short hash: a message is padded by one copy and its hash written a word at a time, HMAC reads its inner hash in place, and PBKDF2 mixes a whole code at once, which made a short hash, HMAC and PBKDF2 quicker without them too. AES-GCM by the instructions keeps eight blocks in registers, its rounds written out; a loop for each processor hashes them, after the rounds on arm64 and between them on x86-64, where the multiplication would else wait. What was learnt from SHA-256 was done for SHA-512 at once, and its instructions took 8 KiB from 16.7 µs to 5.9. SHA-3 mixes in whole blocks, and by the instructions keeps the state in registers over a message, its rotations in the order that each frees the register the next one needs, which took 8 KiB on macOS from 15.4 µs to 9.9; by the plain code, on Linux, whole blocks alone took off 4 to 10%, and a message written eight bytes at a time takes 2% longer.
 
 ## References
 

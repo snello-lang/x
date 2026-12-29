@@ -4,7 +4,10 @@
 
 package sha512
 
-import "math/bits"
+import (
+	"math/bits"
+	"simd"
+)
 
 // rounds is how many rounds each block goes through, each with a word of
 // the message schedule and a constant of its own.
@@ -19,15 +22,24 @@ const blockWords = 16
 // are written out eight at a time, with the names moved and not the words.
 const stateWords = 8
 
-// compress hashes the blocks of data into hash, the hash value so far,
-// as FIPS 180-4 section 6.4.2 has each hashed: a message schedule is
-// made of the block, and the rounds mix its words and the constants
+// compress hashes the blocks of data into hash, the hash value so far, by
+// the processor's instructions for SHA-512 where it has them. What is past
+// the last whole block of data is not read.
+func compress(hash mut [stateWords]u64, data ref []byte) {
+	match simd.SHA512.Detect() {
+		Some(sha) => compressByInstructions(sha, hash, data),
+		None => compressPlain(hash, data),
+	}
+}
+
+// compressPlain is compress for a processor without the instructions. Each
+// block is hashed as FIPS 180-4 section 6.4.2 has it: a message schedule
+// is made of the block, and the rounds mix its words and the constants
 // into the eight words of the hash value, to which the result is added.
-// What is past the last whole block of data is not read.
 //
 // It takes no branch and reads no address that depends on a byte of
 // data, which may be a secret.
-func compress(hash mut [8]u64, data ref []byte) {
+func compressPlain(hash mut [stateWords]u64, data ref []byte) {
 	var schedule [rounds]u64
 	for start := 0; start+BlockSize <= len(data); start += BlockSize {
 		block := data[start : start+BlockSize]

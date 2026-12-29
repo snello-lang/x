@@ -1,0 +1,14 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import "simd"
+
+// detect returns no proof of the processor's instructions for SHA-3, though
+// it may have them: many processors take longer by them than by the plain
+// code, and none that Windows runs on is known to gain.
+func detect() simd.SHA3? {
+	return None
+}

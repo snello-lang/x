@@ -1,0 +1,14 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha3
+
+import "simd"
+
+// detect returns the proof of the processor's instructions for SHA-3 where
+// it has them and they hash faster than the plain code: Apple's processors
+// do them four at a time, and take a third off a hash.
+func detect() simd.SHA3? {
+	return simd.SHA3.Detect()
+}

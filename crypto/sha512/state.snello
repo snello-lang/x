@@ -4,7 +4,11 @@
 
 package sha512
 
-import "crypto/secret"
+import (
+	"crypto/secret"
+	"encoding/binary"
+	"math/bits"
+)
 
 // wordBytes is how many bytes a word of the hash is.
 const wordBytes = 8
@@ -17,9 +21,12 @@ const lengthBytes = 16
 // then zeros.
 const paddingStart byte = 0x80
 
-// byteBits is how many bits a byte is, by which a word is shifted to
-// write it a byte at a time.
+// byteBits is how many bits a byte is: a message's length is written in
+// bits.
 const byteBits = 8
+
+// zeros is what a message is padded with after paddingStart.
+var zeros = [BlockSize]byte{}
 
 // A state is SHA-512's over the bytes written so far, whichever of the
 // package's hashes they are for: they differ in the words it starts with
@@ -66,7 +73,10 @@ func (s mut state) write(data ref []byte) {
 	}
 
 	whole := from + (len(data)-from)/BlockSize*BlockSize
-	compress(mut s.words, data[from:whole])
+	if from < whole {
+		compress(mut s.words, data[from:whole])
+	}
+
 	if whole < len(data) {
 		s.held = (mut s.pending[:]).Copy(data[whole:])
 	}
@@ -78,46 +88,38 @@ func (s mut state) write(data ref []byte) {
 // The words are then the hash, and the state is of no more use.
 func (s mut state) end() {
 	s.pending[s.held] = paddingStart
-	for i := s.held + 1; i < BlockSize; i++ {
-		s.pending[i] = 0
-	}
-
+	(mut s.pending[s.held+1:]).Copy(ref zeros[:]) // as many as the block has room for
 	if s.held >= BlockSize-lengthBytes {
 		compress(mut s.words, ref s.pending[:])
-		s.pending = [BlockSize]byte{}
+		s.pending = zeros
 	}
 
-	low := s.length * u64(byteBits)
-	high := s.length >> 61 // the bits of the length past the low word
-	for i := 0; i < 8; i++ {
-		s.pending[BlockSize-1-i] = byte(low >> u64(byteBits*i))
-		s.pending[BlockSize-9-i] = byte(high >> u64(byteBits*i))
-	}
-
+	binary.BigEndian.PutUint64(mut s.pending[BlockSize-lengthBytes:], s.length>>61) // the bits of the length past the low word
+	binary.BigEndian.PutUint64(mut s.pending[BlockSize-wordBytes:], s.length*u64(byteBits))
 	compress(mut s.words, ref s.pending[:])
 }
 
-// finish ends the message and returns its whole hash: the state's words,
-// each most significant byte first.
-func (s mut state) finish() [Size]byte {
+// finish ends the message and writes its hash into hash, as much of it as
+// that has room for: each of the state's words, most significant byte
+// first, the last cut where hash ends within it.
+func (s mut state) finish(hash mut []byte) {
 	s.end()
-	var hash [Size]byte
-	for i := 0; i < Size; i++ {
-		hash[i] = byte(s.words[i/wordBytes] >> u64(byteBits*(wordBytes-1-i%wordBytes)))
+	whole := len(hash) / wordBytes
+	for i := 0; i < whole; i++ {
+		word := bits.ReverseBytes64(s.words[i]) // turned whole, in one instruction, where a byte at a time takes several
+		binary.LittleEndian.PutUint64(mut hash[i*wordBytes:], word)
 	}
 
-	return hash
+	if whole*wordBytes < len(hash) { // SHA-512/224, whose last word is half in it
+		binary.BigEndian.PutUint32(mut hash[whole*wordBytes:], u32(s.words[whole]>>32))
+	}
 }
 
 // sum returns the first N bytes of the hash of the message so far, and
 // leaves the state as it was.
 func (s ref state) sum<N: int>() [N]byte {
-	ended := s.Clone()
-	whole := ended.finish()
 	var hash [N]byte
-	for i := 0; i < N; i++ {
-		hash[i] = whole[i]
-	}
-
+	ended := s.Clone()
+	ended.finish(mut hash[:])
 	return hash
 }

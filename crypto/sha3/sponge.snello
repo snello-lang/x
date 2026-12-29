@@ -4,7 +4,10 @@
 
 package sha3
 
-import "crypto/secret"
+import (
+	"crypto/secret"
+	"encoding/binary"
+)
 
 // laneBytes is how many bytes a lane of the state is.
 const laneBytes = 8
@@ -49,11 +52,19 @@ func (s mut sponge) Drop() {
 	secret.Zeroize(mut s.lanes[:])
 }
 
-// absorb mixes data into the state. Whole lanes are mixed a word at a
-// time.
+// absorb mixes data into the state: whole blocks where the state is
+// between two, and what is before and after them a lane at a time, or a
+// byte.
 func (s mut sponge) absorb(data ref []byte) {
 	var from = 0
 	for from < len(data) {
+		if s.at == 0 && len(data)-from >= s.rate {
+			whole := (len(data) - from) / s.rate * s.rate
+			absorbBlocks(mut s.lanes, data[from:from+whole], s.rate)
+			from += whole
+			continue
+		}
+
 		if s.at%laneBytes == 0 && len(data)-from >= laneBytes {
 			end := from + min(s.rate-s.at, (len(data)-from)/laneBytes*laneBytes)
 			for from < end {
@@ -128,5 +139,5 @@ func rateOf(strength int) int {
 // laneAt returns the lane of data that starts at byte at, its least
 // significant byte first.
 func laneAt(data ref []byte, at int) u64 {
-	return u64(data[at]) | u64(data[at+1])<<8 | u64(data[at+2])<<16 | u64(data[at+3])<<24 | u64(data[at+4])<<32 | u64(data[at+5])<<40 | u64(data[at+6])<<48 | u64(data[at+7])<<56
+	return binary.LittleEndian.Uint64(data[at:]) ?? 0 // at is a lane or more before the end, so there are eight
 }

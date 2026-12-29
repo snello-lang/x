@@ -1,0 +1,53 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import (
+	"expect"
+	"math/bits"
+	"simd"
+	"testing"
+)
+
+// The GHASH of every length to past two runs of eight blocks is the one
+// multiplications of integers give, and goes on from a sum.
+func TestHashBlocks() {
+	carryless := simd.CarrylessMultiply.Detect() ?? {
+		testing.Skip("the processor has no product with no carries")
+		return
+	}
+
+	high, low := u64(0x66e94bd4ef8a2c3b), u64(0x884cfa59ca342b2e)
+	var key [hashKeyWords]u64
+	hashKey(mut key, high, low)
+	var powers [powerWords]u64
+	raise(carryless, mut powers, simd.Vector<u64, 2>.FromArray([2]u64{low, high}))
+	data := make([]byte, 2*parallel*aesBlock+aesBlock+1)
+	for i := 0; i < len(data); i++ {
+		data[i] = byte(i*i*7 + i>>2)
+	}
+
+	var sum = simd.Vector<u64, 2>.Splat(0)
+	integers := newGHASH(ref key)
+	for length := 0; length <= len(data); length++ {
+		sum = hashBlocks(carryless, ref powers, sum, data[:length])
+		integers.write(data[:length])
+		expect.Equal(sum[1], integers.sum[0])
+		expect.Equal(sum[0], integers.sum[1])
+	}
+}
+
+// The words of a block are taken with their bytes in the other order, and
+// turned and folded as their names say.
+func TestReversed() {
+	block := simd.Vector<u8, 16>.FromArray([aesBlock]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+	words := reversed(block)
+	expect.Equal(words[0], bits.ReverseBytes64(0x0f0e0d0c0b0a0908))
+	expect.Equal(words[1], bits.ReverseBytes64(0x0706050403020100))
+	expect.Equal(turned(words)[0], words[1])
+	expect.Equal(turned(words)[1], words[0])
+	expect.Equal(folded(words)[0], words[0]^words[1])
+	expect.Equal(folded(words)[1], words[0]^words[1])
+}

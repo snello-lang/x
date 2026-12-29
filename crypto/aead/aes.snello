@@ -74,26 +74,8 @@ func (a ref aes) encrypt(blocks mut [parallel]simd.Vector<u8, 16>) {
 // newAES returns AES under key, of 16 or 32 bytes: the key expansion of
 // FIPS 197 section 5.2, each round's key bitsliced.
 func newAES(key ref []byte) aes {
-	keyWords := len(key) / 4
-	rounds := keyWords + 6
 	var words [4 * (mostRounds + 1)]u32
-	for i := 0; i < keyWords; i++ {
-		words[i] = u32(key[4*i]) | u32(key[4*i+1])<<8 | u32(key[4*i+2])<<16 | u32(key[4*i+3])<<24
-	}
-
-	var constant u32 = 1 // of the round, section 5.2's Rcon
-	for i := keyWords; i < 4*(rounds+1); i++ {
-		var word = words[i-1]
-		if i%keyWords == 0 {
-			word = substituteWord(word>>8|word<<24) ^ constant
-			constant = constant<<1 ^ constant>>7*0x11b
-		} else if keyWords > 6 && i%keyWords == 4 {
-			word = substituteWord(word)
-		}
-
-		words[i] = words[i-keyWords] ^ word
-	}
-
+	rounds := expandKey(mut words, key, None)
 	schedule := secret.New<u64, scheduleWords>()
 	for round := 0; round <= rounds; round++ {
 		block := simd.Vector<u32, 4>.Load(ref words[:], 4*round) ?? break
@@ -112,15 +94,54 @@ func newAES(key ref []byte) aes {
 	return aes{schedule: schedule, rounds: rounds}
 }
 
+// expandKey writes the keys of the rounds under key, of 16 or 32 bytes,
+// to words, four words each, and returns how many rounds there are: the
+// key expansion of FIPS 197 section 5.2, by the processor's instructions
+// where instructions has them.
+func expandKey(words mut [4 * (mostRounds + 1)]u32, key ref []byte, instructions simd.AES?) int {
+	keyWords := len(key) / 4
+	rounds := keyWords + 6
+	for i := 0; i < keyWords; i++ {
+		words[i] = u32(key[4*i]) | u32(key[4*i+1])<<8 | u32(key[4*i+2])<<16 | u32(key[4*i+3])<<24
+	}
+
+	var constant u32 = 1 // of the round, section 5.2's Rcon
+	for i := keyWords; i < 4*(rounds+1); i++ {
+		var word = words[i-1]
+		if i%keyWords == 0 {
+			word = substituteWord(word>>8|word<<24, instructions) ^ constant
+			constant = constant<<1 ^ constant>>7*0x11b
+		} else if keyWords > 6 && i%keyWords == 4 {
+			word = substituteWord(word, instructions)
+		}
+
+		words[i] = words[i-keyWords] ^ word
+	}
+
+	return rounds
+}
+
 // substituteWord replaces the four bytes of a word with their entries in
 // the S-box.
-func substituteWord(word u32) u32 {
+func substituteWord(word u32, instructions simd.AES?) u32 {
+	if aes := instructions {
+		return substituteWordBy(aes, word)
+	}
+
 	var blocks = [parallel]simd.Vector<u8, 16>{}
 	blocks[0] = simd.Vector<u32, 4>.Splat(word).As<u8, 16>()
 	slice(mut blocks)
 	substitute(mut blocks)
 	slice(mut blocks)
 	return blocks[0].As<u32, 4>()[0]
+}
+
+// substituteWordBy is substituteWord by the instruction for a last round:
+// with the word in each column, ShiftRows changes nothing, and a key of
+// zeros adds nothing.
+func substituteWordBy(aes simd.AES, word u32) u32 {
+	columns := simd.Vector<u32, 4>.Splat(word).As<u8, 16>()
+	return aes.EncryptLastRound(columns, simd.Vector<u8, 16>.Splat(0)).As<u32, 4>()[0]
 }
 
 // addKey exclusive-ors a round's key into the blocks, AddRoundKey.

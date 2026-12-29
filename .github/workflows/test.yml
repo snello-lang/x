@@ -1,11 +1,9 @@
 # Every package of the module is checked and tested on each pull
 # request, never on a push to main, which takes changes through a pull
-# request held up to date with it, with the Snello release SNELLO_VERSION
-# names, installed as a developer installs it, so that x is tested
-# against a compiler its users can install; the runners' own clang builds
-# through it. Linux on both processors and macOS on arm64. A new Snello
-# release x needs is taken by raising SNELLO_VERSION here and in
-# release.yml.
+# request held up to date with it, with Snello built from the newest
+# commit of its main branch, by .github/actions/snello; the runners' own
+# clang builds through it. Linux on both processors and macOS on arm64.
+# A release of x is checked with a release of Snello, by release.yml.
 name: Tests
 
 on:
@@ -16,9 +14,6 @@ on:
 
 permissions:
   contents: read
-
-env:
-  SNELLO_VERSION: 0.1.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -56,17 +51,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Snello ${{ env.SNELLO_VERSION }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # The release's own install script, from its tag: the archive
-          # checked against the release's SHA256SUMS, the binary put
-          # where the next steps find it.
-          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/snello-lang/snello/v$SNELLO_VERSION/release/install.sh" | SNELLO_INSTALL="$RUNNER_TEMP/bin" sh
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: snello version
-        run: snello version
+      - uses: ./.github/actions/snello
       - name: make check
         run: make check
       - name: the W3C XML Conformance Test Suite, which x/xml's tests read
@@ -94,20 +79,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest, ubuntu-26.04-arm] # an older valgrind cannot run arm64's instructions for SHA-512
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Snello ${{ env.SNELLO_VERSION }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # The release's own install script, from its tag: the archive
-          # checked against the release's SHA256SUMS, the binary put
-          # where the next steps find it.
-          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/snello-lang/snello/v$SNELLO_VERSION/release/install.sh" | SNELLO_INSTALL="$RUNNER_TEMP/bin" sh
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/snello
       - name: valgrind
         run: sudo apt-get update -q && sudo apt-get install -q -y --no-install-recommends valgrind
       - name: compare, memcheck and wiped
@@ -130,15 +107,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Snello ${{ env.SNELLO_VERSION }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # The release's own install script, from its tag: the archive
-          # checked against the release's SHA256SUMS, the binary put
-          # where the next steps find it.
-          curl -fsSL --proto '=https' "https://raw.githubusercontent.com/snello-lang/snello/v$SNELLO_VERSION/release/install.sh" | SNELLO_INSTALL="$RUNNER_TEMP/bin" sh
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/snello
       - name: PostgreSQL ${{ matrix.postgres }}
         run: sh .github/ci/postgres/setup.sh
         env:

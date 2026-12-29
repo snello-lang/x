@@ -45,11 +45,14 @@ func compress(hash mut [4]u32, data ref []byte) {
 			b = c + bits.RotateLeft32(b+first(c, d, a)+roundConstants[t+3]+words[t+3], 22)
 		}
 
+		// This round's function, G, has x's bit where z has a one and y's
+		// where it has a zero. Its two halves share no bit, so they are added
+		// apart, and only the last waits for the word the step before made.
 		for t := 0; t < 16; t += 4 {
-			a = b + bits.RotateLeft32(a+second(b, c, d)+roundConstants[16+t]+words[(5*t+1)%16], 5)
-			d = a + bits.RotateLeft32(d+second(a, b, c)+roundConstants[16+t+1]+words[(5*(t+1)+1)%16], 9)
-			c = d + bits.RotateLeft32(c+second(d, a, b)+roundConstants[16+t+2]+words[(5*(t+2)+1)%16], 14)
-			b = c + bits.RotateLeft32(b+second(c, d, a)+roundConstants[16+t+3]+words[(5*(t+3)+1)%16], 20)
+			a = b + bits.RotateLeft32(a+roundConstants[16+t]+words[(5*t+1)%16]+(c&^d)+(b&d), 5)
+			d = a + bits.RotateLeft32(d+roundConstants[16+t+1]+words[(5*(t+1)+1)%16]+(b&^c)+(a&c), 9)
+			c = d + bits.RotateLeft32(c+roundConstants[16+t+2]+words[(5*(t+2)+1)%16]+(a&^b)+(d&b), 14)
+			b = c + bits.RotateLeft32(b+roundConstants[16+t+3]+words[(5*(t+3)+1)%16]+(d&^a)+(c&a), 20)
 		}
 
 		for t := 0; t < 16; t += 4 {
@@ -83,12 +86,6 @@ func wordAt(data ref []byte, at int) u32 {
 // y's where x has a one and z's where it has a zero.
 func first(x u32, y u32, z u32) u32 {
 	return z ^ (x & (y ^ z))
-}
-
-// second is that of the second round, G: each bit is x's where z has a
-// one and y's where it has a zero.
-func second(x u32, y u32, z u32) u32 {
-	return y ^ (z & (x ^ y))
 }
 
 // third is that of the third round, H: each bit is a one where an odd

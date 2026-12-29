@@ -4,7 +4,7 @@
 
 // Package bench measures Go's standard library on the same rows. With
 // -tags purego it runs the library's own code, with none of the
-// processor's instructions for SHA-2, as x/crypto does.
+// processor's instructions.
 package bench
 
 import (
@@ -131,3 +131,35 @@ func BenchmarkSealAES128GCMLong(b *testing.B) { sealing(b, 16, long) }
 func BenchmarkSealAES256GCMShort(b *testing.B) { sealing(b, 32, short) }
 
 func BenchmarkSealAES256GCMLong(b *testing.B) { sealing(b, 32, long) }
+
+// opening measures opening what AES-GCM sealed under a key of keySize
+// bytes.
+func opening(b *testing.B, keySize, length int) {
+	block, err := aes.NewCipher(make([]byte, keySize))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	sealer, err := cipher.NewGCM(block)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	nonce, output := make([]byte, sealer.NonceSize()), []byte{}
+	sealed := sealer.Seal(nil, nonce, make([]byte, length), nonce)
+	b.ReportAllocs()
+	for b.Loop() {
+		output, err = sealer.Open(output[:0], nonce, sealed, nonce)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkOpenAES128GCMShort(b *testing.B) { opening(b, 16, short) }
+
+func BenchmarkOpenAES128GCMLong(b *testing.B) { opening(b, 16, long) }
+
+func BenchmarkOpenAES256GCMShort(b *testing.B) { opening(b, 32, short) }
+
+func BenchmarkOpenAES256GCMLong(b *testing.B) { opening(b, 32, long) }

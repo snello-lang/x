@@ -1,0 +1,38 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package aead
+
+import "simd"
+
+// cryptEights encrypts the whole runs of eight blocks of data where they
+// are, or decrypts them when opening, and returns how many bytes that is
+// and the GHASH of them, encrypted, after what start is the GHASH of.
+//
+// Each eight are put through the rounds and then hashed, which this processor does side
+// by side by itself. The products are written out, not looped over, so
+// that the blocks stay in registers.
+func (g ref instructedGCM) cryptEights(blocks mut counter, data mut []byte, start simd.Vector<u64, 2>, opening bool) (int, simd.Vector<u64, 2>) {
+	keys, powers := g.keys.Expose(), g.powers.Expose()
+	last := keyAt(keys, g.rounds)
+	var hash = start
+	var at = 0
+	for ; at+parallel*aesBlock <= len(data); at += parallel * aesBlock {
+		var states = blocks.Eight()
+		g.encryptRounds(mut states, keys)
+		g.lastRound(mut states, last, mut data[at:at+parallel*aesBlock], opening)
+		var sum = newProducts()
+		sum.add(g.carryless, reversed(states[0]).Xor(hash), powers, 7)
+		sum.add(g.carryless, reversed(states[1]), powers, 6)
+		sum.add(g.carryless, reversed(states[2]), powers, 5)
+		sum.add(g.carryless, reversed(states[3]), powers, 4)
+		sum.add(g.carryless, reversed(states[4]), powers, 3)
+		sum.add(g.carryless, reversed(states[5]), powers, 2)
+		sum.add(g.carryless, reversed(states[6]), powers, 1)
+		sum.add(g.carryless, reversed(states[7]), powers, 0)
+		hash = sum.reduced(g.carryless)
+	}
+
+	return (at, hash)
+}
