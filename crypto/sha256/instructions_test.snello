@@ -1,0 +1,41 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha256
+
+import (
+	"expect"
+	"simd"
+	"testing"
+)
+
+// comparedBlocks is how many blocks the two ways of hashing are held to
+// each other over, from none.
+const comparedBlocks = 20
+
+// The processor's instructions hash any number of blocks to what the code
+// without them does, from the hash value the blocks before gave, and
+// leave what is past the last whole block unread.
+func TestCompressByInstructions() {
+	sha := simd.SHA256.Detect() ?? {
+		testing.Skip("the processor has no instructions for SHA-256")
+		return
+	}
+
+	data := make([]byte, comparedBlocks*BlockSize+BlockSize-1)
+	for i := 0; i < len(data); i++ {
+		data[i] = byte(i*i*31 + i>>3)
+	}
+
+	var plain = initial256
+	var instructed = initial256
+	for blocks := 0; blocks <= comparedBlocks; blocks++ {
+		part := data[:blocks*BlockSize+blocks]
+		compressPlain(mut plain, part)
+		compressByInstructions(sha, mut instructed, part)
+		for i := 0; i < stateWords; i++ {
+			expect.Equal(instructed[i], plain[i])
+		}
+	}
+}

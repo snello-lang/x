@@ -4,7 +4,7 @@
 
 // Package bench measures Go's standard library on the same rows. With
 // -tags purego it runs the library's own code, with none of the
-// processor's instructions for SHA-2, as x/crypto does.
+// processor's instructions.
 package bench
 
 import (

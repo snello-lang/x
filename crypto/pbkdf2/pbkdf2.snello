@@ -149,9 +149,7 @@ func derive<D: digest.Digest>(key mut []byte, password ref []byte, salt ref []by
 			code.Write(ref round).Ok()
 			round.Clear()
 			code.AppendSum(mut round)
-			for j := 0; j < len(block); j++ {
-				block[j] ^= round[j]
-			}
+			mix(mut block, ref round)
 		}
 
 		(mut key[from:]).Copy(ref block) // as much of it as the key has room for
@@ -159,6 +157,15 @@ func derive<D: digest.Digest>(key mut []byte, password ref []byte, salt ref []by
 
 	secret.Zeroize(mut round)
 	secret.Zeroize(mut block)
+}
+
+// mix exclusive-ors into each byte of block the one of code, which is as
+// long, in its place.
+func mix(block mut []byte, code ref []byte) {
+	bytes := code[:len(block)] // so that one length bounds both, and many bytes are mixed at once
+	for i := 0; i < len(block); i++ {
+		block[i] ^= bytes[i]
+	}
 }
 
 // numbered returns a block's number as RFC 8018's INT writes it, most

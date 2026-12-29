@@ -9,7 +9,9 @@
 #                     the answers of OpenSSL, Python and crypt; SEED
 #                     repeats a run
 #   run.sh memcheck   no branch and no address depends on a secret, under
-#                     valgrind, in a release build
+#                     valgrind, in a release build: by the processor's
+#                     instructions as valgrind has them, which on x86-64
+#                     are not SHA's, and on arm64 without them as well
 #   run.sh wiped      nothing of a key is left in the program's memory
 #   run.sh timing     the time taken says nothing of a secret, on a quiet
 #                     machine
@@ -19,6 +21,7 @@ set -eu
 
 snello="${SNELLO:-snello}"
 asked="${ASKED:-1000}"
+hidden="" # what is loaded before memcheck, to hide the processor's instructions
 programs=$(mktemp -d)
 trap 'rm -rf "$programs"' EXIT
 cd "$(dirname "$0")"
@@ -40,7 +43,7 @@ compare() {
 # left out: crypto/secret's Do writes zeros below the stack pointer, where
 # the secret was, which it reports as well.
 reported() {
-	valgrind --quiet --leak-check=no "$programs/memcheck" "$1" >"$programs/out" 2>"$programs/report" || return 1
+	LD_PRELOAD="$hidden" valgrind --quiet --leak-check=no "$programs/memcheck" "$1" >"$programs/out" 2>"$programs/report" || return 1
 	awk '
 		/uninitialised value/ { wanted = 1; next }
 		wanted { if (!seen[$3]++) print $3, $4; wanted = 0 }
@@ -81,16 +84,35 @@ answered() {
 memcheck() {
 	build memcheck || return 1
 	failed=0
+	memchecked || failed=1
+	if [ "$(uname -m)" = aarch64 ]; then
+		echo "-- without the processor's instructions"
+		"${CC:-clang}" -shared -fPIC -o "$programs/hidden.so" hidden/hidden.c -ldl || return 1
+		hidden="$programs/hidden.so"
+		if [ "$(LD_PRELOAD="$hidden" "$programs/memcheck" instructions)" = none ]; then
+			memchecked || failed=1
+		else
+			echo "FAIL memcheck: the instructions are not hidden"
+			failed=1
+		fi
+		hidden=""
+	fi
+	return $failed
+}
+
+# memchecked runs each part of memcheck once.
+memchecked() {
+	wrong=0
 	right=false # a branch on a secret has to be found, or the checks below say nothing
 	if reported branch && [ "$(grep -c . "$programs/places")" -eq 1 ]; then right=true; fi
-	says branch $right "the branch on a secret that is there to be found" || failed=1
+	says branch $right "the branch on a secret that is there to be found" || wrong=1
 	for what in hashes codes keys seal; do
-		silent "$what" || failed=1
+		silent "$what" || wrong=1
 	done
 	for cipher in chacha20poly1305 aes128gcm aes256gcm; do
-		answered "open-$cipher" || failed=1
+		answered "open-$cipher" || wrong=1
 	done
-	return $failed
+	return $wrong
 }
 
 wiped() {

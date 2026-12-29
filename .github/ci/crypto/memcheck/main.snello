@@ -11,6 +11,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"simd"
 
 	"secret"
 
@@ -38,6 +39,7 @@ func main() {
 	}
 
 	match {
+		os.Args[1] == "instructions" => instructions(),
 		os.Args[1] == "branch" => branch(),
 		os.Args[1] == "hashes" => hashes(),
 		os.Args[1] == "codes" => codes(),
@@ -52,6 +54,17 @@ func main() {
 		os.Args[1] == "open-aes256gcm" => open<aead.AES256GCM>(),
 		_ => os.Exit(2),
 	}
+}
+
+// instructions says which of the processor's instructions for cryptography
+// the program finds, or none, by which run.sh knows that it hid them.
+func instructions() {
+	if simd.AES.Detect().IsNone() && simd.CarrylessMultiply.Detect().IsNone() && simd.SHA256.Detect().IsNone() {
+		fmt.Println("none")
+		return
+	}
+
+	fmt.Println("aes", simd.AES.Detect().IsSome(), "carryless", simd.CarrylessMultiply.Detect().IsSome(), "sha256", simd.SHA256.Detect().IsSome())
 }
 
 // branch takes a branch on a secret, which has to be reported, or the

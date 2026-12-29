@@ -1,0 +1,20 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sha256
+
+import "expect"
+
+// The blocks of FIPS 180-4's example hash without the processor's
+// instructions as the standard has it, on a processor that has them too.
+func TestCompressPlain() {
+	var block [BlockSize]byte // the message "abc", padded
+	(mut block[:]).Copy(oneBlock.Bytes())
+	block[len(oneBlock)] = paddingStart
+	block[BlockSize-1] = byte(len(oneBlock) * byteBits)
+	var hash = initial256
+	compressPlain(mut hash, ref block[:])
+	expect.Equal(hash[0], 0xba7816bf)
+	expect.Equal(hash[stateWords-1], 0xf20015ad)
+}
