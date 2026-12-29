@@ -1,0 +1,135 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// tightest is the most a word of a tight element is, and loosest one of a
+// loose element, by fiat-crypto's bounds.
+const tightest u64 = 0x8cccccccccccc
+const loosest u64 = 0x1a666666666664
+
+// pairs is how many pairs of elements the operations are run on.
+const pairs = 2000
+
+// Every operation gives what another program's integers do, on elements
+// whose words are at their bounds, about the modulus, and any others; and
+// what it calls tight is so.
+func TestOperations() {
+	numbers := numbers{state: 1}
+	all := sha256.New()
+	for i := 0; i < pairs; i++ {
+		var a, b = nextElement(mut numbers, loosest), nextElement(mut numbers, loosest)
+		var c, d = nextElement(mut numbers, tightest), nextElement(mut numbers, tightest)
+		if i == 0 {
+			a, b, c, d = filled(loosest), filled(loosest), zero, filled(tightest)
+		}
+
+		product, square, small := a.times(b), a.squared(), a.timesSmall(smallFactor)
+		sum, difference := c.plus(d), c.minus(d)
+		expectBelow(ref product, tightest)
+		expectBelow(ref square, tightest)
+		expectBelow(ref small, tightest)
+		expectBelow(ref a.carried(), tightest)
+		expectBelow(ref sum, loosest)
+		expectBelow(ref difference, loosest)
+		for _, each := range ref [6]element{product, square, a, small, sum, difference} {
+			bytes := each.bytes()
+			all.Write(ref bytes[:]).Ok()
+		}
+	}
+
+	digest := all.Sum256()
+	expectText(ref digest[:], "1d4db3b113925a87d1f3ebad73634f483f7ddd24acbc5df926e1e7d6c88dd6a3")
+}
+
+// Carrying changes how a number is written and not which it is.
+func TestCarried() {
+	numbers := numbers{state: 6}
+	for i := 0; i < pairs; i++ {
+		a := nextElement(mut numbers, loosest)
+		first, second := a.bytes(), a.carried().bytes()
+		expect.EqualSlice(ref first[:], ref second[:])
+	}
+}
+
+// A number about the modulus is written below it, and read as what it is
+// worth.
+func TestBytes() {
+	for i := 0; i < 40; i++ {
+		// 19 below the modulus and on: below it the number itself, and from it
+		// on what is over.
+		a := element{word0: wordMask - 37 + u64(i), word1: wordMask, word2: wordMask, word3: wordMask, word4: wordMask}
+		bytes := a.bytes()
+		if i < 19 {
+			expect.Equal(int(bytes[0]), 0xda+i)
+			expect.Equal(bytes[31], byte(0x7f))
+		} else if i < 38 {
+			expect.Equal(int(bytes[0]), i-19)
+			expect.Equal(bytes[31], byte(0))
+		}
+	}
+
+	var bytes [elementBytes]byte
+	for i := 0; i < elementBytes; i++ {
+		bytes[i] = 0xff
+	}
+
+	read := readElement(ref bytes).bytes() // the last bit is dropped, and 2 to the power 255 less 1 is 18 past the modulus
+	expect.Equal(read[0], byte(18))
+	expect.Equal(read[1]|read[31], byte(0))
+}
+
+// One divided by a number, times it, is 1; and 0 for 0.
+func TestInverted() {
+	numbers := numbers{state: 7}
+	for i := 0; i < 50; i++ {
+		a := nextElement(mut numbers, loosest)
+		product := a.times(a.inverted())
+		expect.True(a.isZero().Declassify() || product.minus(one).carried().isZero().Declassify())
+	}
+
+	expect.True(zero.inverted().isZero().Declassify())
+}
+
+// The questions asked of a number are of what it is worth, however it is
+// written.
+func TestQuestions() {
+	modulus := element{word0: wordMask - 18, word1: wordMask, word2: wordMask, word3: wordMask, word4: wordMask}
+	expect.True(modulus.isZero().Declassify())
+	expect.False(modulus.isOdd().Declassify())
+	expect.True(one.isOdd().Declassify())
+	expect.False(one.isZero().Declassify())
+	expect.True(modulus.plus(one).isOdd().Declassify())
+	expect.False(one.chosen(one.isZero(), zero).isOdd().Declassify())
+	expect.True(one.chosen(one.isOdd(), zero).isOdd().Declassify())
+}
+
+// nextElement returns an element with words to most, half of them or more
+// at a bound.
+func nextElement(numbers mut numbers, most u64) element {
+	edges := [6]u64{0, 1, wordMask - 18, wordMask, wordMask + 1, most}
+	var words [5]u64
+	for i := 0; i < len(words); i++ {
+		choice := int(numbers.next() >> 61)
+		words[i] = if choice < len(edges) { edges[choice] } else { numbers.next() & wordMask }
+	}
+
+	return newElement(ref words[:])
+}
+
+// filled returns the element whose words are all word.
+func filled(word u64) element {
+	return element{word0: word, word1: word, word2: word, word3: word, word4: word}
+}
+
+// expectBelow checks that no word of an element is above most.
+func expectBelow(a element, most u64) {
+	expect.True(a.word0 <= most && a.word1 <= most && a.word2 <= most && a.word3 <= most && a.word4 <= most)
+}

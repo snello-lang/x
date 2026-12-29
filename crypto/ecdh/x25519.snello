@@ -1,0 +1,59 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdh
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+
+	"crypto/edwards25519"
+)
+
+// x25519Bytes is how many bytes each key of X25519 is.
+const x25519Bytes = 32
+
+// X25519 is key agreement on Curve25519, as RFC 7748 defines it. A
+// private key is any 32 bytes, and so is a public one: the RFC makes
+// every value safe to agree with.
+//
+//	key := ecdh.Generate<ecdh.X25519>()?
+struct X25519 impl Curve {}
+
+// X25519.KeySize returns 32, the bytes of a private key.
+//
+//	fmt.Println(ecdh.X25519.KeySize()) // 32
+func X25519.KeySize() int {
+	return x25519Bytes
+}
+
+// X25519.PublicKeySize returns 32, the bytes of a public key.
+//
+//	fmt.Println(ecdh.X25519.PublicKeySize()) // 32
+func X25519.PublicKeySize() int {
+	return x25519Bytes
+}
+
+// publicOf returns the base point multiplied by the key. It uses the
+// table of the base point's multiples, which gives what the ladder gives
+// and costs less.
+func X25519.publicOf(key ref [mostBytes]byte) [mostBytes]byte {
+	var scalar = *key
+	edwards25519.Clamp(mut scalar)
+	public := edwards25519.MultiplyBase(ref scalar).U()
+	secret.Zeroize(mut scalar[:])
+	return public
+}
+
+// agree writes the product of the key and the other side's public key to
+// shared, and returns whether it is not 0: the check that RFC 7748
+// section 6.1 allows and RFC 8446 section 7.4.2 requires.
+func X25519.agree(key ref [mostBytes]byte, theirs ref [mostBytes]byte, shared mut [mostBytes]byte) subtle.Choice {
+	var scalar = *key
+	edwards25519.Clamp(mut scalar)
+	edwards25519.X25519(ref scalar, theirs, shared)
+	secret.Zeroize(mut scalar[:])
+	var zero [mostBytes]byte
+	return subtle.EqualBytes(ref shared[:], ref zero[:]).Not()
+}

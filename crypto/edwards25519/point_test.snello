@@ -1,0 +1,116 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// order8Text is a point of order 8.
+const order8Text = "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+
+// refusedTexts are bytes that encode no point in the one way there is: a y
+// that is the modulus, with x even and odd, and the largest there is; and
+// each y whose x is 0, with x marked as odd.
+var refusedTexts = []string{
+	"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"0100000000000000000000000000000000000000000000000000000000000080",
+	"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+}
+
+// A point written is read again, the points of small order too, and a
+// point added to its negative, or to the neutral one, is what it must be.
+func TestReadPoint() {
+	numbers := numbers{state: 8}
+	small := ReadPoint(ref scalarOf(order8Text)).Expect("a point")
+	var point = small
+	for i := 0; i < 20; i++ {
+		written := point.Bytes()
+		read := ReadPoint(ref written).Expect("a point")
+		expectSame(ref read, ref point)
+		expectSame(ref read.plus(ref read.Negated().prepared()).point(), ref neutral())
+		expectSame(ref read.plus(ref neutral().prepared()).point(), ref read)
+		expectSame(ref neutral().plus(ref read.prepared()).point(), ref read)
+		var scalar = numbers.next32()
+		scalar[31] &= 0x7f
+		point = if i < 8 { point.plus(ref small.prepared()).point() } else { MultiplyBase(ref scalar) }
+	}
+}
+
+// Of the ys from 0 on, about half are of a point, and those that are read
+// are written as they were.
+func TestNoPoint() {
+	var points = 0
+	for y := 0; y < 256; y++ {
+		var bytes [32]byte
+		bytes[0] = byte(y)
+		if point := ReadPoint(ref bytes) {
+			points++
+			written := point.Bytes()
+			expect.EqualSlice(ref written[:], ref bytes[:])
+		}
+	}
+
+	expect.Equal(points, 128)
+}
+
+// A point is read from the one encoding it has, and from no other.
+func TestRefused() {
+	for _, each := range ref refusedTexts {
+		expect.True(ReadPoint(ref scalarOf(each)).IsNone())
+	}
+}
+
+// Doubling is adding a point to itself, by both formulas.
+func TestDoubled() {
+	numbers := numbers{state: 9}
+	for i := 0; i < 20; i++ {
+		var scalar = numbers.next32()
+		scalar[31] &= 0x7f
+		point := MultiplyBase(ref scalar)
+		twice := point.doubled()
+		expectSame(ref twice.point(), ref point.plus(ref point.prepared()).point())
+		expectSame(ref twice.doubled().point(), ref twice.point().plus(ref twice.point().prepared()).point())
+	}
+}
+
+// Adding is the same from either side and in any order, and a point of a
+// table is added as any other is.
+func TestPlus() {
+	var last [32]byte
+	last[0] = 3
+	base := MultiplyBase(ref [32]byte{1})
+	third := oddMultiple(3)
+	sum := base.plusMultiple(ref third).point()
+	expectSame(ref sum, ref MultiplyBase(ref last).plus(ref base.prepared()).point())
+	expectSame(ref base.plusMultiple(ref third.negated()).point(), ref base.plus(ref MultiplyBase(ref last).prepared().negated()).point())
+}
+
+// U is that of RFC 7748's base point, 9, and of the multiples of it, which
+// another program makes.
+func TestU() {
+	base := MultiplyBase(ref [32]byte{1}).U()
+	expectText(ref base[:], "0900000000000000000000000000000000000000000000000000000000000000")
+	all := sha256.New()
+	for i := 1; i < 40; i++ {
+		u := MultiplyBase(ref [32]byte{byte(i)}).U()
+		all.Write(ref u[:]).Ok()
+	}
+
+	digest := all.Sum256()
+	expectText(ref digest[:], "ad1897ae5409b15286cfb3d9a09b7aaccbae940855d3f47335c942179a93c7e8")
+}
+
+// expectSame checks that two points are one, by how they are written, and
+// that the first one's T is what the others make it.
+func expectSame(got ref Point, want ref Point) {
+	first, second := got.Bytes(), want.Bytes()
+	expect.EqualSlice(ref first[:], ref second[:])
+	expect.True(got.t.times(got.z).minus(got.x.times(got.y)).carried().isZero().Declassify())
+}

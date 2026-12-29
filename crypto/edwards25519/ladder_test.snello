@@ -1,0 +1,47 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// The ladder gives what RFC 7748's own steps give in another program, for
+// any scalar and any u, those past the modulus and of the curve's twist
+// among them.
+func TestX25519() {
+	numbers := numbers{state: 5}
+	all := sha256.New()
+	for i := 0; i < 500; i++ {
+		var scalar = numbers.next32()
+		u := numbers.next32()
+		var output [32]byte
+		Clamp(mut scalar)
+		X25519(ref scalar, ref u, mut output)
+		all.Write(ref output[:]).Ok()
+	}
+
+	digest := all.Sum256()
+	expectText(ref digest[:], "df70697a97f904dc1a196f09e73232c65949193065f16d89ca66d722ff2396b0")
+}
+
+// Clamping sets and clears the five bits it must, and no other.
+func TestClamp() {
+	var ones [32]byte
+	for i := 0; i < len(ones); i++ {
+		ones[i] = 0xff
+	}
+
+	var zeros [32]byte
+	Clamp(mut ones)
+	Clamp(mut zeros)
+	expectText(ref ones[:], "f8ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+	expectText(ref zeros[:], "0000000000000000000000000000000000000000000000000000000000000040")
+	first := ones
+	Clamp(mut ones)
+	expect.EqualSlice(ref ones[:], ref first[:])
+}

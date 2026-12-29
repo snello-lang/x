@@ -1,0 +1,65 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import "crypto/subtle"
+
+// smallFactor is a24 of RFC 7748 section 5 plus one, 121666, which the
+// ladder multiplies by in the order its products are made in here.
+const smallFactor u64 = 121666
+
+// ladderBits is how many bits of a clamped scalar the ladder reads: its
+// last bit is a zero.
+const ladderBits = 255
+
+// Clamp turns 32 random bytes into a scalar, as RFC 7748 section 5 and
+// RFC 8032 section 5.1.5 do. It clears the low three bits, so that the
+// scalar is a multiple of 8 and a point of small order learns nothing of
+// it, clears the highest bit and sets the one below it.
+//
+//	var scalar [32]byte
+//	edwards25519.Clamp(mut scalar)
+//	fmt.Println(scalar[0], scalar[31]) // 0 64
+func Clamp(scalar mut [32]byte) {
+	scalar[0] &= 248
+	scalar[31] = scalar[31]&127 | 64
+}
+
+// X25519 multiplies the point of Curve25519 whose u-coordinate is u by
+// scalar and writes the u-coordinate of the product to output. It is the
+// function of that name in RFC 7748 section 5, for a scalar that Clamp
+// has been called on. Both numbers may be secret.
+//
+// The output is all zeros when u is of a point of small order, whatever
+// the scalar is. A protocol refuses that, as x/crypto/ecdh does.
+//
+//	var output [32]byte
+//	edwards25519.X25519(ref scalar, ref u, mut output)
+func X25519(scalar ref [32]byte, u ref [32]byte, output mut [32]byte) {
+	x1 := readElement(u)
+	var x2, z2 = one, zero
+	var x3, z3 = x1, one
+	var before = subtle.FromBit(0)
+	for i := ladderBits - 1; i >= 0; i-- {
+		bit := subtle.FromBit(u64(scalar[i/8] >> u8(i%8)))
+		swap := bit.Xor(before)
+		before = bit
+		p, q := x3.chosen(swap, x2), z3.chosen(swap, z2)
+		r, s := x2.chosen(swap, x3), z2.chosen(swap, z3)
+
+		// One step: p and q are the point to double, r and s the one to add.
+		sum, difference := p.plus(q), p.minus(q)
+		crossed := r.minus(s).times(sum)
+		straight := r.plus(s).times(difference)
+		sumSquare, differenceSquare := sum.squared(), difference.squared()
+		both := sumSquare.minus(differenceSquare)
+		x3 = crossed.plus(straight).squared()
+		z3 = crossed.minus(straight).squared().times(x1)
+		x2 = sumSquare.times(differenceSquare)
+		z2 = differenceSquare.plus(both.timesSmall(smallFactor)).times(both)
+	}
+
+	*output = x2.chosen(before.Not(), x3).times(z2.chosen(before.Not(), z3).inverted()).bytes()
+}

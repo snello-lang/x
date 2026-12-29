@@ -1,0 +1,2 @@
+Bob reads: hello, Bob
+Bob, of Mallory: the greeting is not signed by who it should be

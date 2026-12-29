@@ -1,6 +1,6 @@
 # x/crypto: the design
 
-Status: the hashes, message authentication, the functions that make keys and authenticated encryption are built and measured. This note is their design. The rest of `x/crypto`, key agreement and signatures, is designed in its issue and joins this note as it is built.
+Status: the hashes, message authentication, the functions that make keys, authenticated encryption, X25519 and Ed25519 are built and measured. This note is their design. The rest of `x/crypto` is planned in its issues and joins this note as it is designed.
 
 ## What it is for
 
@@ -23,6 +23,9 @@ The packages are the functions their standards define, and nothing of any use of
 | `x/crypto/bcrypt` | checks a password against a bcrypt hash already kept; makes none | Provos and Mazières; no standards body's |
 | `x/crypto/digest` | what a hash offers those built on it | |
 | `x/crypto/aead` | authenticated encryption: ChaCha20-Poly1305, AES-128-GCM and AES-256-GCM | RFC 5116; RFC 8439; FIPS 197 and NIST SP 800-38D |
+| `x/crypto/ecdh` | key agreement, by X25519 | RFC 7748 |
+| `x/crypto/ed25519` | signatures | RFC 8032; FIPS 186-5 |
+| `x/crypto/edwards25519` | the arithmetic those two are made of | RFC 7748; RFC 8032 |
 
 ## The shape
 
@@ -79,7 +82,7 @@ opened := cipher.Open(ref sealed, "order 7".Bytes())?
 - **One who reads the program's memory while the key is in use,** or who runs code in it.
 - **One with the machine in hand:** power, radiation and heat that tell of a secret, and faults caused on purpose.
 - **A processor that runs ahead of itself** (Spectre and its kin): a branch on a length or on whether a tag was right may be guessed wrong, as in any program.
-- **A quantum computer,** which breaks nothing here that has a key of 32 bytes: the parts it does break, key agreement and signatures, are not built yet.
+- **A quantum computer,** which would break X25519 and Ed25519, and nothing here that has a key of 32 bytes. What is sent today under a key agreed by X25519 can be kept until there is one.
 - **The program's own use:** a nonce used twice with `SealWithNonce`, a key kept in a file, parameters from outside that are not bounded, a password that is easy to guess.
 
 **What is trusted:** the processor, the system and its random bytes, `crypto/subtle`, `crypto/secret` and `crypto/rand` of the standard library, and the compiler, which is the part to watch, since an optimizer may turn constant-time code into a branch. The checks of the machine code below are for that.
@@ -88,7 +91,7 @@ opened := cipher.Open(ref sealed, "order 7".Bytes())?
 
 - **Constant time.** No hash, no code and no key derivation but those of passwords takes a branch or reads an address by a byte of what it is given: they are additions, rotations and bitwise operations, their constants read by the round's number, and, for SHA-2 and SHA-3, the processor's own instructions where it has them, which take the same time whatever is in them. CI checks it on every change, through the machine code of a release build on x86-64 and arm64, with the key, the password and the message marked as undefined memory under valgrind's memcheck (ctgrind's method): SHA-256, SHA-512, HMAC with a short and a long key, `Verify`, PBKDF2, SHA-1, MD5, SHA-3, SHAKE256, BLAKE2b with a key and its `Verify`, and HKDF reported nothing, and a branch on a byte of the key, beside them, was reported. On arm64 both ways of SHA-256, SHA-512 and AES-GCM are run so, by the instructions and with them hidden from the program, which is asked each time what it finds; on x86-64 SHA-256 without them alone and AES-GCM with them alone, since those for AES are what valgrind has of that processor's. SHA-3 by the instructions, which is for macOS alone, is not run so: its time was measured. How long a message, a key or a password is, is not hidden. Some arm64 processors take less time to add some numbers than others; `subtle.WithDataIndependentTiming`, around a program's own work on a secret, asks them not to, and costs too much to ask for each short code.
 - **Where a password chooses the memory read,** one who shares the processor's cache may learn of it: in scrypt, in Argon2id after the first half of its first pass, as RFC 9106 has it, so that a guess may be told wrong there however many passes there are, and in bcrypt, whose tables are read by the password's own bytes. The algorithms are so, and each package says so.
-- **Encryption reads no table by a secret.** ChaCha20 and Poly1305 need none. AES and GHASH are the processor's own instructions where it has them, which take the same time whatever is in them. Where it has not, AES is bitsliced, eight blocks at once with the S-box as a circuit of 115 operations on bits, and GHASH multiplies by the processor's multiplication with the carries masked out, so it is constant-time where that multiplication is, as it is on the processors Snello builds for with their data-independent timing on. The usual AES without the processor's instructions looks bytes up in a table, which tells one who shares the cache of the key, Go's own code among them. Under memcheck, with the key, the message and the associated data marked, sealing reported nothing for any of the three, and opening one branch: whether the tag was right, which `Open` answers.
+- **Encryption reads no table by a secret.** ChaCha20 and Poly1305 need none. AES and GHASH are the processor's own instructions where it has them, which take the same time whatever is in them. Where it has not, AES is bitsliced, eight blocks at once with the S-box as a circuit of 115 operations on bits, and GHASH multiplies by the processor's multiplication with the carries masked out, so it is constant-time where that multiplication is, as it is on the processors Snello builds for with their data-independent timing on. The usual AES without the processor's instructions looks bytes up in a table, which tells one who shares the cache of the key, Go's own code among them. Under memcheck, with the key, the message and the associated data marked, sealing reported nothing for any of the three, and opening one branch: whether the tag was right, which `Open` answers. Making a key of X25519 or Ed25519 and signing reported nothing, and agreeing one question: whether the secret is zero, which `Agree` answers.
 - **Wiped.** A cipher's key is in a `secret.Box` and is wiped as it is dropped; what `New`, a seal or an opening leaves on the stack is wiped where a program calls them in `secret.Do`. A hash's state is wiped as it is dropped, the key as HMAC pads it, and the code `Verify` expected. The password functions run in `secret.Do`, which wipes the stack and the registers after them, those of Argon2id's tasks too, and the memory they filled is wiped. What HMAC and a hash leave on the stack is wiped where a program calls them in `secret.Do`, which costs about a microsecond, more than a short code does.
 
 ## Memory safety
@@ -97,9 +100,114 @@ Nothing here is outside the rules of any Snello package: every index is checked,
 
 **Argon2id's lanes** are filled each by a task of its own, with no unsafe sharing. The memory is in segments, a lane's fourth each, under a `sync.RwLock` each: in a slice, the task of a lane holds its own segment to write and reads those of the other three slices, which no one writes meanwhile, so the rules of RFC 9106 section 3.4 and those of the borrow checker are the same rule, and no lock is ever waited for. A lane's own segments are held throughout, and another lane's for the block that refers to it, so the locks taken are as many as the blocks, whatever the lanes.
 
+## Key agreement and signatures: X25519 and Ed25519
+
+A program makes a key with another over an open line, or proves who a message is from. Both stand on one curve, Curve25519, and are what a new protocol should choose. The curves of NIST's standards come after, in the shape set here.
+
+| Package | What it is | Standard |
+|---|---|---|
+| `x/crypto/ecdh` | key agreement over a curve, X25519 the first | RFC 7748 |
+| `x/crypto/ed25519` | signatures | RFC 8032, FIPS 186-5 |
+| `x/crypto/edwards25519` | the arithmetic the two share; a program uses the two above | RFC 7748, RFC 8032 |
+
+### The shape of the two
+
+```go
+mine := ecdh.Generate<ecdh.X25519>()?              // a PrivateKey<X25519>
+send(mine.Public().Bytes())                        // 32 bytes
+
+theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref received)?
+shared := mine.Agree(ref theirs)?                  // a SharedSecret, wiped as it is dropped
+key := hkdf.Key<sha256.Hash256>(shared.Expose(), ref salt, ref info, 32)?
+```
+
+```go
+key := ed25519.Generate()?                         // a PrivateKey
+signature := key.Sign(ref message)                 // [64]byte
+
+public := ed25519.ReadPublicKey(ref received)?
+if !public.Verify(ref message, ref signature[:]) { ... }
+```
+
+- **A curve is a type parameter,** as a hash is of `hmac.Sum`: `PrivateKey<X25519>`, `PublicKey<X25519>`. A public key of another curve does not compile, each call is direct, and a program holds the code of the curves it names alone. `ecdh.Curve` is the trait, and its steps are unexported, so no other package adds a curve.
+- **A private key is one type in each package,** in a `secret.Box`: it is moved and not copied, has no `Clone` and no `==`, prints as its type's name, and is wiped as it is dropped. Two are told apart by their public keys. The keys of later parts of `x/crypto` hold to the same.
+- **A private key is read and given back** by `ReadPrivateKey` and `Expose`, as the 32 bytes its RFC defines. For Ed25519 these are the seed, and not the 64 bytes with the public key behind it that some libraries keep: a key whose two halves do not belong together, can give the private one away when it signs. The public key is made from the seed, once, as the key is read.
+- **A public key is a plain value,** copied and compared freely, and it prints as its bytes in hexadecimal.
+- **`Agree` gives a `SharedSecret` and not bytes,** since it is no key yet: it is a number with a pattern, and two different public keys can give the same one. It goes through `hkdf` with both public keys in `info`, as RFC 7748 section 6.1 has it, and the documentation's first example does so.
+- **`Agree` fails when all the bytes are zero,** which happens when the other side sent one of a few weak points on purpose. RFC 7748 allows the check and TLS 1.3 demands it. It is always made, since a program that needed it would not know to ask.
+- **`Verify` answers yes or no,** as `hmac.Verify` does, with no reason. It takes the signature as a slice and refuses another length.
+- **A message is signed and checked whole.** RFC 8032 section 8.7 warns of an interface that takes a message in pieces: the program would act on the first before the signature is known to be right.
+- **Signing never fails and asks for no randomness:** Ed25519 makes the number it uses once from the key and the message, so a weak generator cannot give the key away.
+
+### Which signatures are right
+
+RFC 8032 leaves one choice, and libraries differ on a few signatures made on purpose. Ours:
+
+| Check | Rule | Why |
+|---|---|---|
+| S, the signature's number | below the group's order | both standards ask; without it a signature can be changed into another that is right |
+| The public key | written in its one form, on the curve | RFC 8032 section 5.1.3 |
+| R, the signature's point | the bytes are compared with those computed | refuses every other form of R, and saves decoding it |
+| The equation | `[S]B = R + [k]A`, not multiplied by 8 | RFC 8032 section 5.1.7 names it as sufficient; it is what Go and OpenSSL check |
+
+An ordinary signature is right here when it is in Go and OpenSSL. The one difference is a public key written in a form RFC 8032 refuses, which a [survey of 2020](https://hdevalence.ca/blog/2020-10-04-its-25519am) found both to take. No generator makes such a key.
+
+A public key of small order is taken, as the standards have it. One who makes such a key on purpose can make a signature that is right for many messages, so a signature proves nothing against the one who chose the key. The documentation says so.
+
+### The arithmetic
+
+- **The field** is numbers modulo 2^255 - 19, in five words of 51 bits, multiplied by `bits.Mul64`: fiat-crypto's method for 64-bit processors, whose bounds on each word are proved. **The scalars,** modulo the group's order, are in four words by Montgomery's multiplication, by fiat-crypto's method too. The proof is of fiat-crypto's own output and not of ours, so ours is held to big-number arithmetic besides, at the bounds and at random. An element is passed by value, and each word's carry is added to the next as it is made, so that a compiler keeps them in registers.
+- **X25519** is RFC 7748's ladder: the same steps for every key, its swaps by `subtle`.
+- **A public key** of X25519 is made on the Edwards form of the curve, by the table below, and taken over to the other form. It is the same number, for less work than a ladder.
+- **Adding points** is by RFC 8032 section 5.1.4's formulas, which hold for every pair of points, so none is a special case.
+- **Signing** multiplies the base point by a table of 256 of its multiples, about 30 KB, in programs that sign or make a key. Every entry of a row is read each time, so the address tells nothing. The table is written by a `generate` program from the base point, and not copied.
+- **Checking** works on nothing secret, so it may branch: both products are made in one pass, skipping zeros.
+
+`edwards25519` is a package because the language has none that only its own module may import. The alternative is the field written twice. It exports what the two need, and its documentation begins by sending a program to them.
+
+### Secrets
+
+The threat model above holds, with these besides:
+
+- **One who sends public keys and signatures** gets nothing but a yes, a no or a failure, whatever the bytes.
+- **Constant time:** making a key, agreeing and signing take no branch and read no address by the key. One bit is told: whether an agreement was all zeros, which `Agree` answers.
+- **Wiped:** the key, what signing makes of it, and the shared secret, as each is dropped. An Ed25519 key holds its seed and what the seed is hashed to in one `secret.Box`. What the arithmetic leaves on the stack is wiped where a program calls it in `secret.Do`, as for the ciphers.
+- **Not protected from:** a fault caused while signing, which can give the key away in any Ed25519 that follows the standard, since it signs a message the same way each time; and a quantum computer, which breaks both.
+
+### How they are tested
+
+- RFC 7748's vectors, and RFC 8032's five for Ed25519. The RFC's million rounds of X25519 take half a minute, so they were run by hand and gave its `7c3911e0…5f665424`; the tests run a thousand.
+- Every case of Wycheproof's files, 518 for X25519 and 210 for Ed25519, and NIST's 54 ACVP cases of Ed25519: 3 that make a key, 4 that read one, 42 that sign and 5 that verify.
+- Against OpenSSL on random input, both ways, on every change: a key agreed here and there, a signature made here held to OpenSSL's byte by byte, and OpenSSL's verified here, as it is and changed.
+- The field and the scalars against Python's integers, at the bounds of each word and at random.
+- Every form of the points of small order, S at the order and past it, and any one bit changed of a signature, a message or a key.
+- Under valgrind, as the rest, on x86-64 and arm64, and the memory searched for the key after it is dropped, and for what Ed25519 hashes it to.
+- By the time taken, on an Apple M1: the largest t of making a key, agreeing and signing was 1.5, where 10 is a leak.
+
+### Measured
+
+On an Apple M1 (`crypto/bench`): on macOS, clang 22.1.8 and Go 1.27.5; and in Docker's Linux on arm64, clang 19.1.7 and Go 1.27.2. Go's rows are its standard library's, as it comes.
+
+| | macOS | Go | Linux | Go |
+|---|---|---|---|---|
+| X25519: a key made, with its public key | 11.9 µs, 1 allocation | 36.4 µs, 5 | 13.4 µs | 36.7 µs |
+| X25519: an agreement | 31.1 µs, 1 | 37.5 µs, 1 | 33.9 µs | 36.3 µs |
+| Ed25519: a key made | 12.1 µs, 1 | 16.2 µs, 2 | 13.6 µs | 17.2 µs |
+| Ed25519: 32 bytes signed | 12.2 µs, 0 | 19.7 µs, 0 | 13.8 µs | 20.7 µs |
+| Ed25519: 32 bytes verified, the public key read first | 35.2 µs, 0 | 42.3 µs, 0 | 37.2 µs | 43.2 µs |
+
+Each row is ahead of Go. A public key of X25519 is made from the table, where Go climbs the ladder a second time. Go's `Verify` reads the public key at each call; here it is read once, by `ReadPublicKey`, and each signature after the first takes 32.1 µs on macOS and 34.0 on Linux.
+
+### Left out
+
+- **Ed25519ph and Ed25519ctx:** RFC 8032 section 8.5 advises against the first, and few protocols name the second.
+- **Many signatures checked at once:** faster, but by an equation that may differ from the one above on signatures made on purpose, so the two could disagree.
+- **X448 and Ed448:** added when a protocol asks.
+- **Keys in files,** PKCS #8 and PEM: a package of their own, for every kind of key.
+
 ## Not here
 
-- **Key agreement and signatures:** the stages of `x/crypto` after this one.
+- **ECDH and ECDSA on NIST's curves, RSA, and ML-KEM and ML-DSA,** which a quantum computer is not known to break: the stages of `x/crypto` after this one.
 - **Argon2i and Argon2d,** which RFC 9106 section 4 finds no use for where Argon2id is; and Argon2's secret and associated data, which the code has for the RFC's test vector and the API leaves out until a program asks.
 - **A text form for a kept password,** `$argon2id$v=19$…`: no standard defines it. The salt, the parameters and the key are the program's to keep.
 - **XChaCha20-Poly1305,** whose longer nonce is safer at random and which no standards body has published; **AES-GCM-SIV** (RFC 8452), which forgives a nonce used twice: added when a program or a protocol asks. **AES-CBC, CTR and ECB:** not authenticated.
@@ -114,9 +222,9 @@ Nothing here is outside the rules of any Snello package: every index is checked,
 - **Encryption,** against OpenSSL: messages of every length from none to past two batches of the key stream, each with its own key, nonce and associated data, for each cipher, and messages of 70,001 and 17,000,003 bytes, whose counters go past their first byte and their second. A message with any one bit changed, of it, the nonce or the associated data, cut short at any length, or under another key, does not open, and leaves the output as it was. The S-box's circuit is checked for all 256 bytes against its definition, and one carry of Poly1305 that random messages all but never have, by a message made to have it.
 - **Both ways of SHA-256 and SHA-512,** by the processor's instructions and without, are run on one processor and held to each other, over messages of none to 20 blocks, and **both ways of SHA-3** over one to five, of the size of each function. **Both ways of AES-GCM** are too, over every length to past two runs of eight blocks and one of 1.1 MB, under keys of both lengths, and a wrong tag leaves what was given as it was.
 - **Numbers out of range,** the first past RFC 8018's limit and the largest there is among them, are refused before memory is taken.
-- **Wycheproof's vectors,** which hold what implementations have failed on: every case our interface can express, 2,671 of them, for the ciphers, HMAC over ten hashes, HKDF and PBKDF2, with those that are invalid refused. The cases left out are nonces of another length than 12 bytes, which do not compile, keys of 24 bytes, which are refused, and functions over SHA-1.
-- **NIST's ACVP cases,** those its validation program asks: HMAC over ten hashes, 150 each; PBKDF2 over SHA-224, 50; and AES-128-GCM, 30, all of an empty message, since the rest of its file has nonces and tags of other lengths. Its files for SHA-2 and SHA-3 are 26 MB and left out: HMAC's cases run those hashes. Running them is no validation.
-- **From outside, on every change** (`.github/ci/crypto`, and `make test-crypto`): random questions about every function, new in each run and favouring the ends of blocks, held to the answers of OpenSSL, Python and the system's `crypt`; every function but the three whose memory the password chooses run under valgrind; and the program's whole memory searched for the key, and for the forms HMAC, ChaCha20 and AES keep it in, after each function ended in `secret.Do`, where none of it is found. Each check is held to find what is planted for it.
+- **Wycheproof's vectors,** which hold what implementations have failed on: every case our interface can express, 3,399 of them, for the ciphers, HMAC over ten hashes, HKDF, PBKDF2, X25519 and Ed25519, with those that are invalid refused. The cases left out are nonces of another length than 12 bytes, which do not compile, keys of 24 bytes, which are refused, and functions over SHA-1.
+- **NIST's ACVP cases,** those its validation program asks: HMAC over ten hashes, 150 each; PBKDF2 over SHA-224, 50; AES-128-GCM, 30, all of an empty message, since the rest of its file has nonces and tags of other lengths; and Ed25519, 54. Its files for SHA-2 and SHA-3 are 26 MB and left out: HMAC's cases run those hashes. Running them is no validation.
+- **From outside, on every change** (`.github/ci/crypto`, and `make test-crypto`): random questions about every function, new in each run and favouring the ends of blocks, held to the answers of OpenSSL, Python and the system's `crypt`; every function but the three whose memory the password chooses run under valgrind; and the program's whole memory searched for the key, and for the forms HMAC, ChaCha20 and AES keep it in, after each function ended in `secret.Do`, where none of it is found. Ed25519's form of the key is found too while a key of it is held. What a function wipes of its own stack before it returns is not checked apart, since `secret.Do` erases the stack after it. Each check is held to find what is planted for it.
 - **The time taken,** by dudect's method, on a quiet machine and not in CI (`make test-crypto CHECKS=timing`): over 200,000 measurements of each on an Apple M1, no function but the three told a fixed secret from random ones, the largest t 2.0 where 10 is a leak, and a comparison that stops early, beside them, gave 197. SHA-512 and SHA-3 by the instructions were measured so on macOS, with a largest t of 1.6.
 - **`Verify`** refuses a code with any one bit changed, of any other length, under another key and of another message.
 - **The PostgreSQL driver** logs in by SCRAM-SHA-256 with these packages, against PostgreSQL itself.
@@ -187,6 +295,7 @@ AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go
 - NIST, [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final): SHA-3 and the SHAKEs.
 - [RFC 7693](https://www.rfc-editor.org/rfc/rfc7693), BLAKE2; [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869), HKDF; [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914), scrypt; [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106), Argon2, with its recommended parameters, section 4.
 - [RFC 1321](https://www.rfc-editor.org/rfc/rfc1321), MD5, and [RFC 6151](https://www.rfc-editor.org/rfc/rfc6151), which says where it may not be used; [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562), the UUIDs of names.
+- [RFC 7748](https://www.rfc-editor.org/rfc/rfc7748), X25519; [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032), Ed25519, and NIST, [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final), which makes it a standard of NIST's.
 - [RFC 5116](https://www.rfc-editor.org/rfc/rfc5116), an interface for authenticated encryption; [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), ChaCha20 and Poly1305; NIST, [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final), AES, and [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final), GCM, with its limits on nonces, section 8.
 - Provos and Mazières, [A Future-Adaptable Password Scheme](https://www.usenix.org/legacy/events/usenix99/provos.html), USENIX 1999: bcrypt.
 - Stevens, Bursztein, Karpman, Albertini and Markov, [The first collision for full SHA-1](https://shattered.io/), 2017; and NIST's [retirement of SHA-1](https://www.nist.gov/news-events/news/2022/12/nist-retires-sha-1-cryptographic-algorithm) by the end of 2030.
@@ -208,6 +317,7 @@ AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go
 - RustCrypto's [`digest`](https://docs.rs/digest): a hash as a trait, and ending one in place.
 - Go's [`crypto/sha256`](https://pkg.go.dev/crypto/sha256), [`crypto/sha512`](https://pkg.go.dev/crypto/sha512) and [`crypto/pbkdf2`](https://pkg.go.dev/crypto/pbkdf2): the names of the functions, and what the measurements stand beside.
 - Käsper and Schwabe, [Faster and timing-attack resistant AES-GCM](https://eprint.iacr.org/2009/129), 2009: AES bitsliced, eight blocks at once. Boyar, Matthews and Peralta, [Logic Minimization Techniques with Applications to Cryptology](https://csrc.nist.gov/pubs/journal/2013/04/logic-minimization-techniques-with-applications-to/final), Journal of Cryptology, 2013: the circuit, of 32 ANDs and 83 XORs. Thomas Pornin's [BearSSL](https://www.bearssl.org/constanttime.html): GHASH by masked multiplications.
+- Erbsen, Philipoom, Gross, Sloan and Chlipala, [Simple High-Level Code for Cryptographic Arithmetic, With Proofs, Without Compromises](https://jasongross.github.io/papers/2019-fiat-crypto-ieee-sp.pdf), IEEE S&P 2019: [fiat-crypto](https://github.com/mit-plv/fiat-crypto), whose method and bounds the field and the scalars of Curve25519 follow.
 - [Wycheproof](https://github.com/C2SP/wycheproof), begun at Google and kept by C2SP: test vectors for what implementations get wrong. NIST's [ACVP-Server](https://github.com/usnistgov/ACVP-Server): the cases of its validation program.
 - Reparaz, Balasch and Verbauwhede, [Dude, is my code constant time?](https://eprint.iacr.org/2016/1123), 2017: the method of the timing test. [dudect](https://github.com/oreparaz/dudect), their program, takes a t past 10 for a leak.
 - Adam Langley's [ctgrind](https://github.com/agl/ctgrind): secrets marked as undefined memory, for valgrind to report a branch or an address made of one.

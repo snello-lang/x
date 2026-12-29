@@ -3,12 +3,14 @@
 // license that can be found in the LICENSE file.
 
 // Command wiped looks for a key in the program's own memory, all of it,
-// through Linux's /proc/self/mem: while a function holds the key, where
-// it has to be found, or the search finds nothing; or after the function
+// through Linux's /proc/self/mem: while the program holds the key, or
+// Ed25519's PrivateKey made of it, where every part has to be found, or the
+// search says nothing; or after the function
 // ended in crypto/secret's Do and the key was dropped, where nothing of
 // it may be left, as the documentation of x/crypto says.
 //
-//	wiped held|after WHAT
+//	wiped held key|ed25519
+//	wiped after WHAT
 package main
 
 import (
@@ -20,6 +22,8 @@ import (
 	"x/crypto/aead"
 	"x/crypto/argon2"
 	"x/crypto/blake2b"
+	"x/crypto/ecdh"
+	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
 	"x/crypto/pbkdf2"
@@ -31,6 +35,10 @@ import (
 
 // keyBytes is how many bytes the key is.
 const keyBytes = 32
+
+// ed25519Name is the function whose own forms of the key are looked for
+// while they are held.
+const ed25519Name = "ed25519"
 
 // patternBytes is how many bytes of the key are looked for at a time: few
 // enough to find a part of it, and too many to be there by chance.
@@ -72,25 +80,38 @@ struct pattern {
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Println("usage: wiped held|after WHAT")
+		fmt.Println("usage: wiped held key|ed25519, or wiped after WHAT")
 		os.Exit(2)
 	}
 
 	held, what := os.Args[1] == "held", os.Args[2].Clone()
 	key := secret.New<u8, keyBytes>()
 	rand.Read(mut key.ExposeMut()[:]).Expect("random bytes")
-	patterns := secret.Do(func() []pattern { return patternsOf(ref key.Expose()[:]) })
 	if held {
-		found := look(ref patterns)
-		fmt.Println(what, "found", found, "while the key is held")
-		os.Exit(if found > 0 { 0 } else { 1 })
+		os.Exit(if findsHeld(ref what, ref key.Expose()[:]) { 0 } else { 1 })
 	}
 
+	patterns := secret.Do(func() []pattern { return patternsOf(ref key.Expose()[:]) })
 	_ = secret.Do(func() int { return use(ref what, ref key.Expose()[:]) })
 	drop(key)
 	found := look(ref patterns)
 	fmt.Println(what, "found", found, "after it")
 	os.Exit(if found == 0 { 0 } else { 1 })
+}
+
+// findsHeld reports whether every part of the key is found while the
+// program holds it: as it is, or, of ed25519, as its PrivateKey has it.
+func findsHeld(what ref string, key ref []byte) bool {
+	isEd25519 := what == ed25519Name
+	patterns := secret.Do(func() []pattern { return if isEd25519 { ed25519Patterns(key) } else { keyPatterns(key) } })
+	made := ed25519.ReadPrivateKey(key).Expect("a key")
+	var found = 0
+	for i := 0; i < len(patterns); i++ {
+		found += if look(patterns[i:i+1]) > 0 { 1 } else { 0 }
+	}
+
+	fmt.Println(what, "found", found, "parts of", len(patterns), "while it is held, by", made.Public())
+	return found == len(patterns)
 }
 
 // drop drops the key, which wipes it.
@@ -104,6 +125,11 @@ func use(what ref string, key ref []byte) int {
 		what == "chacha20poly1305" => seal<aead.ChaCha20Poly1305>(key),
 		what == "aes128gcm" => seal<aead.AES128GCM>(key[:16]),
 		what == "aes256gcm" => seal<aead.AES256GCM>(key),
+		what == "x25519" => {
+			mine := ecdh.ReadPrivateKey<ecdh.X25519>(key).Expect("a key")
+			len(mine.Agree(mine.Public()).Expect("a secret").Expose())
+		},
+		what == ed25519Name => len(ed25519.ReadPrivateKey(key).Expect("a key").Sign(ref message)),
 		what == "hmac" => len(hmac.Sum<sha256.Hash256>(key, ref message)) + len(hmac.Sum<sha512.Hash512>(key, ref message)),
 		what == "blake2b" => {
 			hash := blake2b.New(32, key).Expect("a hash")
@@ -129,19 +155,23 @@ func seal<C: aead.AEAD>(key ref []byte) int {
 
 // patternsOf returns what is looked for: the parts of the key as it is;
 // each of its words four times over, as ChaCha20 has them in its
-// vectors; as HMAC pads it; and the first vectors of AES's first round
-// key, bitsliced.
+// vectors; as HMAC pads it; as X25519 clamps it; the scalar and the prefix
+// Ed25519 makes of it; and the first vectors of AES's first round key,
+// bitsliced.
 func patternsOf(key ref []byte) []pattern {
-	patterns := []pattern{}
+	patterns := ed25519Patterns(key)
+	addParts(mut patterns, "the key", key)
+	var clamped [keyBytes]byte
+	(mut clamped[:]).Copy(key)
+	clamp(mut clamped[:])
+	addParts(mut patterns, "X25519's scalar", ref clamped[:])
 	for at := 0; at < keyBytes; at += patternBytes {
-		plain, inner, outer := []byte{}, []byte{}, []byte{}
+		inner, outer := []byte{}, []byte{}
 		for i := 0; i < patternBytes; i++ {
-			plain.Push(key[at+i] ^ covered)
 			inner.Push(key[at+i] ^ 0x36 ^ covered)
 			outer.Push(key[at+i] ^ 0x5c ^ covered)
 		}
 
-		patterns.Push(pattern{what: fmt.Sprint("bytes from ", at), bytes: plain})
 		patterns.Push(pattern{what: fmt.Sprint("HMAC's inner key from ", at), bytes: inner})
 		patterns.Push(pattern{what: fmt.Sprint("HMAC's outer key from ", at), bytes: outer})
 	}
@@ -164,6 +194,42 @@ func patternsOf(key ref []byte) []pattern {
 
 	patterns.Push(pattern{what: "AES's first round key", bytes: sliced})
 	return patterns
+}
+
+// keyPatterns returns the parts of the key as it is.
+func keyPatterns(key ref []byte) []pattern {
+	patterns := []pattern{}
+	addParts(mut patterns, "the key", key)
+	return patterns
+}
+
+// ed25519Patterns returns the parts of what Ed25519 makes of the key: the
+// scalar, clamped, and the prefix after it.
+func ed25519Patterns(key ref []byte) []pattern {
+	var expanded = sha512.Sum512(key)
+	clamp(mut expanded[:keyBytes])
+	patterns := []pattern{}
+	addParts(mut patterns, "Ed25519's scalar and prefix", ref expanded[:])
+	return patterns
+}
+
+// addParts adds the parts of bytes to patterns, covered.
+func addParts(patterns mut []pattern, what ref string, bytes ref []byte) {
+	for at := 0; at < len(bytes); at += patternBytes {
+		part := []byte{}
+		for i := 0; i < patternBytes; i++ {
+			part.Push(bytes[at+i] ^ covered)
+		}
+
+		patterns.Push(pattern{what: fmt.Sprint(what, " from ", at), bytes: part})
+	}
+}
+
+// clamp makes 32 bytes a scalar as both of the curve's functions do. It is
+// written here apart, so that the check does not lean on what it checks.
+func clamp(scalar mut []byte) {
+	scalar[0] &= 248
+	scalar[keyBytes-1] = scalar[keyBytes-1]&127 | 64
 }
 
 // look returns how many times the patterns are in the memory the program

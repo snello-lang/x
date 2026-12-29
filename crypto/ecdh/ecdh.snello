@@ -1,0 +1,251 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package ecdh agrees on a secret with another side over a connection
+// anyone may read, by elliptic-curve Diffie-Hellman. Each side sends its
+// public key, and combines its own private key with the public key it
+// received; both arrive at the same secret.
+//
+//	mine := ecdh.Generate<ecdh.X25519>()?
+//	send(mine.Public().Bytes())
+//	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref received)?
+//	shared := mine.Agree(ref theirs)?
+//
+// X25519 is the curve to choose where nothing names another.
+//
+// The shared secret is not a key: its bits are not uniform, and different
+// public keys can lead to the same one. Keys are derived from it with
+// x/crypto/hkdf, with both public keys in the info, in an order both
+// sides use:
+//
+//	info := []byte("chat 1: from client")
+//	info.Extend(client.Bytes())
+//	info.Extend(server.Bytes())
+//	key := hkdf.Key<sha256.Hash256>(shared.Expose(), ref []byte{}, ref info, 32)?
+//
+// An agreement does not say who the other side is: someone between the
+// two can agree with each of them. A program checks whose public key it
+// received, by a signature of x/crypto/ed25519 for one. A key pair made
+// for one connection and dropped after it keeps what was sent secret even
+// if a long-lived key is stolen later.
+//
+// No branch and no address depends on a private key or a shared secret,
+// but for whether an agreement failed. Private keys and shared secrets
+// are wiped as they are dropped; what the arithmetic leaves on the stack
+// is wiped by calling it in crypto/secret's Do.
+package ecdh
+
+import (
+	"crypto/rand"
+	"crypto/secret"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"io"
+)
+
+// mostBytes is the bytes of the longest key of any curve here.
+const mostBytes = 32
+
+// privateName is the text a PrivateKey prints as, and sharedName a
+// SharedSecret, whatever they hold.
+const privateName = "ecdh.PrivateKey"
+const sharedName = "ecdh.SharedSecret"
+
+// An Error says why a key was not made, or an agreement failed.
+//
+//	if e := ecdh.ReadPublicKey<ecdh.X25519>("short".Bytes()).Err() {
+//		fmt.Println(e) // ecdh: the key is not as long as the curve's
+//	}
+enum Error impl Error, Clone {
+	// KeyLength says that the bytes are not as many as a key of the curve
+	// has.
+	KeyLength
+	// Random says that the system's generator failed, and holds its error.
+	Random(cause io.Error)
+	// WeakPublicKey says that the public key is one of the few that lead to
+	// the same secret with every private key. No key that was generated is
+	// one: it was sent on purpose, and the connection is to be closed.
+	WeakPublicKey
+}
+
+// Error returns the message, which begins with the package's name.
+//
+//	fmt.Println(ecdh.WeakPublicKey.Error()) // ecdh: the public key makes no secret
+func (e ref Error) Error() string {
+	return match *e {
+		KeyLength => "ecdh: the key is not as long as the curve's".Clone(),
+		Random(cause) => "ecdh: " + cause.Error(),
+		WeakPublicKey => "ecdh: the public key makes no secret".Clone(),
+	}
+}
+
+// A Curve is a curve that keys are made on: X25519. It is a type argument
+// of every key, so a key of one curve is not accepted where another's is
+// expected. A program does not implement it.
+//
+//	key := ecdh.Generate<ecdh.X25519>()? // a PrivateKey<ecdh.X25519>
+trait Curve: Send {
+	// KeySize returns the bytes of a private key.
+	func KeySize() int
+
+	// PublicKeySize returns the bytes of a public key.
+	func PublicKeySize() int
+
+	// publicOf returns the public key of a private one.
+	func publicOf(key ref [mostBytes]byte) [mostBytes]byte
+
+	// agree writes the secret of a private key and a public one to shared,
+	// and returns whether the public key was not a weak one.
+	func agree(key ref [mostBytes]byte, theirs ref [mostBytes]byte, shared mut [mostBytes]byte) subtle.Choice
+}
+
+// A PrivateKey is a private key on the curve C, with its public key. It
+// has no Clone and no ==, prints as its type's name, and is wiped as it
+// is dropped.
+//
+//	key := ecdh.Generate<ecdh.X25519>()?
+//	fmt.Println(key) // ecdh.PrivateKey (never the bytes)
+struct PrivateKey<C: Curve> impl fmt.Formatter {
+	key    secret.Box<byte, mostBytes>
+	public PublicKey<C>
+}
+
+// Public lends the public key, which is sent to the other side.
+//
+//	send(key.Public().Bytes())
+func (k ref PrivateKey<C>) Public() ref PublicKey<C> {
+	return ref k.public
+}
+
+// Agree returns the secret this key shares with the holder of theirs, or
+// WeakPublicKey. The other side gets the same one from its private key and
+// this one's public key.
+//
+//	shared := mine.Agree(ref theirs)?
+func (k ref PrivateKey<C>) Agree(theirs ref PublicKey<C>) Result<SharedSecret<C>, Error> {
+	shared := SharedSecret<C>{bytes: secret.New<byte, mostBytes>()}
+	if !C.agree(k.key.Expose(), ref theirs.bytes, shared.bytes.ExposeMut()).Declassify() {
+		return Err(WeakPublicKey)
+	}
+
+	return Ok(shared)
+}
+
+// Expose lends the key's bytes, to be stored where only the program can
+// read them. ReadPrivateKey reads them back.
+//
+//	again := ecdh.ReadPrivateKey<ecdh.X25519>(key.Expose())?
+//	fmt.Println(again.Public() == key.Public()) // true
+func (k ref PrivateKey<C>) Expose() ref []byte {
+	return k.key.Expose()[:C.KeySize()]
+}
+
+// Format writes the type's name, for every verb, so that a key is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", key) // ecdh.PrivateKey
+func (k ref PrivateKey<C>) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(privateName)
+}
+
+// A PublicKey is a public key on the curve C. It may be sent to anyone,
+// is compared with ==, and prints as its bytes in hexadecimal.
+//
+//	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref received)?
+//	fmt.Println(theirs == *mine.Public()) // false
+struct PublicKey<C: Curve> impl Copy, Clone, Eq, fmt.Stringer {
+	bytes [mostBytes]byte
+}
+
+// Bytes lends the key's bytes, in the encoding of the curve's standard.
+//
+//	fmt.Println(len(key.Public().Bytes())) // 32
+func (k ref PublicKey<C>) Bytes() ref []byte {
+	return k.bytes[:C.PublicKeySize()]
+}
+
+// Eq returns whether both keys have the same bytes. It is what == calls.
+//
+//	fmt.Println(key.Public() == key.Public()) // true
+func (k ref PublicKey<C>) Eq(other ref PublicKey<C>) bool {
+	return k.Bytes().Equal(other.Bytes())
+}
+
+// String returns the key's bytes in hexadecimal, which is how a key is
+// printed.
+//
+//	fmt.Println(len(key.Public().String())) // 64
+func (k ref PublicKey<C>) String() string {
+	return hex.EncodeToString(k.Bytes())
+}
+
+// A SharedSecret is the secret two sides agreed on, from which keys are
+// derived. Like a PrivateKey, it has no Clone and no ==, prints as its
+// type's name, and is wiped as it is dropped.
+//
+//	shared := mine.Agree(ref theirs)?
+//	fmt.Println(shared) // ecdh.SharedSecret (never the bytes)
+struct SharedSecret<C: Curve> impl fmt.Formatter {
+	bytes secret.Box<byte, mostBytes>
+}
+
+// Expose lends the secret's bytes, to derive keys from.
+//
+//	key := hkdf.Key<sha256.Hash256>(shared.Expose(), ref []byte{}, ref info, 32)?
+func (s ref SharedSecret<C>) Expose() ref []byte {
+	return s.bytes.Expose()[:C.KeySize()]
+}
+
+// Format writes the type's name, for every verb, so that a secret is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", shared) // ecdh.SharedSecret
+func (s ref SharedSecret<C>) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(sharedName)
+}
+
+// Generate returns a new private key on the curve C, from the system's
+// secure generator, or Random when that failed.
+//
+//	key := ecdh.Generate<ecdh.X25519>()?
+func Generate<C: Curve>() Result<PrivateKey<C>, Error> {
+	key := secret.New<byte, mostBytes>()
+	rand.Read(mut key.ExposeMut()[:C.KeySize()])?
+	return Ok(newPrivateKey<C>(key))
+}
+
+// ReadPrivateKey returns the private key that bytes hold, as Expose lent
+// them, or KeyLength.
+//
+//	key := ecdh.ReadPrivateKey<ecdh.X25519>(ref stored)?
+func ReadPrivateKey<C: Curve>(bytes ref []byte) Result<PrivateKey<C>, Error> {
+	if len(bytes) != C.KeySize() {
+		return Err(KeyLength)
+	}
+
+	key := secret.New<byte, mostBytes>()
+	(mut key.ExposeMut()[:]).Copy(bytes)
+	return Ok(newPrivateKey<C>(key))
+}
+
+// ReadPublicKey returns the public key that bytes hold, as the other side
+// sent them, or KeyLength.
+//
+//	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref received)?
+func ReadPublicKey<C: Curve>(bytes ref []byte) Result<PublicKey<C>, Error> {
+	if len(bytes) != C.PublicKeySize() {
+		return Err(KeyLength)
+	}
+
+	var key [mostBytes]byte
+	(mut key[:]).Copy(bytes)
+	return Ok(PublicKey<C>{bytes: key})
+}
+
+// newPrivateKey returns the private key that a box holds the bytes of.
+func newPrivateKey<C: Curve>(key secret.Box<byte, mostBytes>) PrivateKey<C> {
+	public := PublicKey<C>{bytes: C.publicOf(key.Expose())}
+	return PrivateKey<C>{key: key, public: public}
+}

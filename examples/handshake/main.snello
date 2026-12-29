@@ -1,0 +1,116 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command handshake has two sides, each known to the other by a public
+// key that lasts, agree on a key for one conversation: each signs the
+// public key it made for it, so that no one between them can put in
+// their own, and one who tries is found. The key is made of both lasting
+// keys as well, so that the two have the same one only when each knows who
+// the other is.
+//
+// A greeting that was sent once can be sent again by anyone who saw it.
+// They do not learn the key, so nothing they send after it opens; a
+// program that acts on a greeting alone would have to ask for more.
+package main
+
+import (
+	"fmt"
+
+	"x/crypto/aead"
+	"x/crypto/ecdh"
+	"x/crypto/ed25519"
+	"x/crypto/hkdf"
+	"x/crypto/sha256"
+)
+
+// purpose is what is signed before a public key, so that a signature made
+// here is good for nothing else.
+const purpose = "handshake example: "
+
+// keyLength is how many bytes the conversation's key is.
+const keyLength = 32
+
+// A Refusal says why a greeting is not taken.
+enum Refusal impl Error, Clone {
+	// NotSigned is that its public key is not signed by who it should be.
+	NotSigned
+}
+
+// Error returns what is wrong.
+func (r ref Refusal) Error() string {
+	return match *r {
+		NotSigned => "the greeting is not signed by who it should be".Clone(),
+	}
+}
+
+// A greeting is what one side sends: its public key for this conversation
+// and its signature of it.
+struct greeting {
+	public    []byte
+	signature []byte
+}
+
+func main() {
+	match run() {
+		Ok(_) => {},
+		Err(e) => fmt.Println("failed:", e),
+	}
+}
+
+// run holds the conversation, and then one with someone between.
+func run() Result<(), Error> {
+	ada, bob, mallory := ed25519.Generate()?, ed25519.Generate()?, ed25519.Generate()?
+	ofAda, ofBob, ofMallory := ecdh.Generate<ecdh.X25519>()?, ecdh.Generate<ecdh.X25519>()?, ecdh.Generate<ecdh.X25519>()?
+	fromAda, fromBob := greet(ref ada, ref ofAda), greet(ref bob, ref ofBob)
+
+	info := infoOf(ada.Public(), ref fromAda, bob.Public(), ref fromBob)
+	atAda := keyOf(ref ofAda, ref fromBob, bob.Public(), ref info)?
+	atBob := keyOf(ref ofBob, ref fromAda, ada.Public(), ref info)?
+	sealed := aead.ChaCha20Poly1305.New(ref atAda)?.Seal("hello, Bob".Bytes(), ref []byte{})?
+	opened := aead.ChaCha20Poly1305.New(ref atBob)?.Open(ref sealed, ref []byte{})?
+	fmt.Println("Bob reads:", string(opened))
+
+	fromMallory := greet(ref mallory, ref ofMallory)
+	match keyOf(ref ofBob, ref fromMallory, ada.Public(), ref infoOf(ada.Public(), ref fromMallory, bob.Public(), ref fromBob)) {
+		Ok(_) => fmt.Println("Bob took Mallory for Ada"),
+		Err(e) => fmt.Println("Bob, of Mallory:", e),
+	}
+
+	return Ok(())
+}
+
+// greet returns what the holder of identity sends for a conversation.
+func greet(identity ref ed25519.PrivateKey, key ref ecdh.PrivateKey<ecdh.X25519>) greeting {
+	signature := identity.Sign(ref signed(key.Public().Bytes()))
+	return greeting{public: key.Public().Bytes().Clone(), signature: signature[:].Clone()}
+}
+
+// keyOf returns the conversation's key, once the greeting is known to be
+// from the holder of identity.
+func keyOf(mine ref ecdh.PrivateKey<ecdh.X25519>, theirs ref greeting, identity ref ed25519.PublicKey, info ref []byte) Result<[]byte, Error> {
+	if !identity.Verify(ref signed(ref theirs.public), ref theirs.signature) {
+		return Err(NotSigned)
+	}
+
+	shared := mine.Agree(ref ecdh.ReadPublicKey<ecdh.X25519>(ref theirs.public)?)?
+	return Ok(hkdf.Key<sha256.Hash256>(shared.Expose(), ref []byte{}, info, keyLength)?)
+}
+
+// infoOf returns what the conversation's key is for: who holds it, the one
+// who began first, and the public key each made for it.
+func infoOf(first ref ed25519.PublicKey, fromFirst ref greeting, second ref ed25519.PublicKey, fromSecond ref greeting) []byte {
+	info := []byte(purpose)
+	info.Extend(first.Bytes())
+	info.Extend(ref fromFirst.public)
+	info.Extend(second.Bytes())
+	info.Extend(ref fromSecond.public)
+	return info
+}
+
+// signed returns what is signed of a public key.
+func signed(public ref []byte) []byte {
+	message := []byte(purpose)
+	message.Extend(public)
+	return message
+}

@@ -1,0 +1,23 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ed25519
+
+import "fmt"
+
+// A message is taken with the signature its sender made, and not with
+// one word of it changed.
+func ExamplePrivateKey() {
+	key := Generate() ?? return
+	signature := key.Sign("pay 10 to Ada".Bytes())
+
+	public := ReadPublicKey(key.Public().Bytes()) ?? return
+	for _, message := range []string{"pay 10 to Ada", "pay 90 to Ada"} {
+		fmt.Println(message, public.Verify(message.Bytes(), ref signature[:]))
+	}
+
+	// Output:
+	// pay 10 to Ada true
+	// pay 90 to Ada false
+}

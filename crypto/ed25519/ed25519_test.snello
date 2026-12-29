@@ -1,0 +1,455 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ed25519
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"expect"
+	"fmt"
+	"os"
+
+	"crypto/sha256"
+)
+
+// wycheproof is Wycheproof's file for Ed25519, from this package, and
+// acvp where NIST's ACVP cases are.
+const wycheproof = "../testdata/wycheproof/ed25519_test.json"
+const acvp = "../testdata/acvp/EDDSA-"
+
+// How many cases of each file are for Ed25519 as this package has it.
+const wycheproofCases = 210
+const keyCases = 3
+const publicKeyCases = 4
+const signingCases = 42
+const checkingCases = 5
+
+// curveName is Ed25519's in NIST's files.
+const curveName = "ED-25519"
+
+// sweepLengths is how many lengths of message, from none, the sweep
+// signs: past two blocks of the hash.
+const sweepLengths = 300
+
+// A vector is one of RFC 8032 section 7.1's, in hexadecimal.
+struct vector {
+	seed      string
+	public    string
+	message   string
+	signature string
+}
+
+// vectors are those of the RFC for Ed25519, all five.
+var vectors = []vector{
+	vector{
+		seed: "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+		public: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+		message: "",
+		signature: "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+	},
+	vector{
+		seed: "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+		public: "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+		message: "72",
+		signature: "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+	},
+	vector{
+		seed: "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+		public: "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+		message: "af82",
+		signature: "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+	},
+	vector{
+		seed: "f5e5767cf153319517630f226876b86c8160cc583bc013744c6bf255f5cc0ee5",
+		public: "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e",
+		message: "08b8b2b733424243760fe426a4b54908632110a66c2f6591eabd3345e3e4eb98fa6e264bf09efe12ee50f8f54e9f77b1e355f6c50544e23fb1433ddf73be84d879de7c0046dc4996d9e773f4bc9efe5738829adb26c81b37c93a1b270b20329d658675fc6ea534e0810a4432826bf58c941efb65d57a338bbd2e26640f89ffbc1a858efcb8550ee3a5e1998bd177e93a7363c344fe6b199ee5d02e82d522c4feba15452f80288a821a579116ec6dad2b3b310da903401aa62100ab5d1a36553e06203b33890cc9b832f79ef80560ccb9a39ce767967ed628c6ad573cb116dbefefd75499da96bd68a8a97b928a8bbc103b6621fcde2beca1231d206be6cd9ec7aff6f6c94fcd7204ed3455c68c83f4a41da4af2b74ef5c53f1d8ac70bdcb7ed185ce81bd84359d44254d95629e9855a94a7c1958d1f8ada5d0532ed8a5aa3fb2d17ba70eb6248e594e1a2297acbbb39d502f1a8c6eb6f1ce22b3de1a1f40cc24554119a831a9aad6079cad88425de6bde1a9187ebb6092cf67bf2b13fd65f27088d78b7e883c8759d2c4f5c65adb7553878ad575f9fad878e80a0c9ba63bcbcc2732e69485bbc9c90bfbd62481d9089beccf80cfe2df16a2cf65bd92dd597b0707e0917af48bbb75fed413d238f5555a7a569d80c3414a8d0859dc65a46128bab27af87a71314f318c782b23ebfe808b82b0ce26401d2e22f04d83d1255dc51addd3b75a2b1ae0784504df543af8969be3ea7082ff7fc9888c144da2af58429ec96031dbcad3dad9af0dcbaaaf268cb8fcffead94f3c7ca495e056a9b47acdb751fb73e666c6c655ade8297297d07ad1ba5e43f1bca32301651339e22904cc8c42f58c30c04aafdb038dda0847dd988dcda6f3bfd15c4b4c4525004aa06eeff8ca61783aacec57fb3d1f92b0fe2fd1a85f6724517b65e614ad6808d6f6ee34dff7310fdc82aebfd904b01e1dc54b2927094b2db68d6f903b68401adebf5a7e08d78ff4ef5d63653a65040cf9bfd4aca7984a74d37145986780fc0b16ac451649de6188a7dbdf191f64b5fc5e2ab47b57f7f7276cd419c17a3ca8e1b939ae49e488acba6b965610b5480109c8b17b80e1b7b750dfc7598d5d5011fd2dcc5600a32ef5b52a1ecc820e308aa342721aac0943bf6686b64b2579376504ccc493d97e6aed3fb0f9cd71a43dd497f01f17c0e2cb3797aa2a2f256656168e6c496afc5fb93246f6b1116398a346f1a641f3b041e989f7914f90cc2c7fff357876e506b50d334ba77c225bc307ba537152f3f1610e4eafe595f6d9d90d11faa933a15ef1369546868a7f3a45a96768d40fd9d03412c091c6315cf4fde7cb68606937380db2eaaa707b4c4185c32eddcdd306705e4dc1ffc872eeee475a64dfac86aba41c0618983f8741c5ef68d3a101e8a3b8cac60c905c15fc910840b94c00a0b9d0",
+		signature: "0aab4c900501b3e24d7cdf4663326a3a87df5e4843b2cbdb67cbf6e460fec350aa5371b1508f9f4528ecea23c436d94b5e8fcd4f681e30a6ac00a9704a188a03",
+	},
+	vector{
+		seed: "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42",
+		public: "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+		message: "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+		signature: "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704",
+	},
+}
+
+// smallOrder are the points whose order is 8 or less, each as RFC 8032
+// writes it: the neutral one, then those of order 2, 4, 4, 8, 8, 8 and 8.
+var smallOrder = []string{
+	"0100000000000000000000000000000000000000000000000000000000000000",
+	"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"0000000000000000000000000000000000000000000000000000000000000000",
+	"0000000000000000000000000000000000000000000000000000000000000080",
+	"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+	"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+	"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+	"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+}
+
+// notCanonical are bytes that RFC 8032 section 5.1.3 does not decode, and
+// that other implementations take: a y that is the modulus or more, and an
+// x of 0 said to be odd.
+var notCanonical = []string{
+	"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"f1ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"f2ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"fbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"fdffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+	"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	"0100000000000000000000000000000000000000000000000000000000000080",
+	"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+}
+
+// A suite is Wycheproof's file.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteKey is a public key.
+struct suiteKey impl Reflect {
+	pk string
+}
+
+// A suiteGroup is signatures under one public key.
+struct suiteGroup impl Reflect {
+	publicKey suiteKey
+	tests     []suiteCase
+}
+
+// A suiteCase is a message and a signature, in hexadecimal. Its result is
+// valid, invalid, or acceptable for one the standards leave open.
+struct suiteCase impl Reflect {
+	tcId   int
+	msg    string
+	sig    string
+	result string
+}
+
+// An acvpSuite is a file of NIST's for EdDSA.
+struct acvpSuite impl Reflect {
+	testGroups []acvpGroup
+}
+
+// An acvpGroup is cases of one curve. Those that sign have one key, and
+// the others one each.
+struct acvpGroup impl Reflect {
+	curve   string
+	preHash bool       = false
+	d       string?
+	q       string?
+	tests   []acvpCase
+}
+
+// An acvpCase is a key, a message and a signature, those its file has, in
+// hexadecimal. testPassed is false for one that is to be refused.
+struct acvpCase impl Reflect {
+	tcId       int
+	testPassed bool    = false
+	d          string?
+	q          string?
+	message    string?
+	signature  string?
+}
+
+// A seed gives the RFC's public key and signature, which its public key
+// takes.
+func TestVectors() {
+	for _, each := range ref vectors {
+		expectSigned(ref each.seed, ref each.public, ref each.message, ref each.signature)
+	}
+}
+
+// Messages of each length of the sweep, each signed with a key of its own
+// and all hashed together, are signed as another implementation signs
+// them, and each signature is taken.
+func TestSign() {
+	all := sha256.New()
+	for length := 0; length < sweepLengths; length++ {
+		key := ReadPrivateKey(ref counted(SeedSize, length)).Expect("a key")
+		message := counted(length, length)
+		signature := key.Sign(ref message)
+		expect.True(key.Public().Verify(ref message, ref signature[:]))
+		all.Write(ref signature[:]).Ok()
+	}
+
+	sum := all.Sum256()
+	expect.EqualText(ref hex.EncodeToString(ref sum[:]), "98310d32a66df8b1d7169c10b35c45458f64be87a4ae30bc98443c28a66ac63a")
+}
+
+// Every case of Wycheproof's does what it must. Those it calls acceptable
+// are right signatures under a key that is not of the group's order, by
+// both of the RFC's equations, and are taken.
+func TestWycheproof() {
+	file := json.Unmarshal<suite>(ref os.ReadToString(wycheproof).Expect("Wycheproof's file")).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		key := ReadPublicKey(ref fromHex(ref group.publicKey.pk)).Expect("a key")
+		for _, example := range ref group.tests {
+			ran++
+			isRight := key.Verify(ref fromHex(ref example.msg), ref fromHex(ref example.sig))
+			if isRight != (example.result != "invalid") {
+				expect.Fail(ref fmt.Sprintf("case %d: %v, and it is %s", example.tcId, isRight, example.result))
+			}
+		}
+	}
+
+	expect.Equal(ran, wycheproofCases)
+}
+
+// NIST's cases of Ed25519: seeds and their public keys, public keys to be
+// taken or refused, messages to be signed, and signatures to be checked.
+// Those of Ed25519ph and Ed448 are not this package's.
+func TestACVP() {
+	var keys, publicKeys, signed, checked = 0, 0, 0, 0
+	for _, group := range ref acvpGroups("KeyGen") {
+		for _, example := range ref group.tests {
+			keys++
+			expect.EqualSlice(ReadPrivateKey(ref fieldOf(ref example.d)).Expect("a key").Public().Bytes(), ref fieldOf(ref example.q))
+		}
+	}
+
+	for _, group := range ref acvpGroups("KeyVer") {
+		for _, example := range ref group.tests {
+			publicKeys++
+			expect.Equal(ReadPublicKey(ref fieldOf(ref example.q)).IsOk(), example.testPassed)
+		}
+	}
+
+	for _, group := range ref acvpGroups("SigGen") {
+		key := ReadPrivateKey(ref fieldOf(ref group.d)).Expect("a key")
+		expect.EqualSlice(key.Public().Bytes(), ref fieldOf(ref group.q))
+		for _, example := range ref group.tests {
+			signed++
+			signature := key.Sign(ref fieldOf(ref example.message))
+			expect.EqualSlice(ref signature[:], ref fieldOf(ref example.signature))
+		}
+	}
+
+	for _, group := range ref acvpGroups("SigVer") {
+		for _, example := range ref group.tests {
+			checked++
+			isRight := match ReadPublicKey(ref fieldOf(ref example.q)) {
+				Ok(key) => key.Verify(ref fieldOf(ref example.message), ref fieldOf(ref example.signature)),
+				Err(_) => false,
+			}
+
+			expect.Equal(isRight, example.testPassed)
+		}
+	}
+
+	expect.Equal(keys, keyCases)
+	expect.Equal(publicKeys, publicKeyCases)
+	expect.Equal(signed, signingCases)
+	expect.Equal(checked, checkingCases)
+}
+
+// The ways to write a point that the RFC does not allow are refused, and
+// so is a y of no point of the curve, and a key of another length.
+func TestReadPublicKey() {
+	for _, each := range ref notCanonical {
+		expectError(ReadPublicKey(ref fromHex(ref each)), InvalidPublicKey)
+	}
+
+	var bytes = make([]byte, PublicKeySize)
+	bytes[0] = 2 // no point has a y of 2
+	expectError(ReadPublicKey(ref bytes), InvalidPublicKey)
+	for _, length := range []int{0, PublicKeySize - 1, PublicKeySize + 1} {
+		expectError(ReadPublicKey(ref make([]byte, length)), KeyLength)
+	}
+}
+
+// A point of small order is a public key, as the standards have it, and
+// one signature may be right for it for many messages: with the neutral
+// point, that of the neutral point and 0 is right for every one. With any
+// other point it is not right for every message.
+func TestSmallOrder() {
+	forged := fromHex(ref (smallOrder[0] + hex.EncodeToString(ref make([]byte, SignatureSize-PublicKeySize))))
+	for i, each := range ref smallOrder {
+		key := ReadPublicKey(ref fromHex(ref each)).Expect("a key")
+		var taken = 0
+		for length := 0; length < 32; length++ {
+			taken += if key.Verify(ref counted(length, i), ref forged) { 1 } else { 0 }
+		}
+
+		expect.True(if i == 0 { taken == 32 } else { taken < 32 })
+	}
+}
+
+// A signature is refused with any one bit changed of it, of the message or
+// of the public key, where a key that encodes no point is refused as it is
+// read; and so is one of another length or of another key.
+func TestChanged() {
+	key, other := ReadPrivateKey(ref counted(SeedSize, 1)).Expect("a key"), ReadPrivateKey(ref counted(SeedSize, 2)).Expect("a key")
+	message := counted(40, 3)
+	var signature = key.Sign(ref message)
+	public := key.Public()
+	var changedMessage = message.Clone()
+	for bit := 0; bit < 8*len(message); bit++ {
+		changedMessage[bit/8] ^= 1 << u8(bit%8)
+		expect.False(public.Verify(ref changedMessage, ref signature[:]))
+		changedMessage[bit/8] ^= 1 << u8(bit%8)
+	}
+
+	var changedKey = public.Bytes().Clone()
+	for bit := 0; bit < 8*PublicKeySize; bit++ {
+		changedKey[bit/8] ^= 1 << u8(bit%8)
+		if changed := ReadPublicKey(ref changedKey).Ok() {
+			expect.False(changed.Verify(ref message, ref signature[:]))
+		}
+
+		changedKey[bit/8] ^= 1 << u8(bit%8)
+	}
+
+	for bit := 0; bit < 8*SignatureSize; bit++ {
+		signature[bit/8] ^= 1 << u8(bit%8)
+		expect.False(public.Verify(ref message, ref signature[:]))
+		signature[bit/8] ^= 1 << u8(bit%8)
+	}
+
+	for length := 0; length < SignatureSize; length++ {
+		expect.False(public.Verify(ref message, signature[:length]))
+	}
+
+	longer := signature[:].Clone()
+	longer.Push(0)
+	expect.False(public.Verify(ref message, ref longer))
+	expect.False(public.Verify(message[1:], ref signature[:]))
+	expect.False(other.Public().Verify(ref message, ref signature[:]))
+	expect.True(public.Verify(ref message, ref signature[:]))
+}
+
+// A signature whose number is the group's order more says the same, and is
+// refused, so that no one makes a second signature of one.
+func TestNotMalleable() {
+	key, message := ReadPrivateKey(ref counted(SeedSize, 1)).Expect("a key"), counted(40, 3)
+	var signature = key.Sign(ref message)
+	order := fromHex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+	var carry = 0
+	for i := 0; i < len(order); i++ {
+		total := int(signature[PublicKeySize+i]) + int(order[i]) + carry
+		signature[PublicKeySize+i] = byte(total)
+		carry = total >> 8
+	}
+
+	expect.Equal(carry, 0)
+	expect.False(key.Public().Verify(ref message, ref signature[:]))
+}
+
+// A new key signs, and is another each time; one read from its seed again
+// is the same.
+func TestGenerate() {
+	key, other := Generate().Expect("a key"), Generate().Expect("a key")
+	expect.True(*key.Public() != *other.Public())
+	again := ReadPrivateKey(key.Expose()).Expect("a key")
+	expect.True(*key.Public() == *again.Public())
+	signature := again.Sign("a".Bytes())
+	expect.True(key.Public().Verify("a".Bytes(), ref signature[:]))
+	expectText(key.Expose(), ref hex.EncodeToString(again.Expose()))
+}
+
+// A seed of another length is refused.
+func TestSeedLength() {
+	for _, length := range []int{0, SeedSize - 1, SeedSize + 1, 2 * SeedSize} {
+		expect.True(match ReadPrivateKey(ref make([]byte, length)) {
+			Err(KeyLength) => true,
+			_ => false,
+		})
+	}
+}
+
+// A private key prints as its type's name, and a public one as its bytes.
+func TestPrinted() {
+	key := ReadPrivateKey(ref fromHex(ref vectors[0].seed)).Expect("a key")
+	expect.EqualText(ref fmt.Sprintf("%v %x %s", key, key, key), "ed25519.PrivateKey ed25519.PrivateKey ed25519.PrivateKey")
+	expect.EqualText(ref fmt.Sprint(*key.Public()), ref vectors[0].public)
+}
+
+// Each failure says what is wrong.
+func TestErrors() {
+	expect.EqualText(ref KeyLength.Error(), "ed25519: the key is not 32 bytes")
+	expect.EqualText(ref InvalidPublicKey.Error(), "ed25519: the public key is no point of the curve")
+}
+
+// expectSigned checks what a seed makes, all in hexadecimal.
+func expectSigned(seed ref string, public ref string, message ref string, want ref string) {
+	key := ReadPrivateKey(ref fromHex(seed)).Expect("a key")
+	expectText(key.Public().Bytes(), public)
+	signature := key.Sign(ref fromHex(message))
+	expectText(ref signature[:], want)
+	expect.True(ReadPublicKey(ref fromHex(public)).Expect("a key").Verify(ref fromHex(message), ref signature[:]))
+}
+
+// expectError checks that no key was read, and why.
+func expectError(got Result<PublicKey, Error>, want Error) {
+	match got {
+		Ok(key) => expect.Fail(ref fmt.Sprint("a key was read: ", key)),
+		Err(why) => expect.EqualText(ref why.Error(), ref want.Error()),
+	}
+}
+
+// expectText checks bytes against what they are in hexadecimal, of either
+// case.
+func expectText(got ref []byte, want ref string) {
+	expect.EqualSlice(got, ref fromHex(want))
+}
+
+// fieldOf returns the bytes a field of NIST's files writes, which the case
+// must have.
+func fieldOf(text ref (string?)) []byte {
+	return match text {
+		Some(digits) => fromHex(digits),
+		None => {
+			expect.Fail("a field is missing")
+			[]byte{}
+		},
+	}
+}
+
+// acvpGroups returns the groups of one of NIST's files that are for this
+// package.
+func acvpGroups(name ref string) []acvpGroup {
+	file := json.Unmarshal<acvpSuite>(ref os.ReadToString(ref (acvp + name + "-1.0.json")).Expect("NIST's file")).Expect("a suite")
+	groups := []acvpGroup{}
+	for _, group := range file.testGroups {
+		if group.curve == curveName && !group.preHash {
+			groups.Push(group)
+		}
+	}
+
+	return groups
+}
+
+// counted returns length bytes that count up by 7 from first.
+func counted(length int, first int) []byte {
+	bytes := make([]byte, length)
+	for i := 0; i < length; i++ {
+		bytes[i] = byte(i*7 + first)
+	}
+
+	return bytes
+}
+
+// fromHex returns the bytes text writes.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}

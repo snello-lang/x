@@ -1,0 +1,82 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import (
+	"encoding/hex"
+	"expect"
+
+	"crypto/sha256"
+)
+
+// orderText is the order, as a scalar is written, and lastText the number
+// below it.
+const orderText = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+const lastText = "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+
+// A reduction is a number of 64 bytes and what it is modulo the order, in
+// hexadecimal.
+struct reduction {
+	number string
+	rest   string
+}
+
+// reductions are the order less 1, itself, its square, and the highest
+// multiple of it that fits less 1.
+var reductions = [4]reduction{
+	reduction{number: "ecd3f55c1a631258d69cf7a2def9de14000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000", rest: "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"},
+	reduction{number: "edd3f55c1a631258d69cf7a2def9de14000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000", rest: "0000000000000000000000000000000000000000000000000000000000000000"},
+	reduction{number: "698912ab85f6ede21da3982276920368bef517d273ecce3d9a307c1b4199b3a17dba9e4b634c02cb9af35ed43bdf9b0200000000000000000000000000000001", rest: "0000000000000000000000000000000000000000000000000000000000000000"},
+	reduction{number: "fef063bb1ceef95bb86c7a9758e4f12f9a410ae82d8c1331c265cf83e4be66fcffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", rest: "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"},
+}
+
+// Hashes, and products with a sum, are reduced as another program's
+// integers have them.
+func TestReduced() {
+	numbers := numbers{state: 2}
+	all := sha256.New()
+	for i := 0; i < 1000; i++ {
+		first, factor, second := numbers.next64(), numbers.next32(), numbers.next64()
+		scalar := ReduceScalar(ref first)
+		bytes := scalar.Bytes()
+		sum := scalar.TimesPlus(ref factor, ref ReduceScalar(ref second)).Bytes()
+		all.Write(ref bytes[:]).Ok()
+		all.Write(ref sum[:]).Ok()
+	}
+
+	digest := all.Sum256()
+	expectText(ref digest[:], "49229826ddb02a378bfa95cb3ee435195fcb4b76abb8aceeafa8f55bcc00d620")
+}
+
+// Numbers about the order's multiples are brought below it.
+func TestReduceScalar() {
+	for _, each := range ref reductions {
+		var bytes [64]byte
+		(mut bytes[:]).Copy(ref hex.DecodeString(ref each.number).Expect("hexadecimal"))
+		got := ReduceScalar(ref bytes).Bytes()
+		expectText(ref got[:], ref each.rest)
+	}
+}
+
+// A scalar is read when it is below the order, and only then.
+func TestReadScalar() {
+	last := ReadScalar(ref scalarOf(lastText)).Expect("a scalar").Bytes()
+	expectText(ref last[:], lastText)
+	expect.True(ReadScalar(ref scalarOf(orderText)).IsNone())
+	var bytes [32]byte
+	expect.True(ReadScalar(ref bytes).IsSome())
+	for i := 0; i < len(bytes); i++ {
+		bytes[i] = 0xff
+	}
+
+	expect.True(ReadScalar(ref bytes).IsNone())
+}
+
+// scalarOf returns the 32 bytes text writes.
+func scalarOf(text ref string) [32]byte {
+	var bytes [32]byte
+	(mut bytes[:]).Copy(ref hex.DecodeString(text).Expect("hexadecimal"))
+	return bytes
+}
