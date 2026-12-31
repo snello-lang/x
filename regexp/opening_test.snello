@@ -1,0 +1,118 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"strings"
+)
+
+// openingText returns the literals of the opening of a whole pattern, a
+// comma after each, and a dot at the end when it is whole.
+func openingText(pattern ref string) string {
+	t := parse(pattern).Expect("parsed")
+	expandRepeats(mut t)
+	found := openingsOf(ref t, ref []int{t.root})
+	root := found.ofNode[t.root]
+	text := ""
+	for i := root.from; i < root.to; i++ {
+		text += string(literalText(ref found.literals[i])) + ","
+	}
+
+	return if root.whole { text + "." } else { text }
+}
+
+// Each kind of part begins as its texts do, and is whole only when none
+// goes on; what nothing is known of begins with the empty literal.
+func TestOpenings() {
+	cases := [][]string{
+		[]string{`abc`, "abc,."},
+		[]string{`abcdefgh`, "abcdefgh,."},
+		[]string{`abcdefghi`, "abcdefgh,"},
+		[]string{`[a-c]`, "[ac],b,."},
+		[]string{`(ab)`, "ab,."},
+		[]string{`(?:ab)+`, "ab,"},
+		[]string{`(?:ab)?`, "ab,,."},
+		[]string{`(?:ab)*`, ","},
+		[]string{`(?:ab+)?c`, ","},
+		[]string{`(?:ab)?c`, "abc,c,."},
+		[]string{`ab|c`, "ab,c,."},
+		[]string{`ab|c+`, "ab,c,"},
+		[]string{`[ab][cd]`, "ac,bc,ad,bd,."},
+		[]string{`[ab]c*d`, "a,b,"},
+		[]string{`[ab]\bc`, "ac,bc,."},
+		[]string{`^`, ",."},
+		[]string{`[a-zA-Z]`, ","},
+		[]string{`[^a]`, ","},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		expect.Equal(ref openingText(ref cases[i][0]), ref cases[i][1])
+	}
+}
+
+// An opening another cannot be appended to, for too many literals or
+// one too long, keeps its own and is no longer whole.
+func TestOpeningAppendRefuses() {
+	expect.Equal(ref openingText("[abdghkmn][abdghkmn]"), ref "a,b,d,g,h,k,m,n,")
+	expect.Equal(ref openingText("abcde[fg]hij"), ref "abcde[fg],")
+	found := openings{literals: []shortLiteral{}, ofNode: []opening{}}
+	start := found.begin(true)
+	next := found.begin(true)
+	unknown := found.begin(false)
+	last := found.begin(true)
+	expect.True(found.append(last, next).whole)
+	expect.False(found.append(last, unknown).whole)
+	expect.Equal(ref len(found.literals), ref 4)
+	expect.Equal(ref (start.to - start.from), ref 1)
+}
+
+// The parts of a pattern keep so many literals in all; past that nothing
+// is known of a part, however many the pattern has.
+func TestOpeningsBounded() {
+	t := parse(strings.Repeat("[a-p]{0,1000}", 3).Expect("repeated")).Expect("parsed")
+	expandRepeats(mut t)
+	found := openingsOf(ref t, ref []int{t.root})
+	expect.True(len(found.literals) < maxOpeningLiterals+len(t.nodes)+maxAlternatives)
+	expect.False(found.ofNode[t.root].whole)
+}
+
+// The size of an opening followed by another is that of the two joined,
+// worked out without joining them: what the runs of a pattern's parts
+// are compared by is what their literals would say.
+func TestOpeningSizeAppend() {
+	pairs := [][]string{
+		[]string{"abc", "[xq ]"},
+		[]string{"[a-c]", "de|f"},
+		[]string{"(?:ab)?", "[xyz]|"},
+		[]string{"(?i)ok", "a+"},
+		[]string{"abcde", "f|ghi"},
+		[]string{"abcde", "f|ghij"},
+		[]string{"[abdghkmn]", "[abdg]"},
+		[]string{"[abdghkmn]", "[abdghkmn]"},
+	}
+
+	for i := 0; i < len(pairs); i++ {
+		t := parse(ref ("(?:" + pairs[i][0] + ")(" + pairs[i][1] + ")")).Expect("parsed")
+		expandRepeats(mut t)
+		parts := partsInOrder(ref t)
+		found := openingsOf(ref t, ref parts)
+		second := found.ofNode[parts[len(parts)-1]]
+		run := found.begin(true)
+		size := found.sizeOf(run)
+		for k := 0; k < len(parts) && run.whole; k++ {
+			_ = size.append(found.sizeOf(found.ofNode[parts[k]]))
+			run = found.append(run, found.ofNode[parts[k]])
+		}
+
+		joined := found.sizeOf(run)
+		expect.Equal(ref size.count, ref joined.count)
+		expect.Equal(ref size.shortest, ref joined.shortest)
+		expect.Equal(ref size.longest, ref joined.longest)
+		expect.Equal(ref size.rarity, ref joined.rarity)
+		expect.Equal(ref size.whole, ref joined.whole)
+		expect.True(second.to > second.from)
+	}
+}

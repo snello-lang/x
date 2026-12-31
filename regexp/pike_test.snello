@@ -39,6 +39,10 @@ func TestHoldsAt() {
 	expect.True(holdsAt(endText, ref text, 5))
 	expect.True(holdsAt(wordBoundary, ref text, 2))
 	expect.True(holdsAt(noWordBoundary, ref text, 1))
+	expect.True(holdsAt(wordStart, ref text, 0))
+	expect.False(holdsAt(wordStart, ref text, 2))
+	expect.True(holdsAt(wordEnd, ref text, 2))
+	expect.False(holdsAt(wordEnd, ref text, 3))
 }
 
 // programOf compiles a pattern the tests know is valid.

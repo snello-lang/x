@@ -55,8 +55,11 @@ func requiredLiteral(t ref tree) []byte {
 
 					continue
 				},
-				emptyMatch | beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | runeStart => continue,
-				_ => {},
+				_ => {
+					if isEmptyWidth(n.op) {
+						continue
+					}
+				},
 			}
 		}
 
@@ -74,29 +77,15 @@ func requiredLiteral(t ref tree) []byte {
 	return best
 }
 
-// rarity returns how rare a literal is in text: the ranks of its bytes
-// added up, as the logarithms of their frequencies would be, so that a
-// longer literal is rarer than a part of it.
-func rarity(literal ref []byte) int {
-	sum := 0
-	for i := 0; i < len(literal); i++ {
-		sum += byteRank(literal[i])
-	}
-
-	return sum
-}
-
-// heldBytes returns, for each byte, whether a match may hold it: some
-// instruction of the pattern reads it. The instructions from unanchored
-// on are the search's own, which reads every byte between matches.
-func heldBytes(p ref program) [byteValues]bool {
-	var held [byteValues]bool
+// heldBytes returns the bytes a match may hold: those some instruction
+// of the pattern reads. The instructions from unanchored on are the
+// search's own, which reads every byte between matches.
+func heldBytes(p ref program) byteMembers {
+	held := byteMembers{}
 	for i := 0; i < p.unanchored; i++ {
 		transitions := ref p.insts[i].transitions
 		for k := 0; k < len(transitions); k++ {
-			for b := int(transitions[k].low); b <= int(transitions[k].high); b++ {
-				held[b] = true
-			}
+			held.addRange(transitions[k].low, transitions[k].high)
 		}
 	}
 

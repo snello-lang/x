@@ -1,0 +1,53 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// A range holds the bytes from its low to its high and no other, whether
+// it is within a word, fills one, or goes over several.
+func TestByteMembersAddRange() {
+	ranges := [][]byte{
+		[]byte{0, 0},
+		[]byte{5, 9},
+		[]byte{0, 63},
+		[]byte{63, 64},
+		[]byte{60, 200},
+		[]byte{128, 255},
+		[]byte{0, 255},
+		[]byte{255, 255},
+	}
+
+	for i := 0; i < len(ranges); i++ {
+		low := ranges[i][0]
+		high := ranges[i][1]
+		held := byteMembers{}
+		held.addRange(low, high)
+		for b := 0; b < byteValues; b++ {
+			expect.Equal(ref held.contains(byte(b)), ref (b >= int(low) && b <= int(high)))
+		}
+	}
+}
+
+// A range added keeps the bytes already there.
+func TestByteMembersAddRangeKeeps() {
+	held := byteMembers{}
+	held.addRange('a', 'c')
+	held.addRange('x', 'z')
+	expect.True(held.contains('b'))
+	expect.True(held.contains('y'))
+	expect.False(held.contains('m'))
+}
+
+// The bytes of one high half are those held, by their low halves.
+func TestByteMembersWithHigh() {
+	held := byteMembers{}
+	held.addRange(0x3E, 0x51)
+	expect.Equal(ref held.withHigh(0x2), ref 0)
+	expect.Equal(ref held.withHigh(0x3), ref 0xC000)
+	expect.Equal(ref held.withHigh(0x4), ref 0xFFFF)
+	expect.Equal(ref held.withHigh(0x5), ref 0x0003)
+	expect.Equal(ref held.withHigh(0xF), ref 0)
+}

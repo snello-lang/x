@@ -6,49 +6,58 @@ package regexp
 
 import "unicode/utf8"
 
-// commonBytes are the bytes of text from the most frequent to the
-// least: English's letters in their order of frequency, space first,
-// lower case before upper, then digits and punctuation. A byte not
-// listed is rarer than all of them. The rarest byte of a literal is
-// the one its search looks for.
-const commonBytes = " etaoinshrdlcumwfgypbvkjxqz\nETAOINSHRDLCUMWFGYPBVKJXQZ.,'\"-0123456789:;!?()/"
+// What a look costs, in bytes an engine would read in the time: for a
+// literal, for bytes of a few sets, and for a few literals, which are
+// compared with the places that look like one.
+const literalLookCost = 4
+const setsLookCost = 8
+const severalLookCost = 16
 
-// A stop at a literal's rarest byte that is not the literal costs a
-// search as much as reading stopCost bytes for the byte, and it may
-// make stopsAllowed of them more than the bytes it has read pay for.
-const stopCost = 64
-const stopsAllowed = 4
+// A prefilterSearch is what a prefilter looks for: nothing, its literal,
+// a few literals, or bytes of the sets a match's first bytes are in.
+enum prefilterSearch {
+	forNothing
+	forLiteral(literalSearch)
+	forSeveral(*teddy)
+	forSets(*byteSets)
+}
 
 // A prefilter finds the places a match can start, faster than an
-// engine reads the text, by looking for a literal every match holds. A
-// match starts with the literal, or, for a prefilter that looks within,
-// holds it further on: the match then starts after the last byte before
-// the literal that no match holds, a barrier, since a match that
-// started before the barrier would hold it.
+// engine reads the text, by looking for a literal every match holds, for
+// a few of which every match holds one, or for bytes of the sets every
+// match's first bytes are in. A match starts with what is found, or,
+// for a prefilter that looks within, holds it further on: the match then
+// starts after the last byte before it that no match holds, a barrier,
+// since a match that started before the barrier would hold it.
 struct prefilter {
-	literal []byte
-	rare    byte
-	rareAt  int
-	other   byte
-	otherAt int
-	active  bool
-	within  bool             // whether the literal is further on than the start
-	held    [byteValues]bool // within: the bytes a match may hold
+	lookCost int             // what a look costs, in bytes an engine would read in the time
+	search   prefilterSearch
+	within   bool            // whether the literal is further on than the start
+	held     byteMembers     // within: the bytes a match may hold
 }
 
 // isActive reports whether the prefilter has anything to look for.
 func (f ref prefilter) isActive() bool {
-	return f.active
+	return match ref f.search {
+		forNothing => false,
+		_ => true,
+	}
 }
 
 // next returns the first place at or after at where a match can start,
-// and the place of the literal that match holds, or None when no match
-// starts there or later.
+// and the place of what was found, which that match starts with or
+// holds, or None when no match starts there or later.
 func (f ref prefilter) next(text ref []byte, at int) (int, int)? {
-	literalAt := f.find(text, at)?
+	literalAt := match ref f.search {
+		forNothing => at,
+		forLiteral(one) => one.find(text, at)?,
+		forSeveral(few) => few.find(text, at)?,
+		forSets(sets) => sets.find(text, at)?,
+	}
+
 	place := literalAt
 	if f.within {
-		for place > at && f.held[int(text[place-1])] {
+		for place > at && f.held.contains(text[place-1]) {
 			place--
 		}
 	}
@@ -56,69 +65,58 @@ func (f ref prefilter) next(text ref []byte, at int) (int, int)? {
 	return Some((place, literalAt))
 }
 
-// find returns the first place at or after at where the literal
-// starts, or None when it is not in the rest of text. Its rarest byte
-// is looked for, a whole run of text at a time, then its second rarest,
-// then the literal itself. When the text holds that byte too often for
-// this to pay, the rest is searched for the literal's bytes together.
-func (f ref prefilter) find(text ref []byte, at int) int? {
-	size := len(f.literal)
-	from := at
-	budget := stopsAllowed * stopCost
-	for from+size <= len(text) {
-		window := text[from+f.rareAt : len(text)-size+f.rareAt+1]
-		hit := window.Index(ref f.rare)?
-		candidate := from + hit
-		if text[candidate+f.otherAt] == f.other && isSameBytes(text[candidate:candidate+size], ref f.literal) {
-			return Some(candidate)
-		}
-
-		budget += hit - stopCost
-		from = candidate + 1
-		if budget < 0 {
-			return Some(from + text[from:].Find(ref f.literal)?)
-		}
+// newPrefilter returns the prefilter of a parsed pattern and its
+// program. It looks for the first of these that is rare enough: the
+// literal every match starts with, the rarest one every match holds, or
+// what severalPrefilter finds; and for the first, however frequent, when
+// none is or when it is the whole pattern.
+func newPrefilter(t ref tree, p ref program) prefilter {
+	prefix := prefixLiteral(t)
+	if isLiteralOnly(t) || rarity(ref prefix) >= leastRarity {
+		return literalPrefilter(prefix)
 	}
 
-	return None
+	required := requiredLiteral(t)
+	if len(required) > 0 {
+		filter := literalPrefilter(required)
+		filter.within = true
+		filter.held = heldBytes(p)
+		return filter
+	}
+
+	several := severalPrefilter(t, p)
+	if several.isActive() || len(prefix) == 0 {
+		return several
+	}
+
+	return literalPrefilter(prefix)
 }
 
-// newPrefilter returns the prefilter of a parsed pattern and its
-// program: of the literal every match starts with, when it has one, or
-// else of the rarest one every match holds.
-func newPrefilter(t ref tree, p ref program) prefilter {
-	literal := prefixLiteral(t)
-	within := len(literal) == 0
-	if within {
-		literal = requiredLiteral(t)
-	}
+// literalPrefilter returns the prefilter of a literal every match starts
+// with.
+func literalPrefilter(literal []byte) prefilter {
+	return prefilter{search: forLiteral(newLiteralSearch(literal)), lookCost: literalLookCost}
+}
 
-	if len(literal) == 0 {
-		return prefilter{literal: literal, active: false}
-	}
-
-	rareAt := 0
-	otherAt := 0
-	for i := 1; i < len(literal); i++ {
-		if byteRank(literal[i]) > byteRank(literal[rareAt]) {
-			rareAt = i
+// severalPrefilter returns the prefilter of a pattern with no literal
+// every match holds: of a few of which every match holds one, or else
+// of the sets a match's first bytes are in, or one that is not active
+// when all are too frequent.
+func severalPrefilter(t ref tree, p ref program) prefilter {
+	literals, atStart := requiredAlternatives(t)
+	if len(literals) > 0 {
+		filter := prefilter{search: forSeveral(&newTeddy(literals)), lookCost: severalLookCost, within: !atStart}
+		if filter.within {
+			filter.held = heldBytes(p)
 		}
+
+		return filter
 	}
 
-	for i := 0; i < len(literal); i++ {
-		if i != rareAt && (otherAt == rareAt || byteRank(literal[i]) > byteRank(literal[otherAt])) {
-			otherAt = i
-		}
+	return match newByteSets(p) {
+		Some(sets) => prefilter{search: forSets(&sets), lookCost: setsLookCost},
+		None => prefilter{search: forNothing},
 	}
-
-	rare := literal[rareAt]
-	other := literal[otherAt]
-	filter := prefilter{literal: literal, rare: rare, rareAt: rareAt, other: other, otherAt: otherAt, active: true, within: within}
-	if within {
-		filter.held = heldBytes(p)
-	}
-
-	return filter
 }
 
 // isLiteralOnly reports whether a pattern is one literal and nothing
@@ -137,8 +135,8 @@ func isLiteralOnly(t ref tree) bool {
 // leading parts read in order, through groups and concatenations,
 // literals taken whole and assertions, which match no byte, passed
 // over, up to the first part that is neither; and the leading literal
-// of a plus, which repeats at least once. The parts
-// are read from a stack of nodes, the next on top.
+// of a plus, which repeats at least once. The parts are read from a
+// stack of nodes, the next on top.
 func prefixLiteral(t ref tree) []byte {
 	prefix := []byte{}
 	pending := []int{t.root}
@@ -157,35 +155,17 @@ func prefixLiteral(t ref tree) []byte {
 					utf8.AppendRune(mut prefix, n.runes[i])
 				}
 			},
-			emptyMatch | beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | runeStart => {},
 			plus => {
 				pending.Clear()
 				pending.Push(n.subs[0])
 			},
-			_ => break,
+			_ => {
+				if !isEmptyWidth(n.op) {
+					break
+				}
+			},
 		}
 	}
 
 	return prefix
-}
-
-// byteRank returns how rare b is in text: its place in commonBytes, or
-// past every place for a byte not listed.
-func byteRank(b byte) int {
-	return commonBytes.IndexByte(b) ?? len(commonBytes)
-}
-
-// isSameBytes reports whether a and b hold the same bytes.
-func isSameBytes(a ref []byte, b ref []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-
-	for i := 0; i < len(a); i++ {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-
-	return true
 }

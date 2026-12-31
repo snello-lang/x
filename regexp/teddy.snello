@@ -1,0 +1,146 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"encoding/binary"
+	"math/bits"
+	"simd"
+)
+
+// The most bytes of a literal looked up in the tables, and the places
+// looked at before one test.
+const teddyBytes = 3
+const placesInPair = 2 * placesAtOnce
+
+// The comparisons with a literal a search may make more than the places
+// it has passed pay for, one each, before it returns a place it has not
+// compared: an engine reads a text full of such places faster.
+const comparisonsAllowed = 32
+
+// A teddy finds the first of a few literals in a text, thirty-two places
+// at a time: the algorithm of that name in Intel's Hyperscan. Each
+// literal is in one of eight buckets, a bit each. For each of the first
+// bytes of the literals, tables give the buckets that may hold a literal
+// with such a byte there. The buckets every table gives for a place's
+// bytes are those whose literals may start there, and the place is then
+// compared with the literals.
+struct teddy {
+	tables   [teddyBytes]halfByteTables // of each byte looked up
+	looked   int                        // the bytes looked up, no more than the shortest literal has
+	literals []shortLiteral
+}
+
+// find returns the first place at or after at where one of the literals
+// starts, or None when none does. Once it has made more comparisons
+// than it may, it returns the next place that looks like one, whether
+// it is or not.
+func (t ref teddy) find(text ref []byte, at int) int? {
+	compared := 0
+	from := at
+	last := len(text) - t.looked // the last place a literal can start
+	none := simd.Vector<u8, 16>.Splat(0)
+	for from+placesInPair-1 <= last {
+		window := text[from : from+placesInPair+t.looked-1]
+		low := t.bucketsAt(window, 0)?
+		high := t.bucketsAt(window, placesAtOnce)?
+		if !low.Or(high).NotEqual(none).Any() {
+			from += placesInPair
+			continue
+		}
+
+		found := low.NotEqual(none).ToBits() | high.NotEqual(none).ToBits()<<u64(placesAtOnce)
+		for found != 0 {
+			place := from + bits.TrailingZeros64(found)
+			if compared > comparisonsAllowed+place-at || t.startsAt(text, place) {
+				return Some(place)
+			}
+
+			compared += len(t.literals)
+			found = found & (found - 1)
+		}
+
+		from += placesInPair
+	}
+
+	for ; from <= last; from++ {
+		if t.startsAt(text, from) {
+			return Some(from)
+		}
+	}
+
+	return None
+}
+
+// bucketsAt returns the buckets whose literals may start at each of the
+// sixteen places of window from from. The last byte looked up is looked
+// up twice when it is the second.
+func (t ref teddy) bucketsAt(window ref []byte, from int) simd.Vector<u8, 16>? {
+	first := t.tables[0].bitsOf(simd.Vector<u8, 16>.Load(window, from)?)
+	second := t.tables[1].bitsOf(simd.Vector<u8, 16>.Load(window, from+1)?)
+	third := t.tables[2].bitsOf(simd.Vector<u8, 16>.Load(window, from+t.looked-1)?)
+	return Some(first.And(second).And(third))
+}
+
+// startsAt reports whether one of the literals starts at place.
+func (t ref teddy) startsAt(text ref []byte, place int) bool {
+	left := len(text) - place
+	word := binary.LittleEndian.Uint64(text[place:]) ?? lastWord(text[place:])
+	for i := 0; i < len(t.literals); i++ {
+		if t.literals[i].isAt(word, left) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// newTeddy returns the search for literals, none of them shorter than
+// minAlternative. Literals whose first bytes have the same low halves
+// share a bucket, as a letter's two cases do, so that the tables of a
+// bucket tell them from other text as well as they would one of them.
+func newTeddy(literals []shortLiteral) teddy {
+	looked := teddyBytes
+	for i := 0; i < len(literals); i++ {
+		looked = min(looked, literals[i].length)
+	}
+
+	var builders [teddyBytes]tableBuilder
+	keys := []int{}
+	for l := 0; l < len(literals); l++ {
+		key := 0
+		for i := 0; i < looked; i++ {
+			key = key<<halfByteBits | int(literals[l].byteAt(i)&lowHalf)
+		}
+
+		bucket := keys.Index(ref key) ?? len(keys)
+		if bucket == len(keys) {
+			keys.Push(key)
+		}
+
+		for i := 0; i < looked; i++ {
+			bit := u8(1) << u8(bucket%tableBits)
+			builders[i].add(literals[l].byteAt(i), bit)
+			builders[i].add(literals[l].byteAt(i)|literals[l].looseAt(i), bit)
+		}
+	}
+
+	return teddy{
+		tables: [teddyBytes]halfByteTables{builders[0].tables(), builders[1].tables(), builders[looked-1].tables()},
+		looked: looked,
+		literals: literals,
+	}
+}
+
+// lastWord returns the bytes of rest, fewer than a word's, in one, the
+// first the lowest and those past the end zero.
+func lastWord(rest ref []byte) u64 {
+	var word u64 = 0
+	for i := len(rest) - 1; i >= 0; i-- {
+		word = word<<u64(byteBits) | u64(rest[i])
+	}
+
+	return word
+}

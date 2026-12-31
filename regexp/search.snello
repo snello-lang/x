@@ -40,8 +40,8 @@ struct scratch {
 // isMatch reports whether text holds a match from start: the literal
 // found, or the forward DFA stopped at the first place a match ends.
 func (s mut scratch) isMatch(c ref compiled, text ref []byte, start int) bool {
-	if c.literalOnly {
-		return c.filter.find(text, start).IsSome()
+	if only := ref c.literalOnly {
+		return only.find(text, start).IsSome()
 	}
 
 	return match s.forward.searchForward(ref c.program, ref c.classes, text, start, c.program.unanchored, true, ref c.filter) {
@@ -58,9 +58,9 @@ func (s mut scratch) isMatch(c ref compiled, text ref []byte, start int) bool {
 // starts, which is where that match starts; for leftmost-longest the
 // longest DFA, anchored there, finds its longest end.
 func (s mut scratch) findSpan(c ref compiled, text ref []byte, start int) Span? {
-	if c.literalOnly {
-		at := c.filter.find(text, start)?
-		return Some(Span{Start: at, End: at + len(c.filter.literal)})
+	if only := ref c.literalOnly {
+		at := only.find(text, start)?
+		return Some(Span{Start: at, End: at + len(only.literal)})
 	}
 
 	end := match s.forward.searchForward(ref c.program, ref c.classes, text, start, c.program.unanchored, false, ref c.filter) {
@@ -74,7 +74,7 @@ func (s mut scratch) findSpan(c ref compiled, text ref []byte, start int) Span? 
 		_ => return s.pikeSpan(c, text, start),
 	}
 
-	if !c.longest {
+	if !c.options.Longest {
 		return Some(Span{Start: matchStart, End: end})
 	}
 
@@ -86,15 +86,10 @@ func (s mut scratch) findSpan(c ref compiled, text ref []byte, start int) Span? 
 	return Some(Span{Start: matchStart, End: longestEnd})
 }
 
-// findSlots returns the slots of the first match from start: every
-// group's when groups, and the whole match's alone otherwise.
-func (s mut scratch) findSlots(c ref compiled, text ref []byte, start int, groups bool) ([]int)? {
-	span := s.findSpan(c, text, start)?
-	if !groups {
-		return Some([]int{span.Start, span.End})
-	}
-
-	return s.findGroups(c, text, span)
+// findSlots returns the slots of every group of the first match from
+// start.
+func (s mut scratch) findSlots(c ref compiled, text ref []byte, start int) ([]int)? {
+	return s.findGroups(c, text, s.findSpan(c, text, start)?)
 }
 
 // findGroups returns the slots of every group of the match at span,
@@ -118,7 +113,7 @@ func (s mut scratch) findGroups(c ref compiled, text ref []byte, span Span) ([]i
 		return None
 	}
 
-	if !s.groups.search(ref c.program, text, span.Start, true, c.longest, false) {
+	if !s.groups.search(ref c.program, text, span.Start, true, c.options.Longest, false) {
 		return None
 	}
 
@@ -145,7 +140,7 @@ func (s mut scratch) reverseStart(c ref compiled, text ref []byte, low int, end 
 // its DFA, or marks it refused when it is too large.
 func (s mut scratch) makeReversed(c ref compiled) {
 	s.reverseState = reverseRefused
-	parsed := parse(ref c.pattern) ?? return
+	parsed := c.options.parse(ref c.pattern) ?? return
 	expandRepeats(mut parsed)
 	reversed := compileReversed(ref parsed, ref c.pattern) ?? return
 	classes := len(c.classes.representatives) - 1
@@ -167,7 +162,7 @@ func (s mut scratch) makeOnePass(c ref compiled) {
 // pikeSpan finds the first match's span with the Pike VM alone, for a
 // search a DFA gave up on.
 func (s mut scratch) pikeSpan(c ref compiled, text ref []byte, start int) Span? {
-	if !s.spans.search(ref c.program, text, start, false, c.longest, false) {
+	if !s.spans.search(ref c.program, text, start, false, c.options.Longest, false) {
 		return None
 	}
 

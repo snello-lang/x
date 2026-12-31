@@ -1,0 +1,47 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"simd"
+)
+
+// A byte given a bit has it, one with neither half of such a byte does
+// not, and each of the sixteen looked up is answered in its place.
+func TestHalfByteTables() {
+	builder := tableBuilder{}
+	builder.add(0x41, 1)
+	builder.add(0xFF, 2)
+	builder.add(0x00, 128)
+	tables := builder.tables()
+	for b := 0; b < byteValues; b++ {
+		want := match b {
+			0x41 => 1,
+			0xFF => 2,
+			0x00 => 128,
+			_ => 0,
+		}
+
+		bits := tables.bitsOf(simd.Vector<u8, 16>.Splat(u8(b)))
+		expect.Equal(ref bits.Equal(simd.Vector<u8, 16>.Splat(u8(want))).All(), ref true)
+	}
+
+	read := []byte{0x41, 0, 0xFF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x41}
+	bits := tables.bitsOf(simd.Vector<u8, 16>.Load(ref read, 0).Expect("sixteen"))
+	expect.Equal(ref bits.NotEqual(simd.Vector<u8, 16>.Splat(0)).ToBits(), ref 0b1000000000000111)
+}
+
+// The bits of a byte whose halves are those of two bytes of one bit are
+// that bit, and none when their bits differ.
+func TestHalfByteTablesShared() {
+	for _, second := range []u8{1, 2} {
+		builder := tableBuilder{}
+		builder.add(0x12, 1)
+		builder.add(0x34, second)
+		bits := builder.tables().bitsOf(simd.Vector<u8, 16>.Splat(0x14))
+		expect.Equal(ref bits.NotEqual(simd.Vector<u8, 16>.Splat(0)).Any(), ref (second == 1))
+	}
+}

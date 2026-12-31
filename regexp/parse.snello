@@ -759,11 +759,17 @@ func (p mut parser) concatItems() int {
 // parse parses pattern into a tree, or returns the Error that refuses
 // it.
 func parse(pattern ref string) Result<tree, Error> {
+	return parseUnder(pattern, 0)
+}
+
+// parseUnder is parse with flags in force from the start, as a (?flags)
+// before the pattern would set them.
+func parseUnder(pattern ref string, set flags) Result<tree, Error> {
 	if !utf8.ValidString(pattern) {
 		return Err(newError(InvalidUTF8, pattern))
 	}
 
-	p := parser{text: pattern, at: 0, flags: 0, nodes: []node{}, frames: []frame{frame{}}, names: []string{""}}
+	p := parser{text: pattern, at: 0, flags: set, nodes: []node{}, frames: []frame{frame{}}, names: []string{""}}
 	for p.at < len(p.text) {
 		p.parseNext()?
 	}

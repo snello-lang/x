@@ -1,0 +1,104 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"strings"
+)
+
+// An alternativesCase is a pattern, the literals one of which each of
+// its matches holds, a comma after each, and whether a match starts
+// with one.
+struct alternativesCase {
+	pattern  string
+	literals string
+	atStart  bool
+}
+
+// The literals are those of the rarest run of parts: alternatives and
+// the runes of small classes joined with what comes before and after,
+// cut at the longest kept, stopped before one too long and at a part
+// that varies, and none when one would be too short, too frequent, or
+// there would be too many.
+func TestRequiredAlternatives() {
+	cases := []alternativesCase{
+		alternativesCase{`foo|bar`, "foo,bar,", true},
+		alternativesCase{`(foo|bar)baz`, "foobaz,barbaz,", true},
+		alternativesCase{`\b(?:foo|bar)\b`, "foo,bar,", true},
+		alternativesCase{`(?i)go`, "[Gg][Oo],", true},
+		alternativesCase{`(?i)ok`, "[Oo][Kk],[Oo]\u212A,", true},
+		alternativesCase{`\w+(?:xyz|zzz)`, "xyz,zzz,", false},
+		alternativesCase{`(?:xy|zz)+q`, "xy,zz,", true},
+		alternativesCase{`(?:xy|zz)?[qj]k`, "xyjk,zzjk,jk,xyqk,zzqk,qk,", true},
+		alternativesCase{`Sherlock|Holmesian`, "Sherlock,Holmesia,", true},
+		alternativesCase{`(?:foo|bar\w)\w`, "foo,bar,", true},
+		alternativesCase{`foo|`, "", false},
+		alternativesCase{`foo|\w+`, "", false},
+		alternativesCase{`foo|b`, "", false},
+		alternativesCase{`(?:xyz|zzz)*`, "", false},
+		alternativesCase{`[a-z]+`, "", false},
+		alternativesCase{`(?:|abcdefgh)(?:x|)(?:yz|zy)`, "xyz,yz,xzy,zy,", false},
+		alternativesCase{``, "", false},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		t := parse(ref cases[i].pattern).Expect("parsed")
+		expandRepeats(mut t)
+		literals, atStart := requiredAlternatives(ref t)
+		listed := ""
+		for k := 0; k < len(literals); k++ {
+			listed += string(literalText(ref literals[k])) + ","
+		}
+
+		expect.Equal(ref listed, ref cases[i].literals)
+		expect.Equal(ref atStart, ref cases[i].atStart)
+	}
+}
+
+// However many ways a pattern has to begin, no more than
+// maxAlternatives literals are kept, each no longer than
+// maxShortLiteral.
+func TestRequiredAlternativesLimits() {
+	patterns := []string{
+		`(?i)errunexpectedeof`,
+		strings.Repeat("[xyz]", 100).Expect("repeated"),
+		strings.Repeat("(?:xy|zz)?", 100).Expect("repeated") + "qq",
+		strings.Repeat("(?:", 100).Expect("repeated") + "xy|zz" + strings.Repeat(")", 100).Expect("repeated"),
+	}
+
+	for i := 0; i < len(patterns); i++ {
+		t := parse(ref patterns[i]).Expect("parsed")
+		expandRepeats(mut t)
+		literals, _ := requiredAlternatives(ref t)
+		expect.True(len(literals) > 0)
+		expect.True(len(literals) <= maxAlternatives)
+		for k := 0; k < len(literals); k++ {
+			expect.True(literals[k].length >= minAlternative)
+			expect.True(literals[k].length <= maxShortLiteral)
+		}
+	}
+}
+
+// With a few literals looked for, the DFAs find the first match the
+// Pike VM finds, which looks for none, from every place of random
+// texts: literals the match starts with and ones further on, of
+// differing lengths, one the start of another, and of either case.
+func TestAlternativesAgree() {
+	expectAgreesWithPike([]string{
+		`xy|@a`,
+		`xy|xyb|@a`,
+		`(?i)xé`,
+		`(?i)xk[a-y]*`,
+		`[ab]+(?:xy|@@)`,
+		`(?:xy|@a)+?b`,
+		`\b(?:xy|@a)\b`,
+		`(?m)^[aé]*(?:x@|yx)$`,
+		`(?:x|y)(?:@|é)a?`,
+		`(?:a.{4}|b)(?:xy|@@)`,
+		`[^-]*(?:x-|y-)`,
+		`(?:x|@[^x])y`,
+	}, []string{"a", "b", "@", "x", "y", "X", "-", "\n", "é", "É", "k", "\u212A", "\xff"})
+}

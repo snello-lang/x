@@ -1,0 +1,69 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// literalText returns the bytes of a literal, one with a loose bit as
+// the two it stands for, in brackets.
+func literalText(l ref shortLiteral) []byte {
+	text := []byte{}
+	for i := 0; i < l.length; i++ {
+		if l.looseAt(i) == 0 {
+			text.Push(l.byteAt(i))
+			continue
+		}
+
+		text.Extend(ref []byte{'[', l.byteAt(i), l.byteAt(i) | l.looseAt(i), ']'})
+	}
+
+	return text
+}
+
+// A literal holds its bytes in order, their rarity, and no more than
+// maxShortLiteral of them, a rune cut where it no longer fits.
+func TestShortLiteral() {
+	l := shortLiteral{}
+	expect.True(l.appendRune('a'))
+	expect.True(l.appendRune('日'))
+	expect.Equal(ref string(literalText(ref l)), ref "a日")
+	expect.Equal(ref l.rarity, ref rarity(ref "a日".Bytes()))
+	twice := l.joined(l)
+	expect.Equal(ref string(literalText(ref twice)), ref "a日a日")
+	expect.Equal(ref twice.rarity, ref 2*l.rarity)
+	expect.False(twice.append('b'))
+	expect.Equal(ref l.joined(shortLiteral{}).word, ref l.word)
+	expect.Equal(ref shortLiteral{}.joined(l).word, ref l.word)
+	expect.True(l.append('b') && l.append('b') && l.append('b'))
+	expect.False(l.appendRune('é'))
+	expect.Equal(ref string(literalText(ref l)), ref "a日bbb\xc3")
+}
+
+// oneByte returns the literal of one byte.
+func oneByte(b byte) shortLiteral {
+	l := shortLiteral{}
+	expect.True(l.append(b))
+	return l
+}
+
+// Two literals that differ in one bit are one that stands for both and
+// no other, at any place it is joined to; two that differ in more, or in
+// length, are not merged.
+func TestShortLiteralMerged() {
+	either := oneByte('k').merged(oneByte('K')).Expect("merged")
+	expect.Equal(ref either.rarity, ref min(byteRank('k'), byteRank('K')))
+	joined := oneByte('a').joined(either).joined(oneByte('z'))
+	expect.Equal(ref string(literalText(ref joined)), ref "a[Kk]z")
+	for b := 0; b < byteValues; b++ {
+		word := u64('a') | u64(b)<<8 | u64('z')<<16 | u64('?')<<24
+		expect.Equal(ref joined.isAt(word, 4), ref (b == int('k') || b == int('K')))
+		expect.False(joined.isAt(word, 2))
+	}
+
+	expect.IsNone(oneByte('a').merged(oneByte('b')))
+	expect.IsNone(oneByte('a').merged(oneByte('a').joined(oneByte('b'))))
+	expect.IsNone(either.merged(oneByte('k')))
+	expect.Equal(ref oneByte('a').merged(oneByte('a')).Expect("merged").loose, ref 0)
+}

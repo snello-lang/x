@@ -50,15 +50,13 @@ const otherBudget = 2 * 1024 * 1024
 const maxClears = 8
 const minBytesPerState = 10
 
-// What a prefilter spends and earns, in bytes of text: a look for its
-// literal costs as much as reading lookCost bytes, stepping back from
-// the literal one for every stepsPerByte steps, and each byte it skips
-// earns one. It starts with earningsKept to spend and never has more.
-// Once that is spent the DFA reads alone before the prefilter is tried
-// again, restLength bytes or, after a long way back, restPerStep for
-// each step of it, so that a text the prefilter gains nothing on takes
-// little longer than with no prefilter.
-const lookCost = 16
+// What a prefilter spends and earns, in bytes of text: a look costs what
+// it says, stepping back from the literal one for every stepsPerByte
+// steps, and each byte it skips earns one. It starts with earningsKept
+// to spend and never has more. Once that is spent the DFA reads alone
+// before the prefilter is tried again, restLength bytes or, after a long
+// way back, restPerStep for each step of it, so that a text the
+// prefilter gains nothing on takes little longer than with no prefilter.
 const stepsPerByte = 2
 const earningsKept = 256
 const restLength = 4096
@@ -144,7 +142,7 @@ func (d mut lazyDFA) searchForward(p ref program, classes ref byteClasses, text 
 		at, literalAt = d.skip(text, at, filter) ?? return notFound
 	}
 
-	skipping := false
+	skipping := filtered && d.mayStop(at, literalAt)
 	readFrom := at
 	limit := d.limitOf(text, at, literalAt, filtered)
 	offset := d.startState(startPc, forwardFlags(text, at))
@@ -208,7 +206,7 @@ func (d mut lazyDFA) searchForward(p ref program, classes ref byteClasses, text 
 				offset = d.startState(startPc, forwardFlags(text, at))
 			}
 
-			skipping = false
+			skipping = d.mayStop(at, literalAt)
 			readFrom = at
 			limit = d.limitOf(text, at, literalAt, filtered)
 		}
@@ -274,7 +272,7 @@ func (d mut lazyDFA) searchReverse(p ref program, classes ref byteClasses, text 
 func (d mut lazyDFA) skip(text ref []byte, at int, filter ref prefilter) (int, int)? {
 	place, literalAt := filter.next(text, at)?
 	stepped := literalAt - place
-	d.earned = min(d.earned+place-at-lookCost-stepped/stepsPerByte, earningsKept)
+	d.earned = min(d.earned+place-at-filter.lookCost-stepped/stepsPerByte, earningsKept)
 	if d.earned < 0 {
 		d.earned = earningsKept
 		d.resting = max(restLength, stepped*restPerStep)
@@ -288,12 +286,19 @@ func (d mut lazyDFA) rested(read int) {
 	d.resting = max(d.resting-read, 0)
 }
 
+// mayStop reports whether a search at at may skip again as soon as no
+// match is under way: the prefilter does not rest, and the literal found
+// last is no further on, so that the next byte read passes it.
+func (d ref lazyDFA) mayStop(at int, literalAt int) bool {
+	return d.resting == 0 && literalAt <= at
+}
+
 // limitOf returns how far a search at at reads before its prefilter may
 // skip again: past the bytes the prefilter still rests, and past the
 // literal found last, which a match may still hold, so that no byte is
 // stepped back over twice; to the text's end when it has no prefilter.
 func (d ref lazyDFA) limitOf(text ref []byte, at int, literalAt int, filtered bool) int {
-	if !filtered {
+	if !filtered || d.mayStop(at, literalAt) {
 		return len(text)
 	}
 
@@ -547,6 +552,8 @@ func holdsBetween(op opcode, flags u8, b int) bool {
 		endLine => b == endOfText || b == int(lineBreak),
 		wordBoundary => wordBefore != wordAfter,
 		noWordBoundary => wordBefore == wordAfter,
+		wordStart => !wordBefore,
+		wordEnd => !wordAfter,
 		runeStart => b == endOfText || byte(b)&continuationMask != continuationTag,
 		_ => true,
 	}

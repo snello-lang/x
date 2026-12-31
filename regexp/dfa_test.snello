@@ -71,6 +71,10 @@ func TestHoldsBetween() {
 	expect.True(holdsBetween(endLine, 0, int(lineBreak)))
 	expect.True(holdsBetween(wordBoundary, afterWord, ' '))
 	expect.True(holdsBetween(noWordBoundary, afterWord, 'a'))
+	expect.True(holdsBetween(wordStart, 0, 'a'))
+	expect.False(holdsBetween(wordStart, afterWord, ' '))
+	expect.True(holdsBetween(wordEnd, afterWord, endOfText))
+	expect.False(holdsBetween(wordEnd, 0, 'a'))
 	expect.False(holdsBetween(runeStart, 0, 0x80))
 	expect.True(holdsBetween(runeStart, 0, endOfText))
 }
@@ -88,14 +92,46 @@ func TestLimitOf() {
 	}
 
 	expect.Equal(ref work.forward.limitOf(ref text, 5, 100, true), ref 101)
+	expect.Equal(ref work.forward.limitOf(ref text, 5, 5, true), ref len(text))
 	expect.Equal(ref work.forward.limitOf(ref text, 5, noPlace, false), ref len(text))
 	expect.Equal(ref work.forward.limitOf(ref text, 5, len(text)-1, true), ref len(text))
 	work.forward.resting = 200
 	expect.Equal(ref work.forward.limitOf(ref text, 5, 100, true), ref 205)
+	expect.Equal(ref work.forward.limitOf(ref text, 5, 5, true), ref 205)
 	work.forward.resting = 0
 	text[restLength] = '@'
 	place, literalAt := work.forward.skip(ref text, 0, ref compiled.filter).Expect("found")
 	expect.Equal(ref place, ref 0)
 	expect.Equal(ref literalAt, ref restLength)
 	expect.Equal(ref work.forward.resting, ref restLength*restPerStep)
+}
+
+// A look costs what its prefilter says: one that skips as many bytes
+// never makes the prefilter rest, however often it is made, and one that
+// skips a byte fewer does in the end.
+func TestLookCost() {
+	for _, start := range []string{",", "7", "QX"} {
+		pattern := match start {
+			"," => `,x?`,
+			"7" => `[0-9]x?`,
+			_ => `(?:QX|ZJ)x?`,
+		}
+
+		c := New(ref pattern).Expect("compiled")
+		compiled := c.shared.Get()
+		for _, fewer := range []int{0, 1} {
+			work := newScratch(compiled)
+			text := []byte{}
+			for len(text) < compiled.filter.lookCost-fewer {
+				text.Push('.')
+			}
+
+			text.Extend(start.Bytes())
+			for i := 0; i <= earningsKept; i++ {
+				expect.True(work.forward.skip(ref text, 0, ref compiled.filter).IsSome())
+			}
+
+			expect.Equal(ref (work.forward.resting > 0), ref (fewer == 1))
+		}
+	}
 }

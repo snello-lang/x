@@ -11,11 +11,50 @@ import (
 )
 
 // How the random texts are made: how many for each pattern, how long,
-// and the steps of the generator, Knuth's MMIX constants.
+// the rests tried, and the steps of the generator, Knuth's MMIX constants.
 const randomTexts = 60
 const randomLength = 40
+const restsTried = 7
 const generatorFactor u64 = 6364136223846793005
 const generatorStep u64 = 1442695040888963407
+
+// expectAgreesWithPike expects of each pattern, which has a prefilter,
+// that the DFAs find the match the Pike VM finds from every place of
+// random texts made of symbols, leftmost-first and leftmost-longest, the
+// prefilter resting at first for up to restsTried bytes.
+func expectAgreesWithPike(patterns []string, symbols []string) {
+	var state u64 = 1
+	disagreements := 0
+	for p := 0; p < len(patterns); p++ {
+		for k := 0; k < 2; k++ {
+			re := if k == 0 { New(ref patterns[p]).Expect("compiled") } else { NewLongest(ref patterns[p]).Expect("compiled") }
+			c := re.shared.Get()
+			expect.True(c.filter.isActive())
+			work := newScratch(c)
+			for n := 0; n < randomTexts; n++ {
+				text := []byte{}
+				for len(text) < randomLength {
+					state = state*generatorFactor + generatorStep
+					text.Extend(symbols[int(state>>40)%len(symbols)].Bytes())
+				}
+
+				for start := 0; start <= len(text); start++ {
+					work.forward.resting = start % restsTried
+					dfa := work.findSpan(c, ref text, start)
+					pike := work.pikeSpan(c, ref text, start)
+					if !isSameSpan(ref dfa, ref pike) {
+						disagreements++
+						if disagreements <= failuresListed {
+							testing.Logf("%s on %s from %d: the DFAs give %s, the Pike VM %s", strconv.Quote(ref patterns[p]), strconv.Quote(ref string(text)), start, spanText(ref dfa), spanText(ref pike))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	expect.Equal(ref disagreements, ref 0)
+}
 
 // The literal is the rarest that every match holds: joined through
 // groups, assertions and the first turn of a plus, broken by a part
@@ -56,7 +95,7 @@ func TestHeldBytes() {
 	held := heldBytes(ref c.shared.Get().program)
 	read := "abc@é".Bytes()
 	for b := 0; b < byteValues; b++ {
-		expect.Equal(ref held[b], ref read.Contains(ref byte(b)))
+		expect.Equal(ref held.contains(byte(b)), ref read.Contains(ref byte(b)))
 	}
 }
 
@@ -66,7 +105,7 @@ func TestHeldBytes() {
 // a match holds the literal twice, where two matches overlap, and where
 // the leftmost match holds a later literal than a shorter one's.
 func TestRequiredAgrees() {
-	patterns := []string{
+	expectAgreesWithPike([]string{
 		`[ab]+@[ab]+`,
 		`[ab@]+@b`,
 		`(?:a.{4}|b)@`,
@@ -79,39 +118,22 @@ func TestRequiredAgrees() {
 		`(?:[ab]+@)+-`,
 		`a?@é[ab]*`,
 		`[^a]@[^b]`,
-	}
+	}, []string{"a", "b", "@", "-", "\n", "é", "\xff", " "})
+}
 
-	symbols := []string{"a", "b", "@", "-", "\n", "é", "\xff", " "}
-	var state u64 = 1
-	disagreements := 0
-	for p := 0; p < len(patterns); p++ {
-		for k := 0; k < 2; k++ {
-			re := if k == 0 { New(ref patterns[p]).Expect("compiled") } else { NewLongest(ref patterns[p]).Expect("compiled") }
-			c := re.shared.Get()
-			expect.True(c.filter.within)
-			work := newScratch(c)
-			for n := 0; n < randomTexts; n++ {
-				text := []byte{}
-				for len(text) < randomLength {
-					state = state*generatorFactor + generatorStep
-					text.Extend(symbols[int(state>>40)%len(symbols)].Bytes())
-				}
-
-				for start := 0; start <= len(text); start++ {
-					dfa := work.findSpan(c, ref text, start)
-					pike := work.pikeSpan(c, ref text, start)
-					if !isSameSpan(ref dfa, ref pike) {
-						disagreements++
-						if disagreements <= failuresListed {
-							testing.Logf("%s on %s from %d: the DFAs give %s, the Pike VM %s", strconv.Quote(ref patterns[p]), strconv.Quote(ref string(text)), start, spanText(ref dfa), spanText(ref pike))
-						}
-					}
-				}
-			}
-		}
-	}
-
-	expect.Equal(ref disagreements, ref 0)
+// A match that starts with a literal, rare or frequent, is found where
+// the Pike VM finds it.
+func TestPrefixAgrees() {
+	expectAgreesWithPike([]string{
+		`@`,
+		`@[ab]*`,
+		`@@b`,
+		`a[ab]*@`,
+		`a\b`,
+		`a(?:b@|@b)`,
+		`a[^b]+?b`,
+		`(?m)^a.*$`,
+	}, []string{"a", "b", "@", "\n", "é", "\xff"})
 }
 
 // A text full of the literal makes the prefilter rest, and a match is

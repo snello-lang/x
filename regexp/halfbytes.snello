@@ -1,0 +1,48 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "simd"
+
+// The places of a text looked at at once, the bits an entry of a table
+// has, and the halves of a byte the tables are looked up by.
+const placesAtOnce = 16
+const tableBits = 8
+const halfByteBits = 4
+const halfByteValues = 16
+const lowHalf u8 = 0x0F
+
+// halfByteTables give the bits of a byte, sixteen bytes at a time: those
+// its low half has in one table and its high half has in the other.
+struct halfByteTables {
+	low  simd.Vector<u8, 16>
+	high simd.Vector<u8, 16>
+}
+
+// bitsOf returns the bits of each byte of read.
+func (t ref halfByteTables) bitsOf(read simd.Vector<u8, 16>) simd.Vector<u8, 16> {
+	low := t.low.Shuffle(read.And(simd.Vector<u8, 16>.Splat(lowHalf)))
+	return low.And(t.high.Shuffle(read.ShiftRight(halfByteBits)))
+}
+
+// A tableBuilder is the entries of halfByteTables while they are made.
+struct tableBuilder {
+	low  [halfByteValues]u8
+	high [halfByteValues]u8
+}
+
+// add gives b the bits of bit. Every byte whose halves are each those of
+// a byte given a bit then has it too.
+func (t mut tableBuilder) add(b byte, bit u8) {
+	low := int(b & lowHalf)
+	high := int(b) >> halfByteBits
+	t.low[low] = t.low[low] | bit
+	t.high[high] = t.high[high] | bit
+}
+
+// tables returns the tables made.
+func (t ref tableBuilder) tables() halfByteTables {
+	return halfByteTables{low: simd.Vector<u8, 16>.FromArray(t.low), high: simd.Vector<u8, 16>.FromArray(t.high)}
+}

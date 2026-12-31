@@ -1,0 +1,150 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// setOf returns the set of the bytes of members.
+func setOf(members ref string) byteMembers {
+	held := byteMembers{}
+	for i := 0; i < len(members); i++ {
+		held.addRange(members[i], members[i])
+	}
+
+	return held
+}
+
+// membersOf returns the bytes of a set, in order.
+func membersOf(held ref byteMembers) string {
+	members := []byte{}
+	for b := 0; b < byteValues; b++ {
+		if held.contains(byte(b)) {
+			members.Push(byte(b))
+		}
+	}
+
+	return string(members)
+}
+
+// The sets are those of the first bytes of a match, no more than the
+// shortest has: alternatives and optional parts together, assertions
+// passed over, and a rune's bytes one by one.
+func TestLeadingSets() {
+	cases := [][]string{
+		[]string{`[ab]c?d`, "ab", "cd"},
+		[]string{`(?:x|yz)[01]{5}`, "xy", "01z", "01"},
+		[]string{`\b(?m:^)[ab]$`, "ab"},
+		[]string{`[éa]b`, "a\xc3", "b\xa9"},
+		[]string{`a*`},
+		[]string{`a+b`, "a", "ab"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		c := New(ref cases[i][0]).Expect("compiled")
+		sets := leadingSets(ref c.shared.Get().program)
+		expect.Equal(ref len(sets), ref len(cases[i])-1)
+		for k := 0; k < len(sets); k++ {
+			expect.Equal(ref membersOf(ref sets[k]), ref cases[i][k+1])
+		}
+	}
+}
+
+// The tables of a set hold its bytes and no other, and hold every one
+// of its bytes when its rows are more than there are bits.
+func TestByteSetTables() {
+	for _, members := range []string{"0123456789", "ABCXYZ_", "\x00\xff", " \t\r\n", "é", "aeiou", "\x00\x11\x22\x33\x44\x55\x66\x77", "\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc"} {
+		held := setOf(ref members)
+		few := len(members) <= 10 // the longest has a row for each byte
+		tables := setTables(ref held)
+		sets := byteSets{tables: [setsLooked]halfByteTables{tables, tables, tables}, held: []byteMembers{held}}
+		for b := 0; b < byteValues; b++ {
+			text := make([]byte, placesAtOnce)
+			for i := 0; i < len(text); i++ {
+				text[i] = byte(b)
+			}
+
+			found := sets.find(ref text, 0).IsSome()
+			expect.True(found || !held.contains(byte(b)))
+			if few {
+				expect.Equal(ref found, ref held.contains(byte(b)))
+			}
+		}
+	}
+}
+
+// From every place of texts of every length about the sixteen places
+// looked at at once, the first place whose bytes are in the sets is
+// found, whether across two runs of sixteen or at the end.
+func TestByteSetsFind() {
+	for _, pattern := range []string{`[0-9]`, `[0-9][A-Z]`, `[0-9][A-Z][xyz]`} {
+		c := New(ref pattern).Expect("compiled")
+		sets := newByteSets(ref c.shared.Get().program).Expect("sets")
+		for size := 0; size <= 3*placesAtOnce; size++ {
+			for place := 0; place < size; place++ {
+				text := make([]byte, size)
+				for i := 0; i < size; i++ {
+					text[i] = '.'
+				}
+
+				for i := 0; i < 3 && place+i < size; i++ {
+					text[place+i] = "7Qx"[i]
+				}
+
+				for at := 0; at <= size; at++ {
+					found := at <= place && place+len(sets.held) <= size
+					expect.Equal(ref (sets.find(ref text, at) ?? noPlace), ref (if found { place } else { noPlace }))
+				}
+			}
+		}
+	}
+}
+
+// A place with a byte of the first set and none of the second after it
+// is not found, in a run of sixteen or at the end.
+func TestByteSetsEach() {
+	c := New(`[0-9][A-Z]`).Expect("compiled")
+	sets := newByteSets(ref c.shared.Get().program).Expect("sets")
+	for size := 2; size <= 2*placesAtOnce; size++ {
+		text := make([]byte, size)
+		for i := 0; i < size; i++ {
+			text[i] = '7'
+		}
+
+		expect.IsNone(sets.find(ref text, 0))
+		text[size-1] = 'Q'
+		expect.Equal(ref sets.find(ref text, 0), ref Some(size-2))
+	}
+}
+
+// Sets that hold a frequent byte at every place are not looked for, and
+// one rare enough is.
+func TestNewByteSets() {
+	for _, pattern := range []string{`\w+`, `[a-z][a-z]`, `(\w+)\s(\w+)`, `.*`, ``} {
+		c := New(ref pattern).Expect("compiled")
+		expect.True(newByteSets(ref c.shared.Get().program).IsNone())
+		expect.False(c.shared.Get().filter.isActive())
+	}
+
+	for _, pattern := range []string{`\d+`, `[A-Z]\w+`, `\p{Greek}+`, `[a-z]\d`} {
+		c := New(ref pattern).Expect("compiled")
+		expect.True(newByteSets(ref c.shared.Get().program).IsSome())
+		expect.True(c.shared.Get().filter.isActive())
+	}
+}
+
+// With sets of bytes looked for, the DFAs find the first match the Pike
+// VM finds, which looks for none, from every place of random texts.
+func TestByteSetsAgree() {
+	expectAgreesWithPike([]string{
+		`[0-9]+`,
+		`[0-9]{3}`,
+		`\b[A-Z]{2}\b`,
+		`(?m)^[A-Z0-9]+$`,
+		`[^ -~]+?`,
+		`(?:[0-9]a?|[A-Z])[^0-9]`,
+		`\B[0-9][a-z]*`,
+		`[\x{80}-\x{10FFFF}]a`,
+	}, []string{"a", "z", "0", "9", "A", "Z", " ", "\n", "é", "日", "\xff", "\xa9"})
+}

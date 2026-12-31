@@ -1,0 +1,23 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// The table of ranks gives each byte its place in commonBytes.
+func TestByteRank() {
+	for b := 0; b < byteValues; b++ {
+		expect.Equal(ref byteRank(byte(b)), ref (commonBytes.IndexByte(byte(b)) ?? len(commonBytes)))
+	}
+}
+
+// A literal is rarer than a part of it that leaves out more than spaces,
+// and one with a rare byte than one as long without.
+func TestRarity() {
+	expect.Equal(ref rarity("".Bytes()), ref 0)
+	expect.True(rarity("needle".Bytes()) > rarity("needl".Bytes()))
+	expect.True(rarity("zq".Bytes()) > rarity("et".Bytes()))
+	expect.Equal(ref rarity("\xff\t".Bytes()), ref (2 * len(commonBytes)))
+}

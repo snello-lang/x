@@ -1,0 +1,141 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "unicode"
+
+// Options are the settings NewWith compiles a pattern under, each apart
+// from the pattern's own text. The zero value is New's: a field left out
+// of the literal changes nothing. They are plain values, copied freely.
+//
+//	regexp.NewWith(`error`, regexp.Options{IgnoreCase: true})?.Match("ERROR")   // true
+struct Options impl Copy, Clone {
+	// IgnoreCase lets each letter match every letter it folds with, k
+	// the K and the Kelvin sign alike, as (?i) before the pattern does.
+	//
+	//	regexp.NewWith(`straße`, regexp.Options{IgnoreCase: true})?.Match("STRAßE")   // true
+	IgnoreCase bool
+
+	// Lines is for a text searched for the lines that hold a match. No
+	// match holds a \n, whichever class of the pattern has one, \s, [^a]
+	// or (?s:.), and each line is a text of its own: ^ and \A match at the
+	// start of each, $ and \z at the end, whatever (?m) says. So a whole
+	// file is searched at once, and what is found is what searching each
+	// line alone finds. A text that ends in a \n has an empty line after
+	// it, which ^$ matches. A pattern a part of which matches a \n and
+	// nothing else is refused, with Kind LineBreak.
+	//
+	//	regexp.NewWith(`a\s+b`, regexp.Options{Lines: true})?.Match("a\nb")   // false
+	//	regexp.NewWith(`^b$`, regexp.Options{Lines: true})?.Match("a\nb")     // true
+	Lines bool
+
+	// Words takes a match only where it is not part of a longer word:
+	// the characters just before and just after it are not ASCII letters,
+	// digits or _. It differs from a \b at each end of the pattern where
+	// the pattern begins or ends with no such character: -v is found in
+	// "a -v", where \b-v\b is not.
+	//
+	//	regexp.NewWith(`cat`, regexp.Options{Words: true})?.Match("concat")    // false
+	//	regexp.NewWith(`cat`, regexp.Options{Words: true})?.Match("the cat")   // true
+	Words bool
+
+	// Longest matches leftmost-longest, as NewLongest does: of the
+	// matches that start leftmost, the longest.
+	//
+	//	regexp.NewWith(`a|ab`, regexp.Options{Longest: true})?.Find("ab")   // the Span 0 to 2
+	Longest bool
+}
+
+// flags returns the flags a pattern is parsed under.
+func (o ref Options) flags() flags {
+	var set flags = 0
+	if o.IgnoreCase {
+		set = set | foldCase
+	}
+
+	if o.Lines {
+		set = set | multiLine
+	}
+
+	return set
+}
+
+// parse parses pattern under the options. Both programs of a pattern, the
+// one that reads forward and the one that reads backward, are compiled
+// from what it returns, so that they match the same texts.
+func (o ref Options) parse(pattern ref string) Result<tree, Error> {
+	parsed := parseUnder(pattern, o.flags())?
+	o.apply(mut parsed, pattern)?
+	return Ok(parsed)
+}
+
+// apply rewrites a parsed pattern for the options that are not flags.
+func (o ref Options) apply(t mut tree, pattern ref string) Result<(), Error> {
+	if o.Lines {
+		withinLines(mut t, pattern)?
+	}
+
+	if o.Words {
+		start := addNode(mut t, node{op: wordStart})
+		end := addNode(mut t, node{op: wordEnd})
+		whole := []int{start, t.root, end}
+		t.root = addNode(mut t, node{op: concat, subs: whole})
+	}
+
+	return Ok(())
+}
+
+// withinLines makes a tree match within one line, as if the line were
+// the whole text: it takes the \n out of every class, or returns a
+// LineBreak when a part matches nothing else, and makes the ends of the
+// text those of the line.
+func withinLines(t mut tree, pattern ref string) Result<(), Error> {
+	for i := 0; i < len(t.nodes); i++ {
+		n := mut t.nodes[i]
+		match n.op {
+			literal => {
+				if n.runes.Contains(ref rune(lineBreak)) {
+					return Err(newError(LineBreak, pattern))
+				}
+			},
+			class => {
+				left := withoutRune(ref n.ranges, rune(lineBreak))
+				if len(left) == 0 && len(n.ranges) > 0 {
+					return Err(newError(LineBreak, pattern))
+				}
+
+				n.ranges = left
+			},
+			beginText => n.op = beginLine,
+			endText => n.op = endLine,
+			_ => {},
+		}
+	}
+
+	return Ok(())
+}
+
+// withoutRune returns sorted, disjoint ranges without r.
+func withoutRune(ranges ref []unicode.Range, r rune) []unicode.Range {
+	left := []unicode.Range{}
+	for i := 0; i < len(ranges); i++ {
+		low := ranges[i].Low
+		high := ranges[i].High
+		if r < low || r > high {
+			left.Push(ranges[i])
+			continue
+		}
+
+		if low < r {
+			left.Push(unicode.Range{Low: low, High: r - 1})
+		}
+
+		if r < high {
+			left.Push(unicode.Range{Low: r + 1, High: high})
+		}
+	}
+
+	return left
+}
