@@ -1,0 +1,75 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "sync"
+
+// A Searcher searches with a Regexp's pattern and scratch memory of its
+// own, for a task that searches many times: no search takes a lock, and
+// each starts from the states the ones before it worked out. It is made
+// by a Regexp's Searcher method, owned by one task, and frees its memory
+// when it is dropped. Tasks that search at once have one each; a program
+// that searches now and then uses the Regexp's own methods.
+//
+// Its methods take the place to search from, so that a walk over the
+// matches of a text needs no slice of it. The walk below visits what
+// FindAll returns, and an empty match right after another match too,
+// which FindAll leaves out:
+//
+//	searcher := re.Searcher()
+//	at := 0
+//	for at <= len(text) {
+//		span := searcher.Find(ref text, at) ?? break
+//		fmt.Println(text[span.Start:span.End])
+//		at = max(span.End, span.Start+1)
+//	}
+struct Searcher {
+	shared sync.Arc<compiled>
+	work   *scratch
+}
+
+// Find returns the span of the first match in text that starts at from
+// or after it, or None when there is none. The text before from is not
+// searched, but ^, \b and the other assertions see it, as they do not
+// when text is sliced. A from below 0 is 0, and one past the text's end
+// finds nothing. It takes time linear in the text read. It allocates
+// the states it caches, and the first Find that needs it compiles the
+// pattern's reverse, which finds where a match starts.
+//
+//	searcher := regexp.New(`\bb`)?.Searcher()
+//	searcher.Find("ab b", 1)   // the Span 3 to 4: the b at 1 is after a letter
+func (s mut Searcher) Find(text ref string, from int) Span? {
+	return s.FindBytes(text.Bytes(), from)
+}
+
+// FindBytes is Find for bytes.
+//
+//	regexp.New(`\d+`)?.Searcher().FindBytes("1 and 22".Bytes(), 1)   // the Span 6 to 8
+func (s mut Searcher) FindBytes(text ref []byte, from int) Span? {
+	if from > len(text) {
+		return None
+	}
+
+	return s.work.findSpan(s.shared.Get(), text, max(from, 0))
+}
+
+// Match reports whether text holds a match that starts at from or after
+// it, from read as Find reads it. It is faster than Find: it stops at
+// the first place a match is known to be, and does not work out where
+// that match starts.
+//
+//	searcher := regexp.New(`\d`)?.Searcher()
+//	searcher.Match("a1b", 0)   // true
+//	searcher.Match("a1b", 2)   // false
+func (s mut Searcher) Match(text ref string, from int) bool {
+	return s.MatchBytes(text.Bytes(), from)
+}
+
+// MatchBytes is Match for bytes.
+//
+//	regexp.New(`\d`)?.Searcher().MatchBytes("a1b".Bytes(), 2)   // false
+func (s mut Searcher) MatchBytes(text ref []byte, from int) bool {
+	return from <= len(text) && s.work.isMatch(s.shared.Get(), text, max(from, 0))
+}

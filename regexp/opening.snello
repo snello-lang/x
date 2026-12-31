@@ -1,0 +1,254 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// The most literals an opening has, and the most kept for all the parts
+// of a pattern, past which nothing is known of a part.
+const maxAlternatives = 32
+const maxOpeningLiterals = 4096
+
+// An opening is what is known of how the texts a part of a pattern
+// matches begin: each begins with one of some literals, those at the
+// places from from up to to in the list of its openings, and is no
+// longer than that one when whole. A part nothing is known of begins
+// with the empty literal.
+struct opening impl Copy, Clone {
+	from  int
+	to    int
+	whole bool
+}
+
+// An openingSize is how many literals an opening has, the lengths of the
+// shortest and the longest, and the rarity of the most frequent, which
+// decides how often one of them is found.
+struct openingSize impl Copy, Clone {
+	count    int
+	shortest int
+	longest  int
+	rarity   int
+	whole    bool
+}
+
+// append makes the size that of the opening followed by one of the size
+// next, or leaves it, no longer whole, and returns false when the
+// literals would be too many or too long. Each literal is followed by
+// each of next's, so the least of the sums is the sum of the leasts.
+func (s mut openingSize) append(next openingSize) bool {
+	if s.count*next.count > maxAlternatives || s.longest+next.longest > maxShortLiteral {
+		s.whole = false
+		return false
+	}
+
+	s.count *= next.count
+	s.shortest += next.shortest
+	s.longest += next.longest
+	s.rarity += next.rarity
+	s.whole = next.whole
+	return true
+}
+
+// openings are the openings of the nodes of a tree, their literals in
+// one list. An opening is made at the end of the list, and one that is
+// the same as another's shares its literals.
+struct openings {
+	literals []shortLiteral
+	ofNode   []opening
+}
+
+// begin returns an opening at the end of the list with the empty literal
+// alone: of a part that matches no byte when whole, else of one nothing
+// is known of.
+func (o mut openings) begin(whole bool) opening {
+	o.literals.Push(shortLiteral{})
+	return opening{from: len(o.literals) - 1, to: len(o.literals), whole: whole}
+}
+
+// append returns the opening of the part of current, which is the last
+// of the list, followed by one that opens as next: each literal followed
+// by each of next's. When the literals would be too many or too long it
+// is current, no longer whole.
+func (o mut openings) append(current opening, next opening) opening {
+	joined := o.sizeOf(current)
+	if !joined.append(o.sizeOf(next)) {
+		return opening{from: current.from, to: current.to, whole: false}
+	}
+
+	for k := next.from + 1; k < next.to; k++ {
+		for i := current.from; i < current.to; i++ {
+			o.literals.Push(o.literals[i].joined(o.literals[k]))
+		}
+	}
+
+	for i := current.from; i < current.to; i++ {
+		o.literals[i] = o.literals[i].joined(o.literals[next.from])
+	}
+
+	return opening{from: current.from, to: len(o.literals), whole: next.whole}
+}
+
+// sizeOf returns the size of an opening.
+func (o ref openings) sizeOf(of opening) openingSize {
+	first := ref o.literals[of.from]
+	size := openingSize{count: of.to - of.from, shortest: first.length, longest: first.length, rarity: first.rarity, whole: of.whole}
+	for i := of.from + 1; i < of.to; i++ {
+		size.shortest = min(size.shortest, o.literals[i].length)
+		size.longest = max(size.longest, o.literals[i].length)
+		size.rarity = min(size.rarity, o.literals[i].rarity)
+	}
+
+	return size
+}
+
+// add works out the opening of the node at index, those of its sub-nodes
+// known.
+func (o mut openings) add(t ref tree, index int) {
+	n := ref t.nodes[index]
+	o.ofNode[index] = if len(o.literals) > maxOpeningLiterals { o.begin(false) } else { o.openingOf(n) }
+}
+
+// openingOf returns the opening of n, those of its sub-nodes known.
+func (o mut openings) openingOf(n ref node) opening {
+	match n.op {
+		literal => return o.literalOpening(n),
+		class => return o.classOpening(n),
+		capture => return o.ofNode[n.subs[0]],
+		plus => {
+			once := o.ofNode[n.subs[0]]
+			return opening{from: once.from, to: once.to, whole: false}
+		},
+		quest => return o.questOpening(o.ofNode[n.subs[0]]),
+		concat => {
+			joined := o.begin(true)
+			for i := 0; i < len(n.subs) && joined.whole; i++ {
+				joined = o.append(joined, o.ofNode[n.subs[i]])
+			}
+
+			return joined
+		},
+		alternate => return o.alternateOpening(n),
+		_ => return o.begin(isEmptyWidth(n.op)),
+	}
+}
+
+// literalOpening returns the opening of a literal: itself, or as much of
+// it as is kept.
+func (o mut openings) literalOpening(n ref node) opening {
+	text := shortLiteral{}
+	whole := true
+	for i := 0; i < len(n.runes) && whole; i++ {
+		whole = text.appendRune(n.runes[i])
+	}
+
+	o.literals.Push(text)
+	return opening{from: len(o.literals) - 1, to: len(o.literals), whole: whole}
+}
+
+// questOpening returns the opening of a part that may be left out: that
+// of the part or the empty literal, and nothing is known of it when the
+// part goes on, since what follows is then unknown after either.
+func (o mut openings) questOpening(taken opening) opening {
+	if !taken.whole || taken.to-taken.from == maxAlternatives {
+		return o.begin(false)
+	}
+
+	from := len(o.literals)
+	for i := taken.from; i < taken.to; i++ {
+		o.literals.Push(o.literals[i])
+	}
+
+	o.literals.Push(shortLiteral{})
+	return opening{from: from, to: len(o.literals), whole: true}
+}
+
+// alternateOpening returns the opening of alternatives: each one's
+// literals, or that of a part nothing is known of when they are too
+// many.
+func (o mut openings) alternateOpening(n ref node) opening {
+	from := len(o.literals)
+	whole := true
+	for i := 0; i < len(n.subs); i++ {
+		branch := o.ofNode[n.subs[i]]
+		if len(o.literals)-from+branch.to-branch.from > maxAlternatives {
+			return o.begin(false)
+		}
+
+		for k := branch.from; k < branch.to; k++ {
+			o.literals.Push(o.literals[k])
+		}
+
+		whole = whole && branch.whole
+	}
+
+	return opening{from: from, to: len(o.literals), whole: whole}
+}
+
+// classOpening returns the opening of a class, its runes merged two and
+// two where one literal stands for both, or that of a part nothing is
+// known of when it has too many or none.
+func (o mut openings) classOpening(n ref node) opening {
+	count := 0
+	for i := 0; i < len(n.ranges); i++ {
+		count += int(n.ranges[i].High-n.ranges[i].Low) + 1
+	}
+
+	if count == 0 || count > maxAlternatives {
+		return o.begin(false)
+	}
+
+	from := len(o.literals)
+	for i := 0; i < len(n.ranges); i++ {
+		for r := n.ranges[i].Low; r <= n.ranges[i].High; r++ {
+			text := shortLiteral{}
+			_ = text.appendRune(r)
+			o.addMerged(from, text)
+		}
+	}
+
+	return opening{from: from, to: len(o.literals), whole: true}
+}
+
+// addMerged adds literal to those from from on, merged with the first of
+// them one literal can stand for together with it.
+func (o mut openings) addMerged(from int, literal shortLiteral) {
+	for i := from; i < len(o.literals); i++ {
+		if both := o.literals[i].merged(literal) {
+			o.literals[i] = both
+			return
+		}
+	}
+
+	o.literals.Push(literal)
+}
+
+// openingsOf returns the openings of nodes of the tree and of those they
+// are made of, each one's sub-nodes' first, each worked out once.
+func openingsOf(t ref tree, nodes ref []int) openings {
+	found := openings{literals: []shortLiteral{}, ofNode: make([]opening, len(t.nodes))}
+	found.literals.Grow(2 * len(t.nodes))
+	pending := []task{}
+	for i := 0; i < len(nodes); i++ {
+		pending.Push(task{node: nodes[i], expanded: false})
+	}
+
+	for len(pending) > 0 {
+		current := pending.Pop() ?? break
+		if found.ofNode[current.node].to > 0 { // no opening worked out is without a literal
+			continue
+		}
+
+		n := ref t.nodes[current.node]
+		if current.expanded || len(n.subs) == 0 {
+			found.add(t, current.node)
+			continue
+		}
+
+		pending.Push(task{node: current.node, expanded: true})
+		for i := 0; i < len(n.subs); i++ {
+			pending.Push(task{node: n.subs[i], expanded: false})
+		}
+	}
+
+	return found
+}

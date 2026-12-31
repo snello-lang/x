@@ -1,0 +1,120 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// An optionsCase is a pattern, a text and the text of each match found
+// in it, a comma after each.
+struct optionsCase {
+	pattern string
+	text    string
+	found   string
+}
+
+// allUnder returns the matches of a pattern in a text under options, a
+// comma after each.
+func allUnder(pattern ref string, text ref string, options Options) string {
+	listed := ""
+	for _, span := range NewWith(pattern, options).Expect("compiled").FindAll(text) {
+		listed += text[span.Start:span.End] + ","
+	}
+
+	return listed
+}
+
+// Under Lines no match holds a line break, whichever class would have
+// one, and every anchor is each line's.
+func TestOptionsLines() {
+	cases := []optionsCase{
+		optionsCase{`a\s+b`, "a \t b a\nb", "a \t b,"},
+		optionsCase{`a[^x]*`, "abc\ndab", "abc,ab,"},
+		optionsCase{`(?s)a.*`, "ab\nac", "ab,ac,"},
+		optionsCase{`^\w+$`, "one\ntwo 2\nthree", "one,three,"},
+		optionsCase{`[\n-\r]`, "\n\r", "\r,"},
+		optionsCase{`\W+`, "a -\n- b", " -,- ,"},
+		optionsCase{`(?-m)^a`, "a\na", "a,a,"},
+		optionsCase{`\Aa|b\z`, "a\na b\nb", "a,a,b,b,"},
+		optionsCase{`^$`, "a\n", ","},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		expect.Equal(ref allUnder(ref cases[i].pattern, ref cases[i].text, Options{Lines: true}), ref cases[i].found)
+	}
+}
+
+// A pattern a part of which matches a line break alone is refused.
+func TestOptionsLinesRefuses() {
+	for _, pattern := range []string{"a\nb", `a\nb`, `[\n]`, `x|(?:\n)`, `x\n*`} {
+		match NewWith(ref pattern, Options{Lines: true}) {
+			Ok(_) => expect.Equal(ref pattern, ref "refused"),
+			Err(refused) => expect.True(refused.Kind() == LineBreak),
+		}
+	}
+}
+
+// Under Words a match has no word character next to it, whatever the
+// pattern starts and ends with, and a longer or a later one is found
+// where the first tried has.
+func TestOptionsWords() {
+	cases := []optionsCase{
+		optionsCase{`foo`, "foo food afoo foo_ (foo)", "foo,foo,"},
+		optionsCase{`-foo`, "a-foo -foo --foo", "-foo,-foo,"},
+		optionsCase{`foo|food`, "food", "food,"},
+		optionsCase{`o+`, "foo oo", "oo,"},
+		optionsCase{`@`, "a@b @", "@,"},
+	}
+
+	for i := 0; i < len(cases); i++ {
+		expect.Equal(ref allUnder(ref cases[i].pattern, ref cases[i].text, Options{Words: true}), ref cases[i].found)
+	}
+}
+
+// The other options are the flag and the function they name.
+func TestOptionsOthers() {
+	expect.Equal(ref allUnder("straße|K", "STRASSE Straße \u212A", Options{IgnoreCase: true}), ref "Straße,\u212A,")
+	expect.Equal(ref allUnder("a|ab", "ab", Options{Longest: true}), ref "ab,")
+	expect.Equal(ref allUnder("a|ab", "ab", Options{}), ref "a,")
+	expect.True(NewWith("(a", Options{Lines: true, Words: true}).IsErr())
+}
+
+// Under every set of options the engines agree from every place, on
+// where a match is and on whether there is one.
+func TestOptionsEnginesAgree() {
+	text := "the cat\nconcat cats -cat\n\nThe end-"
+	for _, pattern := range []string{`cat`, `cat|cats`, `-`, `[^a]+`, `^the`, `\w+$`, `(?:cat)?`, `the\s+\w`} {
+		for set := 0; set < 16; set++ {
+			options := Options{IgnoreCase: set&1 != 0, Lines: set&2 != 0, Words: set&4 != 0, Longest: set&8 != 0}
+			re := NewWith(ref pattern, options).Expect("compiled")
+			c := re.shared.Get()
+			work := newScratch(c)
+			for start := 0; start <= len(text); start++ {
+				pike := work.pikeSpan(c, text.Bytes(), start)
+				expect.True(re.searchSpan(text.Bytes(), start) == pike)
+				expect.Equal(ref work.isMatch(c, text.Bytes(), start), ref pike.IsSome())
+			}
+		}
+	}
+}
+
+// Under Lines and Words together a whole text gives what a line at a
+// time gives.
+func TestOptionsLinesAreLines() {
+	text := "the cat\nthe\n\n  concat cat-\nx cat\tthe cat\n"
+	for _, pattern := range []string{`cat`, `\s*cat`, `the\s+cat`, `[^a]+t`, `(?i)THE|cat`, `\w+\W+\w+`, `$`, `\Acat|cat\z`, `(?-m)^x`} {
+		re := NewWith(ref pattern, Options{Lines: true, Words: true}).Expect("compiled")
+		whole := []Span{}
+		start := 0
+		for _, line := range text.Split("\n") {
+			for _, span := range re.FindAll(line) {
+				whole.Push(Span{Start: start + span.Start, End: start + span.End})
+			}
+
+			start += len(line) + 1
+		}
+
+		expect.EqualSlice(ref re.FindAll(ref text), ref whole)
+	}
+}

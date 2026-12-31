@@ -33,8 +33,7 @@ func TestMatchCursor() {
 	cursor := newMatchCursor()
 	ends := []int{}
 	for {
-		slots := cursor.next(c, mut work, text, false) ?? break
-		ends.Push(slots[1])
+		ends.Push((cursor.next(c, mut work, text) ?? break).End)
 	}
 
 	expect.EqualSlice(ref ends, ref []int{0, 4, 5})

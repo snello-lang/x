@@ -1,0 +1,167 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"math/bits"
+	"simd"
+)
+
+// The places looked at in one step, four vectors of them.
+const placesInStep = 4 * placesAtOnce
+
+// The steps in a row without the literal's two rarest bytes after which
+// the text is searched for the rarest alone, faster where there is none,
+// and the least such a search must pass over to have paid. One that has
+// not paid doubles the steps before the next.
+const emptySteps = 4
+const jumpPays = 1024
+
+// The bytes a search may compare with the literal at places that are not
+// its own: comparesAllowed, and comparesPerPlace more for each place it
+// has passed.
+const comparesAllowed = 256
+const comparesPerPlace = 4
+
+// A literalSearch finds a literal in a text by its two rarest bytes.
+struct literalSearch impl Clone {
+	literal []byte
+	rare    byte
+	rareAt  int
+	other   byte
+	otherAt int
+}
+
+// find returns the first place at or after at where the literal starts,
+// or None when it is not in the rest of text. The first place that holds
+// its rarest byte is tried alone, since a text full of the literal has
+// it there.
+func (s ref literalSearch) find(text ref []byte, at int) int? {
+	size := len(s.literal)
+	if size == 1 {
+		return Some(at + text[at:].Index(ref s.rare)?)
+	}
+
+	if at+size > len(text) {
+		return None
+	}
+
+	from := at + text[at+s.rareAt:len(text)-size+s.rareAt+1].Index(ref s.rare)?
+	if text[from+s.otherAt] == s.other && isSameBytes(text[from:from+size], ref s.literal) {
+		return Some(from)
+	}
+
+	return s.findByPair(text, from+1)
+}
+
+// findByPair is find for a text whose first places do not hold the
+// literal. Its two rarest bytes are looked for as far apart as in the
+// literal, a step of places at a time, and the literal itself where both
+// are. When the text holds the two so often that this does not pay, the
+// rest is searched for the literal's bytes together, in time linear in
+// the text whatever the literal.
+func (s ref literalSearch) findByPair(text ref []byte, at int) int? {
+	size := len(s.literal)
+	from := at
+	rare := simd.Vector<u8, 16>.Splat(s.rare)
+	other := simd.Vector<u8, 16>.Splat(s.other)
+	compared := 0
+	empty := 0 // the steps in a row without both bytes
+	patience := emptySteps
+	for from+placesInStep+size-1 <= len(text) {
+		rares := text[from+s.rareAt : from+s.rareAt+placesInStep]
+		others := text[from+s.otherAt : from+s.otherAt+placesInStep]
+		first := simd.Vector<u8, 16>.Load(rares, 0)?.Equal(rare).And(simd.Vector<u8, 16>.Load(others, 0)?.Equal(other))
+		second := simd.Vector<u8, 16>.Load(rares, placesAtOnce)?.Equal(rare).And(simd.Vector<u8, 16>.Load(others, placesAtOnce)?.Equal(other))
+		third := simd.Vector<u8, 16>.Load(rares, 2*placesAtOnce)?.Equal(rare).And(simd.Vector<u8, 16>.Load(others, 2*placesAtOnce)?.Equal(other))
+		fourth := simd.Vector<u8, 16>.Load(rares, 3*placesAtOnce)?.Equal(rare).And(simd.Vector<u8, 16>.Load(others, 3*placesAtOnce)?.Equal(other))
+		if !first.Or(second).Or(third.Or(fourth)).Any() {
+			from += placesInStep
+			empty++
+			if empty == patience {
+				passed := text[from+s.rareAt:].Index(ref s.rare)?
+				patience = if passed >= jumpPays { emptySteps } else { 2 * patience }
+				from += passed
+				empty = 0
+			}
+
+			continue
+		}
+
+		empty = 0
+		blocks := [4]simd.Mask<u8, 16>{first, second, third, fourth}
+		for i := 0; i < len(blocks); i++ {
+			if !blocks[i].Any() {
+				continue
+			}
+
+			for places := blocks[i].ToBits(); places != 0; places = places & (places - 1) {
+				place := from + i*placesAtOnce + bits.TrailingZeros64(places)
+				if isSameBytes(text[place:place+size], ref s.literal) {
+					return Some(place)
+				}
+
+				compared += size
+				if isTooDense(compared, place-at) {
+					return Some(place + text[place:].Find(ref s.literal)?)
+				}
+			}
+		}
+
+		from += placesInStep
+	}
+
+	return Some(from + text[from:].Find(ref s.literal)?)
+}
+
+// isTooDense reports whether the bytes compared with a literal are more
+// than the places passed pay for, so that a search that stops then takes
+// time linear in the text.
+func isTooDense(compared int, passed int) bool {
+	return compared > comparesAllowed+comparesPerPlace*passed
+}
+
+// newLiteralSearch returns the search for a literal, which is not empty.
+func newLiteralSearch(literal []byte) literalSearch {
+	rareAt := 0
+	otherAt := 0
+	rareRank := byteRank(literal[0])
+	otherRank := -1
+	for i := 1; i < len(literal); i++ {
+		rank := byteRank(literal[i])
+		match {
+			rank > rareRank => {
+				otherAt = rareAt
+				otherRank = rareRank
+				rareAt = i
+				rareRank = rank
+			},
+			rank > otherRank => {
+				otherAt = i
+				otherRank = rank
+			},
+			_ => {},
+		}
+	}
+
+	rare := literal[rareAt]
+	other := literal[otherAt]
+	return literalSearch{literal: literal, rare: rare, rareAt: rareAt, other: other, otherAt: otherAt}
+}
+
+// isSameBytes reports whether a and b hold the same bytes.
+func isSameBytes(a ref []byte, b ref []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+
+	return true
+}

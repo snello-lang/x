@@ -1,0 +1,93 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "unicode/utf8"
+
+// The most bytes a shortLiteral holds, those of its word, and the bits
+// of a byte.
+const maxShortLiteral = 8
+const byteBits = 8
+
+// A shortLiteral is a literal of up to maxShortLiteral bytes in one
+// word, its first byte the lowest and those past its end zero, with its
+// rarity. A bit of the word may be loose: the literal then stands for
+// those with the bit and those without, as one does for both cases of a
+// letter, which differ in a bit. A loose bit is zero in the word.
+struct shortLiteral impl Copy, Clone {
+	word   u64
+	loose  u64
+	length int
+	rarity int
+}
+
+// append adds b at the end of the literal, or returns false when it is
+// at its longest.
+func (l mut shortLiteral) append(b byte) bool {
+	if l.length == maxShortLiteral {
+		return false
+	}
+
+	l.word = l.word | u64(b)<<u64(byteBits*l.length)
+	l.length++
+	l.rarity += byteRank(b)
+	return true
+}
+
+// appendRune adds the bytes of r at the end of the literal, those there
+// is room for, or returns false when that is not all of them.
+func (l mut shortLiteral) appendRune(r rune) bool {
+	if r <= maxOneByte {
+		return l.append(byte(r))
+	}
+
+	encoded := []byte{}
+	utf8.AppendRune(mut encoded, r)
+	for i := 0; i < len(encoded); i++ {
+		if !l.append(encoded[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// joined returns the literal followed by next, which there is room for.
+func (l ref shortLiteral) joined(next shortLiteral) shortLiteral {
+	if next.length == 0 {
+		return l.Clone()
+	}
+
+	return shortLiteral{word: l.word | next.word<<u64(byteBits*l.length), loose: l.loose | next.loose<<u64(byteBits*l.length), length: l.length + next.length, rarity: l.rarity + next.rarity}
+}
+
+// merged returns the one literal that stands for all that l and other do,
+// or None when there is none: they differ in more than one bit, or in
+// length. It is as rare as the more frequent of them.
+func (l ref shortLiteral) merged(other shortLiteral) shortLiteral? {
+	differing := l.word ^ other.word
+	if l.length != other.length || l.loose != other.loose || differing&(differing-1) != 0 {
+		return None
+	}
+
+	return Some(shortLiteral{word: l.word & other.word, loose: l.loose | differing, length: l.length, rarity: min(l.rarity, other.rarity)})
+}
+
+// isAt reports whether one of those the literal stands for is the first
+// bytes of word, of which left are the text's.
+func (l ref shortLiteral) isAt(word u64, left int) bool {
+	differing := (word ^ l.word) & ^l.loose
+	return differing<<u64(byteBits*(maxShortLiteral-l.length)) == 0 && l.length <= left
+}
+
+// byteAt returns the i-th byte of the literal, its loose bits zero.
+func (l ref shortLiteral) byteAt(i int) byte {
+	return byte(l.word >> u64(byteBits*i) & 0xFF)
+}
+
+// looseAt returns the loose bits of the i-th byte of the literal.
+func (l ref shortLiteral) looseAt(i int) byte {
+	return byte(l.loose >> u64(byteBits*i) & 0xFF)
+}

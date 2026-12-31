@@ -1,0 +1,108 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"expect"
+	"strings"
+)
+
+// searchOf returns the search for a literal.
+func searchOf(literal string) literalSearch {
+	return newLiteralSearch(literal.Bytes().Clone())
+}
+
+// The two bytes looked for are the literal's rarest, at two places when
+// it has two bytes.
+func TestNewLiteralSearch() {
+	s := searchOf("steeqple")
+	expect.Equal(ref s.rareAt, ref 4)
+	expect.Equal(ref s.otherAt, ref 5)
+	rarer := searchOf("eaq")
+	expect.Equal(ref rarer.rareAt, ref 2)
+	expect.Equal(ref rarer.otherAt, ref 1)
+	expect.Equal(ref searchOf("eaqe").otherAt, ref 1)
+	same := searchOf("eee")
+	expect.True(same.rareAt != same.otherAt)
+	expect.Equal(ref searchOf("e").rare, ref 'e')
+}
+
+// From every place of texts of every length about the step of places
+// looked at at once, the literal is found where it lies: in each vector
+// of a step, across two steps, and at the end; and what holds only one
+// of its two rarest bytes, or both and not the rest, is passed over.
+func TestLiteralSearchFind() {
+	for _, literal := range []string{"q", "qz", "aqbz", "zeeeeeeeeeeeeeeeeeeeeeq"} {
+		s := searchOf(literal.Clone())
+		size := len(literal)
+		for length := 0; length <= 2*placesInStep+size; length += 1 + length/20 {
+			for place := 0; place < length; place++ {
+				text := []byte{}
+				for len(text) < length {
+					text.Push(".z.q"[len(text)%4])
+				}
+
+				for i := 0; i < size && place+i < length; i++ {
+					text[place+i] = literal[i]
+				}
+
+				for _, at := range []int{0, 1, place / 2, place, place + 1} {
+					first := noPlace
+					for k := length - size; k >= at; k-- {
+						if isSameBytes(ref text[k:k+size], ref s.literal) {
+							first = k
+						}
+					}
+
+					expect.Equal(ref (s.find(ref text, min(at, length)) ?? noPlace), ref first)
+				}
+			}
+		}
+	}
+}
+
+// After a place that holds the rarest byte and not the literal, the
+// literal is found past a run of any length without that byte, one the
+// search jumps over included, and past two such runs.
+func TestLiteralSearchFarApart() {
+	s := searchOf("aqbz")
+	for length := 0; length <= 2*(emptySteps+1)*placesInStep; length++ {
+		text := []byte{'q', 'z'}
+		for _, end := range []string{"q.z.", "aqbz"} {
+			for i := 0; i < length; i++ {
+				text.Push('.')
+			}
+
+			text.Extend(end.Bytes())
+		}
+
+		expect.Equal(ref s.find(ref text, 0), ref Some(len(text)-4))
+		text.Pop()
+		expect.IsNone(s.find(ref text, 0))
+	}
+}
+
+// A text that holds the two bytes at every other place, each compared
+// with a long literal in vain, is given up to the search for all its
+// bytes together, which finds the literal at the end or nowhere.
+func TestLiteralSearchDense() {
+	literal := strings.Repeat("qz", 16).Expect("repeated") + "e"
+	s := searchOf(literal)
+	text := strings.Repeat("qz", 2000).Expect("repeated").Bytes().Clone()
+	expect.IsNone(s.find(ref text, 0))
+	text.Push('e')
+	expect.Equal(ref s.find(ref text, 0), ref Some(len(text)-33))
+	expect.Equal(ref s.find(ref text, len(text)-33), ref Some(len(text)-33))
+	expect.IsNone(s.find(ref text, len(text)-32))
+}
+
+// A search may compare what is allowed at first and so much more for
+// each place it passes, and no byte past that.
+func TestIsTooDense() {
+	expect.False(isTooDense(comparesAllowed, 0))
+	expect.True(isTooDense(comparesAllowed+1, 0))
+	expect.False(isTooDense(comparesAllowed+1000*comparesPerPlace, 1000))
+	expect.True(isTooDense(comparesAllowed+1000*comparesPerPlace+1, 1000))
+}

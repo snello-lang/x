@@ -69,6 +69,8 @@ func TestCompileShapes() {
 	expect.Equal(ref mirroredAssertion(beginText), ref endText)
 	expect.Equal(ref mirroredAssertion(endLine), ref beginLine)
 	expect.Equal(ref mirroredAssertion(wordBoundary), ref wordBoundary)
+	expect.Equal(ref mirroredAssertion(wordStart), ref wordEnd)
+	expect.Equal(ref mirroredAssertion(wordEnd), ref wordStart)
 }
 
 // countKind returns how many instructions of p are of kind.
@@ -81,4 +83,13 @@ func countKind(p ref program, kind instKind) int {
 	}
 
 	return count
+}
+
+// Every way out of alternatives leads on, whichever of an instruction's
+// holes each is: a byte's, one of a class's, a loop's and an option's.
+func TestAlternativesLeadOn() {
+	re := New("(?:a|[b-dx]|é|[é-ü]|e+|f*g|h??|(?:i|j)|)Z").Expect("compiled")
+	for _, text := range []string{"aZ", "bZ", "xZ", "éZ", "üZ", "eeZ", "gZ", "ffgZ", "hZ", "iZ", "jZ", "Z"} {
+		expect.True(re.CapturesAll(ref ("-" + text))[0].Span() == Span{Start: 1, End: 1 + len(text)})
+	}
 }

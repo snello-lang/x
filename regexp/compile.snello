@@ -17,23 +17,35 @@ const maxProgram = 200000
 const lowestByte byte = 0
 const highestByte byte = 0xff
 
-// The holes of an instruction a fragment leaves to be patched: its out,
-// its out2, or, from 0, the next of one of its transitions.
-const outHole = -1
-const out2Hole = -2
+// The holes of an instruction, the places a fragment leaves to be
+// patched: its out, its out2, or, from transitionHole on, the next of
+// one of its transitions, of which it has one for each byte at most.
+const outHole = 0
+const out2Hole = 1
+const transitionHole = 2
+const holesOfInst = transitionHole + byteValues
 
-// A hole is a place of an instruction where a fragment goes on, not yet
-// known while the fragment is compiled.
-struct hole impl Copy, Clone {
-	at    int
-	which int
+// noHole ends a list of holes.
+const noHole = -1
+
+// holes are the places a fragment goes on from, not yet known while it
+// is compiled: a list from first to last, each hole a number made of its
+// instruction and which of that one's it is. Until it is patched a hole
+// holds the next of the list, so that a list takes no memory of its own
+// and two are joined in one step.
+struct holes impl Copy, Clone {
+	first int
+	last  int
 }
+
+// noHoles is the list of none.
+var noHoles = holes{first: noHole, last: noHole}
 
 // A fragment is a compiled part of a pattern: where it starts, the
 // places it goes on from, and whether it can match the empty string.
-struct fragment {
+struct fragment impl Copy, Clone {
 	start    int
-	holes    []hole
+	holes    holes
 	nullable bool
 }
 
@@ -85,7 +97,7 @@ func (c mut compiler) compileNode(n ref node, fragments mut []fragment) fragment
 		emptyMatch => c.nopFragment(),
 		literal => c.literalFragment(ref n.runes),
 		class => c.classFragment(ref n.ranges),
-		beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | runeStart => c.assertionFragment(n.op),
+		beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | wordStart | wordEnd | runeStart => c.assertionFragment(n.op),
 		capture => {
 			inner := fragments.Pop() ?? c.nopFragment()
 			c.captureFragment(inner, n.group)
@@ -130,22 +142,63 @@ func (c mut compiler) emit(i inst) int {
 	return len(c.insts) - 1
 }
 
-// patch points every hole at target.
-func (c mut compiler) patch(holes ref []hole, target int) {
-	for i := 0; i < len(holes); i++ {
-		h := holes[i]
-		match {
-			h.which == outHole => c.insts[h.at].out = target,
-			h.which == out2Hole => c.insts[h.at].out2 = target,
-			_ => c.insts[h.at].transitions[h.which].next = target,
-		}
+// holeAt returns what a hole holds.
+func (c ref compiler) holeAt(hole int) int {
+	i := ref c.insts[hole/holesOfInst]
+	which := hole % holesOfInst
+	return match {
+		which == outHole => i.out,
+		which == out2Hole => i.out2,
+		_ => i.transitions[which-transitionHole].next,
+	}
+}
+
+// fill puts target in a hole.
+func (c mut compiler) fill(hole int, target int) {
+	at := hole / holesOfInst
+	which := hole % holesOfInst
+	match {
+		which == outHole => c.insts[at].out = target,
+		which == out2Hole => c.insts[at].out2 = target,
+		_ => c.insts[at].transitions[which-transitionHole].next = target,
+	}
+}
+
+// open returns the list of one hole of the instruction at at.
+func (c mut compiler) open(at int, which int) holes {
+	hole := at*holesOfInst + which
+	c.fill(hole, noHole)
+	return holes{first: hole, last: hole}
+}
+
+// join returns the holes of one list and those of another.
+func (c mut compiler) join(one holes, other holes) holes {
+	if one.first == noHole {
+		return other
+	}
+
+	if other.first == noHole {
+		return one
+	}
+
+	c.fill(one.last, other.first)
+	return holes{first: one.first, last: other.last}
+}
+
+// patch points every hole of a list at target.
+func (c mut compiler) patch(list holes, target int) {
+	hole := list.first
+	for hole != noHole {
+		next := c.holeAt(hole)
+		c.fill(hole, target)
+		hole = next
 	}
 }
 
 // nopFragment matches the empty string.
 func (c mut compiler) nopFragment() fragment {
 	at := c.emit(inst{kind: nop})
-	return fragment{start: at, holes: []hole{hole{at: at, which: outHole}}, nullable: true}
+	return fragment{start: at, holes: c.open(at, outHole), nullable: true}
 }
 
 // literalFragment matches the UTF-8 of runes, a byte an instruction,
@@ -163,7 +216,7 @@ func (c mut compiler) literalFragment(runes ref []rune) fragment {
 	}
 
 	last := len(c.insts) - 1
-	return fragment{start: start, holes: []hole{hole{at: last, which: 0}}, nullable: false}
+	return fragment{start: start, holes: c.open(last, transitionHole), nullable: false}
 }
 
 // classFragment matches one rune of normalized ranges, an instruction
@@ -181,24 +234,24 @@ func (c mut compiler) classFragment(ranges ref []unicode.Range) fragment {
 
 	t := classTrie(ranges)
 	base := len(c.insts)
-	holes := []hole{}
+	left := noHoles
 	for k := 0; k < len(t.nodes); k++ {
 		edges := ref t.nodes[k]
 		transitions := make([]transition, 0, len(edges))
 		for e := 0; e < len(edges); e++ {
 			edge := edges[e]
-			if edge.child == noChild {
-				holes.Push(hole{at: base + k, which: e})
-				transitions.Push(transition{low: edge.low, high: edge.high, next: 0})
-			} else {
-				transitions.Push(transition{low: edge.low, high: edge.high, next: base + edge.child})
-			}
+			transitions.Push(transition{low: edge.low, high: edge.high, next: base + edge.child})
 		}
 
 		c.emit(inst{kind: bytes, transitions: transitions})
+		for e := 0; e < len(edges); e++ {
+			if edges[e].child == noChild {
+				left = c.join(left, c.open(base+k, transitionHole+e))
+			}
+		}
 	}
 
-	return fragment{start: base, holes: holes, nullable: false}
+	return fragment{start: base, holes: left, nullable: false}
 }
 
 // asciiClassFragment matches one byte of ranges that hold no rune past
@@ -210,14 +263,13 @@ func (c mut compiler) asciiClassFragment(ranges ref []unicode.Range) fragment {
 		transitions.Push(transition{low: byte(ranges[i].Low), high: byte(ranges[i].High), next: 0})
 	}
 
-	holes := make([]hole, 0, len(ranges))
-	at := len(c.insts)
+	at := c.emit(inst{kind: bytes, transitions: transitions})
+	left := noHoles
 	for i := 0; i < len(ranges); i++ {
-		holes.Push(hole{at: at, which: i})
+		left = c.join(left, c.open(at, transitionHole+i))
 	}
 
-	c.emit(inst{kind: bytes, transitions: transitions})
-	return fragment{start: at, holes: holes, nullable: false}
+	return fragment{start: at, holes: left, nullable: false}
 }
 
 // reversedClassFragment matches one rune of normalized ranges read
@@ -231,7 +283,7 @@ func (c mut compiler) reversedClassFragment(ranges ref []unicode.Range) fragment
 
 	if len(sequences) == 0 {
 		at := c.emit(inst{kind: bytes})
-		return fragment{start: at, holes: []hole{}, nullable: false}
+		return fragment{start: at, holes: noHoles, nullable: false}
 	}
 
 	joined := c.sequenceFragment(ref sequences[len(sequences)-1])
@@ -251,7 +303,8 @@ func (c mut compiler) sequenceFragment(s ref sequence) fragment {
 		c.emit(inst{kind: bytes, transitions: []transition{transition{low: s.lows[j], high: s.highs[j], next: len(c.insts) + 1}}})
 	}
 
-	return fragment{start: start, holes: []hole{hole{at: len(c.insts) - 1, which: 0}}, nullable: false}
+	last := len(c.insts) - 1
+	return fragment{start: start, holes: c.open(last, transitionHole), nullable: false}
 }
 
 // assertionFragment matches the empty string where op asserts; in a
@@ -260,7 +313,7 @@ func (c mut compiler) sequenceFragment(s ref sequence) fragment {
 func (c mut compiler) assertionFragment(op opcode) fragment {
 	asserted := if c.reversed { mirroredAssertion(op) } else { op }
 	at := c.emit(inst{kind: assertion, empty: asserted})
-	return fragment{start: at, holes: []hole{hole{at: at, which: outHole}}, nullable: true}
+	return fragment{start: at, holes: c.open(at, outHole), nullable: true}
 }
 
 // captureFragment records where inner starts and ends in the slots of
@@ -272,40 +325,36 @@ func (c mut compiler) captureFragment(inner fragment, group int) fragment {
 
 	open := c.emit(inst{kind: save, slot: 2 * group, out: inner.start})
 	close := c.emit(inst{kind: save, slot: 2*group + 1})
-	c.patch(ref inner.holes, close)
-	return fragment{start: open, holes: []hole{hole{at: close, which: outHole}}, nullable: inner.nullable}
+	c.patch(inner.holes, close)
+	return fragment{start: open, holes: c.open(close, outHole), nullable: inner.nullable}
+}
+
+// wayPast points the split at at to inner, first when greedy and else
+// last, and returns its other way, the hole that goes past inner.
+func (c mut compiler) wayPast(at int, inner int, greedy bool) holes {
+	if greedy {
+		c.insts[at].out = inner
+		return c.open(at, out2Hole)
+	}
+
+	c.insts[at].out2 = inner
+	return c.open(at, outHole)
 }
 
 // questFragment matches inner or the empty string, inner first when
 // greedy.
 func (c mut compiler) questFragment(inner fragment, greedy bool) fragment {
 	at := c.emit(inst{kind: split})
-	holes := inner.holes
-	if greedy {
-		c.insts[at].out = inner.start
-		holes.Push(hole{at: at, which: out2Hole})
-	} else {
-		c.insts[at].out2 = inner.start
-		holes.Push(hole{at: at, which: outHole})
-	}
-
-	return fragment{start: at, holes: holes, nullable: true}
+	way := c.wayPast(at, inner.start, greedy)
+	return fragment{start: at, holes: c.join(inner.holes, way), nullable: true}
 }
 
 // plusFragment matches inner once, then as many times more as it can,
 // or as few when not greedy.
 func (c mut compiler) plusFragment(inner fragment, greedy bool) fragment {
 	loop := c.emit(inst{kind: split})
-	c.patch(ref inner.holes, loop)
-	way := if greedy {
-		c.insts[loop].out = inner.start
-		hole{at: loop, which: out2Hole}
-	} else {
-		c.insts[loop].out2 = inner.start
-		hole{at: loop, which: outHole}
-	}
-
-	return fragment{start: inner.start, holes: []hole{way}, nullable: inner.nullable}
+	c.patch(inner.holes, loop)
+	return fragment{start: inner.start, holes: c.wayPast(loop, inner.start, greedy), nullable: inner.nullable}
 }
 
 // starFragment matches inner any number of times. An inner that can
@@ -319,30 +368,20 @@ func (c mut compiler) starFragment(inner fragment, greedy bool) fragment {
 	}
 
 	loop := c.emit(inst{kind: split})
-	c.patch(ref inner.holes, loop)
-	way := if greedy {
-		c.insts[loop].out = inner.start
-		hole{at: loop, which: out2Hole}
-	} else {
-		c.insts[loop].out2 = inner.start
-		hole{at: loop, which: outHole}
-	}
-
-	return fragment{start: loop, holes: []hole{way}, nullable: true}
+	c.patch(inner.holes, loop)
+	return fragment{start: loop, holes: c.wayPast(loop, inner.start, greedy), nullable: true}
 }
 
 // concatFragments matches first, then second.
 func (c mut compiler) concatFragments(first fragment, second fragment) fragment {
-	c.patch(ref first.holes, second.start)
+	c.patch(first.holes, second.start)
 	return fragment{start: first.start, holes: second.holes, nullable: first.nullable && second.nullable}
 }
 
 // alternateFragments matches first or, at lower priority, second.
 func (c mut compiler) alternateFragments(first fragment, second fragment) fragment {
 	at := c.emit(inst{kind: split, out: first.start, out2: second.start})
-	holes := first.holes
-	holes.Extend(ref second.holes)
-	return fragment{start: at, holes: holes, nullable: first.nullable || second.nullable}
+	return fragment{start: at, holes: c.join(first.holes, second.holes), nullable: first.nullable || second.nullable}
 }
 
 // unanchoredStart adds the loop that tries start at each place a rune
@@ -372,7 +411,7 @@ func compile(t mut tree, pattern ref string) Result<program, Error> {
 	body := c.compileNodes(ref t.nodes, t.root, pattern)?
 	whole := c.captureFragment(body, 0)
 	done := c.emit(inst{kind: matched})
-	c.patch(ref whole.holes, done)
+	c.patch(whole.holes, done)
 	unanchored := c.unanchoredStart(whole.start)
 	return Ok(program{insts: c.insts, start: whole.start, unanchored: unanchored, slots: 2 * len(t.names), names: t.names.Clone()})
 }
@@ -384,7 +423,7 @@ func compileReversed(t ref tree, pattern ref string) Result<program, Error> {
 	c := compiler{insts: []inst{}, reversed: true}
 	body := c.compileNodes(ref t.nodes, t.root, pattern)?
 	done := c.emit(inst{kind: matched})
-	c.patch(ref body.holes, done)
+	c.patch(body.holes, done)
 	return Ok(program{insts: c.insts, start: body.start, unanchored: body.start, slots: 0, names: []string{}})
 }
 
@@ -507,6 +546,8 @@ func mirroredAssertion(op opcode) opcode {
 		endText => beginText,
 		beginLine => endLine,
 		endLine => beginLine,
+		wordStart => wordEnd,
+		wordEnd => wordStart,
 		_ => op,
 	}
 }

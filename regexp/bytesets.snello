@@ -1,0 +1,168 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import (
+	"math/bits"
+	"simd"
+)
+
+// The most leading bytes of a match whose sets are looked for.
+const setsLooked = 3
+
+// byteSets finds the places a match can start by the sets its first
+// bytes are in, sixteen places at a time: the search Intel's Hyperscan
+// calls shufti, of a few sets in a row.
+struct byteSets {
+	tables [setsLooked]halfByteTables // of each set: a byte with any bit is in it
+	held   []byteMembers              // the bytes of each set
+}
+
+// find returns the first place at or after at where a byte of each set
+// follows the one before, or None when none does.
+func (s ref byteSets) find(text ref []byte, at int) int? {
+	from := at
+	last := len(text) - len(s.held) // the last place a match can start
+	none := simd.Vector<u8, 16>.Splat(0)
+	for from+placesAtOnce-1 <= last {
+		places := s.tables[0].bitsOf(simd.Vector<u8, 16>.Load(text, from)?).NotEqual(none)
+		for i := 1; i < len(s.held); i++ {
+			places = places.And(s.tables[i].bitsOf(simd.Vector<u8, 16>.Load(text, from+i)?).NotEqual(none))
+		}
+
+		if places.Any() {
+			return Some(from + bits.TrailingZeros64(places.ToBits()))
+		}
+
+		from += placesAtOnce
+	}
+
+	for ; from <= last; from++ {
+		if s.startsAt(text, from) {
+			return Some(from)
+		}
+	}
+
+	return None
+}
+
+// startsAt reports whether a byte of each set follows the one before
+// from place on.
+func (s ref byteSets) startsAt(text ref []byte, place int) bool {
+	for i := 0; i < len(s.held); i++ {
+		if !s.held[i].contains(text[place+i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// newByteSets returns the search for the sets the first bytes of every
+// match of p are in, or None when they are too frequent for it to pay:
+// when the ranks of the most frequent byte of each add up to less than
+// the rarity a literal must have.
+func newByteSets(p ref program) byteSets? {
+	held := leadingSets(p)
+	rare := 0
+	for i := 0; i < len(held); i++ {
+		rare += leastRank(ref held[i])
+	}
+
+	if rare < leastRarity {
+		return None
+	}
+
+	none := tableBuilder{}
+	tables := [setsLooked]halfByteTables{none.tables(), none.tables(), none.tables()}
+	for i := 0; i < len(held); i++ {
+		tables[i] = setTables(ref held[i])
+	}
+
+	return Some(byteSets{tables: tables, held: held})
+}
+
+// setTables returns the tables of a set, a bit for the high halves that
+// go with the same low halves. From the eighth such group on they share
+// the last bit: the tables then hold more bytes than the set, never
+// fewer.
+func setTables(held ref byteMembers) halfByteTables {
+	builder := tableBuilder{}
+	var groups [halfByteValues]int
+	count := 0
+	for high := 0; high < halfByteValues; high++ {
+		lows := held.withHigh(high)
+		if lows == 0 {
+			continue
+		}
+
+		group := groups[:count].Index(ref lows) ?? count
+		if group == count {
+			groups[count] = lows
+			count++
+		}
+
+		bit := u8(1) << u8(min(group, tableBits-1))
+		for left := u64(lows); left != 0; left = left & (left - 1) {
+			builder.add(byte(high<<halfByteBits|bits.TrailingZeros64(left)), bit)
+		}
+	}
+
+	return builder.tables()
+}
+
+// leastRank returns the rank of the most frequent byte held.
+func leastRank(held ref byteMembers) int {
+	for i := 0; i < len(commonBytes); i++ {
+		if held.contains(commonBytes[i]) {
+			return i
+		}
+	}
+
+	return len(commonBytes)
+}
+
+// leadingSets returns the set of bytes each of the first bytes of a
+// match of p is in, up to setsLooked of them and to the length of the
+// shortest match: those the instructions reached in as many steps read,
+// every assertion taken to hold.
+func leadingSets(p ref program) []byteMembers {
+	sets := []byteMembers{}
+	pending := []int{p.start}
+	reached := make([]int, len(p.insts)) // the last place each instruction was reached at, from 1
+	for len(sets) < setsLooked {
+		held := byteMembers{}
+		next := []int{}
+		for len(pending) > 0 {
+			pc := pending.Pop() ?? break
+			if reached[pc] > len(sets) {
+				continue
+			}
+
+			reached[pc] = len(sets) + 1
+			instruction := ref p.insts[pc]
+			match instruction.kind {
+				matched => return sets,
+				bytes => {
+					for i := 0; i < len(instruction.transitions); i++ {
+						t := instruction.transitions[i]
+						next.Push(t.next)
+						held.addRange(t.low, t.high)
+					}
+				},
+				split => {
+					pending.Push(instruction.out)
+					pending.Push(instruction.out2)
+				},
+				nop | save | assertion => pending.Push(instruction.out),
+			}
+		}
+
+		sets.Push(held)
+		pending = next
+	}
+
+	return sets
+}

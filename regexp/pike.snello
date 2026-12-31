@@ -260,6 +260,8 @@ func holdsAt(op opcode, text ref []byte, at int) bool {
 		endLine => at == len(text) || text[at] == lineBreak,
 		wordBoundary => isWordBefore(text, at) != isWordAfter(text, at),
 		noWordBoundary => isWordBefore(text, at) == isWordAfter(text, at),
+		wordStart => !isWordBefore(text, at),
+		wordEnd => !isWordAfter(text, at),
 		runeStart => isRuneStart(text, at),
 		_ => true,
 	}

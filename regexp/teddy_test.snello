@@ -1,0 +1,145 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// firstOf returns the first place at or after at where one of literals
+// starts, looked for at each place in turn.
+func firstOf(literals ref [][]byte, text ref []byte, at int) int? {
+	for place := at; place < len(text); place++ {
+		rest := text[place:]
+		for i := 0; i < len(literals); i++ {
+			if rest.HasPrefix(ref literals[i]) {
+				return Some(place)
+			}
+		}
+	}
+
+	return None
+}
+
+// shortLiterals returns literals each in a word.
+func shortLiterals(literals ref [][]byte) []shortLiteral {
+	short := []shortLiteral{}
+	for i := 0; i < len(literals); i++ {
+		l := shortLiteral{}
+		for k := 0; k < len(literals[i]); k++ {
+			expect.True(l.append(literals[i][k]))
+		}
+
+		short.Push(l)
+	}
+
+	return short
+}
+
+// From every place of a text of every length about the sixteen places
+// looked at at once, a literal is found wherever it lies: across two
+// runs of sixteen, at the end, and cut short by it.
+func TestTeddyFind() {
+	sets := [][]string{
+		[]string{"xyz", "zyx"},
+		[]string{"ab", "xyzw"},
+		[]string{"\xff\xfe", "\x00\x01"},
+		[]string{"abcdefgh"},
+	}
+
+	for s := 0; s < len(sets); s++ {
+		literals := [][]byte{}
+		for i := 0; i < len(sets[s]); i++ {
+			literals.Push(sets[s][i].Bytes().Clone())
+		}
+
+		y := newTeddy(shortLiterals(ref literals))
+		for size := 0; size <= 3*placesAtOnce+1; size++ {
+			for i := 0; i < len(literals); i++ {
+				for place := 0; place < size; place++ {
+					text := []byte{}
+					for len(text) < place {
+						text.Push('.')
+					}
+
+					text.Extend(ref literals[i])
+					text.Truncate(size)
+					for len(text) < size {
+						text.Push('.')
+					}
+
+					for at := 0; at <= size; at++ {
+						expect.Equal(ref y.find(ref text, at), ref firstOf(ref literals, ref text, at))
+					}
+				}
+			}
+		}
+	}
+}
+
+// More literals than buckets share them, and each is still found.
+func TestTeddySharedBuckets() {
+	literals := [][]byte{}
+	for i := 0; i < maxAlternatives; i++ {
+		literals.Push([]byte{byte('A' + i), byte('Z' - i%7), byte('0' + i%10)})
+	}
+
+	y := newTeddy(shortLiterals(ref literals))
+	for i := 0; i < len(literals); i++ {
+		text := "....................".Bytes().Clone()
+		text.Extend(ref literals[i])
+		text.Extend("....................".Bytes())
+		expect.Equal(ref y.find(ref text, 0), ref Some(20))
+	}
+}
+
+// Places that look like a literal and are none are passed over while the
+// comparisons made are no more than allowed, eight at each here and
+// three paid for, and the next is then returned.
+func TestTeddyFalsePlaces() {
+	literals := [][]byte{}
+	for i := 0; i < 8; i++ {
+		literals.Push([]byte{'x', 'y', 'z', byte('0' + i)})
+	}
+
+	y := newTeddy(shortLiterals(ref literals))
+	for before := 0; before <= comparisonsAllowed; before++ {
+		text := []byte{}
+		for i := 0; i < before; i++ {
+			text.Extend("xyz".Bytes())
+		}
+
+		text.Extend("xyz7...............".Bytes())
+		passed := comparisonsAllowed/(8-3) + 1
+		expect.Equal(ref y.find(ref text, 0), ref Some(3*min(before, passed)))
+	}
+}
+
+// The last bytes of a text are a word, those past the end zero, and a
+// literal that ends in zeros is not found past it.
+func TestTeddyEnd() {
+	expect.Equal(ref lastWord(ref []byte{}), ref 0)
+	expect.Equal(ref lastWord(ref []byte{1, 2, 3}), ref 0x030201)
+	y := newTeddy(shortLiterals(ref [][]byte{[]byte{'a', 0, 0}, []byte{'a', 'b'}}))
+	expect.False(y.startsAt(ref []byte{'a', 0}, 0))
+	expect.True(y.startsAt(ref []byte{'a', 0, 0}, 0))
+	expect.True(y.startsAt(ref []byte{'a', 'b'}, 0))
+}
+
+// A literal with loose bits is found as each that it stands for, in the
+// tables and at the end of the text, and as no other.
+func TestTeddyLoose() {
+	t := parse("(?i)xyz").Expect("parsed")
+	literals, _ := requiredAlternatives(ref t)
+	expect.Equal(ref len(literals), ref 1)
+	y := newTeddy(literals)
+	for _, end := range []string{"", "........................................"} {
+		for _, found := range []string{"xyz", "XYZ", "xYz", "Xyz"} {
+			expect.Equal(ref y.find(ref ("...."+found+end).Bytes(), 0), ref Some(4))
+		}
+
+		for _, other := range []string{"xyZz", "8yz", "xy:", "xyy"} {
+			expect.Equal(ref y.find(ref ("...."+other+end).Bytes(), 0).IsSome(), ref (other == "xyZz"))
+		}
+	}
+}

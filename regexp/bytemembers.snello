@@ -1,0 +1,38 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// The words of a byteMembers, and the bits of one.
+const byteWords = 4
+const wordBits = 64
+
+// The bytes with one high half, a bit each by their low halves.
+const halfMask u64 = 0xFFFF
+
+// byteMembers is a set of bytes, a bit each.
+struct byteMembers impl Copy, Clone {
+	words [byteWords]u64
+}
+
+// addRange adds the bytes from low to high.
+func (s mut byteMembers) addRange(low byte, high byte) {
+	for word := int(low) / wordBits; word <= int(high)/wordBits; word++ {
+		first := max(int(low), word*wordBits) % wordBits
+		last := min(int(high), word*wordBits+wordBits-1) % wordBits
+		s.words[word] = s.words[word] | ^u64(0)<<u64(first)&(^u64(0)>>u64(wordBits-1-last))
+	}
+}
+
+// contains reports whether b is in the set.
+func (s ref byteMembers) contains(b byte) bool {
+	return s.words[int(b)/wordBits]>>u64(int(b)%wordBits)&1 != 0
+}
+
+// withHigh returns the low halves of the bytes held whose high half is
+// high, a bit each.
+func (s ref byteMembers) withHigh(high int) int {
+	first := high << halfByteBits
+	return int(s.words[first/wordBits] >> u64(first%wordBits) & halfMask)
+}

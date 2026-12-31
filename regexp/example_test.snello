@@ -73,6 +73,33 @@ func ExampleNewLongest() {
 	// 0 2
 }
 
+// The options are apart from the pattern, which stays as its user wrote it.
+func ExampleNewWith() {
+	log := "start\nError: disk full\nno errors\nERROR\n"
+	re := NewWith("error", Options{IgnoreCase: true, Words: true, Lines: true}).Ok() ?? return
+	for _, span := range re.FindAll(ref log) {
+		fmt.Println(span.Start, log[span.Start:span.End])
+	}
+	// Output:
+	// 6 Error
+	// 33 ERROR
+}
+
+// A task that searches many texts keeps a Searcher.
+func ExampleRegexp_Searcher() {
+	searcher := New(`\d+`).Expect("compiled").Searcher()
+	text := "1 and 22"
+	at := 0
+	for at <= len(text) {
+		span := searcher.Find(ref text, at) ?? break
+		fmt.Println(text[span.Start:span.End])
+		at = max(span.End, span.Start+1)
+	}
+	// Output:
+	// 1
+	// 22
+}
+
 // Match is the fastest question: it stops where the first match ends.
 func ExampleRegexp_Match() {
 	words := New(`\w+`).Expect("a valid pattern")

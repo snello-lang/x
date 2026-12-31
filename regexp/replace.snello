@@ -28,25 +28,23 @@ struct matchCursor {
 	previousEnd int
 }
 
-// next returns the slots of the next match, every group's when groups
-// and the whole match's alone otherwise, or None when there is none,
-// searching in the scratch memory work.
-func (c mut matchCursor) next(compiledPattern ref compiled, work mut scratch, text ref []byte, groups bool) ([]int)? {
+// next returns the span of the next match, or None when there is none,
+// searching in the scratch memory work. It allocates nothing for a
+// match.
+func (c mut matchCursor) next(compiledPattern ref compiled, work mut scratch, text ref []byte) Span? {
 	for c.at <= len(text) {
-		slots := work.findSlots(compiledPattern, text, c.at, groups)?
-		start := slots[0]
-		end := slots[1]
+		span := work.findSpan(compiledPattern, text, c.at)?
 		accepted := true
-		if end == c.at {
-			accepted = start != c.previousEnd
+		if span.End == c.at {
+			accepted = span.Start != c.previousEnd
 			c.at += runeWidth(text, c.at)
 		} else {
-			c.at = end
+			c.at = span.End
 		}
 
-		c.previousEnd = end
+		c.previousEnd = span.End
 		if accepted {
-			return Some(slots)
+			return Some(span)
 		}
 	}
 

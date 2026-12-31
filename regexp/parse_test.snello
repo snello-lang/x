@@ -245,6 +245,8 @@ func dumpNode(b mut strings.Builder, t ref tree, index int) {
 		endText => b.WriteString("eot{"),
 		wordBoundary => b.WriteString("wb{"),
 		noWordBoundary => b.WriteString("nwb{"),
+		wordStart => b.WriteString("ws{"),
+		wordEnd => b.WriteString("we{"),
 		runeStart => b.WriteString("rs{"),
 		capture => {
 			b.WriteString("cap{")

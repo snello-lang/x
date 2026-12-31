@@ -28,6 +28,8 @@ enum opcode impl Copy, Clone, Eq {
 	endText        // \z, and $ without m
 	wordBoundary   // \b: between an ASCII word character and anything else
 	noWordBoundary // \B
+	wordStart      // after anything but an ASCII word character: where a word may start
+	wordEnd        // before anything but an ASCII word character: where a word may end
 	runeStart      // not inside a rune: where an unanchored search may start a match
 	capture        // its one sub-node, recorded as a group
 	star           // its sub-node, any number of times
@@ -59,4 +61,12 @@ struct tree {
 	nodes []node
 	root  int
 	names []string
+}
+
+// isEmptyWidth reports whether op matches no byte.
+func isEmptyWidth(op opcode) bool {
+	return match op {
+		emptyMatch | beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | wordStart | wordEnd | runeStart => true,
+		_ => false,
+	}
 }

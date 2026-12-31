@@ -1,0 +1,70 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+// minAlternative is the length of the shortest literal worth looking for
+// among a few.
+const minAlternative = 2
+
+// requiredAlternatives returns a few literals one of which every match
+// holds, and whether every match starts with one: the rarest such few,
+// or none when the pattern has none rare enough to look for. The parts
+// every match goes through in order each have an opening, and the
+// literals are those of a run of them, from the part whose run is
+// rarest. The runs are compared by their sizes, and only that one's
+// literals are joined.
+func requiredAlternatives(t ref tree) ([]shortLiteral, bool) {
+	parts := partsInOrder(t)
+	found := openingsOf(t, ref parts)
+	best := -1
+	bestRarity := leastRarity - 1
+	for from := 0; from < len(parts); from++ {
+		run := found.sizeOf(found.ofNode[parts[from]])
+		for i := from + 1; i < len(parts) && run.whole; i++ {
+			_ = run.append(found.sizeOf(found.ofNode[parts[i]]))
+		}
+
+		if run.shortest >= minAlternative && run.rarity > bestRarity {
+			best = from
+			bestRarity = run.rarity
+		}
+	}
+
+	if best < 0 {
+		return ([]shortLiteral{}, false)
+	}
+
+	run := found.begin(true)
+	for i := best; i < len(parts) && run.whole; i++ {
+		run = found.append(run, found.ofNode[parts[i]])
+	}
+
+	return (found.literals[run.from:run.to].Clone(), best == 0)
+}
+
+// partsInOrder returns the nodes every match goes through one after the
+// other, groups and concatenations opened up, without those that match
+// no byte.
+func partsInOrder(t ref tree) []int {
+	parts := []int{}
+	pending := []int{t.root}
+	for len(pending) > 0 {
+		index := pending.Pop() ?? break
+		n := ref t.nodes[index]
+		if n.op != capture && n.op != concat {
+			if !isEmptyWidth(n.op) {
+				parts.Push(index)
+			}
+
+			continue
+		}
+
+		for i := len(n.subs) - 1; i >= 0; i-- {
+			pending.Push(n.subs[i])
+		}
+	}
+
+	return parts
+}

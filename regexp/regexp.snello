@@ -16,7 +16,9 @@
 // New matches leftmost-first, as Perl and RE2 define a match: of the
 // matches that start leftmost, the one the order of the alternatives
 // and the greediness of the repetitions prefer. NewLongest matches
-// leftmost-longest, as POSIX does.
+// leftmost-longest, as POSIX does. NewWith takes settings apart from the
+// pattern, its Options: case ignored, whole words, and a text searched
+// by lines.
 //
 // A pattern is compiled when New is called, once, and the Regexp is
 // kept: it is immutable and cheap to share, and many tasks match with
@@ -25,6 +27,10 @@
 // UTF-8 matches no character, and a match never starts inside a rune.
 // Every method on a string has a twin with the Bytes suffix that takes
 // a []byte.
+//
+// A Regexp's searches take their scratch memory from a pool under a
+// lock. A task that searches again and again, a server's or a search
+// tool's, asks for a Searcher, which keeps its own and takes no lock.
 package regexp
 
 import (
@@ -55,8 +61,8 @@ struct Span impl Copy, Clone, Eq {
 	End int
 }
 
-// A Regexp is a compiled pattern, made by New or NewLongest. It is
-// immutable: every method takes it lent, ref, and many tasks may search
+// A Regexp is a compiled pattern, made by New, NewLongest or NewWith. It
+// is immutable: every method takes it lent, ref, and many tasks may search
 // with it at once. It holds its compiled form in an Arc, so Clone makes
 // another handle on the same pattern, an atomic count and no copy, for
 // a task to own. The compiled form is freed with the last handle.
@@ -65,6 +71,11 @@ struct Span impl Copy, Clone, Eq {
 // pool the Regexp keeps under a lock, held to take it and to give it
 // back, never while matching, and makes it when the pool is empty. A
 // search allocates nothing else but what it returns.
+//
+//	re := regexp.New(`\d+`)?
+//	re.Find("id 42")?                 // the Span 3 to 5
+//	re.Replace("1 and 22", "#")       // "# and #"
+//	spawn scan(re.Clone(), lines)     // another task searches with it at once
 struct Regexp impl Clone {
 	shared sync.Arc<compiled>
 }
@@ -89,6 +100,8 @@ func (r ref Regexp) Clone() Regexp {
 // GroupCount returns the number of groups the pattern has, named or not,
 // the whole match left out: 2 for `(\d+)-(?P<rest>\w+)`. A group that
 // captures nothing, (?:x), is not counted.
+//
+//	regexp.New(`(\d+)-(?:a|b)(c)`)?.GroupCount()   // 2
 func (r ref Regexp) GroupCount() int {
 	return len(r.shared.Get().program.names) - 1
 }
@@ -96,6 +109,8 @@ func (r ref Regexp) GroupCount() int {
 // GroupNames returns each group's name by its number, lent for as long
 // as the Regexp is: the whole match's first, always "", then "" for each
 // group without a name. For `(\d+)-(?P<rest>\w+)` it is "", "", "rest".
+//
+//	regexp.New(`(?P<year>\d+)-(\d+)`)?.GroupNames()   // "", "year", ""
 func (r ref Regexp) GroupNames() ref []string {
 	return ref r.shared.Get().program.names
 }
@@ -103,6 +118,10 @@ func (r ref Regexp) GroupNames() ref []string {
 // GroupIndex returns the number of the group named name, as Captures.Get
 // takes it, or None when no group of the pattern has the name. Names
 // are matched exactly, case included.
+//
+//	re := regexp.New(`(\d+)-(?P<month>\d+)`)?
+//	re.GroupIndex("month")   // Some(2)
+//	re.GroupIndex("day")     // None
 func (r ref Regexp) GroupIndex(name ref string) int? {
 	names := ref r.shared.Get().program.names
 	for i := 1; i < len(names); i++ {
@@ -126,10 +145,12 @@ func (r ref Regexp) Match(text ref string) bool {
 
 // MatchBytes reports whether text holds a match anywhere, as Match does
 // for a string.
+//
+//	regexp.New(`\d`)?.MatchBytes("id 42".Bytes())   // true
 func (r ref Regexp) MatchBytes(text ref []byte) bool {
 	c := r.shared.Get()
-	if c.literalOnly {
-		return c.filter.find(text, 0).IsSome()
+	if only := ref c.literalOnly {
+		return only.find(text, 0).IsSome()
 	}
 
 	work := c.takeScratch()
@@ -139,9 +160,10 @@ func (r ref Regexp) MatchBytes(text ref []byte) bool {
 }
 
 // Find returns the span of the first match in text, or None when there
-// is none. Of the matches that start leftmost, it is the one New prefers
-// or the longest for NewLongest. An empty match is a span with Start
-// equal to End. text is lent for the call, and the span borrows nothing.
+// is none. Of the matches that start leftmost, it is the one New prefers,
+// or the longest for NewLongest and Options.Longest. An empty match is a
+// span with Start equal to End. text is lent for the call, and the span
+// borrows nothing.
 //
 //	if span := re.Find(ref line) { fmt.Println(line[span.Start:span.End]) }
 func (r ref Regexp) Find(text ref string) Span? {
@@ -150,6 +172,8 @@ func (r ref Regexp) Find(text ref string) Span? {
 
 // FindBytes returns the span of the first match in text, or None, as
 // Find does for a string.
+//
+//	regexp.New(`\d+`)?.FindBytes("id 42".Bytes())   // the Span 3 to 5
 func (r ref Regexp) FindBytes(text ref []byte) Span? {
 	return r.searchSpan(text, 0)
 }
@@ -169,6 +193,9 @@ func (r ref Regexp) Captures(text ref string) Captures? {
 
 // CapturesBytes returns the first match in text with the span of each of
 // its groups, or None, as Captures does for a string.
+//
+//	found := regexp.New(`(\w+)=(\w+)`)?.CapturesBytes("k=v".Bytes())?
+//	found.Get(2)   // the Span 2 to 3
 func (r ref Regexp) CapturesBytes(text ref []byte) Captures? {
 	slots := r.searchGroups(text, 0)?
 	return Some(Captures{slots: slots, regexp: r.Clone()})
@@ -188,14 +215,15 @@ func (r ref Regexp) FindAll(text ref string) []Span {
 
 // FindAllBytes returns the span of every match in text, in order, as
 // FindAll does for a string.
+//
+//	regexp.New(`\d+`)?.FindAllBytes("1 and 22".Bytes())   // the Spans 0 to 1 and 6 to 8
 func (r ref Regexp) FindAllBytes(text ref []byte) []Span {
 	spans := []Span{}
 	c := r.shared.Get()
 	work := c.takeScratch()
 	cursor := newMatchCursor()
 	for {
-		slots := cursor.next(c, mut work, text, false) ?? break
-		spans.Push(Span{Start: slots[0], End: slots[1]})
+		spans.Push(cursor.next(c, mut work, text) ?? break)
 	}
 
 	c.giveScratch(work)
@@ -213,13 +241,16 @@ func (r ref Regexp) CapturesAll(text ref string) []Captures {
 
 // CapturesAllBytes returns every match in text with the span of each of
 // its groups, as CapturesAll does for a string.
+//
+//	regexp.New(`(\w)=(\w)`)?.CapturesAllBytes("a=1 b=2".Bytes()).Len()   // 2
 func (r ref Regexp) CapturesAllBytes(text ref []byte) []Captures {
 	all := []Captures{}
 	c := r.shared.Get()
 	work := c.takeScratch()
 	cursor := newMatchCursor()
 	for {
-		slots := cursor.next(c, mut work, text, true) ?? break
+		span := cursor.next(c, mut work, text) ?? break
+		slots := work.findGroups(c, text, span) ?? break
 		all.Push(Captures{slots: slots, regexp: r.Clone()})
 	}
 
@@ -243,6 +274,8 @@ func (r ref Regexp) Split(text ref string, limit int) []Span {
 
 // SplitBytes returns the spans of the pieces of text between its
 // matches, as Split does for a string.
+//
+//	regexp.New(`, *`)?.SplitBytes("a, b,c".Bytes(), -1)   // the Spans of a, b and c
 func (r ref Regexp) SplitBytes(text ref []byte, limit int) []Span {
 	pieces := []Span{}
 	if limit == 0 {
@@ -260,13 +293,13 @@ func (r ref Regexp) SplitBytes(text ref []byte, limit int) []Span {
 	work := c.takeScratch()
 	cursor := newMatchCursor()
 	for limit < 0 || len(pieces) < limit-1 {
-		slots := cursor.next(c, mut work, text, false) ?? break
-		lastEnd = slots[0]
-		if slots[1] != 0 {
-			pieces.Push(Span{Start: pieceStart, End: slots[0]})
+		span := cursor.next(c, mut work, text) ?? break
+		lastEnd = span.Start
+		if span.End != 0 {
+			pieces.Push(Span{Start: pieceStart, End: span.Start})
 		}
 
-		pieceStart = slots[1]
+		pieceStart = span.End
 	}
 
 	c.giveScratch(work)
@@ -295,6 +328,9 @@ func (r ref Regexp) Replace(text ref string, template ref string) string {
 
 // ReplaceBytes returns a copy of text with every match replaced by
 // template expanded for it, as Replace does for a string.
+//
+//	re := regexp.New(`(\w+)@(\w+)`)?
+//	re.ReplaceBytes("me@home".Bytes(), "$2:$1".Bytes())   // the bytes of "home:me"
 func (r ref Regexp) ReplaceBytes(text ref []byte, template ref []byte) []byte {
 	out := make([]byte, 0, len(text))
 	groups := template.Contains(ref templateMark)
@@ -303,10 +339,17 @@ func (r ref Regexp) ReplaceBytes(text ref []byte, template ref []byte) []byte {
 	cursor := newMatchCursor()
 	copied := 0
 	for {
-		slots := cursor.next(c, mut work, text, groups) ?? break
-		out.Extend(ref text[copied:slots[0]])
-		appendExpansion(mut out, template, text, ref slots, r)
-		copied = slots[1]
+		span := cursor.next(c, mut work, text) ?? break
+		if groups {
+			slots := work.findGroups(c, text, span) ?? break
+			out.Extend(ref text[copied:span.Start])
+			appendExpansion(mut out, template, text, ref slots, r)
+		} else {
+			out.Extend(ref text[copied:span.Start])
+			out.Extend(template)
+		}
+
+		copied = span.End
 	}
 
 	c.giveScratch(work)
@@ -325,6 +368,8 @@ func (r ref Regexp) ReplaceLiteral(text ref string, replacement ref string) stri
 
 // ReplaceLiteralBytes returns a copy of text with every match replaced
 // by replacement as it is, as ReplaceLiteral does for a string.
+//
+//	regexp.New(`\d+`)?.ReplaceLiteralBytes("a1".Bytes(), "$1".Bytes())   // the bytes of "a$1"
 func (r ref Regexp) ReplaceLiteralBytes(text ref []byte, replacement ref []byte) []byte {
 	out := make([]byte, 0, len(text))
 	c := r.shared.Get()
@@ -332,10 +377,10 @@ func (r ref Regexp) ReplaceLiteralBytes(text ref []byte, replacement ref []byte)
 	cursor := newMatchCursor()
 	copied := 0
 	for {
-		slots := cursor.next(c, mut work, text, false) ?? break
-		out.Extend(ref text[copied:slots[0]])
+		span := cursor.next(c, mut work, text) ?? break
+		out.Extend(ref text[copied:span.Start])
 		out.Extend(replacement)
-		copied = slots[1]
+		copied = span.End
 	}
 
 	c.giveScratch(work)
@@ -360,13 +405,12 @@ func (r ref Regexp) ReplaceFunc(text ref string, f func(ref Captures) string) st
 	cursor := newMatchCursor()
 	copied := 0
 	for {
-		slots := cursor.next(c, mut work, bytesText, true) ?? break
-		start := slots[0]
-		end := slots[1]
-		out.Extend(ref bytesText[copied:start])
+		span := cursor.next(c, mut work, bytesText) ?? break
+		slots := work.findGroups(c, bytesText, span) ?? break
+		out.Extend(ref bytesText[copied:span.Start])
 		captures := Captures{slots: slots, regexp: r.Clone()}
 		out.Extend(f(ref captures).Bytes())
-		copied = end
+		copied = span.End
 	}
 
 	c.giveScratch(work)
@@ -376,6 +420,11 @@ func (r ref Regexp) ReplaceFunc(text ref string, f func(ref Captures) string) st
 
 // ReplaceFuncBytes returns a copy of text with every match replaced by
 // what f returns for it, as ReplaceFunc does for a string.
+//
+//	digits := regexp.New(`\d+`)?
+//	digits.ReplaceFuncBytes("7 cats".Bytes(), func(found ref regexp.Captures) []byte {
+//		return "some".Bytes().Clone()
+//	})   // the bytes of "some cats"
 func (r ref Regexp) ReplaceFuncBytes(text ref []byte, f func(ref Captures) []byte) []byte {
 	out := make([]byte, 0, len(text))
 	c := r.shared.Get()
@@ -383,13 +432,12 @@ func (r ref Regexp) ReplaceFuncBytes(text ref []byte, f func(ref Captures) []byt
 	cursor := newMatchCursor()
 	copied := 0
 	for {
-		slots := cursor.next(c, mut work, text, true) ?? break
-		start := slots[0]
-		end := slots[1]
-		out.Extend(ref text[copied:start])
+		span := cursor.next(c, mut work, text) ?? break
+		slots := work.findGroups(c, text, span) ?? break
+		out.Extend(ref text[copied:span.Start])
 		captures := Captures{slots: slots, regexp: r.Clone()}
 		out.Extend(ref f(ref captures))
-		copied = end
+		copied = span.End
 	}
 
 	c.giveScratch(work)
@@ -397,13 +445,29 @@ func (r ref Regexp) ReplaceFuncBytes(text ref []byte, f func(ref Captures) []byt
 	return out
 }
 
+// Searcher returns a Searcher for the pattern: scratch memory of its
+// own, for a task that searches many times. The Regexp is not kept
+// waiting for it, nor it for the Regexp, and it may outlive the handle
+// it came from. It allocates the scratch memory, which a Regexp's own
+// searches take from a pool.
+//
+//	searcher := re.Searcher()
+//	for _, line := range lines {
+//		if searcher.Match(line, 0) { ... }
+//	}
+func (r ref Regexp) Searcher() Searcher {
+	shared := r.shared.Clone()
+	work := &newScratch(shared.Get())
+	return Searcher{shared: shared, work: work}
+}
+
 // searchSpan returns the span of the first match in text that starts at
 // start or after it.
 func (r ref Regexp) searchSpan(text ref []byte, start int) Span? {
 	c := r.shared.Get()
-	if c.literalOnly {
-		at := c.filter.find(text, start)?
-		return Some(Span{Start: at, End: at + len(c.filter.literal)})
+	if only := ref c.literalOnly {
+		at := only.find(text, start)?
+		return Some(Span{Start: at, End: at + len(only.literal)})
 	}
 
 	work := c.takeScratch()
@@ -417,7 +481,7 @@ func (r ref Regexp) searchSpan(text ref []byte, start int) Span? {
 func (r ref Regexp) searchGroups(text ref []byte, start int) ([]int)? {
 	c := r.shared.Get()
 	work := c.takeScratch()
-	slots := work.findSlots(c, text, start, true)
+	slots := work.findSlots(c, text, start)
 	c.giveScratch(work)
 	return slots
 }
@@ -427,6 +491,13 @@ func (r ref Regexp) searchGroups(text ref []byte, start int) ([]int)? {
 // which borrow nothing, and a handle on its Regexp for the groups'
 // names, so it may be kept after the search and the text are gone. The
 // text the match was found in is given again to read a group's text.
+//
+//	re := regexp.New(`(?P<user>\w+)@(\w+)`)?
+//	line := "to me@home"
+//	found := re.Captures(ref line)?
+//	found.Span()          // the Span 3 to 10, the whole match
+//	found.Named("user")   // the Span 3 to 5
+//	found.Get(2)          // the Span 6 to 10
 struct Captures impl Clone {
 	slots  []int
 	regexp Regexp
@@ -447,18 +518,26 @@ func (c ref Captures) Get(i int) Span? {
 
 // Named returns the span of the group named name, or None when it took
 // no part in the match or the pattern has no group of that name.
+//
+//	found := regexp.New(`(?P<key>\w+)=`)?.Captures("a=1")?
+//	found.Named("key")     // the Span 0 to 1
+//	found.Named("value")   // None
 func (c ref Captures) Named(name ref string) Span? {
 	return c.Get(c.regexp.GroupIndex(name)?)
 }
 
 // Span returns the span of the whole match, group 0, which always took
 // part.
+//
+//	regexp.New(`(\d)\d`)?.Captures("id 42")?.Span()   // 3 to 5
 func (c ref Captures) Span() Span {
 	return Span{Start: c.slots[0], End: c.slots[1]}
 }
 
 // Len returns the number of groups, the whole match included: one more
 // than the Regexp's GroupCount.
+//
+//	regexp.New(`(a)(b)?`)?.Captures("a")?.Len()   // 3, the whole match and the two groups
 func (c ref Captures) Len() int {
 	return len(c.slots) / 2
 }
@@ -475,6 +554,10 @@ func (c ref Captures) Expand(template ref string, text ref string) string {
 
 // ExpandBytes returns template expanded with the groups' text in text,
 // as Expand does for a string.
+//
+//	text := "k=v".Bytes()
+//	found := regexp.New(`(\w)=(\w)`)?.CapturesBytes(text)?
+//	found.ExpandBytes("$2 for $1".Bytes(), text)   // the bytes of "v for k"
 func (c ref Captures) ExpandBytes(template ref []byte, text ref []byte) []byte {
 	out := []byte{}
 	appendExpansion(mut out, template, text, ref c.slots, ref c.regexp)
@@ -483,20 +566,23 @@ func (c ref Captures) ExpandBytes(template ref []byte, text ref []byte) []byte {
 
 // Clone returns a copy of the spans with another handle on the same
 // Regexp.
+//
+//	kept.Push(found.Clone())   // kept, and found still used
 func (c ref Captures) Clone() Captures {
 	return Captures{slots: c.slots.Clone(), regexp: c.regexp.Clone()}
 }
 
-// A compiled is what a Regexp shares between its handles: the pattern,
-// its program, the classes of bytes its programs share, its prefilter,
-// and the pool of scratch memory its searches take from.
+// A compiled is what a Regexp shares between its handles: the pattern
+// and the options it is compiled under, its program, the classes of
+// bytes its programs share, its prefilter, and the pool of scratch
+// memory its searches take from.
 struct compiled {
 	pattern     string
 	program     program
 	classes     byteClasses
 	filter      prefilter
-	literalOnly bool
-	longest     bool
+	literalOnly literalSearch?
+	options     Options
 	pool        sync.Mutex<[]*scratch>
 }
 
@@ -536,7 +622,7 @@ func (c ref compiled) giveScratch(work *scratch) {
 //
 //	re := regexp.New(`(?P<year>\d{4})-(?P<month>\d{2})`)?
 func New(pattern ref string) Result<Regexp, Error> {
-	return newRegexp(pattern, false)
+	return newRegexp(pattern, Options{})
 }
 
 // NewLongest compiles pattern to match leftmost-longest, as POSIX
@@ -545,7 +631,19 @@ func New(pattern ref string) Result<Regexp, Error> {
 //
 //	regexp.NewLongest(`a|ab`)?.Find("ab")   // 0 to 2, where New finds 0 to 1
 func NewLongest(pattern ref string) Result<Regexp, Error> {
-	return newRegexp(pattern, true)
+	return newRegexp(pattern, Options{Longest: true})
+}
+
+// NewWith compiles pattern to match as options say. It refuses what New
+// refuses, and under Options.Lines a pattern a part of which matches a \n
+// and nothing else, with Kind LineBreak. It is for a program that is
+// given a pattern and settings apart from it, as a search tool is: the
+// pattern is compiled as it is written, so that an Error speaks of the
+// text its user wrote.
+//
+//	re := regexp.NewWith(`error|warning`, regexp.Options{IgnoreCase: true, Lines: true})?
+func NewWith(pattern ref string, options Options) Result<Regexp, Error> {
+	return newRegexp(pattern, options)
 }
 
 // QuoteMeta returns the pattern that matches text literally: text with a
@@ -566,20 +664,24 @@ func QuoteMeta(text ref string) string {
 	return b.String()
 }
 
-// newRegexp parses and compiles pattern.
-func newRegexp(pattern ref string, longest bool) Result<Regexp, Error> {
-	parsed := parse(pattern)?
+// newRegexp parses and compiles pattern under options.
+func newRegexp(pattern ref string, options Options) Result<Regexp, Error> {
+	parsed := options.parse(pattern)?
 	built := compile(mut parsed, pattern)?
 	classes := newByteClasses(ref built)
-	filter := newPrefilter(ref parsed)
-	literalOnly := isLiteralOnly(ref parsed) && filter.isActive()
+	filter := newPrefilter(ref parsed, ref built)
+	var literalOnly literalSearch? = match ref filter.search {
+		forLiteral(one) => if isLiteralOnly(ref parsed) { Some(one.Clone()) } else { None },
+		_ => None,
+	}
+
 	shared := compiled{
 		pattern: pattern.Clone(),
 		program: built,
 		classes: classes,
 		filter: filter,
 		literalOnly: literalOnly,
-		longest: longest,
+		options: options,
 		pool: sync.NewMutex([]*scratch{}),
 	}
 

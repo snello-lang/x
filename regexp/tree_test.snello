@@ -1,0 +1,19 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "expect"
+
+// An assertion and the empty match read no byte; every other part does,
+// or holds parts that may.
+func TestIsEmptyWidth() {
+	for _, op := range []opcode{emptyMatch, beginLine, endLine, beginText, endText, wordBoundary, noWordBoundary, wordStart, wordEnd, runeStart} {
+		expect.True(isEmptyWidth(op))
+	}
+
+	for _, op := range []opcode{literal, class, capture, star, plus, quest, repeat, concat, alternate} {
+		expect.False(isEmptyWidth(op))
+	}
+}
