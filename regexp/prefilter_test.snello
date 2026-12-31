@@ -41,14 +41,48 @@ func TestPrefixLiteral() {
 // The prefilter finds each place its literal starts, from any place,
 // and nothing past the last.
 func TestPrefilterFind() {
-	t := parse("needle").Expect("parsed")
-	filter := newPrefilter(ref t)
+	filter := prefilterOf("needle")
 	expect.True(filter.isActive())
 	text := []byte("hay needle hay needlXneedle")
 	expect.Equal(ref filter.find(ref text, 0).Expect("found"), ref 4)
 	expect.Equal(ref filter.find(ref text, 5).Expect("found"), ref 21)
 	expect.IsNone(filter.find(ref text, 22))
-	expect.False(newPrefilter(ref parse("a|b").Expect("parsed")).isActive())
+	expect.False(prefilterOf("a|b").isActive())
 	expect.True(byteRank('q') > byteRank('e'))
 	expect.True(byteRank(0x01) > byteRank('z'))
+}
+
+// A text that holds the literal's rarest byte everywhere is searched
+// for the literal's bytes together, to the same place.
+func TestPrefilterFindDense() {
+	filter := prefilterOf("x,y")
+	text := []byte{}
+	for i := 0; i < 1000; i++ {
+		text.Extend("a,".Bytes())
+	}
+
+	expect.IsNone(filter.find(ref text, 0))
+	text.Extend("x,y".Bytes())
+	expect.Equal(ref filter.find(ref text, 0).Expect("found"), ref 2000)
+	expect.Equal(ref filter.find(ref text, 2000).Expect("found"), ref 2000)
+	expect.IsNone(filter.find(ref text, 2001))
+}
+
+// A literal further on in the match gives the place after the last
+// barrier before it, and never one before where the search starts.
+func TestPrefilterNext() {
+	filter := prefilterOf("[a-z]+@[a-z]+")
+	text := []byte("one two three@four")
+	expect.Equal(ref filter.next(ref text, 0).Expect("found"), ref (8, 13))
+	expect.Equal(ref filter.next(ref text, 10).Expect("found"), ref (10, 13))
+	expect.IsNone(filter.next(ref text, 14))
+	prefix := prefilterOf("three@[a-z]+")
+	expect.Equal(ref prefix.next(ref text, 0).Expect("found"), ref (8, 8))
+}
+
+// prefilterOf returns the prefilter of pattern.
+func prefilterOf(pattern ref string) prefilter {
+	t := parse(pattern).Expect("parsed")
+	built := compile(mut t, pattern).Expect("compiled")
+	return newPrefilter(ref t, ref built)
 }

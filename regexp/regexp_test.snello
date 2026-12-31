@@ -16,10 +16,11 @@ import (
 const sharingTasks = 8
 const searchesPerTask = 200
 
-// The lengths of text the linear-time test matches, the longer twice
-// the shorter, and the most the longer may take over twice the shorter.
+// The lengths of text the linear-time test matches, the longer sixteen
+// times the shorter, and the most the longer may take over sixteen
+// times the shorter.
 const shortRun = 20000
-const longRun = 40000
+const longRun = 320000
 const linearSlack i64 = 3
 
 // A findCase is a pattern, a text and the spans FindAll gives.
@@ -188,15 +189,19 @@ func TestInvalidUTF8() {
 }
 
 // A pattern that takes a backtracking matcher exponential time is
-// matched in time linear in the text: twice the text takes about twice
-// the time, and thirty a's take well under a millisecond.
+// matched in time linear in the text: sixteen times the text takes
+// about sixteen times the time, where a quadratic search would take 256
+// times, and thirty a's take well under a millisecond. The patterns end
+// in a class, not a literal, so that the engines read the text and no
+// prefilter answers for them; the last has a literal, far from where
+// each search for a match of it starts.
 func TestLinearTime() {
-	starred := New("(a*)*b").Expect("compiled")
+	starred := New("(a*)*[bc]").Expect("compiled")
 	thirty := strings.Repeat("a", 30).Expect("a small count")
 	started := time.Now()
 	expect.False(starred.Match(ref thirty))
 	expect.True(time.Since(started).Microseconds() < 1000)
-	doubled := New("(x+x+)+y").Expect("compiled")
+	doubled := New("(x+x+)+[yz]").Expect("compiled")
 	short := strings.Repeat("x", shortRun).Expect("a small count")
 	long := strings.Repeat("x", longRun).Expect("a small count")
 	shortTime := timeMatch(ref doubled, ref short)
@@ -204,6 +209,10 @@ func TestLinearTime() {
 	expect.True(longTime < linearSlack*max(shortTime, i64(1))*i64(longRun)/i64(shortRun))
 	deep := New(ref nested(maxDepth)).Expect("compiled")
 	expect.True(deep.Match("a"))
+	within := New("[a-z]+@[0-9 ]+").Expect("compiled")
+	shortTime = timeMatch(ref within, ref (strings.Repeat("1 ", shortRun).Expect("a small count") + "@"))
+	longTime = timeMatch(ref within, ref (strings.Repeat("1 ", longRun).Expect("a small count") + "@"))
+	expect.True(longTime < linearSlack*max(shortTime, i64(1))*i64(longRun)/i64(shortRun))
 }
 
 // Many tasks match with one Regexp at once, each with scratch memory

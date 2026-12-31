@@ -13,9 +13,18 @@ import "unicode/utf8"
 // the one its search looks for.
 const commonBytes = " etaoinshrdlcumwfgypbvkjxqz\nETAOINSHRDLCUMWFGYPBVKJXQZ.,'\"-0123456789:;!?()/"
 
+// A stop at a literal's rarest byte that is not the literal costs a
+// search as much as reading stopCost bytes for the byte, and it may
+// make stopsAllowed of them more than the bytes it has read pay for.
+const stopCost = 64
+const stopsAllowed = 4
+
 // A prefilter finds the places a match can start, faster than an
-// engine reads the text: the next place one of the literals every
-// match starts with is found.
+// engine reads the text, by looking for a literal every match holds. A
+// match starts with the literal, or, for a prefilter that looks within,
+// holds it further on: the match then starts after the last byte before
+// the literal that no match holds, a barrier, since a match that
+// started before the barrier would hold it.
 struct prefilter {
 	literal []byte
 	rare    byte
@@ -23,6 +32,8 @@ struct prefilter {
 	other   byte
 	otherAt int
 	active  bool
+	within  bool             // whether the literal is further on than the start
+	held    [byteValues]bool // within: the bytes a match may hold
 }
 
 // isActive reports whether the prefilter has anything to look for.
@@ -30,13 +41,30 @@ func (f ref prefilter) isActive() bool {
 	return f.active
 }
 
+// next returns the first place at or after at where a match can start,
+// and the place of the literal that match holds, or None when no match
+// starts there or later.
+func (f ref prefilter) next(text ref []byte, at int) (int, int)? {
+	literalAt := f.find(text, at)?
+	place := literalAt
+	if f.within {
+		for place > at && f.held[int(text[place-1])] {
+			place--
+		}
+	}
+
+	return Some((place, literalAt))
+}
+
 // find returns the first place at or after at where the literal
 // starts, or None when it is not in the rest of text. Its rarest byte
 // is looked for, a whole run of text at a time, then its second rarest,
-// then the literal itself.
+// then the literal itself. When the text holds that byte too often for
+// this to pay, the rest is searched for the literal's bytes together.
 func (f ref prefilter) find(text ref []byte, at int) int? {
 	size := len(f.literal)
 	from := at
+	budget := stopsAllowed * stopCost
 	for from+size <= len(text) {
 		window := text[from+f.rareAt : len(text)-size+f.rareAt+1]
 		hit := window.Index(ref f.rare)?
@@ -45,16 +73,26 @@ func (f ref prefilter) find(text ref []byte, at int) int? {
 			return Some(candidate)
 		}
 
+		budget += hit - stopCost
 		from = candidate + 1
+		if budget < 0 {
+			return Some(from + text[from:].Find(ref f.literal)?)
+		}
 	}
 
 	return None
 }
 
-// newPrefilter returns the prefilter of a parsed pattern: the literal
-// every match starts with, when it has one.
-func newPrefilter(t ref tree) prefilter {
+// newPrefilter returns the prefilter of a parsed pattern and its
+// program: of the literal every match starts with, when it has one, or
+// else of the rarest one every match holds.
+func newPrefilter(t ref tree, p ref program) prefilter {
 	literal := prefixLiteral(t)
+	within := len(literal) == 0
+	if within {
+		literal = requiredLiteral(t)
+	}
+
 	if len(literal) == 0 {
 		return prefilter{literal: literal, active: false}
 	}
@@ -73,7 +111,14 @@ func newPrefilter(t ref tree) prefilter {
 		}
 	}
 
-	return prefilter{literal: literal.Clone(), rare: literal[rareAt], rareAt: rareAt, other: literal[otherAt], otherAt: otherAt, active: true}
+	rare := literal[rareAt]
+	other := literal[otherAt]
+	filter := prefilter{literal: literal, rare: rare, rareAt: rareAt, other: other, otherAt: otherAt, active: true, within: within}
+	if within {
+		filter.held = heldBytes(p)
+	}
+
+	return filter
 }
 
 // isLiteralOnly reports whether a pattern is one literal and nothing

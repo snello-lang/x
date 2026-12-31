@@ -127,8 +127,13 @@ A pattern goes through four steps, and a search then picks the fastest engine th
    Whether the pattern is one-pass is worked out, and the reversed program compiled, the first time a search needs them, in that search's scratch memory: a pattern only ever asked whether it matches pays for neither.
 4. **Search**, with the first engine that fits the question:
    - **A literal pattern** is a search for the literal, its rarest byte first, as below. No engine runs, and no scratch memory is taken.
-   - **The prefilter.** When every match starts with a literal, the forward DFA, each time no match is under way, jumps to the next place the literal is. The literal is found by its rarest byte, by a fixed table of how often each byte occurs in text, looked for with the core's byte search, `memchr`; then its second rarest byte; then the whole literal. A search for `"Sherlock Holmes"` stops only where an `H` is.
-   - **What was designed and not built, measured.** Three more prefilters were designed: a literal inside or at the end of every match, run backward with the reversed DFA; Aho–Corasick for an alternation of literals; Teddy for a few literals, which needs SIMD. Each was to win where the engine alone is slow, and measurement found no such row: the lazy DFA alone is 14 times ahead of Go on `\w+@\w+\.com` and 18 times on `Sherlock|Holmes|example`, both rows those prefilters were for. Building them would add code for no measured gain; a row that shows one needed is where they come back.
+   - **The prefilter.** The forward DFA, each time no match is under way, jumps to the next place a match can start, found by looking for a literal every match holds.
+     - *A literal at the start.* When every match starts with a literal, the next place is where the literal is.
+     - *A literal further on.* Otherwise the rarest literal every match holds is looked for: `ing` in `[a-zA-Z]+ing`, `-` in `\d{4}-\d{2}`. The DFA resumes just after the last byte before it that no match can hold, a space or a digit for the first pattern. No match is missed: one that started earlier would hold that byte. The DFA then reads on as it always does, so which match wins is decided where it was. This is the "must have" string of GNU grep, whose window is the line; here the window ends at any byte the pattern does not read.
+     - *Which literal.* The one whose bytes' ranks add up highest in a fixed table of how often each byte occurs in text. A literal as frequent as a space or an `e` is not looked for.
+     - *Finding it.* Its rarest byte is looked for with the core's byte search, then its second rarest, then the whole literal. When the text holds the rarest byte so often that the false stops cost more than the bytes read, the rest is left to the core's substring search, which compares two bytes of the literal at once.
+     - *When it does not pay.* A text can be full of a literal that is rare elsewhere, a comma in a CSV file. Each look costs as much as reading 16 bytes, stepping back from the literal one byte for every two steps, and each byte skipped earns one back. A prefilter that has spent what it had rests while the DFA reads 4 KB alone, or eight times the way it stepped back when that is more, and is then tried again. The most this was measured to cost, on texts of 1 MB made to defeat it, is a ninth of the search's time.
+   - **What was designed and not built.** A literal inside every match was first designed to be followed backward with the reversed DFA. The step back to a byte no match holds is simpler and needs no guard against reading the same text twice. Its limit is a pattern that reads nearly every byte, `\w+\s+Holmes\s+\w+` in prose: the window is then wide and most of it is read. Aho–Corasick for an alternation of literals, and Teddy for a few literals, are not built: against Go no row asks for them, `Sherlock|Holmes|example` being 19 times ahead. A pattern of either kind has no single literal every match holds, so the DFA reads the whole text for it.
    - **The lazy DFA** answers whether there is a match and where it ends.
      - It is Thompson's subset construction built on demand, as RE2's is. A state is the set of program positions alive after the bytes read so far, and a transition is computed the first time it is taken and cached.
      - Each byte then costs one table lookup, whatever the pattern.
@@ -170,8 +175,8 @@ These are the gaps the design meets, each closed in the core before the package 
 1. **Unicode's ranges.** A program over bytes needs each category's and script's code points as sorted ranges, so that `\p{Greek}` compiles into byte ranges. `unicode.CategoryRanges(name)` and `unicode.ScriptRanges(name)` give them as `([]Range)?`, `None` for a name Unicode does not have, with names matched loosely as Unicode's own rule for property values says.
 2. **Case-fold orbits.** `(?i)k` must match `k`, `K` and U+212A KELVIN SIGN. Compiling a class needs every code point that folds with a given one, Unicode's simple case-fold orbit. `unicode.SimpleFold(r)` gives the next code point in it, so a class walks the orbit until it is back at `r`.
 3. **A method's borrow tied to an argument.** A method can return a borrow of its receiver alone, and a function of its one borrowed parameter, so `re.FindAll(ref text)` cannot return an iterator that borrows `text`, nor `Captures` the text of its match. `FindAll`, `CapturesAll` and `Split` return slices until the language can say which argument a returned borrow is tied to.
-4. **The core's byte search.** A search for a literal that is not in the text reads the whole text for its rarest byte with the core's byte search, the system's `memchr`, which on an Apple M1 reads about half as fast as Go's own: the one row of the measurements below behind Go, 0.76 of its speed. Closing it is a faster byte search in the core's runtime, or SIMD (issue #238), not a change here.
-5. **SIMD, not needed yet.** Teddy would need SIMD vectors; no measured row asks for it.
+4. **The core's byte search.** A search for a literal that is not in the text reads the whole text for its rarest byte. The core's search was the system's `memchr`, about half as fast as Go's on an Apple M1; it is now written on `simd` and ahead of it.
+5. **SIMD, not used yet.** Teddy would need SIMD vectors, which the core now has.
 
 ## Testing
 
@@ -198,7 +203,7 @@ This section is a comparison only; no choice above rests on it.
 | Syntax | RE2's | RE2's | RE2's | RE2's, with more Unicode classes |
 | Compiled | at run time, `New` | at run time, `Compile` | at run time | at run time |
 | Lazy DFA | yes | no | yes | yes |
-| Prefilters | prefix by its rarest byte | prefix | prefix | prefix, inner and suffix, rarest byte, Aho–Corasick and Teddy |
+| Prefilters | prefix, or a literal further on, by its rarest byte | prefix | prefix | prefix, inner and suffix, rarest byte, Aho–Corasick and Teddy |
 | One-pass, bounded backtracker, Pike VM | all three | all three | all three | all three |
 | Invalid pattern | a `Result` | an error, or a panic from `MustCompile` | an error | an error |
 | Many threads, one regex | a pool under a lock | a pool | a lock on the DFA's cache | a pool |
@@ -209,27 +214,29 @@ This section is a comparison only; no choice above rests on it.
 - **Rows:** the grep of a 100 MB file the issue names, and the benchmark set of "rebar", Andrew Gallant's regex benchmark suite, so that the comparison is a standard one. RE2 and Rust's `regex` crate, which have a lazy DFA as this design does and Go's does not, are not measured.
 - The numbers are below, with the programs that measure them in `regexp/bench/`: the Snello rows, their Go twins, the corpus they read and the Go grep the example is timed against.
 
-On an Apple M1, 16 GB, macOS 27.2.1; Go 1.27.4; Snello at e763a63 with Apple clang 21.0.0. The median of three runs, against Go's `regexp`, over the 1 MB corpus `regexp/bench/go/corpus` writes. Rows behind Go come first.
+On an Apple M1, 16 GB, macOS 27.3.1; Go 1.27.5; Snello at bbdb509 with Apple clang 21.0.0. Against Go's `regexp`, over the 1 MB corpus `regexp/bench/go/corpus` writes, the better of two runs of Go's rows and one of this package's; the machine had other work. No row is behind Go.
 
 | Row | Pattern | Go | x/regexp | |
 |---|---|---|---|---|
-| Literal, no match | `Match` of `Sherlock Holmesx` | 25.8 µs | 34.1 µs | **behind, 0.76×** |
-| Literal | `FindAll` of `Sherlock Holmes` | 201 µs | 38.6 µs | 5.2× |
-| Caseless | `FindAll` of `(?i)sherlock holmes` | 28.6 ms | 2.0 ms | 14.3× |
-| Alternation | `FindAll` of `Sherlock\|Holmes\|example` | 39.0 ms | 2.2 ms | 18.1× |
-| Suffix | `FindAll` of `[a-zA-Z]+ing` | 29.4 ms | 2.1 ms | 14.1× |
-| Email | `FindAll` of `\w+@\w+\.com` | 29.8 ms | 2.0 ms | 14.6× |
-| Unicode | `FindAll` of `\p{Greek}+` | 19.9 ms | 2.3 ms | 8.9× |
-| Line start | `FindAll` of `(?m)^the` | 10.4 ms | 1.3 ms | 8.0× |
-| Many states | `Match` of `[a-q][^u-z]{13}x` | 69.0 ms | 3.4 ms | 20.5× |
-| Dates | `CapturesAll` of `(\d{4})-(\d{2})-(\d{2})` | 22.3 ms | 2.0 ms | 11.0× |
-| Word pairs | `CapturesAll` of `(\w+)\s(\w+)` | 53.0 ms | 12.5 ms | 4.2× |
-| Whole text | `Captures` of `(?s)^(.*)$` | 8.9 ms | 7.0 ms | 1.3× |
-| Replace | `Replace` of `\d+` by `#` | 18.9 ms | 2.2 ms | 8.7× |
-| Short match | `Match` on 34 bytes | 530 ns | 56 ns | 9.5× |
-| Short find | `Find` on 34 bytes | 545 ns | 112 ns | 4.9× |
-| Short groups | `Captures` on 34 bytes | 624 ns | 190 ns | 3.3× |
-| Compile | `New` of a date-and-time pattern with named groups | 2.13 µs | 1.88 µs | 1.1× |
+| Literal, no match | `Match` of `Sherlock Holmesx` | 27.6 µs | 20.4 µs | 1.4× |
+| Literal | `FindAll` of `Sherlock Holmes` | 207 µs | 31.9 µs | 6.5× |
+| Caseless | `FindAll` of `(?i)sherlock holmes` | 29.8 ms | 2.4 ms | 12.3× |
+| Alternation | `FindAll` of `Sherlock\|Holmes\|example` | 40.5 ms | 2.4 ms | 16.7× |
+| Suffix | `FindAll` of `[a-zA-Z]+ing` | 30.7 ms | 314 µs | 98× |
+| Email | `FindAll` of `\w+@\w+\.com` | 31.3 ms | 70.0 µs | 447× |
+| Unicode | `FindAll` of `\p{Greek}+` | 22.2 ms | 2.4 ms | 9.3× |
+| Line start | `FindAll` of `(?m)^the` | 11.5 ms | 1.1 ms | 10.4× |
+| Many states | `Match` of `[a-q][^u-z]{13}x` | 77.9 ms | 46.2 µs | 1,686× |
+| Dates | `CapturesAll` of `(\d{4})-(\d{2})-(\d{2})` | 24.6 ms | 80.4 µs | 306× |
+| Word pairs | `CapturesAll` of `(\w+)\s(\w+)` | 59.1 ms | 13.5 ms | 4.4× |
+| Whole text | `Captures` of `(?s)^(.*)$` | 10.3 ms | 7.5 ms | 1.4× |
+| Replace | `Replace` of `\d+` by `#` | 20.3 ms | 2.5 ms | 8.0× |
+| Short match | `Match` on 34 bytes | 582 ns | 57 ns | 10.3× |
+| Short find | `Find` on 34 bytes | 589 ns | 129 ns | 4.6× |
+| Short groups | `Captures` on 34 bytes | 713 ns | 192 ns | 3.7× |
+| Compile | `New` of a date-and-time pattern with named groups | 2.33 µs | 2.04 µs | 1.1× |
+
+The corpus holds an `x` only in its addresses, 430 in 1 MB, so the *Many states* row reads little more than the text around each: a text with many more of them gains less. Looking for a literal further on costs `New` about 0.3 µs more for a pattern that has one, measured on the *Compile* row, each side run in turn.
 
 The grep of a 100 MB file, written by the same generator, the lines of `regexp/examples/grep` against a Go program that does the same with Go's `regexp`, each printing the same lines, the best of three runs:
 
@@ -240,7 +247,7 @@ The grep of a 100 MB file, written by the same generator, the lines of `regexp/e
 | `[a-q][^u-z]{13}x` | 4.15 s | 0.60 s | 6.9× |
 | `\d{4}-\d{2}-\d{2}` | 1.37 s | 0.24 s | 5.7× |
 
-The row behind is the search for a literal that is not in the text: both read the whole text for its rarest byte, and Snello's byte search, the system's `memchr`, reads it at about half the speed of Go's own on this machine. Closing it is a faster byte search in Snello's core, not a change here.
+The grep's figures above are from before the prefilter looked for a literal further on, on Snello at e763a63.
 
 To measure again:
 

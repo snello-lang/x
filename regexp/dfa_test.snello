@@ -74,3 +74,28 @@ func TestHoldsBetween() {
 	expect.False(holdsBetween(runeStart, 0, 0x80))
 	expect.True(holdsBetween(runeStart, 0, endOfText))
 }
+
+// A search reads alone past the literal found last and past the bytes
+// its prefilter rests, whichever is further, and never past the text;
+// stepping back a long way to gain nothing makes the prefilter rest.
+func TestLimitOf() {
+	c := New(`[a-z]+@[0-9 ]+`).Expect("compiled")
+	compiled := c.shared.Get()
+	work := newScratch(compiled)
+	text := []byte{}
+	for i := 0; i < 10*restLength; i++ {
+		text.Extend("1 ".Bytes())
+	}
+
+	expect.Equal(ref work.forward.limitOf(ref text, 5, 100, true), ref 101)
+	expect.Equal(ref work.forward.limitOf(ref text, 5, noPlace, false), ref len(text))
+	expect.Equal(ref work.forward.limitOf(ref text, 5, len(text)-1, true), ref len(text))
+	work.forward.resting = 200
+	expect.Equal(ref work.forward.limitOf(ref text, 5, 100, true), ref 205)
+	work.forward.resting = 0
+	text[restLength] = '@'
+	place, literalAt := work.forward.skip(ref text, 0, ref compiled.filter).Expect("found")
+	expect.Equal(ref place, ref 0)
+	expect.Equal(ref literalAt, ref restLength)
+	expect.Equal(ref work.forward.resting, ref restLength*restPerStep)
+}

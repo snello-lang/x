@@ -1,0 +1,104 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regexp
+
+import "unicode/utf8"
+
+// endOfRun, among the nodes left to read, ends the run of literals
+// read so far: what follows it need not follow them in a match.
+const endOfRun = -1
+
+// leastRarity is the rarity a required literal must have to be looked
+// for: one more frequent, a space or an e, is found every few bytes,
+// and looking for it costs more than reading the text.
+const leastRarity = 16
+
+// requiredLiteral returns the rarest literal every match holds,
+// wherever in the match it is, or none when the pattern has no such
+// literal rare enough to look for. The parts every match goes through
+// are read in order, through groups, concatenations and the first turn
+// of a plus: literals one after the other, with nothing between them or
+// an assertion, which matches no byte, make a run, and any other part
+// ends it. The parts are read from a stack of nodes, the next on top.
+func requiredLiteral(t ref tree) []byte {
+	best := []byte{}
+	bestRarity := leastRarity - 1
+	run := []byte{}
+	pending := []int{endOfRun, t.root}
+	for len(pending) > 0 {
+		index := pending.Pop() ?? break
+		if index != endOfRun {
+			n := ref t.nodes[index]
+			match n.op {
+				capture => {
+					pending.Push(n.subs[0])
+					continue
+				},
+				concat => {
+					for i := len(n.subs) - 1; i >= 0; i-- {
+						pending.Push(n.subs[i])
+					}
+
+					continue
+				},
+				plus => {
+					pending.Push(endOfRun)
+					pending.Push(n.subs[0])
+					continue
+				},
+				literal => {
+					for i := 0; i < len(n.runes); i++ {
+						utf8.AppendRune(mut run, n.runes[i])
+					}
+
+					continue
+				},
+				emptyMatch | beginLine | endLine | beginText | endText | wordBoundary | noWordBoundary | runeStart => continue,
+				_ => {},
+			}
+		}
+
+		found := rarity(ref run)
+		if found > bestRarity {
+			bestRarity = found
+			best = run
+			run = []byte{}
+			continue
+		}
+
+		run.Clear()
+	}
+
+	return best
+}
+
+// rarity returns how rare a literal is in text: the ranks of its bytes
+// added up, as the logarithms of their frequencies would be, so that a
+// longer literal is rarer than a part of it.
+func rarity(literal ref []byte) int {
+	sum := 0
+	for i := 0; i < len(literal); i++ {
+		sum += byteRank(literal[i])
+	}
+
+	return sum
+}
+
+// heldBytes returns, for each byte, whether a match may hold it: some
+// instruction of the pattern reads it. The instructions from unanchored
+// on are the search's own, which reads every byte between matches.
+func heldBytes(p ref program) [byteValues]bool {
+	var held [byteValues]bool
+	for i := 0; i < p.unanchored; i++ {
+		transitions := ref p.insts[i].transitions
+		for k := 0; k < len(transitions); k++ {
+			for b := int(transitions[k].low); b <= int(transitions[k].high); b++ {
+				held[b] = true
+			}
+		}
+	}
+
+	return held
+}

@@ -571,7 +571,7 @@ func newRegexp(pattern ref string, longest bool) Result<Regexp, Error> {
 	parsed := parse(pattern)?
 	built := compile(mut parsed, pattern)?
 	classes := newByteClasses(ref built)
-	filter := newPrefilter(ref parsed)
+	filter := newPrefilter(ref parsed, ref built)
 	literalOnly := isLiteralOnly(ref parsed) && filter.isActive()
 	shared := compiled{
 		pattern: pattern.Clone(),
