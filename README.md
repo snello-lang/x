@@ -61,7 +61,7 @@ import (
 )
 ```
 
-`snello add` takes the latest release, unless a version follows the address; `x` 0.1.0 needs Snello 0.1.0 or later. Each library's documentation is in its package, its doc comments and its examples, which `snello doc x/<package>` shows; its design, what it covers and leaves out, and its measurements are its note in [docs/](docs/).
+`snello add` takes the latest release, unless a version follows the address; `x` 0.1.1 needs Snello 0.1.1 or later. Each library's documentation is in its package, its doc comments and its examples, which `snello doc x/<package>` shows; its design, what it covers and leaves out, and its measurements are its note in [docs/](docs/).
 
 ## Contributing
 

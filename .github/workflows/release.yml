@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  SNELLO_VERSION: 0.1.0 # the Snello release a release of x is checked with
+  SNELLO_VERSION: 0.1.1 # the Snello release a release of x is checked with
 
 concurrency:
   group: release-${{ github.ref }}

@@ -2,6 +2,6 @@
 // x from this checkout, three directories up.
 module cryptochecks
 
-snello 0.1.0
+snello 0.1.1
 
 require x ../../..
