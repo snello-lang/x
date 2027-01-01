@@ -27,6 +27,12 @@
 # not in this repository. make test runs x/xml's test of it once it is
 # there, and skips it otherwise.
 #
+# make crypto-vectors fetches the test vectors of x/crypto that are too many
+# to keep in this repository, Wycheproof's and those of NIST's ACVP, into
+# CRYPTO_VECTORS, each at a pinned commit and checked by its SHA-256. make
+# test runs the tests that read them once they are there, and skips them
+# otherwise.
+#
 # make test-postgres runs x/sql's tests against a real PostgreSQL, all
 # in Docker: the server, the major version POSTGRES_VERSION names, in a
 # container of the official image, a download the first time, given
@@ -50,7 +56,7 @@
 # its own that uses x's packages as a program does, and holds what each
 # prints to its expected.txt. make generate runs each package's
 # generate program, which writes its table.snello from the data pinned
-# beside it.
+# beside it, or from the constants of a standard that it holds.
 
 SNELLO ?= snello
 COUNT ?= 3
@@ -62,6 +68,7 @@ SILESIA_URL = https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
 XML_SUITE ?= $(patsubst %/,%,$(or $(TMPDIR),/tmp))/x-xml-suite/xmlconf
 XML_SUITE_URL = https://www.w3.org/XML/Test/xmlts20130923.tar.gz
 XML_SUITE_SHA256 = 9b61db9f5dbffa545f4b8d78422167083a8568c59bd1129f94138f936cf6fc1f
+CRYPTO_VECTORS ?= $(patsubst %/,%,$(or $(TMPDIR),/tmp))/x-crypto-vectors
 POSTGRES_VERSION ?= 17
 POSTGRES_TEST = x-test-postgres
 CHECKS ?=
@@ -72,11 +79,12 @@ GENERATED = $(sort $(patsubst ./%/generate,%,$(shell find . -path '*/generate' -
 PACKAGES = $(shell find . -name '*.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 TESTED = $(shell find . -name '*_test.snello' -not -path './.git/*' -exec dirname {} \; | sort -u)
 
-.PHONY: test test-postgres test-crypto check fmt examples generate bench bench-http bench-silesia xml-suite release-prepare release-dry-run
+.PHONY: test test-postgres test-crypto check fmt examples generate bench bench-http bench-silesia xml-suite crypto-vectors release-prepare release-dry-run
 
 test:
 	@status=0; suite=""; if [ -f "$(XML_SUITE)/xmlconf.xml" ]; then suite="$(XML_SUITE)"; fi; \
-	for p in $(TESTED); do XML_SUITE="$$suite" $(SNELLO) test $$p || status=1; done; exit $$status
+	vectors=""; if [ -d "$(CRYPTO_VECTORS)/wycheproof" ]; then vectors="$(CRYPTO_VECTORS)"; fi; \
+	for p in $(TESTED); do XML_SUITE="$$suite" CRYPTO_VECTORS="$$vectors" $(SNELLO) test $$p || status=1; done; exit $$status
 
 test-postgres:
 	@set -e; server=$(POSTGRES_TEST)-$(POSTGRES_VERSION); network=$(POSTGRES_TEST); socket=$(POSTGRES_TEST)-socket; \
@@ -115,6 +123,9 @@ xml-suite:
 	echo "$(XML_SUITE_SHA256)  xmlts20130923.tar.gz" | shasum -a 256 -c -; \
 	tar -xzf xmlts20130923.tar.gz; \
 	echo "the W3C XML Conformance Test Suite is in $(XML_SUITE)"
+
+crypto-vectors:
+	@sh .github/ci/crypto/vectors.sh "$(CRYPTO_VECTORS)"
 
 check:
 	@status=0; for p in $(PACKAGES); do $(SNELLO) check $$p || status=1; done; \

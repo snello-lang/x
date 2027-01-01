@@ -75,20 +75,19 @@ silent() {
 	says "$1" $right "$(grep -c . "$programs/places" || true) places, of 0"
 }
 
-# answered holds $1 to have the one branch there may be, on what it
-# answers: whether the tag was right, or whether an agreement made a
-# secret. It is asked where the answer is made and once more in what called
-# that, so in two places at most, and in functions whose names end as $2
-# says, an expression of awk's. $3 is how many of the two may be in one
-# function: 2 where the compiler makes both of them one. An address made of
-# a secret is never one of them.
+# answered holds $1 to have no branches but those there may be, on what it
+# answers: whether the tag was right, say, or whether an agreement made a
+# secret. Each is asked where the answer is made and once more in what
+# called that, in functions whose names are as $2 says, an expression of
+# awk's. $3 is how many may be in one function, and $4 in all, 2 if it is
+# not given. An address made of a secret is never one of them.
 answered() {
 	right=false
 	if reported "$1" && [ -s "$programs/places" ] &&
-		awk -v names="$2" -v most="$3" '$3 != "branch" || $2 !~ names || ++seen[$2] > most || NR > 2 { exit 1 }' "$programs/places"; then
+		awk -v names="$2" -v most="$3" -v all="${4:-2}" '$3 != "branch" || $2 !~ names || ++seen[$2] > most || NR > all { exit 1 }' "$programs/places"; then
 		right=true
 	fi
-	says "$1" $right "asked in $(awk '{ sub(/.*_/, "", $2); printf "%s%s", comma, $2; comma = ", " }' "$programs/places"), of 2 places at most"
+	says "$1" $right "asked in $(awk '{ sub(/.*_/, "", $2); printf "%s%s", comma, $2; comma = ", " }' "$programs/places"), of ${4:-2} places at most"
 }
 
 memcheck() {
@@ -124,13 +123,21 @@ memchecked() {
 	right=false # a branch on a secret has to be found, or the checks below say nothing
 	if reported branch && [ "$(grep -c . "$programs/places")" -eq 1 ]; then right=true; fi
 	says branch $right "the branch on a secret that is there to be found" || wrong=1
-	for what in hashes codes keys seal sign x25519; do
+	for what in hashes codes keys seal sign x25519 scalars; do
 		silent "$what" || wrong=1
 	done
 	for cipher in chacha20poly1305 aes128gcm aes256gcm; do
 		answered "open-$cipher" '(_decrypt|_OpenWithNonce)$' 1 || wrong=1
 	done
 	answered agree '(_ecdh_X25519_Agree|^sn__shareSecret)$' 2 || wrong=1
+	# Writing a point asks whether it is the neutral one: twice for each curve.
+	answered points '_nistec_Point_.*_WriteX?$' 1 6 || wrong=1
+	# Signing asks whether the key and the number used once are in range, and
+	# whether either number of the signature is 0, and what calls it asks for
+	# the answer again: 13 places for each curve, 9 of them in the function
+	# that signing is compiled into. The arithmetic is in functions of its
+	# own, which are not among these.
+	answered ecdsa '_ecdsa_(scalarOf|publicPoint)_|_ecdsa_PrivateKey_.*_signed_|^sn__signCurve_|_nistec_Point_.*_WriteX?$' 9 39 || wrong=1
 	return $wrong
 }
 
@@ -140,7 +147,7 @@ wiped() {
 	for what in key ed25519; do
 		"$programs/wiped" held "$what" || failed=1
 	done
-	for what in x25519 ed25519 chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
+	for what in x25519 ed25519 p256 ecdsa chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
 		"$programs/wiped" after "$what" || failed=1
 	done
 	return $failed

@@ -1,0 +1,58 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "expect"
+
+// The field's operations give what another program's integers do.
+func TestP256Field() {
+	expectField<P256>("1515a3db65b2cf6bd3d98eef42bec7980cd194fb71ba4842052d98ae4efb3da5")
+}
+
+// A number of the field is read when it is below the modulus alone.
+func TestP256Read() {
+	expectRead<P256>("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+}
+
+// Products of numbers whose words are at their ends are those of the plain
+// form of Montgomery's method, whatever is carried between the words.
+func TestP256Times() {
+	ends := [4]u64{0, 1, 0xffffffff, 0xffffffffffffffff}
+	var numbers = [][p256Words]u64{}
+	for i := 0; i < 256; i++ {
+		words := [p256Words]u64{ends[i%4], ends[i/4%4], ends[i/16%4], ends[i/64]}
+		_, borrow := subtracted(ref words, ref p256Field.words)
+		if borrow == 1 {
+			numbers.Push(words)
+		}
+	}
+
+	for _, a := range ref numbers {
+		x := P256.ofWords(a[:])
+		expect256(x.squared(), ref p256Field.times(a, a))
+		for _, b := range ref numbers {
+			y := P256.ofWords(b[:])
+			expect256(x.times(y), ref p256Field.times(a, b))
+			expect256(x.plus(y), ref p256Field.plus(a, b))
+			expect256(x.minus(y), ref p256Field.minus(a, b))
+		}
+	}
+}
+
+// What is left of the low words may be the modulus itself, which nothing is
+// added to.
+func TestP256Reduced() {
+	m := ref p256Field.words
+	for _, high := range []P256{P256.zero(), P256.one(), P256.zero().minus(P256.one())} {
+		found := p256Reduced(m[0], m[1], m[2], m[3], high)
+		expect.True(found.minus(high).isZero().Declassify())
+		expect256(found, ref [p256Words]u64{high.word0, high.word1, high.word2, high.word3})
+	}
+}
+
+// expect256 checks the words of a number.
+func expect256(number P256, want ref [p256Words]u64) {
+	expect.EqualSlice(ref []u64{number.word0, number.word1, number.word2, number.word3}, want[:])
+}

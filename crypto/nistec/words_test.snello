@@ -1,0 +1,120 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/subtle"
+	"encoding/hex"
+	"expect"
+
+	"crypto/sha256"
+)
+
+// Bytes are read into words and written back, whatever their number, with
+// zeros before them when the bytes written are more.
+func TestWords() {
+	words := wordsOf<2>(ref []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+	expect.Equal(words[0], u64(0x030405060708090a))
+	expect.Equal(words[1], u64(0x0102))
+	var bytes [12]byte
+	writeWords(ref words, mut bytes[:])
+	expectText(ref bytes[:], "00000102030405060708090a")
+}
+
+// A number keeps the words that there is room for.
+func TestResized() {
+	words := [3]u64{1, 2, 3}
+	longer := resized<3, 4>(ref words)
+	shorter := resized<3, 2>(ref words)
+	expect.EqualSlice(ref longer[:], ref []u64{1, 2, 3, 0})
+	expect.EqualSlice(ref shorter[:], ref []u64{1, 2})
+}
+
+// A difference borrows through every word, and says when it went below 0.
+func TestSubtracted() {
+	less, borrow := subtracted(ref [3]u64{0, 0, 1}, ref [3]u64{1, 0, 0})
+	expect.EqualSlice(ref less[:], ref []u64{0xffffffffffffffff, 0xffffffffffffffff, 0})
+	expect.Equal(borrow, u64(0))
+	below, borrowed := subtracted(ref [3]u64{0, 0, 0}, ref [3]u64{1, 0, 0})
+	expect.EqualSlice(ref below[:], ref []u64{0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff})
+	expect.Equal(borrowed, u64(1))
+}
+
+// A choice gives one number or the other, and 0 is told from a number that
+// is not in its last word alone.
+func TestChosenOf() {
+	first, second := [2]u64{1, 2}, [2]u64{3, 4}
+	yes := chosenOf(subtle.FromBit(1), ref first, ref second)
+	no := chosenOf(subtle.FromBit(0), ref first, ref second)
+	expect.EqualSlice(ref yes[:], ref first[:])
+	expect.EqualSlice(ref no[:], ref second[:])
+	expect.True(isZero(ref [2]u64{0, 0}).Declassify())
+	expect.False(isZero(ref [2]u64{0, 1}).Declassify())
+	expect.False(isZero(ref [2]u64{1, 0}).Declassify())
+}
+
+// A numbers gives the same words for one seed each time, those the tests
+// are run on: another program gives them too, and works out what each test
+// has to make of them.
+struct numbers {
+	state u64
+}
+
+// next returns the next word.
+func (n mut numbers) next() u64 {
+	n.state = n.state*6364136223846793005 + 1442695040888963407
+	return n.state
+}
+
+// fill fills bytes, eight at a time, with zeros a quarter of the time, with
+// ones another, and else with a word: the carries that words of any kind
+// seldom make are made often.
+func (n mut numbers) fill(bytes mut []byte) {
+	for start := 0; start < len(bytes); start += wordBytes {
+		word := match n.next() >> 62 {
+			0 => u64(0),
+			1 => u64(0xffffffffffffffff),
+			_ => n.next(),
+		}
+
+		for i := start; i < min(start+wordBytes, len(bytes)); i++ {
+			bytes[i] = byte(word >> u64(8*(i-start)))
+		}
+	}
+}
+
+// edge returns 0, 1, 2 or 3 half of the time, each for one of the numbers
+// at the ends of what is allowed, and None for any other number.
+func (n mut numbers) edge() int? {
+	choice := n.next() >> 61
+	return if choice < 4 { Some(int(choice)) } else { None }
+}
+
+// draw fills bytes with what may be a number of count bits.
+func (n mut numbers) draw(bytes mut []byte, count int) {
+	n.fill(mut bytes[:])
+	bytes[0] &= 0xff >> u8(8*len(bytes)-count)
+}
+
+// filled returns size bytes that are all value.
+func filled(size int, value byte) []byte {
+	bytes := make([]byte, size)
+	for i := 0; i < size; i++ {
+		bytes[i] = value
+	}
+
+	return bytes
+}
+
+// expectHash checks the hash of all that was written to it.
+func expectHash(all ref sha256.Hash256, want ref string) {
+	digest := all.Sum256()
+	expectText(ref digest[:], want)
+}
+
+// expectText checks bytes against what they are in hexadecimal.
+func expectText(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}

@@ -1,0 +1,116 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "crypto/subtle"
+
+// uncompressed is the first byte of a point written as both its numbers,
+// SEC 1 section 2.3.3.
+const uncompressed byte = 4
+
+// isX returns whether the point's x is a number, which may be too great to
+// be one of the field.
+func (p ref Point<C>) isX(number ref [scalarWords]u64) bool {
+	size := C.FieldSize()
+	if bitLength(number) > 8*size {
+		return false
+	}
+
+	var bytes [scalarBytes]byte
+	writeWords(number, mut bytes[:size])
+	x := C.read(bytes[:size]) ?? return false
+	return p.x.minus(x.times(p.z)).isZero().Declassify()
+}
+
+// plus returns the sum of two points, whichever they are: Algorithm 4 of
+// Renes, Costello and Batina's "Complete addition formulas for prime order
+// elliptic curves", for a curve whose a is -3.
+func (p Point<C>) plus(q Point<C>) Point<C> {
+	b := C.coefficient()
+	xx, yy, zz := p.x.times(q.x), p.y.times(q.y), p.z.times(q.z)
+	xy := p.x.plus(p.y).times(q.x.plus(q.y)).minus(xx.plus(yy))
+	yz := p.y.plus(p.z).times(q.y.plus(q.z)).minus(yy.plus(zz))
+	xz := p.x.plus(p.z).times(q.x.plus(q.z)).minus(xx.plus(zz))
+	return summed(xx, yy, zz, xy, yz, xz, b)
+}
+
+// plusAffine returns the sum of a point and one whose Z is 1, x and y,
+// which is not the neutral one: the paper's Algorithm 5.
+func (p Point<C>) plusAffine(x C, y C) Point<C> {
+	b := C.coefficient()
+	xx, yy := p.x.times(x), p.y.times(y)
+	xy := p.x.plus(p.y).times(x.plus(y)).minus(xx.plus(yy))
+	return summed(xx, yy, p.z, xy, y.times(p.z).plus(p.y), x.times(p.z).plus(p.x), b)
+}
+
+// doubled returns the point added to itself count times over, 2 to the
+// power count times the point. count is 1 or more.
+func (p Point<C>) doubled(count int) Point<C> {
+	// A run of doublings costs less in Jacobian coordinates, where x is
+	// X/Z^2 and y is Y/Z^3. The first doubling is dbl-2007-bl-2 of the
+	// Explicit-Formulas Database, whose result is in them as it is made.
+	slope := tripled(p.x.minus(p.z).times(p.x.plus(p.z)))
+	var z = p.y.times(p.z)
+	z = z.plus(z)
+	side := p.y.times(z)
+	half := p.x.times(side)
+	middle := half.plus(half)
+	var x = slope.squared().minus(middle.plus(middle))
+	square := side.squared()
+	var y = slope.times(middle.minus(x)).minus(square.plus(square))
+
+	// The others are Algorithm 3.21 of Hankerson, Menezes and Vanstone's
+	// "Guide to Elliptic Curve Cryptography". No point of an odd order is of
+	// order 2, so none is a special case. With t for 3*(x - z^2)*(x + z^2),
+	// each makes
+	//
+	//	x = t^2 - 2*x*(2*y)^2
+	//	y = t*(x*(2*y)^2 - the new x) - (2*y)^4/2
+	//	z = 2*y*z
+	for i := 1; i < count; i++ {
+		zz := z.squared()
+		tangent := tripled(x.minus(zz).times(x.plus(zz)))
+		twice := y.plus(y)
+		z = z.times(twice)
+		yy := twice.squared()
+		part := yy.times(x)
+		x = tangent.squared().minus(part.plus(part))
+		y = part.minus(x).times(tangent).minus(yy.squared().halved())
+	}
+
+	// The neutral point is all zeros there, and its Y is 1 here.
+	return Point<C>{x: x.times(z), y: C.one().chosen(z.isZero(), y), z: z.squared().times(z)}
+}
+
+// chosen returns the point when choice is true and other when it is false,
+// with no branch.
+func (p Point<C>) chosen(choice subtle.Choice, other Point<C>) Point<C> {
+	return Point<C>{x: p.x.chosen(choice, other.x), y: p.y.chosen(choice, other.y), z: p.z.chosen(choice, other.z)}
+}
+
+// neutral returns the neutral point.
+func neutral<C: Curve>() Point<C> {
+	return Point<C>{x: C.zero(), y: C.one(), z: C.zero()}
+}
+
+// summed returns the sum that the products of two points' coordinates
+// make, the part that Algorithms 4 and 5 have in common. xx is X1*X2, and
+// so for yy and zz; xy is X1*Y2 + X2*Y1, and so for yz and xz. The sum is
+//
+//	X = xy*(yy + 3*(xz - b*zz)) - yz*3*(b*xz - 3*zz - xx)
+//	Y = (yy + 3*(xz - b*zz))*(yy - 3*(xz - b*zz)) + 3*(xx - zz)*3*(b*xz - 3*zz - xx)
+//	Z = yz*(yy - 3*(xz - b*zz)) + xy*3*(xx - zz)
+func summed<C: Curve>(xx C, yy C, zz C, xy C, yz C, xz C, b C) Point<C> {
+	first := tripled(xz.minus(b.times(zz)))
+	below, above := yy.minus(first), yy.plus(first)
+	zz3 := tripled(zz)
+	second := tripled(b.times(xz).minus(zz3).minus(xx))
+	third := tripled(xx).minus(zz3)
+	return Point<C>{
+		x: xy.times(above).minus(yz.times(second)),
+		y: above.times(below).plus(third.times(second)),
+		z: yz.times(below).plus(xy.times(third)),
+	}
+}

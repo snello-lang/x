@@ -1,0 +1,56 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "expect"
+
+// A number times its inverse is 1, modulo every number that is divided by,
+// for 1 and the modulus less 1 and less 2 among others, and 0 has 0.
+func TestInverted() {
+	expectInverses(ref p256Field)
+	expectInverses(ref p256Order)
+	expectInverses(ref p384Field)
+	expectInverses(ref p384Order)
+	expectInverses(ref p521Field)
+	expectInverses(ref p521Order)
+}
+
+// expectInverses checks the inverses of many numbers, and that the inverse
+// of each inverse is the number.
+func expectInverses<N: int>(m ref modulus<N>) {
+	numbers := numbers{state: 7}
+	for i := 0; i < 300; i++ {
+		a := nextBelow(mut numbers, m)
+		inverse := m.inverted(ref a)
+		product, again := m.times(ref a, ref inverse), m.inverted(ref inverse)
+		want := if isZero(ref a).Declassify() { a } else { m.one }
+		expect.EqualSlice(ref product[:], ref want[:])
+		expect.EqualSlice(ref again[:], ref a[:])
+	}
+}
+
+// A batch of steps comes to what its steps do, one at a time, on numbers
+// that fit in a word.
+func TestStepped() {
+	for i := 0; i < 200; i++ {
+		f, g := i64(2*i+1), i64(3*i-250)
+		steps, negative := stepped(allOnes, u64(f), u64(g))
+		var delta, x, y i64 = 1, f, g
+		for j := 0; j < batchSteps; j++ {
+			isOdd := y%2 != 0
+			if isOdd && delta > 0 {
+				delta, x, y = 1-delta, y, (y-x)/2
+			} else {
+				delta, y = 1+delta, (if isOdd { y + x } else { y })/2
+			}
+		}
+
+		// The products are modulo 2 to the power 64, and the low bits are
+		// enough to tell x and y.
+		expect.Equal(steps.u*u64(f)+steps.v*u64(g), u64(x)<<u64(batchSteps))
+		expect.Equal(steps.q*u64(f)+steps.r*u64(g), u64(y)<<u64(batchSteps))
+		expect.Equal(i64(0-negative), delta)
+	}
+}

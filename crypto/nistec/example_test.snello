@@ -1,0 +1,43 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/rand"
+	"fmt"
+)
+
+// drawn returns a scalar of random bytes that is not 0, or None when the
+// system's generator fails.
+func drawn() Scalar<P256>? {
+	bytes := make([]byte, P256.FieldSize())
+	for {
+		rand.Read(mut bytes) ?? return None
+		scalar := ReadBits<P256>(ref bytes) ?? continue
+		if !scalar.IsZero().Declassify() {
+			return Some(scalar)
+		}
+	}
+}
+
+// One side shows the other that it holds the private key of a public one,
+// and tells nothing else of it: Schnorr's identification, a protocol on
+// this curve that no other package has. It sends the point of a number
+// used once, is asked a random number, and answers with both joined.
+func ExampleMultiplyBoth() {
+	private, hidden, asked := drawn() ?? return, drawn() ?? return, drawn() ?? return
+	var public, sent [65]byte
+	MultiplyBase(ref private).Write(mut public[:])
+	MultiplyBase(ref hidden).Write(mut sent[:])
+	answer := asked.Times(ref private).Plus(ref hidden)
+
+	// The answer times the base point is the point sent, plus the public key
+	// times the question.
+	theirs := ReadPoint<P256>(ref public[:]) ?? return
+	var expected [65]byte
+	MultiplyBoth(ref asked, ref theirs.Negated(), ref answer).Write(mut expected[:])
+	fmt.Println(expected[:].Equal(ref sent[:]))
+	// Output: true
+}

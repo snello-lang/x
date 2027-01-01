@@ -11,7 +11,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/pbkdf2"
@@ -208,5 +210,113 @@ func BenchmarkEd25519Verify(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = ed25519.Verify(public, message, signature)
+	}
+}
+
+func BenchmarkP256Generate(b *testing.B) {
+	generate(b, ecdh.P256())
+}
+
+func BenchmarkP256Agree(b *testing.B) {
+	agree(b, ecdh.P256())
+}
+
+func BenchmarkP256Sign(b *testing.B) {
+	sign(b, elliptic.P256(), func(message []byte) []byte {
+		hash := sha256.Sum256(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP256Verify(b *testing.B) {
+	verify(b, elliptic.P256(), func(message []byte) []byte {
+		hash := sha256.Sum256(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP384Generate(b *testing.B) {
+	generate(b, ecdh.P384())
+}
+
+func BenchmarkP384Agree(b *testing.B) {
+	agree(b, ecdh.P384())
+}
+
+func BenchmarkP384Sign(b *testing.B) {
+	sign(b, elliptic.P384(), func(message []byte) []byte {
+		hash := sha512.Sum384(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP384Verify(b *testing.B) {
+	verify(b, elliptic.P384(), func(message []byte) []byte {
+		hash := sha512.Sum384(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP521Generate(b *testing.B) {
+	generate(b, ecdh.P521())
+}
+
+func BenchmarkP521Agree(b *testing.B) {
+	agree(b, ecdh.P521())
+}
+
+func BenchmarkP521Sign(b *testing.B) {
+	sign(b, elliptic.P521(), func(message []byte) []byte {
+		hash := sha512.Sum512(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP521Verify(b *testing.B) {
+	verify(b, elliptic.P521(), func(message []byte) []byte {
+		hash := sha512.Sum512(message)
+		return hash[:]
+	})
+}
+
+// generate measures making a key and its public key.
+func generate(b *testing.B, curve ecdh.Curve) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := curve.GenerateKey(rand.Reader)
+		_ = key.PublicKey()
+	}
+}
+
+// agree measures an agreement.
+func agree(b *testing.B, curve ecdh.Curve) {
+	mine, _ := curve.GenerateKey(rand.Reader)
+	other, _ := curve.GenerateKey(rand.Reader)
+	theirs := other.PublicKey()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = mine.ECDH(theirs)
+	}
+}
+
+// sign measures a signature of a short message, hashed and in DER.
+func sign(b *testing.B, curve elliptic.Curve, hash func([]byte) []byte) {
+	key, _ := ecdsa.GenerateKey(curve, rand.Reader)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		signature, _ := ecdsa.SignASN1(rand.Reader, key, hash(message))
+		message[0] = signature[8]
+	}
+}
+
+// verify measures the check of a short message's signature, read from DER.
+func verify(b *testing.B, curve elliptic.Curve, hash func([]byte) []byte) {
+	key, _ := ecdsa.GenerateKey(curve, rand.Reader)
+	message := make([]byte, short)
+	signature, _ := ecdsa.SignASN1(rand.Reader, key, hash(message))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = ecdsa.VerifyASN1(&key.PublicKey, hash(message), signature)
 	}
 }

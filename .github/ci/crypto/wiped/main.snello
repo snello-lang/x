@@ -23,9 +23,11 @@ import (
 	"x/crypto/argon2"
 	"x/crypto/blake2b"
 	"x/crypto/ecdh"
+	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
+	"x/crypto/nistec"
 	"x/crypto/pbkdf2"
 	"x/crypto/scrypt"
 	"x/crypto/sha256"
@@ -39,6 +41,9 @@ const keyBytes = 32
 // ed25519Name is the function whose own forms of the key are looked for
 // while they are held.
 const ed25519Name = "ed25519"
+
+// ecdsaName is the function whose number used once is looked for too.
+const ecdsaName = "ecdsa"
 
 // patternBytes is how many bytes of the key are looked for at a time: few
 // enough to find a part of it, and too many to be there by chance.
@@ -73,7 +78,7 @@ const inMemory byte = 0xc0
 const isGuard byte = 0x04
 
 // A pattern is bytes the key is kept as somewhere, covered.
-struct pattern {
+struct pattern impl Clone {
 	what  string
 	bytes []byte
 }
@@ -92,7 +97,15 @@ func main() {
 	}
 
 	patterns := secret.Do(func() []pattern { return patternsOf(ref key.Expose()[:]) })
-	_ = secret.Do(func() int { return use(ref what, ref key.Expose()[:]) })
+	if what == ecdsaName {
+		patterns.Extend(secret.Do(func() []pattern { return signedPatterns(ref key.Expose()[:]) }))
+	} else {
+		if secret.Do(func() int { return use(ref what, ref key.Expose()[:]) }) < 0 {
+			fmt.Println("wiped knows no", what)
+			os.Exit(2)
+		}
+	}
+
 	drop(key)
 	found := look(ref patterns)
 	fmt.Println(what, "found", found, "after it")
@@ -118,17 +131,16 @@ func findsHeld(what ref string, key ref []byte) bool {
 func drop(key secret.Box<u8, keyBytes>) {}
 
 // use runs what with the key as its key, its password or its message,
-// and returns a number made of what it gives.
+// and returns a number made of what it gives, or -1 for a what there is
+// none of.
 func use(what ref string, key ref []byte) int {
 	message := make([]byte, 1000)
 	return match {
 		what == "chacha20poly1305" => seal<aead.ChaCha20Poly1305>(key),
 		what == "aes128gcm" => seal<aead.AES128GCM>(key[:16]),
 		what == "aes256gcm" => seal<aead.AES256GCM>(key),
-		what == "x25519" => {
-			mine := ecdh.ReadPrivateKey<ecdh.X25519>(key).Expect("a key")
-			len(mine.Agree(mine.Public()).Expect("a secret").Expose())
-		},
+		what == "x25519" => agree<ecdh.X25519>(key),
+		what == "p256" => agree<ecdh.P256>(key),
 		what == ed25519Name => len(ed25519.ReadPrivateKey(key).Expect("a key").Sign(ref message)),
 		what == "hmac" => len(hmac.Sum<sha256.Hash256>(key, ref message)) + len(hmac.Sum<sha512.Hash512>(key, ref message)),
 		what == "blake2b" => {
@@ -145,6 +157,38 @@ func use(what ref string, key ref []byte) int {
 	}
 }
 
+// agree agrees with the key's own public key on the curve C.
+func agree<C: ecdh.Curve>(key ref []byte) int {
+	mine := ecdh.ReadPrivateKey<C>(key).Expect("a key")
+	return len(mine.Agree(mine.Public()).Expect("a secret").Expose())
+}
+
+// signedPatterns signs a message with ECDSA, and returns what is looked for
+// of the number k that the signature was made with, which is as secret as
+// the key. It is worked out of the signature as who has the key can: k is
+// (e + r*d)/s, FIPS 186-5 section 6.4.1.
+func signedPatterns(key ref []byte) []pattern {
+	hash := sha256.Sum256(key)
+	signature := ecdsa.ReadPrivateKey<ecdsa.P256>(key).Expect("a key").SignHash<sha256.Hash256>(ref hash[:]).Expect("a signature").Bytes()
+	private := nistec.ReadScalar<nistec.P256>(key).Expect("a key")
+	first := nistec.ReadScalar<nistec.P256>(signature[:keyBytes]).Expect("a number")
+	second := nistec.ReadScalar<nistec.P256>(signature[keyBytes:]).Expect("a number")
+	once := nistec.ReduceScalar<nistec.P256>(ref hash[:]).Plus(ref first.Times(ref private)).Times(ref second.Inverted())
+	if !nistec.MultiplyBase(ref once).HasX(ref first) {
+		fmt.Println("the number used once was not worked out")
+		os.Exit(2)
+	}
+
+	var bytes [keyBytes]byte
+	once.Write(mut bytes[:])
+	patterns := []pattern{}
+	addParts(mut patterns, "the number used once", ref bytes[:])
+	reverse(mut bytes[:])
+	addParts(mut patterns, "the number used once, in words", ref bytes[:])
+	secret.Zeroize(mut bytes[:])
+	return patterns
+}
+
 // seal seals a message with C and opens it.
 func seal<C: aead.AEAD>(key ref []byte) int {
 	cipher := C.New(key).Expect("a cipher")
@@ -155,12 +199,17 @@ func seal<C: aead.AEAD>(key ref []byte) int {
 
 // patternsOf returns what is looked for: the parts of the key as it is;
 // each of its words four times over, as ChaCha20 has them in its
-// vectors; as HMAC pads it; as X25519 clamps it; the scalar and the prefix
+// vectors; as HMAC pads it; in words, as NIST's curves have a scalar; as
+// X25519 clamps it; the scalar and the prefix
 // Ed25519 makes of it; and the first vectors of AES's first round key,
 // bitsliced.
 func patternsOf(key ref []byte) []pattern {
 	patterns := ed25519Patterns(key)
 	addParts(mut patterns, "the key", key)
+	var turned [keyBytes]byte
+	(mut turned[:]).Copy(key)
+	reverse(mut turned[:])
+	addParts(mut patterns, "the key in words", ref turned[:])
 	var clamped [keyBytes]byte
 	(mut clamped[:]).Copy(key)
 	clamp(mut clamped[:])
@@ -222,6 +271,14 @@ func addParts(patterns mut []pattern, what ref string, bytes ref []byte) {
 		}
 
 		patterns.Push(pattern{what: fmt.Sprint(what, " from ", at), bytes: part})
+	}
+}
+
+// reverse puts bytes in the opposite order: the most significant first
+// become words, whose least significant byte is first in memory.
+func reverse(bytes mut []byte) {
+	for i := 0; i < len(bytes)/2; i++ {
+		bytes[i], bytes[len(bytes)-1-i] = bytes[len(bytes)-1-i], bytes[i]
 	}
 }
 

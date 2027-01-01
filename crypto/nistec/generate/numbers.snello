@@ -1,0 +1,142 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import "math/bits"
+
+// How many words a number has, the least significant first, and how many
+// bits: enough for the longest modulus, of 521 bits, and for a power of 2
+// above it.
+const numberWords = 10
+const numberBits = 64 * numberWords
+
+// hexDigits is how many hexadecimal digits a word has.
+const hexDigits = 16
+
+// one returns 1.
+func one() [numberWords]u64 {
+	return small(1)
+}
+
+// small returns a small number.
+func small(value u64) [numberWords]u64 {
+	var number [numberWords]u64
+	number[0] = value
+	return number
+}
+
+// parsed returns the number that hexadecimal digits write, spaces between
+// them passed over.
+func parsed(text ref string) [numberWords]u64 {
+	var number [numberWords]u64
+	var place = 0
+	for i := len(text) - 1; i >= 0; i-- {
+		letter := text[i]
+		if letter == ' ' {
+			continue
+		}
+
+		digit := if letter <= '9' { letter - '0' } else { letter - 'a' + 10 }
+		number[place/hexDigits] |= u64(digit) << u64(4*(place%hexDigits))
+		place++
+	}
+
+	return number
+}
+
+// bitOf returns a bit of a number.
+func bitOf(a ref [numberWords]u64, bit int) u64 {
+	return a[bit/64] >> u64(bit%64) & 1
+}
+
+// lengthOf returns how many bits a number has.
+func lengthOf(a ref [numberWords]u64) int {
+	var bit = numberBits
+	for bit > 0 && bitOf(a, bit-1) == 0 {
+		bit--
+	}
+
+	return bit
+}
+
+// same reports whether two numbers are equal.
+func same(a ref [numberWords]u64, b ref [numberWords]u64) bool {
+	for i := 0; i < numberWords; i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// subtracted returns a less b, and 1 when it was below it.
+func subtracted(a ref [numberWords]u64, b ref [numberWords]u64) ([numberWords]u64, u64) {
+	var difference [numberWords]u64
+	var borrow u64 = 0
+	for i := 0; i < numberWords; i++ {
+		difference[i], borrow = bits.Sub64(a[i], b[i], borrow)
+	}
+
+	return (difference, borrow)
+}
+
+// plus returns the sum of two numbers below modulus, modulo it.
+func plus(a ref [numberWords]u64, b ref [numberWords]u64, modulus ref [numberWords]u64) [numberWords]u64 {
+	var sum [numberWords]u64
+	var carry u64 = 0
+	for i := 0; i < numberWords; i++ {
+		sum[i], carry = bits.Add64(a[i], b[i], carry)
+	}
+
+	less, borrow := subtracted(ref sum, modulus)
+	return if borrow == 1 { sum } else { less }
+}
+
+// minus returns the difference of two numbers below modulus, modulo it.
+func minus(a ref [numberWords]u64, b ref [numberWords]u64, modulus ref [numberWords]u64) [numberWords]u64 {
+	opposite, _ := subtracted(modulus, b)
+	less, borrow := subtracted(ref opposite, modulus)
+	return plus(a, ref (if borrow == 1 { opposite } else { less }), modulus)
+}
+
+// times returns the product of two numbers below modulus, modulo it, by
+// doubling and adding.
+func times(a ref [numberWords]u64, b ref [numberWords]u64, modulus ref [numberWords]u64) [numberWords]u64 {
+	var product [numberWords]u64
+	for bit := lengthOf(b) - 1; bit >= 0; bit-- {
+		product = plus(ref product, ref product, modulus)
+		if bitOf(b, bit) == 1 {
+			product = plus(ref product, a, modulus)
+		}
+	}
+
+	return product
+}
+
+// inverse returns 1 divided by a, modulo modulus, a prime, by Fermat's
+// little theorem.
+func inverse(a ref [numberWords]u64, modulus ref [numberWords]u64) [numberWords]u64 {
+	exponent, _ := subtracted(modulus, ref small(2))
+	var result = one()
+	for bit := lengthOf(ref exponent) - 1; bit >= 0; bit-- {
+		result = times(ref result, ref result, modulus)
+		if bitOf(ref exponent, bit) == 1 {
+			result = times(ref result, a, modulus)
+		}
+	}
+
+	return result
+}
+
+// powerOfTwo returns 2 to the power exponent, modulo modulus.
+func powerOfTwo(exponent int, modulus ref [numberWords]u64) [numberWords]u64 {
+	var power = one()
+	for i := 0; i < exponent; i++ {
+		power = plus(ref power, ref power, modulus)
+	}
+
+	return power
+}

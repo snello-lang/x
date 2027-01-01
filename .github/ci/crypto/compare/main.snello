@@ -20,6 +20,7 @@ import (
 	"x/crypto/blake2b"
 	"x/crypto/digest"
 	"x/crypto/ecdh"
+	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
@@ -58,7 +59,10 @@ func answer(parts ref []ref string) string {
 			hash.Write(ref bytesOf(parts[3])).Ok()
 			hexOf(ref hash.Sum())
 		},
-		name == "x25519" => agreed(parts),
+		name == "x25519" => agreed<ecdh.X25519>(parts),
+		name == "p256" => curveAnswer<ecdh.P256, ecdsa.P256>(parts),
+		name == "p384" => curveAnswer<ecdh.P384, ecdsa.P384>(parts),
+		name == "p521" => curveAnswer<ecdh.P521, ecdsa.P521>(parts),
 		name == "ed25519" => signed(parts),
 		name == "sha1" => {
 			sum := sha1.Sum(ref bytesOf(parts[2]))
@@ -120,16 +124,55 @@ func sealed<C: aead.AEAD>(parts ref []ref string) string {
 	return if cipher.OpenWithNonce(mut output, ref nonce, ref message, ref additional).IsOk() { hexOf(ref output) } else { "refused" }
 }
 
-// agreed answers a question about X25519: a public key, or a secret.
-func agreed(parts ref []ref string) string {
-	key := ecdh.ReadPrivateKey<ecdh.X25519>(ref bytesOf(parts[2])).Expect("a private key")
+// agreed answers a question about agreeing on the curve C: a public key, or
+// a secret.
+func agreed<C: ecdh.Curve>(parts ref []ref string) string {
+	key := ecdh.ReadPrivateKey<C>(ref bytesOf(parts[2])).Expect("a private key")
 	if parts[0] == "public" {
 		return hexOf(key.Public().Bytes())
 	}
 
-	return match key.Agree(ref ecdh.ReadPublicKey<ecdh.X25519>(ref bytesOf(parts[3])).Expect("a public key")) {
+	refused := "refused"
+	theirs := match ecdh.ReadPublicKey<C>(ref bytesOf(parts[3])) {
+		Ok(theirs) => theirs,
+		Err(_) => return refused.Clone(),
+	}
+
+	return match key.Agree(ref theirs) {
 		Ok(shared) => hexOf(shared.Expose()),
-		Err(_) => "refused".Clone(),
+		Err(_) => refused.Clone(),
+	}
+}
+
+// curveAnswer answers a question about one of NIST's curves, as ecdh has it
+// and as ecdsa has it.
+func curveAnswer<A: ecdh.Curve, S: ecdsa.Curve>(parts ref []ref string) string {
+	if parts[0] == "public" || parts[0] == "agree" {
+		return agreed<A>(parts)
+	}
+
+	return match parts[2] {
+		"sha256" => curveSigned<S, sha256.Hash256>(parts),
+		"sha384" => curveSigned<S, sha512.Hash384>(parts),
+		"sha512" => curveSigned<S, sha512.Hash512>(parts),
+		"sha3_256" => curveSigned<S, sha3.Hash256>(parts),
+		"sha3_384" => curveSigned<S, sha3.Hash384>(parts),
+		_ => curveSigned<S, sha3.Hash512>(parts),
+	}
+}
+
+// curveSigned answers a question about ECDSA with the hash D: a signature,
+// in DER, or whether one is right.
+func curveSigned<C: ecdsa.Curve, D: digest.Digest>(parts ref []ref string) string {
+	if parts[0] == "sign" {
+		key := ecdsa.ReadPrivateKey<C>(ref bytesOf(parts[3])).Expect("a private key")
+		return hexOf(ref key.Sign<D>(ref bytesOf(parts[4])).Expect("a signature").DER())
+	}
+
+	key := ecdsa.ReadPublicKey<C>(ref bytesOf(parts[3])).Expect("a public key")
+	return match ecdsa.ReadDER<C>(ref bytesOf(parts[5])) {
+		Ok(signature) => fmt.Sprint(key.Verify<D>(ref bytesOf(parts[4]), ref signature)),
+		Err(_) => "false".Clone(),
 	}
 }
 

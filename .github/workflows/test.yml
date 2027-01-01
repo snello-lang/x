@@ -56,8 +56,24 @@ jobs:
         run: make check
       - name: the W3C XML Conformance Test Suite, which x/xml's tests read
         run: make xml-suite
+      - name: the vectors that x/crypto's tests read
+        run: |
+          echo "CRYPTO_VECTORS=$RUNNER_TEMP/x-crypto-vectors" >> "$GITHUB_ENV"
+          CRYPTO_VECTORS="$RUNNER_TEMP/x-crypto-vectors" make crypto-vectors
       - name: make test
         run: make test
+      - name: the tests over those vectors, none skipped
+        # bash by name runs with pipefail, so snello's failure is the
+        # step's, not tee's success.
+        shell: bash
+        run: |
+          # The vectors are here, so a test that skips did not read them.
+          for package in ecdh ecdsa; do
+            snello test -v "./crypto/$package"
+          done | tee "$RUNNER_TEMP/crypto.txt"
+          if grep -- '--- SKIP' "$RUNNER_TEMP/crypto.txt"; then
+            exit 1
+          fi
       - name: make examples
         run: make examples
       - name: the tables are what their generators write

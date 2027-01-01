@@ -12,7 +12,9 @@
 //	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref received)?
 //	shared := mine.Agree(ref theirs)?
 //
-// X25519 is the curve to choose where nothing names another.
+// X25519 is the curve to choose where nothing names another. P-256, P-384
+// and P-521 are NIST's, for what has to follow it: TLS with older servers,
+// certificates, and hardware that holds keys.
 //
 // The shared secret is not a key: its bits are not uniform, and different
 // public keys can lead to the same one. Keys are derived from it with
@@ -45,8 +47,12 @@ import (
 	"io"
 )
 
-// mostBytes is the bytes of the longest key of any curve here.
-const mostBytes = 32
+// mostBytes is the bytes of the longest private key of any curve here, and
+// of the longest secret, which is as long: P-521's.
+const mostBytes = 66
+
+// mostPublicBytes is the bytes of the longest public key.
+const mostPublicBytes = 133
 
 // privateName is the text a PrivateKey prints as, and sharedName a
 // SharedSecret, whatever they hold.
@@ -64,9 +70,16 @@ enum Error impl Error, Clone {
 	KeyLength
 	// Random says that the system's generator failed, and holds its error.
 	Random(cause io.Error)
+	// InvalidPrivateKey says that the bytes are 0, or a number that is not
+	// below the order of the curve. X25519 takes any bytes.
+	InvalidPrivateKey
+	// InvalidPublicKey says that the bytes are not a point of the curve in
+	// its uncompressed form. X25519 takes any bytes.
+	InvalidPublicKey
 	// WeakPublicKey says that the public key is one of the few that lead to
 	// the same secret with every private key. No key that was generated is
-	// one: it was sent on purpose, and the connection is to be closed.
+	// one: it was sent on purpose, and the connection is to be closed. Only
+	// X25519 has such keys.
 	WeakPublicKey
 }
 
@@ -77,13 +90,15 @@ func (e ref Error) Error() string {
 	return match *e {
 		KeyLength => "ecdh: the key is not as long as the curve's".Clone(),
 		Random(cause) => "ecdh: " + cause.Error(),
+		InvalidPrivateKey => "ecdh: the private key is out of range".Clone(),
+		InvalidPublicKey => "ecdh: the public key is no point of the curve".Clone(),
 		WeakPublicKey => "ecdh: the public key makes no secret".Clone(),
 	}
 }
 
-// A Curve is a curve that keys are made on: X25519. It is a type argument
-// of every key, so a key of one curve is not accepted where another's is
-// expected. A program does not implement it.
+// A Curve is a curve that keys are made on: X25519, P256, P384 or P521. It
+// is a type argument of every key, so a key of one curve is not accepted
+// where another's is expected. A program does not implement it.
 //
 //	key := ecdh.Generate<ecdh.X25519>()? // a PrivateKey<ecdh.X25519>
 trait Curve: Send {
@@ -93,12 +108,22 @@ trait Curve: Send {
 	// PublicKeySize returns the bytes of a public key.
 	func PublicKeySize() int
 
+	// trim makes a private key of the random bytes in key, and returns
+	// whether it could: others are to be drawn when it could not.
+	func trim(key mut [mostBytes]byte) bool
+
+	// isPrivate returns whether key is a private key of the curve.
+	func isPrivate(key ref [mostBytes]byte) bool
+
+	// isPublic returns whether key is a public key of the curve.
+	func isPublic(key ref [mostPublicBytes]byte) bool
+
 	// publicOf returns the public key of a private one.
-	func publicOf(key ref [mostBytes]byte) [mostBytes]byte
+	func publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte
 
 	// agree writes the secret of a private key and a public one to shared,
 	// and returns whether the public key was not a weak one.
-	func agree(key ref [mostBytes]byte, theirs ref [mostBytes]byte, shared mut [mostBytes]byte) subtle.Choice
+	func agree(key ref [mostBytes]byte, theirs ref [mostPublicBytes]byte, shared mut [mostBytes]byte) subtle.Choice
 }
 
 // A PrivateKey is a private key on the curve C, with its public key. It
@@ -156,10 +181,12 @@ func (k ref PrivateKey<C>) Format(state mut fmt.State, verb rune) {
 //	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref received)?
 //	fmt.Println(theirs == *mine.Public()) // false
 struct PublicKey<C: Curve> impl Copy, Clone, Eq, fmt.Stringer {
-	bytes [mostBytes]byte
+	bytes [mostPublicBytes]byte
 }
 
-// Bytes lends the key's bytes, in the encoding of the curve's standard.
+// Bytes lends the key's bytes, in the encoding of the curve's standard: 32
+// bytes of X25519, and of NIST's curves the uncompressed form of SEC 1
+// section 2.3.3, the byte 4 and both of the point's numbers.
 //
 //	fmt.Println(len(key.Public().Bytes())) // 32
 func (k ref PublicKey<C>) Bytes() ref []byte {
@@ -212,12 +239,16 @@ func (s ref SharedSecret<C>) Format(state mut fmt.State, verb rune) {
 //	key := ecdh.Generate<ecdh.X25519>()?
 func Generate<C: Curve>() Result<PrivateKey<C>, Error> {
 	key := secret.New<byte, mostBytes>()
-	rand.Read(mut key.ExposeMut()[:C.KeySize()])?
-	return Ok(newPrivateKey<C>(key))
+	for {
+		rand.Read(mut key.ExposeMut()[:C.KeySize()])?
+		if C.trim(key.ExposeMut()) {
+			return Ok(newPrivateKey<C>(key))
+		}
+	}
 }
 
 // ReadPrivateKey returns the private key that bytes hold, as Expose lent
-// them, or KeyLength.
+// them, or KeyLength or InvalidPrivateKey.
 //
 //	key := ecdh.ReadPrivateKey<ecdh.X25519>(ref stored)?
 func ReadPrivateKey<C: Curve>(bytes ref []byte) Result<PrivateKey<C>, Error> {
@@ -227,11 +258,17 @@ func ReadPrivateKey<C: Curve>(bytes ref []byte) Result<PrivateKey<C>, Error> {
 
 	key := secret.New<byte, mostBytes>()
 	(mut key.ExposeMut()[:]).Copy(bytes)
+	if !C.isPrivate(key.Expose()) {
+		return Err(InvalidPrivateKey)
+	}
+
 	return Ok(newPrivateKey<C>(key))
 }
 
 // ReadPublicKey returns the public key that bytes hold, as the other side
-// sent them, or KeyLength.
+// sent them, or KeyLength or InvalidPublicKey. Of NIST's curves it makes
+// the whole check of SP 800-56A section 5.6.2.3.3: the point is on the
+// curve, and no secret is ever made with one that is not.
 //
 //	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref received)?
 func ReadPublicKey<C: Curve>(bytes ref []byte) Result<PublicKey<C>, Error> {
@@ -239,8 +276,12 @@ func ReadPublicKey<C: Curve>(bytes ref []byte) Result<PublicKey<C>, Error> {
 		return Err(KeyLength)
 	}
 
-	var key [mostBytes]byte
+	var key [mostPublicBytes]byte
 	(mut key[:]).Copy(bytes)
+	if !C.isPublic(ref key) {
+		return Err(InvalidPublicKey)
+	}
+
 	return Ok(PublicKey<C>{bytes: key})
 }
 

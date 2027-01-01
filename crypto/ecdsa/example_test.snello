@@ -1,0 +1,27 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import (
+	"fmt"
+
+	"crypto/sha256"
+)
+
+// The holder of a key signs a message, and sends the signature and the
+// public key; the other side, which has known the key before, verifies it.
+func ExamplePrivateKey() {
+	key := Generate<P256>() ?? return
+	message := "pay 10 to Ada".Bytes()
+	sent := (key.Sign<sha256.Hash256>(message) ?? return).DER()
+
+	known := ReadPublicKey<P256>(key.Public().Bytes()) ?? return
+	received := ReadDER<P256>(ref sent) ?? return
+	fmt.Println(known.Verify<sha256.Hash256>(message, ref received))
+	fmt.Println(known.Verify<sha256.Hash256>("pay 90 to Ada".Bytes(), ref received))
+	// Output:
+	// true
+	// false
+}

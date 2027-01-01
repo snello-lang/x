@@ -19,11 +19,13 @@ import (
 	"x/crypto/blake2b"
 	"x/crypto/digest"
 	"x/crypto/ecdh"
+	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/edwards25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
 	"x/crypto/md5"
+	"x/crypto/nistec"
 	"x/crypto/pbkdf2"
 	"x/crypto/sha1"
 	"x/crypto/sha256"
@@ -50,6 +52,21 @@ func main() {
 		os.Args[1] == "sign" => sign(),
 		os.Args[1] == "x25519" => x25519(),
 		os.Args[1] == "agree" => shareSecret(),
+		os.Args[1] == "scalars" => {
+			scalars<nistec.P256>()
+			scalars<nistec.P384>()
+			scalars<nistec.P521>()
+		},
+		os.Args[1] == "points" => {
+			points<nistec.P256>()
+			points<nistec.P384>()
+			points<nistec.P521>()
+		},
+		os.Args[1] == "ecdsa" => {
+			signCurve<ecdsa.P256, sha256.Hash256>()
+			signCurve<ecdsa.P384, sha512.Hash384>()
+			signCurve<ecdsa.P521, sha512.Hash512>()
+		},
 		os.Args[1] == "seal" => {
 			seal<aead.ChaCha20Poly1305>()
 			seal<aead.AES128GCM>()
@@ -167,6 +184,56 @@ func shareSecret() {
 	tell(mine.Public().Bytes())
 	theirs := ecdh.ReadPublicKey<ecdh.X25519>(ref hidden(32)).Expect("a key")
 	tell(mine.Agree(ref theirs).Expect("a secret").Expose())
+}
+
+// scalars runs the arithmetic modulo a curve's order on secret numbers,
+// which asks nothing of them.
+func scalars<C: nistec.Curve>() {
+	a, b := secretScalar<C>(3), secretScalar<C>(5)
+	tellScalar(ref a.Times(ref b).Plus(ref a))
+	tellScalar(ref a.Inverted())
+}
+
+// points multiplies the base point of a curve by a secret number, and a
+// secret point by another. Writing a point asks whether it is the neutral
+// one, and that is all that is asked.
+func points<C: nistec.Curve>() {
+	a, b := secretScalar<C>(3), secretScalar<C>(5)
+	point := nistec.MultiplyBase(ref a)
+	bytes, x := make([]byte, nistec.PointSize<C>()), make([]byte, C.FieldSize())
+	point.Write(mut bytes)
+	tell(ref bytes)
+	point.Multiply(ref b).WriteX(mut x)
+	tell(ref x)
+}
+
+// signCurve makes a key of a curve and signs a message with ECDSA. What is
+// asked of the secrets is whether the key and the number used once are in
+// range, and whether what was made with them is 0.
+func signCurve<C: ecdsa.Curve, D: digest.Digest>() {
+	bytes := hidden(C.KeySize())
+	bytes[0] = 0 // which puts it below the order
+	key := ecdsa.ReadPrivateKey<C>(ref bytes).Expect("a key")
+	tell(key.Public().Bytes())
+	tell(ref key.Sign<D>(ref hidden(100)).Expect("a signature").Bytes())
+}
+
+// secretScalar returns a secret number modulo a curve's order, which
+// depends on turn.
+func secretScalar<C: nistec.Curve>(turn byte) nistec.Scalar<C> {
+	bytes := hidden(C.FieldSize())
+	for i := 0; i < len(bytes); i++ {
+		bytes[i] ^= turn
+	}
+
+	return nistec.ReduceScalar<C>(ref bytes)
+}
+
+// tellScalar prints a number made of a scalar.
+func tellScalar<C: nistec.Curve>(scalar ref nistec.Scalar<C>) {
+	bytes := make([]byte, C.FieldSize())
+	scalar.Write(mut bytes)
+	tell(ref bytes)
 }
 
 // seal seals messages of every length with C.

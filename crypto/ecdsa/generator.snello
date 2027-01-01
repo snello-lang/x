@@ -1,0 +1,100 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import (
+	"crypto/secret"
+
+	"crypto/digest"
+	"crypto/hmac"
+)
+
+// A generator gives the numbers that signatures are made with: HMAC_DRBG of
+// SP 800-90A section 10.1.2, set up from a key and a hash as RFC 6979
+// section 3.2 sets it up. It is wiped as it is dropped.
+struct generator<D: digest.Digest> impl Drop {
+	key   []byte // the RFC's K
+	value []byte // its V
+	drawn []byte // what next last returned, its T
+}
+
+// Drop wipes the generator.
+func (g mut generator<D>) Drop() {
+	secret.Zeroize(mut g.key)
+	secret.Zeroize(mut g.value)
+	secret.Zeroize(mut g.drawn)
+}
+
+// next returns size bytes that no other call returned: the RFC's step h.
+func (g mut generator<D>) next(size int) ref []byte {
+	if len(g.drawn) > 0 {
+		// The last number was of no use: the end of step h.3.
+		g.stir(0, ref []ref []byte{})
+	}
+
+	secret.Zeroize(mut g.drawn)
+	g.drawn.Truncate(0)
+	for len(g.drawn) < size {
+		g.step()
+		g.drawn.Extend(ref g.value)
+	}
+
+	return g.drawn[:size]
+}
+
+// stir makes the key anew from it, the value, a byte and parts, and then
+// the value: steps d and e, and f and g.
+func (g mut generator<D>) stir(turn byte, parts ref []ref []byte) {
+	code := hmac.New<D>(ref g.key)
+	code.Write(ref g.value).Ok()
+	code.Write(ref []byte{turn}).Ok()
+	for _, part := range parts {
+		code.Write(part).Ok()
+	}
+
+	g.key.Truncate(0)
+	code.Finish(mut g.key)
+	g.step()
+}
+
+// step makes the value anew from it.
+func (g mut generator<D>) step() {
+	code := hmac.New<D>(ref g.key)
+	code.Write(ref g.value).Ok()
+	g.value.Truncate(0)
+	code.Finish(mut g.value)
+}
+
+// newGenerator returns the generator for a private key and the hash of a
+// message, both as long as the curve's numbers, the hash modulo the order.
+// With no fresh bytes it is RFC 6979's own, whose numbers are the same each
+// time. With some, as many as the key has, they go before the key, and it
+// and they are each filled with zeros to the end of a block of the hash:
+// section 4 of draft-irtf-cfrg-det-sigs-with-noise.
+func newGenerator<D: digest.Digest>(key ref []byte, hash ref []byte, fresh ref []byte) generator<D> {
+	size, block := D.Size(), D.BlockSize()
+	var g = generator<D>{key: make([]byte, size), value: make([]byte, size), drawn: make([]byte, 0, size+len(key))}
+	for i := 0; i < size; i++ {
+		g.value[i] = 1
+	}
+
+	zeros := make([]byte, block)
+	var afterFresh, afterKey = 0, 0
+	if len(fresh) > 0 {
+		afterFresh = toBlock(size+1+len(fresh), block)
+		afterKey = toBlock(len(key), block)
+	}
+
+	parts := []ref []byte{fresh, zeros[:afterFresh], key, zeros[:afterKey], hash}
+	g.stir(0, ref parts)
+	g.stir(1, ref parts)
+	return g
+}
+
+// toBlock returns how many bytes there are from length to the next multiple
+// of block.
+func toBlock(length int, block int) int {
+	return (block - length%block) % block
+}

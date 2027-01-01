@@ -86,5 +86,7 @@ func TestPrinted() {
 // Each failure says what is wrong.
 func TestErrors() {
 	expect.EqualText(ref KeyLength.Error(), "ecdh: the key is not as long as the curve's")
+	expect.EqualText(ref InvalidPrivateKey.Error(), "ecdh: the private key is out of range")
+	expect.EqualText(ref InvalidPublicKey.Error(), "ecdh: the public key is no point of the curve")
 	expect.EqualText(ref WeakPublicKey.Error(), "ecdh: the public key makes no secret")
 }

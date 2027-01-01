@@ -1,0 +1,275 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdh
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"expect"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
+
+// vectorsVariable names the directory that make crypto-vectors fetches
+// Wycheproof's and NIST's files into.
+const vectorsVariable = "CRYPTO_VECTORS"
+
+// How many cases Wycheproof's file of each curve has, and NIST's files
+// have of keys made and of keys checked.
+const p256Cases = 355
+const p384Cases = 790
+const p521Cases = 661
+const keyGenCases = 18
+const keyVerCases = 9
+
+// A nistFile is a file of NIST's ACVP.
+struct nistFile impl Reflect {
+	testGroups []nistGroup
+}
+
+// A nistGroup is its cases of one curve.
+struct nistGroup impl Reflect {
+	curve string
+	tests []nistCase
+}
+
+// A nistCase is a key pair, in hexadecimal. testPassed says whether the
+// public key is right, in the file of keys to check alone.
+struct nistCase impl Reflect {
+	tcId       int
+	testPassed bool?
+	d          string
+	qx         string
+	qy         string
+}
+
+// Each curve's first case of Wycheproof's gives its secret.
+func TestNISTVectors() {
+	expectSecret<P256>("0612465c89a023ab17855b0a6bcebfd3febb53aef84138647b5352e02c10c346", "0462d5bd3372af75fe85a040715d0f502428e07046868b0bfdfa61d731afe44f26ac333a93a9e70a81cd5a95b5bf8d13990eb741c8c38872b4a07d275a014e30cf", "53020d908b0219328b658b525f26780e3ae12bcd952bb25a93bc0895e1714285")
+	expectSecret<P384>("766e61425b2da9f846c09fc3564b93a6f8603b7392c785165bf20da948c49fd1fb1dee4edd64356b9f21c588b75dfd81", "04790a6e059ef9a5940163183d4a7809135d29791643fc43a2f17ee8bf677ab84f791b64a6be15969ffa012dd9185d8796d9b954baa8a75e82df711b3b56eadff6b0f668c3b26b4b1aeb308a1fcc1c680d329a6705025f1c98a0b5e5bfcb163caa", "6461defb95d996b24296f5a1832b34db05ed031114fbe7d98d098f93859866e4de1e229da71fef0c77fe49b249190135")
+	expectSecret<P521>("01939982b529596ce77a94bc6efd03e92c21a849eb4f87b8f619d506efc9bb22e7c61640c90d598f795b64566dc6df43992ae34a1341d458574440a7371f611c7dcd", "040064da3e94733db536a74a0d8a5cb2265a31c54a1da6529a198377fbd38575d9d79769ca2bdf2d4c972642926d444891a652e7f492337251adf1613cf3077999b5ce00e04ad19cf9fd4722b0c824c069f70c3c0e7ebc5288940dfa92422152ae4a4f79183ced375afb54db1409ddf338b85bb6dbfc5950163346bb63a90a70c5aba098f7", "01f1e410f2c6262bce6879a3f46dfb7dd11d30eeee9ab49852102e1892201dd10f27266c2cf7cbccc7f6885099043dad80ff57f0df96acf283fb090de53df95f7d87")
+}
+
+// Two new keys agree, and one read from its bytes again is the same.
+func TestNISTGenerate() {
+	expectPair<P256>()
+	expectPair<P384>()
+	expectPair<P521>()
+}
+
+// A private key is from 1 to the order less 1, and as long as the curve's.
+func TestNISTPrivateKey() {
+	expectRange<P256>("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+	expectRange<P384>("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+	expectRange<P521>("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")
+}
+
+// A public key is a point of the curve, in the uncompressed form alone.
+func TestNISTPublicKey() {
+	expectPoint<P256>()
+	expectPoint<P384>()
+	expectPoint<P521>()
+}
+
+// Random bytes are a key when they are in range, and P-521's keep the 521
+// bits that its order has.
+func TestTrim() {
+	var key [mostBytes]byte
+	expect.False(P256.trim(mut key))
+	expect.False(P521.trim(mut key))
+	for i := 0; i < mostBytes; i++ {
+		key[i] = 0xff
+	}
+
+	expect.False(P256.trim(mut key))
+	expect.False(P521.trim(mut key))
+	key[0] = 0x80 // its first bit is the highest of the 521
+	expect.True(P521.trim(mut key))
+	expect.Equal(key[0], byte(1))
+	expect.True(P521.isPrivate(ref key))
+}
+
+// Every case of Wycheproof's gives its secret, or its public key is
+// refused: those off the curve, those in the compressed form and the empty
+// one.
+func TestNISTWycheproof() {
+	directory := vectors() ?? return
+	expect.Equal(runSuite<P256>(ref (directory + "/wycheproof/ecdh_secp256r1_ecpoint_test.json")), p256Cases)
+	expect.Equal(runSuite<P384>(ref (directory + "/wycheproof/ecdh_secp384r1_ecpoint_test.json")), p384Cases)
+	expect.Equal(runSuite<P521>(ref (directory + "/wycheproof/ecdh_secp521r1_ecpoint_test.json")), p521Cases)
+}
+
+// Every private key of NIST's has its public key, and every public key is
+// taken or refused as NIST's file says.
+func TestACVP() {
+	directory := vectors() ?? return
+	var made, checked = 0, 0
+	for _, group := range ref readNIST(ref (directory + "/acvp/ECDSA-KeyGen-FIPS186-5.json")).testGroups {
+		for _, each := range ref group.tests {
+			made += match group.curve {
+				"P-256" => expectMade<P256>(each),
+				"P-384" => expectMade<P384>(each),
+				"P-521" => expectMade<P521>(each),
+				_ => 0,
+			}
+		}
+	}
+
+	for _, group := range ref readNIST(ref (directory + "/acvp/ECDSA-KeyVer-FIPS186-5.json")).testGroups {
+		for _, each := range ref group.tests {
+			checked += match group.curve {
+				"P-256" => expectChecked<P256>(each),
+				"P-384" => expectChecked<P384>(each),
+				"P-521" => expectChecked<P521>(each),
+				_ => 0,
+			}
+		}
+	}
+
+	expect.Equal(made, keyGenCases)
+	expect.Equal(checked, keyVerCases)
+}
+
+// vectors returns the directory of the files, or skips the test.
+func vectors() string? {
+	directory := os.LookupEnv(vectorsVariable) ?? ""
+	if len(directory) == 0 {
+		testing.Skip("the vectors are not here: make crypto-vectors fetches them, and make test reads them")
+		return None
+	}
+
+	return Some(directory)
+}
+
+// readNIST reads a file of NIST's.
+func readNIST(path ref string) nistFile {
+	return json.Unmarshal<nistFile>(ref os.ReadToString(path).Expect("NIST's file")).Expect("a file of cases")
+}
+
+// runSuite runs the cases of a file of Wycheproof's, and returns how many
+// there are.
+func runSuite<C: Curve>(path ref string) int {
+	file := json.Unmarshal<suite>(ref os.ReadToString(path).Expect("Wycheproof's file")).Expect("a suite")
+	var ran = 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			key := ReadPrivateKey<C>(ref sized<C>(ref example.private)).Expect("a key")
+			got := match ReadPublicKey<C>(ref fromHex(ref example.public)) {
+				Ok(theirs) => hex.EncodeToString(key.Agree(ref theirs).Expect("a secret").Expose()),
+				Err(_) => "refused",
+			}
+
+			// What is not valid has a public key that is refused.
+			want := if example.result == "valid" { example.shared.Clone() } else { "refused" }
+			if got != want {
+				expect.Fail(ref fmt.Sprintf("%s: case %d: %s and not %s", path, example.tcId, got, want))
+			}
+		}
+	}
+
+	return ran
+}
+
+// expectMade checks the public key of a private one, and returns 1.
+func expectMade<C: Curve>(each ref nistCase) int {
+	key := ReadPrivateKey<C>(ref sized<C>(ref each.d)).Expect("a key")
+	expect.EqualText(ref key.Public().String(), ref strings.ToLower(ref ("04" + each.qx + each.qy)))
+	return 1
+}
+
+// expectChecked checks whether a public key is taken, and returns 1.
+func expectChecked<C: Curve>(each ref nistCase) int {
+	isTaken := ReadPublicKey<C>(ref fromHex(ref ("04" + each.qx + each.qy))).IsOk()
+	if isTaken != (each.testPassed ?? true) {
+		expect.Fail(ref fmt.Sprintf("case %d: taken is %v", each.tcId, isTaken))
+	}
+
+	return 1
+}
+
+// expectSecret checks what a private key and a public one make.
+func expectSecret<C: Curve>(key ref string, point ref string, want ref string) {
+	theirs := ReadPublicKey<C>(ref fromHex(point)).Expect("a public key")
+	shared := ReadPrivateKey<C>(ref fromHex(key)).Expect("a private key").Agree(ref theirs).Expect("a secret")
+	expect.EqualText(ref hex.EncodeToString(shared.Expose()), want)
+}
+
+// expectPair checks a new pair of keys of a curve.
+func expectPair<C: Curve>() {
+	mine, theirs := Generate<C>().Expect("a key"), Generate<C>().Expect("a key")
+	expect.True(*mine.Public() != *theirs.Public())
+	expect.Equal(len(mine.Expose()), C.KeySize())
+	expect.Equal(len(mine.Public().Bytes()), C.PublicKeySize())
+	read := ReadPublicKey<C>(theirs.Public().Bytes()).Expect("a public key")
+	shared := mine.Agree(ref read).Expect("a secret")
+	expect.Equal(len(shared.Expose()), C.KeySize())
+	expect.EqualSlice(shared.Expose(), theirs.Agree(mine.Public()).Expect("a secret").Expose())
+	again := ReadPrivateKey<C>(mine.Expose()).Expect("a key")
+	expect.True(*again.Public() == *mine.Public())
+}
+
+// expectRange checks which numbers about an order are private keys.
+func expectRange<C: Curve>(orderText ref string) {
+	bytes := fromHex(orderText)
+	expect.True(isInvalidPrivate(ref ReadPrivateKey<C>(ref bytes)))
+	bytes[len(bytes)-1]-- // the orders are odd
+	expect.True(ReadPrivateKey<C>(ref bytes).IsOk())
+	bytes[len(bytes)-1] += 2
+	expect.True(isInvalidPrivate(ref ReadPrivateKey<C>(ref bytes)))
+	zero := make([]byte, C.KeySize())
+	expect.True(isInvalidPrivate(ref ReadPrivateKey<C>(ref zero)))
+	zero[len(zero)-1] = 1
+	expect.True(ReadPrivateKey<C>(ref zero).IsOk())
+	expect.True(match ReadPrivateKey<C>(zero[1:]) {
+		Err(KeyLength) => true,
+		_ => false,
+	})
+}
+
+// expectPoint checks what is taken as a public key of a curve.
+func expectPoint<C: Curve>() {
+	bytes := Generate<C>().Expect("a key").Public().Bytes().Clone()
+	expect.True(ReadPublicKey<C>(ref bytes).IsOk())
+	expect.True(match ReadPublicKey<C>(bytes[1:]) {
+		Err(KeyLength) => true,
+		_ => false,
+	})
+
+	// One bit changed, in the form, in x or in y.
+	for _, at := range [3]int{0, C.KeySize(), len(bytes) - 1} {
+		bytes[at] ^= 1
+		expect.True(match ReadPublicKey<C>(ref bytes) {
+			Err(InvalidPublicKey) => true,
+			_ => false,
+		})
+
+		bytes[at] ^= 1
+	}
+}
+
+// isInvalidPrivate returns whether a key was refused for its range.
+func isInvalidPrivate<C: Curve>(key ref Result<PrivateKey<C>, Error>) bool {
+	return match *key {
+		Err(InvalidPrivateKey) => true,
+		_ => false,
+	}
+}
+
+// sized returns the bytes of a number in hexadecimal, as many as a private
+// key of the curve has: Wycheproof writes a 0 before some and leaves those
+// of others out.
+func sized<C: Curve>(text ref string) []byte {
+	number, size := fromHex(text), C.KeySize()
+	if len(number) >= size {
+		return number[len(number)-size:].Clone()
+	}
+
+	bytes := make([]byte, size)
+	(mut bytes[size-len(number):]).Copy(ref number)
+	return bytes
+}

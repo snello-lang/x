@@ -35,25 +35,54 @@ func X25519.PublicKeySize() int {
 	return x25519Bytes
 }
 
+// trim returns true: any 32 bytes are a private key.
+func X25519.trim(key mut [mostBytes]byte) bool {
+	return true
+}
+
+// isPrivate returns true.
+func X25519.isPrivate(key ref [mostBytes]byte) bool {
+	return true
+}
+
+// isPublic returns true. The few keys that make no secret are told by
+// agree.
+func X25519.isPublic(key ref [mostPublicBytes]byte) bool {
+	return true
+}
+
 // publicOf returns the base point multiplied by the key. It uses the
 // table of the base point's multiples, which gives what the ladder gives
 // and costs less.
-func X25519.publicOf(key ref [mostBytes]byte) [mostBytes]byte {
-	var scalar = *key
-	edwards25519.Clamp(mut scalar)
-	public := edwards25519.MultiplyBase(ref scalar).U()
+func X25519.publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	var scalar = clamped(key)
+	point := edwards25519.MultiplyBase(ref scalar).U()
 	secret.Zeroize(mut scalar[:])
+	var public [mostPublicBytes]byte
+	(mut public[:]).Copy(ref point[:])
 	return public
 }
 
 // agree writes the product of the key and the other side's public key to
 // shared, and returns whether it is not 0: the check that RFC 7748
 // section 6.1 allows and RFC 8446 section 7.4.2 requires.
-func X25519.agree(key ref [mostBytes]byte, theirs ref [mostBytes]byte, shared mut [mostBytes]byte) subtle.Choice {
-	var scalar = *key
-	edwards25519.Clamp(mut scalar)
-	edwards25519.X25519(ref scalar, theirs, shared)
+func X25519.agree(key ref [mostBytes]byte, theirs ref [mostPublicBytes]byte, shared mut [mostBytes]byte) subtle.Choice {
+	var scalar = clamped(key)
+	var point, product, zero [x25519Bytes]byte
+	(mut point[:]).Copy(theirs[:x25519Bytes])
+	edwards25519.X25519(ref scalar, ref point, mut product)
+	(mut shared[:]).Copy(ref product[:])
+	isSecret := subtle.EqualBytes(ref product[:], ref zero[:]).Not()
 	secret.Zeroize(mut scalar[:])
-	var zero [mostBytes]byte
-	return subtle.EqualBytes(ref shared[:], ref zero[:]).Not()
+	secret.Zeroize(mut product[:])
+	return isSecret
+}
+
+// clamped returns the scalar of a private key, which is the caller's to
+// wipe.
+func clamped(key ref [mostBytes]byte) [x25519Bytes]byte {
+	var scalar [x25519Bytes]byte
+	(mut scalar[:]).Copy(key[:x25519Bytes])
+	edwards25519.Clamp(mut scalar)
+	return scalar
 }

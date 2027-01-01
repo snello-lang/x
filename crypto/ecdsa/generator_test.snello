@@ -1,0 +1,91 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import (
+	"expect"
+
+	"crypto/digest"
+	"crypto/sha256"
+	"crypto/sha512"
+)
+
+// The private keys of RFC 6979 appendix A.2.5, A.2.6 and A.2.7.
+const p256Key = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
+const p384Key = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+const p521Key = "00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b83538"
+
+// Without fresh bytes a signature is what RFC 6979 appendix A.2 has for each
+// curve and hash.
+func TestDeterministic() {
+	expectSigned<P256, sha256.Hash256>(p256Key, "sample", ref []byte{}, "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+	expectSigned<P256, sha512.Hash384>(p256Key, "sample", ref []byte{}, "0eafea039b20e9b42309fb1d89e213057cbf973dc0cfc8f129edddc800ef77194861f0491e6998b9455193e34e7b0d284ddd7149a74b95b9261f13abde940954")
+	expectSigned<P256, sha512.Hash512>(p256Key, "sample", ref []byte{}, "8496a60b5e9b47c825488827e0495b0e3fa109ec4568fd3f8d1097678eb97f002362ab1adbe2b8adf9cb9edab740ea6049c028114f2460f96554f61fae3302fe")
+	expectSigned<P256, sha256.Hash256>(p256Key, "test", ref []byte{}, "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+	expectSigned<P256, sha512.Hash384>(p256Key, "test", ref []byte{}, "83910e8b48bb0c74244ebdf7f07a1c5413d61472bd941ef3920e623fbccebeb68ddbec54cf8cd5874883841d712142a56a8d0f218f5003cb0296b6b509619f2c")
+	expectSigned<P256, sha512.Hash512>(p256Key, "test", ref []byte{}, "461d93f31b6540894788fd206c07cfa0cc35f46fa3c91816fff1040ad1581a0439af9f15de0db8d97e72719c74820d304ce5226e32dedae67519e840d1194e55")
+	expectSigned<P384, sha256.Hash256>(p384Key, "sample", ref []byte{}, "21b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cdf3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0")
+	expectSigned<P384, sha512.Hash384>(p384Key, "sample", ref []byte{}, "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
+	expectSigned<P384, sha512.Hash512>(p384Key, "sample", ref []byte{}, "ed0959d5880ab2d869ae7f6c2915c6d60f96507f9cb3e047c0046861da4a799cfe30f35cc900056d7c99cd7882433709512c8cceee3890a84058ce1e22dbc2198f42323ce8aca9135329f03c068e5112dc7cc3ef3446defceb01a45c2667fdd5")
+	expectSigned<P384, sha256.Hash256>(p384Key, "test", ref []byte{}, "6d6defac9ab64dabafe36c6bf510352a4cc27001263638e5b16d9bb51d451559f918eedaf2293be5b475cc8f0188636b2d46f3becbcc523d5f1a1256bf0c9b024d879ba9e838144c8ba6baeb4b53b47d51ab373f9845c0514eefb14024787265")
+	expectSigned<P384, sha512.Hash384>(p384Key, "test", ref []byte{}, "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023dbddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5")
+	expectSigned<P384, sha512.Hash512>(p384Key, "test", ref []byte{}, "a0d5d090c9980faf3c2ce57b7ae951d31977dd11c775d314af55f76c676447d06fb6495cd21b4b6e340fc236584fb277976984e59b4c77b0e8e4460dca3d9f20e07b9bb1f63beefaf576f6b2e8b224634a2092cd3792e0159ad9cee37659c736")
+	expectSigned<P521, sha256.Hash256>(p521Key, "sample", ref []byte{}, "01511bb4d675114fe266fc4372b87682baecc01d3cc62cf2303c92b3526012659d16876e25c7c1e57648f23b73564d67f61c6f14d527d54972810421e7d87589e1a7004a171143a83163d6df460aaf61522695f207a58b95c0644d87e52aa1a347916e4f7a72930b1bc06dbe22ce3f58264afd23704cbb63b29b931f7de6c9d949a7ecfc")
+	expectSigned<P521, sha512.Hash384>(p521Key, "sample", ref []byte{}, "01ea842a0e17d2de4f92c15315c63ddf72685c18195c2bb95e572b9c5136ca4b4b576ad712a52be9730627d16054ba40cc0b8d3ff035b12ae75168397f5d50c6745101f21a3cee066e1961025fb048bd5fe2b7924d0cd797babe0a83b66f1e35eeaf5fde143fa85dc394a7dee766523393784484bdf3e00114a1c857cde1aa203db65d61")
+	expectSigned<P521, sha512.Hash512>(p521Key, "sample", ref []byte{}, "00c328fafcbd79dd77850370c46325d987cb525569fb63c5d3bc53950e6d4c5f174e25a1ee9017b5d450606add152b534931d7d4e8455cc91f9b15bf05ec36e377fa00617cce7cf5064806c467f678d3b4080d6f1cc50af26ca209417308281b68af282623eaa63e5b5c0723d8b8c37ff0777b1a20f8ccb1dccc43997f1ee0e44da4a67a")
+	expectSigned<P521, sha256.Hash256>(p521Key, "test", ref []byte{}, "000e871c4a14f993c6c7369501900c4bc1e9c7b0b4ba44e04868b30b41d8071042eb28c4c250411d0ce08cd197e4188ea4876f279f90b3d8d74a3c76e6f1e4656aa800cd52dbaa33b063c3a6cd8058a1fb0a46a4754b034fcc644766ca14da8ca5ca9fde00e88c1ad60ccba759025299079d7a427ec3cc5b619bfbc828e7769bcd694e86")
+	expectSigned<P521, sha512.Hash384>(p521Key, "test", ref []byte{}, "014bee21a18b6d8b3c93fab08d43e739707953244fdbe924fa926d76669e7ac8c89df62ed8975c2d8397a65a49dcc09f6b0ac62272741924d479354d74ff6075578c0133330865c067a0eaf72362a65e2d7bc4e461e8c8995c3b6226a21bd1aa78f0ed94fe536a0dca35534f0cd1510c41525d163fe9d74d134881e35141ed5e8e95b979")
+	expectSigned<P521, sha512.Hash512>(p521Key, "test", ref []byte{}, "013e99020abf5cee7525d16b69b229652ab6bdf2affcaef38773b4b7d08725f10cdb93482fdcc54edcee91eca4166b2a7c6265ef0ce2bd7051b7cef945babd47ee6d01fbd0013c674aa79cb39849527916ce301c66ea7ce8b80682786ad60f98f7e78a19ca69eff5c57400e3b3a0ad66ce0978214d13baf4e9ac60752f7b155e2de4dce3")
+}
+
+// With fresh bytes, here 1, 2 and on, it is what another program makes by
+// the draft's section 4: for hashes whose blocks the key fits in and does
+// not.
+func TestHedged() {
+	expectSigned<P256, sha256.Hash256>(p256Key, "sample", ref counted(32), "8f921763c1baa901677fce6df8f6459a7e4d16d80ebd445ef9777c2f1e0517a481d38968695b0309dfe50026d2456411d823e07e22e536d67236d5d5d08444dd")
+	expectSigned<P256, sha512.Hash512>(p256Key, "sample", ref counted(32), "b48b458afe66b2257526c347ab6645607cd07ab5e8f66a7f56c9e32f4333f6a62d0e0a1b03b13ca2cc46f423e7fd0c871408f19a7c8b4f2bcd58932d0c9911a1")
+	expectSigned<P384, sha512.Hash384>(p384Key, "sample", ref counted(48), "5ba4031e9f055551e5a3857b61f2d425f9a0d5356ef2c5fdc01c0d77a0e2daed5a96988dd6ee3c94187e59c7c4a16b86b756a0b1e1b1c6c38818fafb24b1f276b55cb0ac8ca9379a08bcbc00389dbcdf075f2340889a176dc5c96df01b2e7e98")
+	expectSigned<P521, sha512.Hash512>(p521Key, "sample", ref counted(66), "00ed4b57099599d0a089f753d8d458b22f8e7f96a57bf217c0cea1ec0d15b6d9f3bca895577b62e0488ccd3c84b1c1cd8bbba4ba42aae883800ac23a29e88f3ac7a601289aeaf1b83b2279705ba09dbd82de45403d0ad08733004a1e41deeb8603636923a995423bb43a6408002668dc9320e1590c9b6e974f2633d27c7ba03f9ef42d98")
+	expectSigned<P521, sha256.Hash256>(p521Key, "sample", ref counted(66), "00ce6cdc67f1c02b4c875aead644773fbeef1fbdc6574285e593ca14c5ea7d065528d23599fe8d61d70fc4c4c77a82fb0e88590b401e83196e082005a966ab526fb800f5dc6f939dca3de8b0517420b2ce14bbdf0f4497a904830edb4fafdc2a82a908f9e2311aed496ca2c6548b20be753190c46efd62adf86a864e1e9fe6347d7723cc")
+}
+
+// Each number a generator gives is another, and the same again from the
+// same start. Both are what another program makes of HMAC by the RFC's
+// steps.
+func TestNext() {
+	first, second := newGenerator<sha256.Hash256>(ref counted(66), ref counted(66), ref []byte{}), newGenerator<sha256.Hash256>(ref counted(66), ref counted(66), ref []byte{})
+	one := first.next(66).Clone()
+	two := first.next(66).Clone()
+	expectText(ref one, "a79e03763375b907ff5055ea1924f479528dadec890298780fa660492768f92099d81c2c1d2355be2d9539197f7b1358195389c92b999295a8aaf565e8e5c2833d90")
+	expectText(ref two, "3c1c95621edb3f5ff3fefc64b90574791d08100ff011cc634070b3912642da635e6e8aeb4dd869a2a7d55fb8fef96435ed3872f0dd305625878a432305ef0f5b069f")
+	expect.EqualSlice(second.next(66), ref one)
+	expect.EqualSlice(second.next(66), ref two)
+}
+
+// Zeros go to the next multiple of a block, and none when it is there.
+func TestToBlock() {
+	expect.Equal(toBlock(65, 64), 63)
+	expect.Equal(toBlock(64, 64), 0)
+	expect.Equal(toBlock(1, 64), 63)
+}
+
+// expectSigned checks the signature of a message, in the form of Bytes, and
+// that it is right.
+func expectSigned<C: Curve, D: digest.Digest>(keyText ref string, message ref string, fresh ref []byte, want ref string) {
+	key := ReadPrivateKey<C>(ref fromHex(keyText)).Expect("a key")
+	signature := key.signed<D>(ref hashOf<D>(message.Bytes()), fresh)
+	expectText(ref signature.Bytes(), want)
+	expect.True(key.Public().Verify<D>(message.Bytes(), ref signature))
+}
+
+// counted returns the bytes 1, 2 and on to size.
+func counted(size int) []byte {
+	bytes := make([]byte, size)
+	for i := 0; i < size; i++ {
+		bytes[i] = byte(i + 1)
+	}
+
+	return bytes
+}

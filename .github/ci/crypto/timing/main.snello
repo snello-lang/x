@@ -23,7 +23,9 @@ import (
 
 	"x/crypto/aead"
 	"x/crypto/blake2b"
+	"x/crypto/digest"
 	"x/crypto/ecdh"
+	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
@@ -57,6 +59,7 @@ func main() {
 	measurements := if len(os.Args) > 1 { strconv.Atoi(ref os.Args[1]).Expect("how many measurements") } else { usual }
 	key, message, blocks := make([]byte, secretBytes), make([]byte, 64), make([]byte, blocksBytes)
 	code := hmac.Sum<sha256.Hash256>(ref key, ref message)
+	key384, key521 := make([]byte, ecdh.P384.KeySize()), make([]byte, ecdh.P521.KeySize())
 	theirs := ecdh.Generate<ecdh.X25519>().Expect("a key")
 	found := tested("a comparison that stops early, which leaks", measurements, ref code, func(secret ref []byte) int { return stopsEarly(secret, ref code) })
 	worst := []f64{
@@ -75,6 +78,15 @@ func main() {
 		tested("pbkdf2, its password", measurements, ref key, func(secret ref []byte) int { return int(pbkdf2.Key<sha256.Hash256>(secret, ref message, 2, secretBytes).Expect("a key")[0]) }),
 		tested("x25519, a public key", measurements, ref key, func(secret ref []byte) int { return int(ecdh.ReadPrivateKey<ecdh.X25519>(secret).Expect("a key").Public().Bytes()[0]) }),
 		tested("x25519, an agreement", measurements, ref key, func(secret ref []byte) int { return int(ecdh.ReadPrivateKey<ecdh.X25519>(secret).Expect("a key").Agree(theirs.Public()).Expect("a secret").Expose()[0]) }),
+		tested("p256, a public key", measurements, ref key, func(secret ref []byte) int { return publicKey<ecdh.P256>(secret) }),
+		tested("p256, an agreement", measurements, ref key, func(secret ref []byte) int { return agreement<ecdh.P256>(secret) }),
+		tested("p256, a key and a signature", measurements, ref key, func(secret ref []byte) int { return signature<ecdsa.P256, sha256.Hash256>(secret) }),
+		tested("p384, a public key", measurements, ref key384, func(secret ref []byte) int { return publicKey<ecdh.P384>(secret) }),
+		tested("p384, an agreement", measurements, ref key384, func(secret ref []byte) int { return agreement<ecdh.P384>(secret) }),
+		tested("p384, a key and a signature", measurements, ref key384, func(secret ref []byte) int { return signature<ecdsa.P384, sha512.Hash384>(secret) }),
+		tested("p521, a public key", measurements, ref key521, func(secret ref []byte) int { return publicKey<ecdh.P521>(secret) }),
+		tested("p521, an agreement", measurements, ref key521, func(secret ref []byte) int { return agreement<ecdh.P521>(secret) }),
+		tested("p521, a key and a signature", measurements, ref key521, func(secret ref []byte) int { return signature<ecdsa.P521, sha512.Hash512>(secret) }),
 		tested("ed25519, a key and a signature", measurements, ref key, func(secret ref []byte) int { return int(ed25519.ReadPrivateKey(secret).Expect("a key").Sign(ref message)[0]) }),
 		tested("chacha20poly1305, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.ChaCha20Poly1305>(secret, ref message) }),
 		tested("aes128gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES128GCM>(secret[:secretBytes/2], ref message) }),
@@ -152,6 +164,36 @@ func sealed<C: aead.AEAD>(key ref []byte, message ref []byte) int {
 	output := []byte{}
 	C.New(key).Expect("a cipher").SealWithNonce(mut output, ref [aead.NonceSize]byte{1}, message, ref []byte{}).Ok()
 	return int(output[0])
+}
+
+// publicKey makes the public key of a secret on one of NIST's curves and
+// returns a byte of it.
+func publicKey<C: ecdh.Curve>(secret ref []byte) int {
+	return int(ecdh.ReadPrivateKey<C>(ref inRange(secret)).Expect("a key").Public().Bytes()[1])
+}
+
+// agreement agrees with the secret's own public key and returns a byte of
+// what both have.
+func agreement<C: ecdh.Curve>(secret ref []byte) int {
+	key := ecdh.ReadPrivateKey<C>(ref inRange(secret)).Expect("a key")
+	return int(key.Agree(key.Public()).Expect("a secret").Expose()[0])
+}
+
+// signature signs the secret's own public key with it and returns a byte
+// of the signature.
+func signature<C: ecdsa.Curve, D: digest.Digest>(secret ref []byte) int {
+	key := ecdsa.ReadPrivateKey<C>(ref inRange(secret)).Expect("a key")
+	return int(key.Sign<D>(key.Public().Bytes()).Expect("a signature").Bytes()[0])
+}
+
+// inRange returns a secret as a private key of one of NIST's curves: its
+// first byte is cleared, which puts it below each order, and its last bit
+// set, so that it is not 0.
+func inRange(secret ref []byte) []byte {
+	key := secret.Clone()
+	key[0] = 0
+	key[len(key)-1] |= 1
+	return key
 }
 
 // stopsEarly compares two codes as one must not: how long it takes says

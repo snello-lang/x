@@ -1,0 +1,157 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/subtle"
+	"math/bits"
+)
+
+// Dividing by division steps, the method of Bernstein and Yang's "Fast
+// constant-time gcd computation and modular inversion". It is Euclid's
+// algorithm with a number of steps that is the same for every number.
+//
+// Two numbers f and g begin as the modulus and a, and delta as 1. A step
+// looks at whether g is odd and delta above 0, and at nothing else:
+//
+//	g odd, delta > 0:  delta, f, g = 1 - delta, g, (g - f)/2
+//	g odd:             delta, f, g = 1 + delta, f, (g + f)/2
+//	g even:            delta, f, g = 1 + delta, f, g/2
+//
+// After the steps that their Theorem 11.2 gives, (49*b + 57)/17 for a
+// modulus of b bits, g is 0 and f is 1 or -1. Each of f and g is all along a
+// multiple of a, modulo the modulus. d and e say which: they take the same
+// steps, and in the end d is 1 divided by a, or minus that. For an a of 0,
+// f stays the modulus and d stays 0.
+//
+// What a step does rests on the lowest bit of g alone, so a batch of steps
+// is made on the lowest words of f and g, and comes to four small numbers,
+// by which the whole of f, g, d and e is multiplied once.
+
+// batchSteps is how many steps a batch has. The numbers it comes to are
+// then of 62 bits and a sign, and the sum of two products has room.
+const batchSteps = 62
+
+// A batch is what its steps come to: f becomes (u*f + v*g) divided by 2 to
+// the power batchSteps, and g becomes (q*f + r*g) divided by it. The four
+// are in two's complement.
+struct batch impl Copy, Clone {
+	u u64
+	v u64
+	q u64
+	r u64
+}
+
+// inverted returns 1 divided by a number in the form Montgomery's method
+// keeps, in that form, or 0 for 0. It takes the same steps for every
+// number.
+func (m ref modulus<N>) inverted(a ref [N]u64) [N]u64 {
+	var f, g = m.words, *a
+	var fAbove, gAbove u64 = 0, 0 // the words past the last, which have the sign
+	var d = [N]u64{}
+	var e = m.start
+	var negative = allOnes // minus delta: -1 for the 1 it begins as
+	for i := 0; i < m.batches; i++ {
+		steps, after := stepped(negative, f[0], g[0])
+		nextF, nextFAbove := mixed(ref f, fAbove, ref g, gAbove, steps.u, steps.v)
+		nextG, nextGAbove := mixed(ref f, fAbove, ref g, gAbove, steps.q, steps.r)
+		nextD, nextE := m.mixedIn(ref d, ref e, steps.u, steps.v), m.mixedIn(ref d, ref e, steps.q, steps.r)
+		f, fAbove, g, gAbove = nextF, nextFAbove, nextG, nextGAbove
+		d, e, negative = nextD, nextE, after
+	}
+
+	return m.oppositeIf(subtle.FromBit(fAbove>>63), ref d)
+}
+
+// mixedIn returns a*u + b*v modulo the modulus, divided by 2 to the power
+// 64, for u and v in two's complement. The sum is below the modulus times 2
+// to the power 62, so folding its lowest word away leaves it below twice
+// the modulus.
+func (m ref modulus<N>) mixedIn(a ref [N]u64, b ref [N]u64, u u64, v u64) [N]u64 {
+	first, isFirstBelow := magnitude(u)
+	second, isSecondBelow := magnitude(v)
+	var sum [N]u64
+	high, _ := plusProduct(mut sum, first, ref m.oppositeIf(subtle.FromBit(isFirstBelow), a), 0)
+	above, _ := plusProduct(mut sum, second, ref m.oppositeIf(subtle.FromBit(isSecondBelow), b), high)
+	over := m.folded(mut sum, above)
+	return m.reducedOnce(ref sum, over)
+}
+
+// oppositeIf returns the modulus less a number when choice is true, and the
+// number when it is false.
+func (m ref modulus<N>) oppositeIf(choice subtle.Choice, a ref [N]u64) [N]u64 {
+	opposite, _ := subtracted(ref m.words, a)
+	return chosenOf(choice, ref opposite, a)
+}
+
+// stepped makes a batch of steps on the lowest words of f and g, and returns
+// what they come to and minus delta after them. before is minus delta, whose
+// highest bit is set when delta is above 0.
+func stepped(before u64, lowF u64, lowG u64) (batch, u64) {
+	var negative, f, g = before, lowF, lowG
+	var u, v, q, r u64 = 1, 0, 0, 1
+	for i := 0; i < batchSteps; i++ {
+		isAbove := maskOf(subtle.FromBit(negative >> 63))
+		isOdd := maskOf(subtle.FromBit(g))
+
+		// g takes f, or minus f when delta is above 0, if it is odd.
+		g += ((f ^ isAbove) - isAbove) & isOdd
+		q += ((u ^ isAbove) - isAbove) & isOdd
+		r += ((v ^ isAbove) - isAbove) & isOdd
+
+		// f takes what g was, which is now g and f together.
+		isTaken := isAbove & isOdd
+		negative = (negative ^ isTaken) - isTaken - 1
+		f += g & isTaken
+		u += q & isTaken
+		v += r & isTaken
+
+		// u and v are doubled in place of halving what f was made of.
+		g >>= 1
+		u <<= 1
+		v <<= 1
+	}
+
+	return (batch{u: u, v: v, q: q, r: r}, negative)
+}
+
+// mixed returns a*u + b*v divided by 2 to the power batchSteps, which it is
+// a multiple of. All are in two's complement, and each of a, b and the
+// result has a word past its last. What is carried out of that word is
+// dropped, as it is in two's complement, and the sum fits in the words.
+func mixed<N: int>(a ref [N]u64, aAbove u64, b ref [N]u64, bAbove u64, u u64, v u64) ([N]u64, u64) {
+	first, isFirstBelow := magnitude(u)
+	second, isSecondBelow := magnitude(v)
+	x, xAbove := signedBy(isFirstBelow, a, aAbove)
+	y, yAbove := signedBy(isSecondBelow, b, bAbove)
+	var sum [N]u64
+	high, _ := plusProduct(mut sum, first, ref x, first*xAbove)
+	above, _ := plusProduct(mut sum, second, ref y, high+second*yAbove)
+	for i := 0; i < N; i++ {
+		next := if i+1 < N { sum[i+1] } else { above }
+		sum[i] = sum[i]>>u64(batchSteps) | next<<u64(64-batchSteps)
+	}
+
+	return (sum, u64(i64(above)>>i64(batchSteps)))
+}
+
+// signedBy returns minus a number in two's complement, of N words and one
+// above, when isBelow is all ones, and the number when it is 0.
+func signedBy<N: int>(isBelow u64, a ref [N]u64, above u64) ([N]u64, u64) {
+	var number [N]u64
+	var carry = isBelow & 1
+	for i := 0; i < N; i++ {
+		number[i], carry = bits.Add64(a[i]^isBelow, 0, carry)
+	}
+
+	return (number, (above^isBelow)+carry)
+}
+
+// magnitude returns a word in two's complement without its sign, and all
+// ones when it was below 0.
+func magnitude(a u64) (u64, u64) {
+	isBelow := maskOf(subtle.FromBit(a >> 63))
+	return ((a^isBelow)-isBelow, isBelow)
+}

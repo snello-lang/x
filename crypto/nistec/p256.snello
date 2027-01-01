@@ -1,0 +1,278 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/subtle"
+	"math/bits"
+)
+
+// p256Words is how many words a number of P-256's field is, and how many
+// its order.
+const p256Words = 4
+
+// p256Bytes is how many bytes a number of the field is written in.
+const p256Bytes = 32
+
+// p256PointWords is how many words a point of the table of the base
+// point's multiples is, its x and its y.
+const p256PointWords = 2 * p256Words
+
+// p256MultipleWords is how many words a multiple of a point is, its three
+// coordinates.
+const p256MultipleWords = 3 * p256Words
+
+// p256BaseSpread is how many digits of a scalar share a row of the table of
+// the base point's multiples.
+const p256BaseSpread = 1
+
+// The words of the modulus, 2^256 - 2^224 + 2^192 + 2^96 - 1, SP 800-186
+// section 3.2.1.3. The one left out is 0.
+const p256Modulus0 u64 = 0xffffffffffffffff
+const p256Modulus1 u64 = 0xffffffff
+const p256Modulus3 u64 = 0xffffffff00000001
+
+// times returns the product.
+func (a P256) times(b P256) P256 {
+	// The product of each word of a with b is added a word further up, and
+	// gives the last of its own word.
+	r0, r1, r2, r3, r4 := p256Row(0, 0, 0, 0, a.word0, b)
+	s0, s1, s2, s3, s4 := p256Row(r1, r2, r3, r4, a.word1, b)
+	t0, t1, t2, t3, t4 := p256Row(s1, s2, s3, s4, a.word2, b)
+	u0, u1, u2, u3, u4 := p256Row(t1, t2, t3, t4, a.word3, b)
+	return p256Reduced(r0, s0, t0, u0, P256{word0: u1, word1: u2, word2: u3, word3: u4})
+}
+
+// squared returns the number multiplied by itself. Each product of two
+// different words is computed once and doubled.
+func (a P256) squared() P256 {
+	high01, low01 := bits.Mul64(a.word0, a.word1)
+	high02, low02 := bits.Mul64(a.word0, a.word2)
+	high03, low03 := bits.Mul64(a.word0, a.word3)
+	high12, low12 := bits.Mul64(a.word1, a.word2)
+	high13, low13 := bits.Mul64(a.word1, a.word3)
+	high23, low23 := bits.Mul64(a.word2, a.word3)
+	r2, c2 := bits.Add64(high01, low02, 0)
+	r3, c3 := bits.Add64(high02, low03, c2)
+	r4, c4 := bits.Add64(high03, low13, c3)
+	r5, c5 := bits.Add64(high13, low23, c4)
+	s3, d3 := bits.Add64(r3, low12, 0)
+	s4, d4 := bits.Add64(r4, high12, d3)
+	s5, d5 := bits.Add64(r5, 0, d4)
+	s6 := high23 + c5 + d5
+
+	high0, low0 := bits.Mul64(a.word0, a.word0)
+	high1, low1 := bits.Mul64(a.word1, a.word1)
+	high2, low2 := bits.Mul64(a.word2, a.word2)
+	high3, low3 := bits.Mul64(a.word3, a.word3)
+	t1, e1 := bits.Add64(low01<<1, high0, 0)
+	t2, e2 := bits.Add64(r2<<1|low01>>63, low1, e1)
+	t3, e3 := bits.Add64(s3<<1|r2>>63, high1, e2)
+	t4, e4 := bits.Add64(s4<<1|s3>>63, low2, e3)
+	t5, e5 := bits.Add64(s5<<1|s4>>63, high2, e4)
+	t6, e6 := bits.Add64(s6<<1|s5>>63, low3, e5)
+	t7 := s6>>63 + high3 + e6
+
+	return p256Reduced(low0, t1, t2, t3, P256{word0: t4, word1: t5, word2: t6, word3: t7})
+}
+
+// plus returns the sum: a less what b lacks of the modulus, which goes
+// below zero when the sum is below the modulus, and is never out of range
+// by more than that. a may be the modulus itself.
+func (a P256) plus(b P256) P256 {
+	s1, c1 := bits.Sub64(p256Modulus1, b.word1, 0) // the word below is all ones, and borrows nothing
+	s2, c2 := bits.Sub64(0, b.word2, c1)
+	s3, _ := bits.Sub64(p256Modulus3, b.word3, c2)
+	return a.minus(P256{word0: p256Modulus0 - b.word0, word1: s1, word2: s2, word3: s3})
+}
+
+// minus returns the difference.
+func (a P256) minus(b P256) P256 {
+	s0, c0 := bits.Sub64(a.word0, b.word0, 0)
+	s1, c1 := bits.Sub64(a.word1, b.word1, c0)
+	s2, c2 := bits.Sub64(a.word2, b.word2, c1)
+	s3, c3 := bits.Sub64(a.word3, b.word3, c2)
+
+	// The modulus is added to a difference that went below zero.
+	isBelow := subtle.FromBit(c3)
+	r0, d0 := bits.Add64(s0, subtle.Select(isBelow, p256Modulus0, 0), 0)
+	r1, d1 := bits.Add64(s1, subtle.Select(isBelow, p256Modulus1, 0), d0)
+	r2, d2 := bits.Add64(s2, 0, d1)
+	r3, _ := bits.Add64(s3, subtle.Select(isBelow, p256Modulus3, 0), d2)
+	return P256{word0: r0, word1: r1, word2: r2, word3: r3}
+}
+
+// halved returns the number divided by 2.
+func (a P256) halved() P256 {
+	// The modulus is added to an odd number, which makes it even.
+	isOdd := subtle.FromBit(a.word0)
+	s0, c0 := bits.Add64(a.word0, subtle.Select(isOdd, p256Modulus0, 0), 0)
+	s1, c1 := bits.Add64(a.word1, subtle.Select(isOdd, p256Modulus1, 0), c0)
+	s2, c2 := bits.Add64(a.word2, 0, c1)
+	s3, c3 := bits.Add64(a.word3, subtle.Select(isOdd, p256Modulus3, 0), c2)
+	return P256{word0: s0>>1 | s1<<63, word1: s1>>1 | s2<<63, word2: s2>>1 | s3<<63, word3: s3>>1 | c3<<63}
+}
+
+// inverted returns 1 divided by the number, or 0 for 0.
+func (a P256) inverted() P256 {
+	inverse := p256Field.inverted(ref [p256Words]u64{a.word0, a.word1, a.word2, a.word3})
+	return P256.ofWords(ref inverse[:])
+}
+
+// chosen returns the number when choice is true and other when it is
+// false, with no branch.
+func (a P256) chosen(choice subtle.Choice, other P256) P256 {
+	return P256{
+		word0: subtle.Select(choice, a.word0, other.word0),
+		word1: subtle.Select(choice, a.word1, other.word1),
+		word2: subtle.Select(choice, a.word2, other.word2),
+		word3: subtle.Select(choice, a.word3, other.word3),
+	}
+}
+
+// isZero returns whether the number is 0.
+func (a P256) isZero() subtle.Choice {
+	return subtle.Equal(a.word0|a.word1|a.word2|a.word3, u64(0))
+}
+
+// write writes the number to bytes, the most significant first.
+func (a P256) write(bytes mut []byte) {
+	// Multiplying by 1 takes the power of 2 off.
+	plain := a.times(P256{word0: 1, word1: 0, word2: 0, word3: 0})
+	writeWords(ref [p256Words]u64{plain.word0, plain.word1, plain.word2, plain.word3}, bytes)
+}
+
+// read returns the number that bytes hold, or None when it is not below
+// the modulus.
+func P256.read(bytes ref []byte) P256? {
+	words := wordsOf<p256Words>(bytes)
+	_, borrow := subtracted(ref words, ref p256Field.words)
+	if borrow == 0 {
+		return None
+	}
+
+	return Some(P256.ofWords(ref words[:]).times(P256.ofWords(ref p256Field.square[:])))
+}
+
+// put writes the number's words to words, as ofWords reads them.
+func (a P256) put(words mut []u64) {
+	words[0], words[1], words[2], words[3] = a.word0, a.word1, a.word2, a.word3
+}
+
+// ofWords returns the number whose four words, as Montgomery's method
+// keeps it, a table holds.
+func P256.ofWords(words ref []u64) P256 {
+	return P256{word0: words[0], word1: words[1], word2: words[2], word3: words[3]}
+}
+
+// wordCount returns how many words the number is.
+func P256.wordCount() int {
+	return p256Words
+}
+
+// zero returns 0.
+func P256.zero() P256 {
+	return P256{word0: 0, word1: 0, word2: 0, word3: 0}
+}
+
+// one returns 1.
+func P256.one() P256 {
+	return P256.ofWords(ref p256Field.one[:])
+}
+
+// coefficient returns the curve's b.
+func P256.coefficient() P256 {
+	return P256.ofWords(ref p256Coefficient[:])
+}
+
+// order returns the order of the curve's base point.
+func P256.order() [scalarWords]u64 {
+	return resized<p256Words, scalarWords>(ref p256Order.words)
+}
+
+// scalarTimes returns the product of two scalars.
+func P256.scalarTimes(a ref [scalarWords]u64, b ref [scalarWords]u64) [scalarWords]u64 {
+	return productIn(ref p256Order, a, b)
+}
+
+// scalarInverted returns 1 divided by a scalar, or 0 for 0.
+func P256.scalarInverted(a ref [scalarWords]u64) [scalarWords]u64 {
+	return inverseIn(ref p256Order, a)
+}
+
+// baseSpread returns 1.
+func P256.baseSpread() int {
+	return p256BaseSpread
+}
+
+// baseChosen returns the x and y of the point at size, from 1 to
+// rowPoints, of a row of the base point's multiples, and numbers of no
+// point for 0. size may be secret.
+func P256.baseChosen(row int, size u64) (P256, P256) {
+	rowWords := rowPoints * p256PointWords
+	words := chosenPoint<p256PointWords>(p256Base[row*rowWords:(row+1)*rowWords], size)
+	return (P256.ofWords(words[:p256Words]), P256.ofWords(words[p256Words:]))
+}
+
+// multipleChosen returns the three numbers of the point at size, from 1 to
+// pointMultiples, of the multiples of a point, and zeros for 0. size may be
+// secret.
+func P256.multipleChosen(multiples ref []u64, size u64) (P256, P256, P256) {
+	words := chosenPoint<p256MultipleWords>(multiples, size)
+	return (P256.ofWords(words[:p256Words]), P256.ofWords(words[p256Words:]), P256.ofWords(words[2*p256Words:]))
+}
+
+// basePublic returns what baseChosen does of a size that is no secret and
+// not 0.
+func P256.basePublic(row int, size u64) (P256, P256) {
+	words := p256Base[(row*rowPoints+int(size)-1)*p256PointWords:]
+	return (P256.ofWords(words), P256.ofWords(words[p256Words:]))
+}
+
+// p256Row returns a number of four words with a word times b added, in five
+// words.
+func p256Row(t0 u64, t1 u64, t2 u64, t3 u64, word u64, b P256) (u64, u64, u64, u64, u64) {
+	high0, low0 := bits.Mul64(word, b.word0)
+	high1, low1 := bits.Mul64(word, b.word1)
+	high2, low2 := bits.Mul64(word, b.word2)
+	high3, low3 := bits.Mul64(word, b.word3)
+
+	// The product is made whole before it is added, so that each of the two
+	// is one chain of carries.
+	p1, c1 := bits.Add64(high0, low1, 0)
+	p2, c2 := bits.Add64(high1, low2, c1)
+	p3, c3 := bits.Add64(high2, low3, c2)
+	p4 := high3 + c3
+	s0, d0 := bits.Add64(t0, low0, 0)
+	s1, d1 := bits.Add64(t1, p1, d0)
+	s2, d2 := bits.Add64(t2, p2, d1)
+	s3, d3 := bits.Add64(t3, p3, d2)
+	return (s0, s1, s2, s3, p4+d3)
+}
+
+// p256Reduced returns a product of eight words, the four low ones and high,
+// divided by 2 to the power 256, modulo the modulus. The low words are
+// folded away one at a time, which leaves a number no greater than the
+// modulus, and high is below it, as the upper half of a product of two
+// numbers of the field is.
+func p256Reduced(t0 u64, t1 u64, t2 u64, t3 u64, high P256) P256 {
+	r0, r1, r2, r3 := p256Folded(t0, t1, t2, t3)
+	s0, s1, s2, s3 := p256Folded(r0, r1, r2, r3)
+	u0, u1, u2, u3 := p256Folded(s0, s1, s2, s3)
+	v0, v1, v2, v3 := p256Folded(u0, u1, u2, u3)
+	return P256{word0: v0, word1: v1, word2: v2, word3: v3}.plus(high)
+}
+
+// p256Folded returns a number of four words, with the multiple of the
+// modulus added that makes the lowest 0, divided by 2 to the power 64. The
+// multiple is the lowest word itself, since the modulus is 1 less than a
+// multiple of 2 to the power 64.
+func p256Folded(t0 u64, t1 u64, t2 u64, t3 u64) (u64, u64, u64, u64) {
+	high, low := bits.Mul64(t0, p256Modulus3)
+	r0, c0 := bits.Add64(t1, t0<<32, 0)
+	r1, c1 := bits.Add64(t2, t0>>32, c0)
+	r2, c2 := bits.Add64(t3, low, c1)
+	return (r0, r1, r2, high+c2)
+}

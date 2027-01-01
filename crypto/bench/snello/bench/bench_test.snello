@@ -11,7 +11,9 @@ import (
 	"x/crypto/argon2"
 	"x/crypto/bcrypt"
 	"x/crypto/blake2b"
+	"x/crypto/digest"
 	"x/crypto/ecdh"
+	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/hmac"
 	"x/crypto/md5"
@@ -332,5 +334,93 @@ func BenchmarkEd25519VerifyKeyKept() {
 	testing.ReportAllocs()
 	for testing.Loop() {
 		_ = public.Verify(ref message, ref signature[:])
+	}
+}
+
+func BenchmarkP256Generate() {
+	generate<ecdh.P256>()
+}
+
+func BenchmarkP256Agree() {
+	agree<ecdh.P256>()
+}
+
+func BenchmarkP256Sign() {
+	sign<ecdsa.P256, sha256.Hash256>()
+}
+
+func BenchmarkP256Verify() {
+	verify<ecdsa.P256, sha256.Hash256>()
+}
+
+func BenchmarkP384Generate() {
+	generate<ecdh.P384>()
+}
+
+func BenchmarkP384Agree() {
+	agree<ecdh.P384>()
+}
+
+func BenchmarkP384Sign() {
+	sign<ecdsa.P384, sha512.Hash384>()
+}
+
+func BenchmarkP384Verify() {
+	verify<ecdsa.P384, sha512.Hash384>()
+}
+
+func BenchmarkP521Generate() {
+	generate<ecdh.P521>()
+}
+
+func BenchmarkP521Agree() {
+	agree<ecdh.P521>()
+}
+
+func BenchmarkP521Sign() {
+	sign<ecdsa.P521, sha512.Hash512>()
+}
+
+func BenchmarkP521Verify() {
+	verify<ecdsa.P521, sha512.Hash512>()
+}
+
+// generate measures making a key and its public key.
+func generate<C: ecdh.Curve>() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		key := ecdh.Generate<C>().Expect("a key")
+		_ = key.Public()
+	}
+}
+
+// agree measures an agreement.
+func agree<C: ecdh.Curve>() {
+	mine, other := ecdh.Generate<C>().Expect("a key"), ecdh.Generate<C>().Expect("a key")
+	theirs := other.Public()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = mine.Agree(theirs)
+	}
+}
+
+// sign measures a signature of a short message, hashed and in DER.
+func sign<C: ecdsa.Curve, D: digest.Digest>() {
+	key := ecdsa.Generate<C>().Expect("a key")
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = key.Sign<D>(ref message).Expect("a signature").DER()[8]
+	}
+}
+
+// verify measures the check of a short message's signature, read from DER.
+func verify<C: ecdsa.Curve, D: digest.Digest>() {
+	key := ecdsa.Generate<C>().Expect("a key")
+	message := make([]byte, short)
+	der := key.Sign<D>(ref message).Expect("a signature").DER()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = key.Public().Verify<D>(ref message, ref ecdsa.ReadDER<C>(ref der).Expect("a signature"))
 	}
 }

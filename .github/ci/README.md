@@ -17,6 +17,8 @@ In every job without the service those variables are not set, and the tests that
 | `wiped/` | searches the program's own memory for a key after its use |
 | `timing/` | measures whether the time taken tells of a secret; it needs a quiet machine, and CI does not run it |
 
+`vectors.sh` fetches the test vectors that the packages' own tests read and the repository does not hold, Wycheproof's and those of NIST's ACVP, and `vectors.sha256` holds the sum of each. CI runs it before the tests, and `make crypto-vectors` runs it elsewhere.
+
 `secret/` marks the memory, which takes valgrind's C header: it is the one C file of the repository, no library uses it, and no release holds it.
 
 A service's setup runs on Ubuntu, the runner `ubuntu-latest` names, as root through `sudo`, and is written for `sh`, as every script of the repository is.

@@ -1,0 +1,5 @@
+version 3 is installed
+version 2, which is older is refused: the release is no newer than the program
+version 2, called 4 is refused: the release is not signed by who makes the program
+version 4 of someone else's is refused: the release is not signed by who makes the program
+the program is at version 3

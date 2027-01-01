@@ -44,6 +44,7 @@ struct suiteCase impl Reflect {
 	public  string
 	private string
 	shared  string
+	result  string
 }
 
 // X25519 gives RFC 7748 section 5.2's two vectors.

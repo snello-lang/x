@@ -20,6 +20,12 @@ import sys
 HASHES = ["sha224", "sha256", "sha384", "sha512", "sha512_224", "sha512_256",
           "sha3_224", "sha3_256", "sha3_384", "sha3_512"]
 X25519, ED25519 = 1034, 1087  # OpenSSL's NIDs
+# NIST's curves: the bytes of a number, the order, and the curve's identifier in DER
+CURVES = {
+    "p256": (32, 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551, bytes.fromhex("06082a8648ce3d030107")),
+    "p384": (48, 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973, bytes.fromhex("06052b81040022")),
+    "p521": (66, 0x01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409, bytes.fromhex("06052b81040023"))}
+SIGNED_WITH = ["sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512"]  # the hashes ECDSA is asked with
 CIPHERS = {"chacha20poly1305": ("EVP_chacha20_poly1305", 32),
            "aes128gcm": ("EVP_aes_128_gcm", 16),
            "aes256gcm": ("EVP_aes_256_gcm", 32)}
@@ -61,6 +67,13 @@ crypto.EVP_DigestSignInit.argtypes = [pointer, pointer, pointer, pointer, pointe
 crypto.EVP_DigestSign.argtypes = [pointer, text, ctypes.POINTER(ctypes.c_size_t), text, ctypes.c_size_t]
 crypto.EVP_DigestVerifyInit.argtypes = [pointer, pointer, pointer, pointer, pointer]
 crypto.EVP_DigestVerify.argtypes = [pointer, text, ctypes.c_size_t, text, ctypes.c_size_t]
+crypto.EVP_get_digestbyname.restype = pointer
+crypto.EVP_get_digestbyname.argtypes = [text]
+crypto.d2i_AutoPrivateKey.restype = pointer
+crypto.d2i_AutoPrivateKey.argtypes = [pointer, ctypes.POINTER(text), ctypes.c_long]
+crypto.d2i_PUBKEY.restype = pointer
+crypto.d2i_PUBKEY.argtypes = [pointer, ctypes.POINTER(text), ctypes.c_long]
+crypto.i2d_PublicKey.argtypes = [pointer, ctypes.POINTER(pointer)]
 for evp, _ in CIPHERS.values():
     getattr(crypto, evp).restype = pointer
 if system_crypt:
@@ -119,6 +132,71 @@ def verify(public, message, signature):
     """Whether OpenSSL takes an Ed25519 signature."""
     key, context = crypto.EVP_PKEY_new_raw_public_key(ED25519, None, public, 32), crypto.EVP_MD_CTX_new()
     assert crypto.EVP_DigestVerifyInit(context, None, None, None, key) == 1
+    right = crypto.EVP_DigestVerify(context, signature, len(signature), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return "true" if right else "false"
+
+
+def der(tag, *parts):
+    """A value in DER."""
+    content = b"".join(parts)
+    size = len(content)
+    return bytes([tag]) + (bytes([size]) if size < 128 else bytes([0x81, size]) if size < 256 else bytes([0x82, size >> 8, size & 255])) + content
+
+
+def curve_private(curve, private):
+    """OpenSSL's key of a private one of NIST's curves, read as RFC 5915 writes it."""
+    written = der(0x30, der(2, b"\1"), der(4, private), der(0xa0, CURVES[curve][2]))
+    return crypto.d2i_AutoPrivateKey(None, ctypes.byref(text(written)), len(written))
+
+
+def curve_public(curve, public):
+    """OpenSSL's key of a public one, read as RFC 5480 writes it, or None when it refuses it."""
+    written = der(0x30, der(0x30, bytes.fromhex("06072a8648ce3d0201"), CURVES[curve][2]), der(3, b"\0", public))
+    return crypto.d2i_PUBKEY(None, ctypes.byref(text(written)), len(written))
+
+
+def curve_public_key(curve, private):
+    """The public key OpenSSL makes of a private one."""
+    key = curve_private(curve, private)
+    output = ctypes.create_string_buffer(1 + 2 * CURVES[curve][0])
+    assert crypto.i2d_PublicKey(key, ctypes.byref(pointer(ctypes.addressof(output)))) == len(output)
+    crypto.EVP_PKEY_free(key)
+    return output.raw
+
+
+def curve_agree(curve, private, public):
+    """What two keys share, or refused when the public one is no point of the curve."""
+    theirs = curve_public(curve, public)
+    if not theirs:
+        return "refused"
+    mine = curve_private(curve, private)
+    context, size = crypto.EVP_PKEY_CTX_new(mine, None), CURVES[curve][0]
+    output, length = ctypes.create_string_buffer(size), ctypes.c_size_t(size)
+    assert crypto.EVP_PKEY_derive_init(context) == 1 and crypto.EVP_PKEY_derive_set_peer(context, theirs) == 1
+    assert crypto.EVP_PKEY_derive(context, output, ctypes.byref(length)) == 1 and length.value == size
+    crypto.EVP_PKEY_CTX_free(context)
+    crypto.EVP_PKEY_free(mine)
+    crypto.EVP_PKEY_free(theirs)
+    return output.raw
+
+
+def curve_sign(curve, name, private, message):
+    """A signature OpenSSL makes, in DER."""
+    key, context = curve_private(curve, private), crypto.EVP_MD_CTX_new()
+    output, length = ctypes.create_string_buffer(200), ctypes.c_size_t(200)
+    assert crypto.EVP_DigestSignInit(context, None, crypto.EVP_get_digestbyname(name.replace("_", "-").encode()), None, key) == 1
+    assert crypto.EVP_DigestSign(context, output, ctypes.byref(length), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return output.raw[:length.value]
+
+
+def curve_verify(curve, name, public, message, signature):
+    """Whether OpenSSL takes a signature in DER."""
+    key, context = curve_public(curve, public), crypto.EVP_MD_CTX_new()
+    assert crypto.EVP_DigestVerifyInit(context, None, crypto.EVP_get_digestbyname(name.replace("_", "-").encode()), None, key) == 1
     right = crypto.EVP_DigestVerify(context, signature, len(signature), message, len(message)) == 1
     crypto.EVP_MD_CTX_free(context)
     crypto.EVP_PKEY_free(key)
@@ -200,6 +278,24 @@ def questions(choose, count):
         changed = bytearray(signature)
         changed[choose.randrange(64)] ^= 1 << choose.randrange(8)
         yield words("verify", "ed25519", signer, message, bytes(changed)), verify(signer, message, bytes(changed))
+        for curve, (size, order, _) in CURVES.items():
+            edges = [1, 2, 3, order - 1, order - 2, order // 2, 2 ** (8 * size - 8)]
+            mine, other = ((choose.choice(edges) if choose.randrange(8) == 0 else choose.randrange(1, order)).to_bytes(size, "big") for _ in range(2))
+            public = curve_public_key(curve, other)
+            yield words("public", curve, other), public
+            yield words("agree", curve, mine, public), curve_agree(curve, mine, public)
+            changed = bytearray(public)
+            changed[choose.randrange(1, len(public))] ^= 1 << choose.randrange(8)
+            yield words("agree", curve, mine, bytes(changed)), curve_agree(curve, mine, bytes(changed))
+            name, message = choose.choice(SIGNED_WITH), some(1000)
+            signature = curve_sign(curve, name, other, message)
+            yield words("verify", curve, name, public, message, signature), "true"
+            changed = bytearray(signature)
+            changed[choose.randrange(len(signature))] ^= 1 << choose.randrange(8)
+            yield words("verify", curve, name, public, message, bytes(changed)), curve_verify(curve, name, public, message, bytes(changed))
+            # What is signed here is another each time, so OpenSSL is asked of the answer.
+            yield (words("sign", curve, name, other, message),
+                   lambda got, asked=(curve, name, public, message): curve_verify(*asked, bytes.fromhex(got)) == "true")
         password, salt, cost = some(100), some(40), 2 ** choose.randint(1, 9)
         block, parallel, length = choose.randint(1, 9), choose.randint(1, 4), choose.randint(1, 200)
         yield (words("scrypt", password, salt, cost, block, parallel, length),
@@ -239,6 +335,8 @@ def main():
         sys.exit(f"the program ended with {run.returncode} after {len(answers)} of {len(asked)} answers: {run.stderr[:500]}")
     wrong = 0
     for (question, want), got in zip(asked, answers):
+        if callable(want):
+            want = got if want(got) else "a signature that OpenSSL takes"
         want = want if isinstance(want, str) else want.hex() or "-"
         if got != want:
             wrong += 1
