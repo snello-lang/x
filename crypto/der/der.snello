@@ -1,0 +1,194 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package der reads and writes the parts of DER, X.690's encoding of ASN.1
+// in which each value has one form, that keys and signatures are made of:
+// x/crypto/rsa's keys, x/crypto/ecdsa's signatures and the files of
+// x/crypto/keys. It is no library for ASN.1: who reads a structure names
+// each of its elements in turn.
+//
+//	// SEQUENCE { modulus INTEGER, publicExponent INTEGER }
+//	numbers := der.ReadOnly(ref bytes, der.Sequence) ?? return None
+//	modulus, rest := der.ReadNumber(numbers) ?? return None
+//	exponent, end := der.ReadNumber(rest) ?? return None
+//	if len(end) != 0 {
+//		return None
+//	}
+//
+// Reading is strict. A length is in its one form, the shortest, and no more
+// than the bytes that are there; the indefinite length, which is BER's
+// alone, is refused. Nothing is copied: what is read is a view of the bytes
+// given. Nothing is called again for what is inside an element, so what is
+// sent cannot make a reader go deeper than the program does.
+//
+// The contents of an element are at most 65,535 bytes, more than any key
+// takes.
+//
+// Writing goes from the outside in, the length of each element worked out
+// before it by ElementSize and NumberSize, so that no part of a private key
+// is written anywhere but where it stays.
+package der
+
+// The tags of the types that keys and signatures have, X.690 section 8.
+const Integer byte = 0x02
+const BitString byte = 0x03
+const OctetString byte = 0x04
+const Null byte = 0x05
+const ObjectIdentifier byte = 0x06
+const Sequence byte = 0x30
+
+// The first byte of a length says how it is written: below firstLong it is
+// the length, and the two others say that one byte or two follow with it.
+const firstLong = 0x80
+const oneByte byte = 0x81
+const twoBytes byte = 0x82
+
+// firstLonger is the first length that takes two bytes.
+const firstLonger = 0x100
+
+// signBit is the bit of a number's first byte that makes it negative.
+const signBit byte = 0x80
+
+// ReadElement returns the contents of the element that bytes begin with,
+// whose tag is tag, and what follows it; or None when there is none, it is
+// of another tag, or its length is not in its one form or goes past the end.
+//
+//	contents, rest := der.ReadElement(ref bytes, der.OctetString) ?? return None
+func ReadElement(bytes ref []byte, tag byte) (ref []byte, ref []byte)? {
+	if !IsNext(bytes, tag) {
+		return None
+	}
+
+	start, length := lengthOf(bytes) ?? return None
+	if length > len(bytes)-start {
+		return None
+	}
+
+	return Some((bytes[start:start+length], bytes[start+length:]))
+}
+
+// ReadOnly returns the contents of an element of tag that is all that bytes
+// hold, or None when it is not there or something follows it.
+//
+//	contents := der.ReadOnly(ref bytes, der.Sequence) ?? return None
+func ReadOnly(bytes ref []byte, tag byte) (ref []byte)? {
+	contents, rest := ReadElement(bytes, tag) ?? return None
+	return if len(rest) == 0 { Some(contents) } else { None }
+}
+
+// ReadNumber returns the bytes of the integer that bytes begin with, which
+// is not negative, and what follows it; or None when there is none or it is
+// not in its one form. The number's most significant byte is first, and the
+// 0 that keeps one from being negative is left out. The bytes of 0 are one
+// 0.
+//
+//	exponent, rest := der.ReadNumber(ref bytes) ?? return None
+func ReadNumber(bytes ref []byte) (ref []byte, ref []byte)? {
+	number, rest := ReadElement(bytes, Integer) ?? return None
+	if len(number) == 0 || number[0] >= signBit {
+		return None
+	}
+
+	if len(number) == 1 || number[0] != 0 {
+		return Some((number, rest))
+	}
+
+	// A 0 comes first only before a byte that would be taken for a sign.
+	return if number[1] >= signBit { Some((number[1:], rest)) } else { None }
+}
+
+// IsNext returns whether bytes begin with an element of tag: how one that
+// may be left out is looked for.
+//
+//	if der.IsNext(rest, der.Null) { ... }
+func IsNext(bytes ref []byte, tag byte) bool {
+	return len(bytes) > 0 && bytes[0] == tag
+}
+
+// ElementSize returns how many bytes an element takes whose contents are
+// length bytes, its tag and its length among them.
+//
+//	fmt.Println(der.ElementSize(200)) // 203
+func ElementSize(length int) int {
+	return length + match {
+		length < firstLong => 2,
+		length < firstLonger => 3,
+		_ => 4,
+	}
+}
+
+// NumberSize returns how many bytes WriteNumber writes for a number.
+//
+//	fmt.Println(der.NumberSize("\x80".Bytes())) // 4
+func NumberSize(number ref []byte) int {
+	return ElementSize(contentSize(digitsOf(number)))
+}
+
+// WriteHeader writes the tag of an element and the length of its contents,
+// which are to follow it: 65,535 bytes at most.
+//
+//	der.WriteHeader(mut output, der.OctetString, len(seed))
+//	output.Extend(ref seed)
+func WriteHeader(output mut []byte, tag byte, length int) {
+	output.Push(tag)
+	match {
+		length < firstLong => {},
+		length < firstLonger => output.Push(oneByte),
+		_ => {
+			output.Push(twoBytes)
+			output.Push(byte(length >> 8))
+		},
+	}
+
+	output.Push(byte(length))
+}
+
+// WriteNumber writes a number that is not negative as an integer, given its
+// bytes, the most significant first. Any 0 before its first digit is left
+// out.
+//
+//	der.WriteNumber(mut output, ref modulus)
+func WriteNumber(output mut []byte, number ref []byte) {
+	digits := digitsOf(number)
+	WriteHeader(output, Integer, contentSize(digits))
+	if contentSize(digits) > len(digits) {
+		output.Push(0)
+	}
+
+	output.Extend(digits)
+}
+
+// lengthOf returns where the contents of the element that bytes begin with
+// start, and how many there are, or None when the length is not in its one
+// form. bytes are one at least.
+func lengthOf(bytes ref []byte) (int, int)? {
+	if len(bytes) < 2 {
+		return None
+	}
+
+	first := bytes[1]
+	return match {
+		int(first) < firstLong => Some((2, int(first))),
+		first == oneByte && len(bytes) >= 3 && int(bytes[2]) >= firstLong => Some((3, int(bytes[2]))),
+		first == twoBytes && len(bytes) >= 4 && bytes[2] != 0 => Some((4, int(bytes[2])<<8|int(bytes[3]))),
+		_ => None,
+	}
+}
+
+// contentSize returns how many bytes the contents of an integer are: a
+// number's digits, and a 0 before them where the first would be taken for a
+// sign. The number 0 is one 0.
+func contentSize(digits ref []byte) int {
+	return len(digits) + if len(digits) == 0 || digits[0] >= signBit { 1 } else { 0 }
+}
+
+// digitsOf returns the bytes of a number from its first that is not 0.
+func digitsOf(number ref []byte) ref []byte {
+	var start = 0
+	for start < len(number) && number[start] == 0 {
+		start++
+	}
+
+	return number[start:]
+}

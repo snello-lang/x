@@ -1,0 +1,108 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package divsteps is the step by which x/crypto divides a number that is
+// secret by another: the division step of Bernstein and Yang's "Fast
+// constant-time gcd computation and modular inversion", TCHES 2019(3),
+// https://eprint.iacr.org/2019/266. It is Euclid's algorithm with a number
+// of steps that is the same for every number. x/crypto/nistec and
+// x/crypto/rsa divide by it, each over numbers of its own, and a program
+// has no use for it.
+//
+// Two numbers f and g begin as an odd number and another, and delta as 1. A
+// step looks at whether g is odd and delta above 0, and at nothing else:
+//
+//	g odd, delta > 0:  delta, f, g = 1 - delta, g, (g - f)/2
+//	g odd:             delta, f, g = 1 + delta, f, (g + f)/2
+//	g even:            delta, f, g = 1 + delta, f, g/2
+//
+// After the steps that their Theorem 11.2 gives, for numbers of no more bits
+// than it was asked for, g is 0, and f is the greatest number that divides
+// both, or minus that.
+//
+// What a step does rests on the lowest bit of g alone, so a batch of steps
+// is made on the lowest words of f and g, and comes to four small numbers,
+// by which the whole of f and g is multiplied once: the way of libsecp256k1,
+// https://github.com/bitcoin-core/secp256k1/blob/master/doc/safegcd_implementation.md.
+package divsteps
+
+import "crypto/subtle"
+
+// BatchSteps is how many steps a batch has. The numbers it comes to are
+// then of 62 bits and a sign, and the sum of two products has room.
+const BatchSteps = 62
+
+// Start is minus delta as it begins, -1.
+const Start = allOnes
+
+// allOnes is a mask that keeps every bit of a word.
+const allOnes u64 = 0xffffffffffffffff
+
+// A Batch is what its steps come to: f becomes (U*f + V*g) divided by 2 to
+// the power BatchSteps, and g becomes (Q*f + R*g) divided by it. The four
+// are in two's complement.
+//
+//	batch, after := divsteps.Steps(divsteps.Start, f, g)
+struct Batch impl Copy, Clone {
+	U u64
+	V u64
+	Q u64
+	R u64
+}
+
+// Steps makes a batch of steps on the lowest words of f and g, and returns
+// what they come to and minus delta after them. before is minus delta, whose
+// highest bit is set when delta is above 0. Any of the three may be secret.
+//
+//	batch, after := divsteps.Steps(before, f[0], g[0])
+func Steps(before u64, lowF u64, lowG u64) (Batch, u64) {
+	var negative, f, g = before, lowF, lowG
+	var u, v, q, r u64 = 1, 0, 0, 1
+	for i := 0; i < BatchSteps; i++ {
+		isAbove := maskOf(negative >> 63)
+		isOdd := maskOf(g)
+
+		// g takes f, or minus f when delta is above 0, if it is odd.
+		g += ((f ^ isAbove) - isAbove) & isOdd
+		q += ((u ^ isAbove) - isAbove) & isOdd
+		r += ((v ^ isAbove) - isAbove) & isOdd
+
+		// f takes what g was, which is now g and f together.
+		isTaken := isAbove & isOdd
+		negative = (negative ^ isTaken) - isTaken - 1
+		f += g & isTaken
+		u += q & isTaken
+		v += r & isTaken
+
+		// u and v are doubled in place of halving what f was made of.
+		g >>= 1
+		u <<= 1
+		v <<= 1
+	}
+
+	return (Batch{U: u, V: v, Q: q, R: r}, negative)
+}
+
+// Batches returns how many batches are enough for numbers of no more than
+// bits bits, 46 at least: Theorem 11.2's (49*bits + 57)/17 steps.
+//
+//	fmt.Println(divsteps.Batches(256)) // 12
+func Batches(bits int) int {
+	return ((49*bits+57)/17 + BatchSteps - 1) / BatchSteps
+}
+
+// Magnitude returns a word in two's complement without its sign, and all
+// ones when it was below 0, and 0 when it was not.
+//
+//	size, isBelow := divsteps.Magnitude(batch.U)
+func Magnitude(word u64) (u64, u64) {
+	isBelow := maskOf(word >> 63)
+	return ((word^isBelow)-isBelow, isBelow)
+}
+
+// maskOf returns all ones when the lowest bit of a word is set, and 0 when
+// it is not.
+func maskOf(word u64) u64 {
+	return subtle.Select(subtle.FromBit(word), allOnes, u64(0))
+}

@@ -1,0 +1,335 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package keys
+
+import (
+	"crypto/secret"
+
+	"crypto/der"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+)
+
+// The forms of keys in DER.
+//
+//	PKCS #8, RFC 5958 section 2:
+//	OneAsymmetricKey ::= SEQUENCE {
+//		version INTEGER { v1(0), v2(1) },      -- v2 when publicKey is there
+//		privateKeyAlgorithm AlgorithmIdentifier,
+//		privateKey OCTET STRING,
+//		attributes [0] IMPLICIT Attributes OPTIONAL,
+//		publicKey [1] IMPLICIT BIT STRING OPTIONAL }
+//
+//	RFC 5280 section 4.1:
+//	SubjectPublicKeyInfo ::= SEQUENCE {
+//		algorithm AlgorithmIdentifier,
+//		subjectPublicKey BIT STRING }
+//
+//	RFC 5915 section 3:
+//	ECPrivateKey ::= SEQUENCE {
+//		version INTEGER { ecPrivkeyVer1(1) },
+//		privateKey OCTET STRING,
+//		parameters [0] EXPLICIT OBJECT IDENTIFIER OPTIONAL,
+//		publicKey [1] EXPLICIT BIT STRING OPTIONAL }
+
+// The tags of the parts that may be left out, by number and by whether they
+// hold another element.
+const attributesTag byte = 0xa0
+const publicTag byte = 0x81
+const parametersTag byte = 0xa0
+const publicHolderTag byte = 0xa1
+
+// wholeBytes is the first byte of a BIT STRING that has no unused bits, as
+// every key has.
+const wholeBytes byte = 0
+
+// olderVersion is the version of an ECPrivateKey.
+const olderVersion byte = 1
+
+// The object identifiers of NIST's curves, RFC 5480 section 2.1.1.1, in DER.
+const p256Curve = "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+const p384Curve = "\x06\x05\x2b\x81\x04\x00\x22"
+const p521Curve = "\x06\x05\x2b\x81\x04\x00\x23"
+
+// What an AlgorithmIdentifier holds for each kind of key: its object
+// identifier, and then NULL for RSA (RFC 3279 section 2.3.1), the curve for
+// NIST's (RFC 5480 section 2.1.1), and nothing for the two others (RFC 8410
+// section 3).
+const rsaAlgorithm = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00"
+const curveAlgorithm = "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"
+const p256Algorithm = curveAlgorithm + p256Curve
+const p384Algorithm = curveAlgorithm + p384Curve
+const p521Algorithm = curveAlgorithm + p521Curve
+const ed25519Algorithm = "\x06\x03\x2b\x65\x70"
+const x25519Algorithm = "\x06\x03\x2b\x65\x6e"
+
+// A privateParts is the parts of a PKCS #8 key.
+struct privateParts {
+	algorithm ref []byte
+	key       ref []byte
+	public    (ref []byte)?
+}
+
+// A curveParts is the parts of an ECPrivateKey: the number, its curve's
+// identifier and its public key.
+struct curveParts {
+	key    ref []byte
+	curve  (ref []byte)?
+	public (ref []byte)?
+}
+
+// readPKCS8 returns the private key that a PKCS #8 key holds. Its public
+// half, where that is there, is the key's own.
+func readPKCS8(bytes ref []byte) Result<PrivateKey, Error> {
+	parts := readPrivateParts(bytes) ?? return Err(InvalidKey)
+	algorithm, held := parts.algorithm, parts.key
+	key := match {
+		algorithm.Equal(rsaAlgorithm.Bytes()) => readRSA(held)?,
+		algorithm.Equal(p256Algorithm.Bytes()) => P256(readCurve<ecdsa.P256>(held, p256Curve)?),
+		algorithm.Equal(p384Algorithm.Bytes()) => P384(readCurve<ecdsa.P384>(held, p384Curve)?),
+		algorithm.Equal(p521Algorithm.Bytes()) => P521(readCurve<ecdsa.P521>(held, p521Curve)?),
+		algorithm.Equal(ed25519Algorithm.Bytes()) => Ed25519(ed25519.ReadPrivateKey(der.ReadOnly(held, der.OctetString) ?? return Err(InvalidKey)).Ok() ?? return Err(InvalidKey)),
+		algorithm.Equal(x25519Algorithm.Bytes()) => X25519(ecdh.ReadPrivateKey<ecdh.X25519>(der.ReadOnly(held, der.OctetString) ?? return Err(InvalidKey)).Ok() ?? return Err(InvalidKey)),
+		_ => return Err(UnknownKind),
+	}
+
+	if public := parts.public {
+		if !public.Equal(ref bitsOf(ref key.Public())) {
+			return Err(InvalidKey)
+		}
+	}
+
+	return Ok(key)
+}
+
+// readPrivateParts returns the parts of a PKCS #8 key, or None when it is
+// not one. Its version says whether the public key is there.
+func readPrivateParts(bytes ref []byte) privateParts? {
+	version, rest := der.ReadNumber(der.ReadOnly(bytes, der.Sequence) ?? return None) ?? return None
+	algorithm, afterAlgorithm := der.ReadElement(rest, der.Sequence) ?? return None
+	key, afterKey := der.ReadElement(afterAlgorithm, der.OctetString) ?? return None
+	afterAttributes := afterOptional(afterKey, attributesTag) ?? return None
+	if len(version) != 1 || (version[0] == 1) != (len(afterAttributes) > 0) || version[0] > 1 {
+		return None
+	}
+
+	if len(afterAttributes) == 0 {
+		return Some(privateParts{algorithm: algorithm, key: key, public: None})
+	}
+
+	public := wholeBits(der.ReadOnly(afterAttributes, publicTag) ?? return None) ?? return None
+	return Some(privateParts{algorithm: algorithm, key: key, public: Some(public)})
+}
+
+// afterOptional returns what follows an element that may be left out, or
+// None when it is there and is not in its one form.
+func afterOptional(bytes ref []byte, tag byte) (ref []byte)? {
+	if !der.IsNext(bytes, tag) {
+		return Some(bytes)
+	}
+
+	_, rest := der.ReadElement(bytes, tag) ?? return None
+	return Some(rest)
+}
+
+// readRSA returns the key that an RSAPrivateKey holds.
+func readRSA(bytes ref []byte) Result<PrivateKey, Error> {
+	return match rsa.ReadPrivateKey(bytes) {
+		Ok(key) => Ok(RSA(key)),
+		Err(cause) => Err(errorOf(ref cause)),
+	}
+}
+
+// readPublicRSA returns the key that an RSAPublicKey holds.
+func readPublicRSA(bytes ref []byte) Result<PublicKey, Error> {
+	return match rsa.ReadPublicKey(bytes) {
+		Ok(key) => Ok(PublicRSA(key)),
+		Err(cause) => Err(errorOf(ref cause)),
+	}
+}
+
+// errorOf returns what an error of x/crypto/rsa says of a key.
+func errorOf(cause ref rsa.Error) Error {
+	return match *cause {
+		rsa.KeyLength => KeyLength,
+		_ => InvalidKey,
+	}
+}
+
+// readOlderEC returns the key that an ECPrivateKey holds by itself, which
+// then has to name its curve.
+func readOlderEC(bytes ref []byte) Result<PrivateKey, Error> {
+	parts := readCurveParts(bytes) ?? return Err(InvalidKey)
+	curve := parts.curve ?? return Err(InvalidKey)
+	return match {
+		curve.Equal(p256Curve.Bytes()) => Ok(P256(readCurve<ecdsa.P256>(bytes, p256Curve)?)),
+		curve.Equal(p384Curve.Bytes()) => Ok(P384(readCurve<ecdsa.P384>(bytes, p384Curve)?)),
+		curve.Equal(p521Curve.Bytes()) => Ok(P521(readCurve<ecdsa.P521>(bytes, p521Curve)?)),
+		_ => Err(UnknownKind),
+	}
+}
+
+// readCurve returns the key on C that an ECPrivateKey holds. The curve and
+// the public key that it has, where they are there, are the key's own.
+func readCurve<C: ecdsa.Curve>(bytes ref []byte, curve ref string) Result<ecdsa.PrivateKey<C>, Error> {
+	parts := readCurveParts(bytes) ?? return Err(InvalidKey)
+	key := ecdsa.ReadPrivateKey<C>(parts.key).Ok() ?? return Err(InvalidKey)
+	if named := parts.curve {
+		if !named.Equal(curve.Bytes()) {
+			return Err(InvalidKey)
+		}
+	}
+
+	if public := parts.public {
+		if !public.Equal(key.Public().Bytes()) {
+			return Err(InvalidKey)
+		}
+	}
+
+	return Ok(key)
+}
+
+// readCurveParts returns the parts of an ECPrivateKey, or None when it is
+// not one. The identifier of its curve is left in DER.
+func readCurveParts(bytes ref []byte) curveParts? {
+	version, rest := der.ReadNumber(der.ReadOnly(bytes, der.Sequence) ?? return None) ?? return None
+	key, afterKey := der.ReadElement(rest, der.OctetString) ?? return None
+	afterCurve := afterOptional(afterKey, parametersTag) ?? return None
+	if len(version) != 1 || version[0] != olderVersion {
+		return None
+	}
+
+	var curve, public (ref []byte)? = None, None
+	if der.IsNext(afterKey, parametersTag) {
+		held, _ := der.ReadElement(afterKey, parametersTag) ?? return None
+		curve = Some(held)
+	}
+
+	if len(afterCurve) > 0 {
+		holder := der.ReadOnly(afterCurve, publicHolderTag) ?? return None
+		public = Some(wholeBits(der.ReadOnly(holder, der.BitString) ?? return None) ?? return None)
+	}
+
+	return Some(curveParts{key: key, curve: curve, public: public})
+}
+
+// readInfo returns the public key that a SubjectPublicKeyInfo holds.
+func readInfo(bytes ref []byte) Result<PublicKey, Error> {
+	algorithm, rest := der.ReadElement(der.ReadOnly(bytes, der.Sequence) ?? return Err(InvalidKey), der.Sequence) ?? return Err(InvalidKey)
+	key := wholeBits(der.ReadOnly(rest, der.BitString) ?? return Err(InvalidKey)) ?? return Err(InvalidKey)
+	return match {
+		algorithm.Equal(rsaAlgorithm.Bytes()) => readPublicRSA(key),
+		algorithm.Equal(p256Algorithm.Bytes()) => Ok(PublicP256(ecdsa.ReadPublicKey<ecdsa.P256>(key).Ok() ?? return Err(InvalidKey))),
+		algorithm.Equal(p384Algorithm.Bytes()) => Ok(PublicP384(ecdsa.ReadPublicKey<ecdsa.P384>(key).Ok() ?? return Err(InvalidKey))),
+		algorithm.Equal(p521Algorithm.Bytes()) => Ok(PublicP521(ecdsa.ReadPublicKey<ecdsa.P521>(key).Ok() ?? return Err(InvalidKey))),
+		algorithm.Equal(ed25519Algorithm.Bytes()) => Ok(PublicEd25519(ed25519.ReadPublicKey(key).Ok() ?? return Err(InvalidKey))),
+		algorithm.Equal(x25519Algorithm.Bytes()) => Ok(PublicX25519(ecdh.ReadPublicKey<ecdh.X25519>(key).Ok() ?? return Err(InvalidKey))),
+		_ => Err(UnknownKind),
+	}
+}
+
+// wholeBits returns the bytes that a BIT STRING's contents hold, or None
+// when they are not whole bytes.
+func wholeBits(contents ref []byte) (ref []byte)? {
+	return if len(contents) > 0 && contents[0] == wholeBytes { Some(contents[1:]) } else { None }
+}
+
+// writePKCS8 returns a PKCS #8 key in DER, without attributes and without
+// the public key by itself, which an ECPrivateKey has inside. It is made at
+// its full length, so that no shorter copy of it is left behind.
+func writePKCS8(key ref PrivateKey) []byte {
+	return match *key {
+		RSA(held) => privateBytes(rsaAlgorithm, held.Expose()),
+		P256(held) => privateBytes(p256Algorithm, writeCurve<ecdsa.P256>(held).Expose()),
+		P384(held) => privateBytes(p384Algorithm, writeCurve<ecdsa.P384>(held).Expose()),
+		P521(held) => privateBytes(p521Algorithm, writeCurve<ecdsa.P521>(held).Expose()),
+		Ed25519(held) => privateBytes(ed25519Algorithm, wrapped(held.Expose()).Expose()),
+		X25519(held) => privateBytes(x25519Algorithm, wrapped(held.Expose()).Expose()),
+	}
+}
+
+// privateBytes returns a PKCS #8 key of an algorithm and what it has for a
+// key.
+func privateBytes(algorithm ref string, key ref []byte) []byte {
+	version := []byte{0}
+	length := der.NumberSize(ref version) + der.ElementSize(len(algorithm)) + der.ElementSize(len(key))
+	var bytes = make([]byte, 0, der.ElementSize(length))
+	der.WriteHeader(mut bytes, der.Sequence, length)
+	der.WriteNumber(mut bytes, ref version)
+	der.WriteHeader(mut bytes, der.Sequence, len(algorithm))
+	bytes.Extend(algorithm.Bytes())
+	der.WriteHeader(mut bytes, der.OctetString, len(key))
+	bytes.Extend(key)
+	return bytes
+}
+
+// wrapped returns the CurvePrivateKey of RFC 8410 section 7: the key in an
+// OCTET STRING of its own.
+func wrapped(key ref []byte) Written {
+	var bytes = make([]byte, 0, der.ElementSize(len(key)))
+	der.WriteHeader(mut bytes, der.OctetString, len(key))
+	bytes.Extend(key)
+	return Written{bytes: bytes}
+}
+
+// writeCurve returns an ECPrivateKey with its public key and, since the
+// algorithm around it names it, without its curve.
+func writeCurve<C: ecdsa.Curve>(key ref ecdsa.PrivateKey<C>) Written {
+	version := []byte{olderVersion}
+	number, public := key.Expose(), key.Public().Bytes()
+	bits := der.ElementSize(len(public) + 1)
+	length := der.NumberSize(ref version) + der.ElementSize(len(number)) + der.ElementSize(bits)
+	var bytes = make([]byte, 0, der.ElementSize(length))
+	der.WriteHeader(mut bytes, der.Sequence, length)
+	der.WriteNumber(mut bytes, ref version)
+	der.WriteHeader(mut bytes, der.OctetString, len(number))
+	bytes.Extend(number)
+	der.WriteHeader(mut bytes, publicHolderTag, bits)
+	writeBits(mut bytes, public)
+	return Written{bytes: bytes}
+}
+
+// writeInfo returns a SubjectPublicKeyInfo in DER.
+func writeInfo(key ref PublicKey) []byte {
+	algorithm := match *key {
+		PublicRSA(_) => rsaAlgorithm,
+		PublicP256(_) => p256Algorithm,
+		PublicP384(_) => p384Algorithm,
+		PublicP521(_) => p521Algorithm,
+		PublicEd25519(_) => ed25519Algorithm,
+		PublicX25519(_) => x25519Algorithm,
+	}
+
+	public := bitsOf(key)
+	length := der.ElementSize(len(algorithm)) + der.ElementSize(len(public)+1)
+	var bytes = make([]byte, 0, der.ElementSize(length))
+	der.WriteHeader(mut bytes, der.Sequence, length)
+	der.WriteHeader(mut bytes, der.Sequence, len(algorithm))
+	bytes.Extend(algorithm.Bytes())
+	writeBits(mut bytes, ref public)
+	return bytes
+}
+
+// writeBits writes bytes as a BIT STRING.
+func writeBits(output mut []byte, bytes ref []byte) {
+	der.WriteHeader(output, der.BitString, len(bytes)+1)
+	output.Push(wholeBytes)
+	output.Extend(bytes)
+}
+
+// bitsOf returns what the BIT STRING of a public key holds: an RSAPublicKey,
+// or the key's own bytes.
+func bitsOf(key ref PublicKey) []byte {
+	return match *key {
+		PublicRSA(held) => held.Bytes(),
+		PublicP256(held) => held.Bytes().Clone(),
+		PublicP384(held) => held.Bytes().Clone(),
+		PublicP521(held) => held.Bytes().Clone(),
+		PublicEd25519(held) => held.Bytes().Clone(),
+		PublicX25519(held) => held.Bytes().Clone(),
+	}
+}

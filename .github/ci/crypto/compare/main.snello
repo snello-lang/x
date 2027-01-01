@@ -24,8 +24,10 @@ import (
 	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
+	"x/crypto/keys"
 	"x/crypto/md5"
 	"x/crypto/pbkdf2"
+	"x/crypto/rsa"
 	"x/crypto/scrypt"
 	"x/crypto/sha1"
 	"x/crypto/sha256"
@@ -59,6 +61,9 @@ func answer(parts ref []ref string) string {
 			hash.Write(ref bytesOf(parts[3])).Ok()
 			hexOf(ref hash.Sum())
 		},
+		name == "private" => rewritten(ref bytesOf(parts[2])),
+		name == "public" => rewrittenPublic(ref bytesOf(parts[2])),
+		name == "pss" || name == "pkcs1" || name == "oaep" => rsaAnswer(parts),
 		name == "x25519" => agreed<ecdh.X25519>(parts),
 		name == "p256" => curveAnswer<ecdh.P256, ecdsa.P256>(parts),
 		name == "p384" => curveAnswer<ecdh.P384, ecdsa.P384>(parts),
@@ -173,6 +178,63 @@ func curveSigned<C: ecdsa.Curve, D: digest.Digest>(parts ref []ref string) strin
 	return match ecdsa.ReadDER<C>(ref bytesOf(parts[5])) {
 		Ok(signature) => fmt.Sprint(key.Verify<D>(ref bytesOf(parts[4]), ref signature)),
 		Err(_) => "false".Clone(),
+	}
+}
+
+// rewritten reads a private key in PEM and writes it again, in PEM, with its
+// public half after it, or says that it is refused.
+func rewritten(text ref []byte) string {
+	return match keys.ReadPrivateKeyPEM(text) {
+		Ok(key) => hexOf(keys.WritePrivateKeyPEM(ref key).Expose()) + hexOf(keys.WritePublicKeyPEM(ref key.Public()).Bytes()),
+		Err(_) => "refused".Clone(),
+	}
+}
+
+// rewrittenPublic reads a public key in PEM and writes it again, or says
+// that it is refused.
+func rewrittenPublic(text ref []byte) string {
+	return match keys.ReadPublicKeyPEM(text) {
+		Ok(key) => hexOf(keys.WritePublicKeyPEM(ref key).Bytes()),
+		Err(_) => "refused".Clone(),
+	}
+}
+
+// rsaAnswer answers a question about RSA with the hash that it names.
+func rsaAnswer(parts ref []ref string) string {
+	return match parts[2] {
+		"sha256" => rsaAnswered<sha256.Hash256>(parts),
+		"sha384" => rsaAnswered<sha512.Hash384>(parts),
+		"sha512" => rsaAnswered<sha512.Hash512>(parts),
+		"sha3_256" => rsaAnswered<sha3.Hash256>(parts),
+		"sha3_384" => rsaAnswered<sha3.Hash384>(parts),
+		_ => rsaAnswered<sha3.Hash512>(parts),
+	}
+}
+
+// rsaAnswered answers a question about RSA with the hash D: a signature or
+// whether one is right, or what is encrypted or decrypted, whose label
+// comes last. The key is in DER.
+func rsaAnswered<D: digest.Identified>(parts ref []ref string) string {
+	given := bytesOf(parts[4])
+	isPSS := parts[1] == "pss"
+	if parts[0] == "sign" || parts[0] == "open" {
+		key := rsa.ReadPrivateKey(ref bytesOf(parts[3])).Expect("a private key")
+		if parts[0] == "sign" {
+			return hexOf(ref if isPSS { key.SignPSS<D>(ref given) } else { key.SignPKCS1<D>(ref given) }.Expect("a signature"))
+		}
+
+		return match key.Decrypt<D>(ref given, ref bytesOf(parts[5])) {
+			Ok(opened) => hexOf(ref opened),
+			Err(_) => "refused".Clone(),
+		}
+	}
+
+	key := rsa.ReadPublicKey(ref bytesOf(parts[3])).Expect("a public key")
+	last := bytesOf(parts[5])
+	return match {
+		parts[0] == "seal" => hexOf(ref key.Encrypt<D>(ref given, ref last).Expect("sealed")),
+		isPSS => fmt.Sprint(key.VerifyPSS<D>(ref given, ref last)),
+		_ => fmt.Sprint(key.VerifyPKCS1<D>(ref given, ref last)),
 	}
 }
 

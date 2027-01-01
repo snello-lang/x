@@ -1,0 +1,65 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package keys
+
+import (
+	"encoding/base64"
+	"expect"
+)
+
+// What is written is what the standard library writes, in lines, and is read
+// again, for every length about that of a line and every byte.
+func TestBase64() {
+	var bytes = []byte{}
+	for length := 0; length < 300; length++ {
+		var text = []byte{}
+		encode(mut text, ref bytes)
+		var line = []byte{}
+		for i, character := range base64.Std.EncodeToString(ref bytes).Bytes() {
+			if i > 0 && i%lineLength == 0 {
+				line.Push('\n')
+			}
+
+			line.Push(character)
+		}
+
+		if length > 0 {
+			line.Push('\n')
+		}
+
+		expect.EqualSlice(ref text, ref line)
+		expect.EqualSlice(ref decode(ref text).Expect("bytes").bytes, ref bytes)
+		bytes.Push(byte(length * 7))
+	}
+}
+
+// Each character stands for its place in the alphabet, and no other byte
+// for any.
+func TestCharacters() {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	var count = 0
+	for i := 0; i < 64; i++ {
+		expect.Equal(characterOf(byte(i)), alphabet.Bytes()[i])
+	}
+
+	for i := 0; i < 256; i++ {
+		value, isCharacter := valueOf(byte(i))
+		if isCharacter.Declassify() {
+			count++
+			expect.Equal(alphabet.Bytes()[int(value)], byte(i))
+		}
+	}
+
+	expect.Equal(count, 64)
+}
+
+// White space is passed over, and base64 in any but its one form is
+// refused.
+func TestDecodeRefused() {
+	expect.EqualSlice(ref decode(" TQ\t=\r\n=\v\f".Bytes()).Expect("bytes").bytes, "M".Bytes())
+	for _, text := range []string{"T", "TQ", "TWE", "TQ=", "TQ===", "TR==", "TWF=", "=", "====", "T===", "TQ==TQ==", "TQ=a", "TW-u", "TW_u", "TWFu=", "TWF\x00", "TWF\x80"} {
+		expect.True(decode(text.Bytes()).IsNone())
+	}
+}

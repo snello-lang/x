@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+
+	"crypto/divsteps"
 )
 
 // What it writes, from crypto/nistec/.
@@ -24,9 +26,6 @@ const targetFile = "table.snello"
 // 1 to 32 times its first.
 const digitBits = 6
 const perRow = 32
-
-// batchSteps is how many division steps the package makes at a time.
-const batchSteps = 62
 
 // The table's text before its constants.
 const header = "// Copyright 2026 The Snello Programming Language. All rights reserved.\n// Use of this source code is governed by a BSD-style\n// license that can be found in the LICENSE file.\n\n// Code written by generate; do not edit.\n\npackage nistec\n"
@@ -123,14 +122,12 @@ func modulus(output mut []byte, value ref [numberWords]u64, count int) {
 	text(output, ",\n\tsquare: ")
 	array(output, ref powerOfTwo(2*64*count, value), count, 64)
 
-	// Dividing takes as many steps as Theorem 11.2 of Bernstein and Yang's
-	// "Fast constant-time gcd computation and modular inversion" gives for
-	// numbers of 46 bits or more. Each batch halves what is divided as many
+	// Each batch of division steps halves what is divided as many
 	// times as it has steps, and is made with a fold, which takes off 64: two
 	// more, which start puts back, with Montgomery's two powers.
-	batches := ((49*lengthOf(value)+57)/17 + batchSteps - 1) / batchSteps
+	batches := divsteps.Batches(lengthOf(value))
 	text(output, ref fmt.Sprintf(",\n\tbatches: %d,\n\tstart: ", batches))
-	array(output, ref powerOfTwo(2*64*count+(64-batchSteps)*batches, value), count, 64)
+	array(output, ref powerOfTwo(2*64*count+(64-divsteps.BatchSteps)*batches, value), count, 64)
 	text(output, ",\n}\n")
 }
 

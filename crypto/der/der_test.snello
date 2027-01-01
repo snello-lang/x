@@ -1,0 +1,67 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package der
+
+import (
+	"encoding/hex"
+	"expect"
+)
+
+// Each element is read in turn, and then what it holds.
+func TestReadElement() {
+	bytes := fromHex("30060201050401010500")
+	contents, rest := ReadElement(ref bytes, Sequence).Expect("a sequence")
+	expect.EqualSlice(rest, ref []byte{Null, 0})
+	expect.True(ReadOnly(ref bytes, Sequence).IsNone())
+	expect.EqualSlice(ReadOnly(bytes[:8], Sequence).Expect("a sequence"), contents)
+	number, after := ReadNumber(contents).Expect("a number")
+	expect.EqualSlice(number, ref []byte{5})
+	expect.True(IsNext(after, OctetString))
+	expect.False(IsNext(after, Integer))
+	expect.EqualSlice(ReadOnly(after, OctetString).Expect("bytes"), ref []byte{1})
+	expect.False(IsNext(after[:0], OctetString))
+}
+
+// An element is refused that is of another tag, goes past the end, or whose
+// length is not in the shortest form or is one of BER's.
+func TestElementRefused() {
+	for _, text := range []string{"", "04", "0401", "020101", "048001", "04810101", "0482000101", "0483000001", "0480aa0000", "0481", "048201", "048180", "04820100", "04ff01"} {
+		expect.True(ReadElement(ref fromHex(ref text), OctetString).IsNone())
+	}
+}
+
+// Lengths about each place where their form changes are read as they are
+// written.
+func TestLengths() {
+	for _, length := range []int{0, 1, 127, 128, 255, 256, 257, 65535} {
+		contents := make([]byte, length)
+		var bytes = []byte{}
+		WriteHeader(mut bytes, OctetString, length)
+		bytes.Extend(ref contents)
+		expect.Equal(len(bytes), ElementSize(length))
+		expect.EqualSlice(ReadOnly(ref bytes, OctetString).Expect("bytes"), ref contents)
+	}
+}
+
+// A number has one form, and a negative one is refused.
+func TestNumber() {
+	for _, text := range []string{"0200", "0201ff", "02020001", "0202007f", "02030000ff"} {
+		expect.True(ReadNumber(ref fromHex(ref text)).IsNone())
+	}
+
+	for _, each := range [][2]string{{"", "020100"}, {"00", "020100"}, {"0000", "020100"}, {"7f", "02017f"}, {"80", "02020080"}, {"0080", "02020080"}, {"0100", "02020100"}} {
+		number := fromHex(ref each[0])
+		var bytes = []byte{}
+		WriteNumber(mut bytes, ref number)
+		expect.EqualText(ref hex.EncodeToString(ref bytes), ref each[1])
+		expect.Equal(len(bytes), NumberSize(ref number))
+		expect.True(ReadNumber(ref bytes).IsSome())
+	}
+}
+
+// fromHex returns the bytes that text writes in hexadecimal.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}

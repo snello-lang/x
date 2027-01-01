@@ -50,7 +50,7 @@ const BlockSize = 64
 //	hash := sha256.New()
 //	io.Copy(mut hash, mut file)?
 //	sum := hash.Sum256()
-struct Hash256 impl digest.Digest, io.Writer, Clone {
+struct Hash256 impl digest.Identified, digest.Digest, io.Writer, Clone {
 	state state
 }
 
@@ -69,6 +69,12 @@ func Hash256.Size() int {
 // a time.
 func Hash256.BlockSize() int {
 	return BlockSize
+}
+
+// Hash256.Identifier returns the hash's object identifier in DER, which is
+// 2.16.840.1.101.3.4.2.1.
+func Hash256.Identifier() [digest.IdentifierSize]byte {
+	return digest.NISTIdentifier(1)
 }
 
 // Write adds the bytes of data to the message. It takes them all and
@@ -120,7 +126,7 @@ func (h ref Hash256) Clone() Hash256 {
 //	hash := sha256.New224()
 //	io.Copy(mut hash, mut file)?
 //	sum := hash.Sum224()
-struct Hash224 impl digest.Digest, io.Writer, Clone {
+struct Hash224 impl digest.Identified, digest.Digest, io.Writer, Clone {
 	state state
 }
 
@@ -139,6 +145,12 @@ func Hash224.Size() int {
 // a time.
 func Hash224.BlockSize() int {
 	return BlockSize
+}
+
+// Hash224.Identifier returns the hash's object identifier in DER, which is
+// 2.16.840.1.101.3.4.2.4.
+func Hash224.Identifier() [digest.IdentifierSize]byte {
+	return digest.NISTIdentifier(4)
 }
 
 // Write adds the bytes of data to the message. It takes them all and

@@ -1,0 +1,76 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"expect"
+	"math/bits"
+)
+
+// A numbers gives words that look random and are the same each time.
+struct numbers {
+	state u64
+}
+
+// next returns count words. Some are all zeros or all ones, by which
+// carries go furthest.
+func (n mut numbers) next(count int) []u64 {
+	words := []u64{}
+	for len(words) < count {
+		n.state ^= n.state << 13
+		n.state ^= n.state >> 7
+		n.state ^= n.state << 17
+		words.Push(match n.state >> 60 {
+			0 => 0,
+			1 => 0xffffffffffffffff,
+			_ => n.state,
+		})
+	}
+
+	return words
+}
+
+// A product is what adding each product of two words gives, one at a time,
+// and a square is a number's product with itself.
+func TestMultiply() {
+	var numbers = numbers{state: 1}
+	for _, size := range []int{8, 16, 24, 32, 64, 128} {
+		for i := 0; i < 20; i++ {
+			a, b := numbers.next(size), numbers.next(size)
+			var sum = make([]u64, 2*size)
+			multiply(mut sum, ref a, ref b)
+			expect.EqualSlice(ref sum, ref plainProduct(ref a, ref b))
+			square(mut sum, ref a)
+			expect.EqualSlice(ref sum, ref plainProduct(ref a, ref a))
+		}
+
+		var ones = []u64{}
+		for len(ones) < size {
+			ones.Push(0xffffffffffffffff)
+		}
+
+		var sum = make([]u64, 2*size)
+		square(mut sum, ref ones)
+		expect.EqualSlice(ref sum, ref plainProduct(ref ones, ref ones))
+	}
+}
+
+// plainProduct returns a times b, worked out a word at a time.
+func plainProduct(a ref []u64, b ref []u64) []u64 {
+	var sum = make([]u64, len(a)+len(b))
+	for i := 0; i < len(a); i++ {
+		var above u64 = 0
+		for j := 0; j < len(b); j++ {
+			high, low := bits.Mul64(a[i], b[j])
+			first, carry := bits.Add64(sum[i+j], low, 0)
+			second, more := bits.Add64(first, above, 0)
+			sum[i+j], above = second, high+carry+more
+		}
+
+		sum[i+len(b)] = above
+	}
+
+	return sum
+}

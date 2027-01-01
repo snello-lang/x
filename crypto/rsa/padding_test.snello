@@ -1,0 +1,95 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"expect"
+
+	"crypto/sha256"
+	"crypto/sha512"
+)
+
+// PSS fills a block for every length of key, those among them whose block is
+// a byte shorter, and with every length of salt.
+func TestPSS() {
+	hash := hashOf<sha256.Hash256>("message".Bytes())
+	for bits := 2041; bits <= 2056; bits++ {
+		for _, saltSize := range [4]int{0, 1, 32, 100} {
+			salt := make([]byte, saltSize)
+			block := padPSS<sha256.Hash256>(bits, ref hash, ref salt).Expect("a block")
+
+			// It has a bit less than the key.
+			var words = make([]u64, 33)
+			load(mut words, ref block)
+			expect.True(bitsOf(ref words) < bits)
+			expect.Equal(block[len(block)-1], pssEnd)
+			expect.True(isPSS<sha256.Hash256>(mut block.Clone(), bits, ref hash, saltSize))
+			expect.False(isPSS<sha256.Hash256>(mut block.Clone(), bits, ref hash, saltSize+1))
+			expect.False(isPSS<sha256.Hash256>(mut block.Clone(), bits, hash[1:], saltSize))
+			for at := 0; at < len(block); at += 5 {
+				var changed = block.Clone()
+				changed[at] ^= byte(1 << u64(at%8))
+				expect.False(isPSS<sha256.Hash256>(mut changed, bits, ref hash, saltSize))
+			}
+		}
+	}
+}
+
+// The older form's block is the one of RFC 8017 section 9.2, and needs room
+// for its filler.
+func TestPKCS1() {
+	hash := hashOf<sha256.Hash256>("message".Bytes())
+	info := fromHex("3031300d060960864801650304020105000420")
+	info.Extend(ref hash)
+	block := padPKCS1<sha256.Hash256>(62, ref hash).Expect("a block")
+	expect.EqualSlice(block[:11], ref []byte{0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0})
+	expect.EqualSlice(block[11:], ref info)
+	expect.True(padPKCS1<sha256.Hash256>(61, ref hash).IsNone())
+	expect.Equal(len(padPKCS1<sha512.Hash512>(128, ref hashOf<sha512.Hash512>("message".Bytes())).Expect("a block")), 128)
+}
+
+// OAEP is taken off where it was put on, and a block with anything wrong in
+// it is refused.
+func TestOAEP() {
+	label := "label".Bytes()
+	seed := make([]byte, 32)
+	for _, length := range [4]int{0, 1, 100, 190} {
+		var message = []byte{}
+		for len(message) < length {
+			message.Push(byte(len(message)))
+		}
+
+		var block = make([]byte, 256)
+		padOAEP<sha256.Hash256>(mut block, ref message, label, ref seed)
+		var opened = block.Clone()
+		start := unpadOAEP<sha256.Hash256>(mut opened, label).Expect("a message")
+		expect.EqualSlice(opened[start:], ref message)
+		expect.True(unpadOAEP<sha256.Hash256>(mut block.Clone(), "other".Bytes()).IsNone())
+		block[0] = 1
+		expect.True(unpadOAEP<sha256.Hash256>(mut block.Clone(), label).IsNone())
+	}
+
+	// Under the mask: no separator, and something before it that is not 0.
+	for i := 0; i < 2; i++ {
+		var block = make([]byte, 256)
+		(mut block[33:65]).Copy(ref hashOf<sha256.Hash256>(label))
+		if i == 1 {
+			block[70], block[90] = 2, separator
+		}
+
+		mask<sha256.Hash256>(mut block[33:], ref seed)
+		(mut block[1:33]).Copy(ref seed)
+		maskSeed<sha256.Hash256>(mut block)
+		expect.True(unpadOAEP<sha256.Hash256>(mut block, label).IsNone())
+	}
+}
+
+// The first byte's mask leaves the bits that are used.
+func TestFirstMask() {
+	expect.Equal(firstMask(0), byte(0xff))
+	expect.Equal(firstMask(1), byte(0x7f))
+	expect.Equal(firstMask(7), byte(1))
+	expect.Equal(firstMask(8), byte(0xff))
+}

@@ -38,8 +38,8 @@ compare() {
 }
 
 # reported runs memcheck over $1 and lists the places of the program it
-# reports, a line for each with the function it is in and what it is: a
-# branch on a secret, or an address made of one. Its search for leaks is off, which
+# reports, a line for each with the function it is in, what it is, a branch on
+# a secret or an address made of one, and the function that called it. Its search for leaks is off, which
 # would read all the memory the runtime reserves. What else it says is
 # left out: crypto/secret's Do writes zeros below the stack pointer, where
 # the secret was, which it reports as well.
@@ -52,7 +52,8 @@ reported() {
 	fi
 	awk '
 		/uninitialised value/ { wanted = /Conditional jump or move/ ? "branch" : "address"; next }
-		wanted { if (!seen[$3]++) print $3, $4, wanted; wanted = "" }
+		wanted { at = $3; name = $4; what = wanted; wanted = ""; held = 1; next }
+		held { caller = $2 == "by" ? $4 : "-"; if (!seen[at, caller]++) print at, name, what, caller; held = 0 }
 	' "$programs/report" >"$programs/places"
 }
 
@@ -80,11 +81,16 @@ silent() {
 # secret. Each is asked where the answer is made and once more in what
 # called that, in functions whose names are as $2 says, an expression of
 # awk's. $3 is how many may be in one function, and $4 in all, 2 if it is
-# not given. An address made of a secret is never one of them.
+# not given. An address made of a secret is never one of them, but in the
+# functions that $5 names where one of $2 calls them, which copy what was
+# answered by its length.
 answered() {
 	right=false
 	if reported "$1" && [ -s "$programs/places" ] &&
-		awk -v names="$2" -v most="$3" -v all="${4:-2}" '$3 != "branch" || $2 !~ names || ++seen[$2] > most || NR > all { exit 1 }' "$programs/places"; then
+		awk -v names="$2" -v most="$3" -v all="${4:-2}" -v copying="${5:-^$}" '
+			$2 ~ copying && $4 ~ names { next }
+			$3 != "branch" || $2 !~ names { exit 1 }
+			!counted[$1]++ && (++seen[$2] > most || ++places > all) { exit 1 }' "$programs/places"; then
 		right=true
 	fi
 	says "$1" $right "asked in $(awk '{ sub(/.*_/, "", $2); printf "%s%s", comma, $2; comma = ", " }' "$programs/places"), of ${4:-2} places at most"
@@ -123,7 +129,7 @@ memchecked() {
 	right=false # a branch on a secret has to be found, or the checks below say nothing
 	if reported branch && [ "$(grep -c . "$programs/places")" -eq 1 ]; then right=true; fi
 	says branch $right "the branch on a secret that is there to be found" || wrong=1
-	for what in hashes codes keys seal sign x25519 scalars; do
+	for what in hashes codes keys seal sign x25519 scalars files-write; do
 		silent "$what" || wrong=1
 	done
 	for cipher in chacha20poly1305 aes128gcm aes256gcm; do
@@ -137,17 +143,27 @@ memchecked() {
 	# the answer again: 13 places for each curve, 9 of them in the function
 	# that signing is compiled into. The arithmetic is in functions of its
 	# own, which are not among these.
-	answered ecdsa '_ecdsa_(scalarOf|publicPoint)_|_ecdsa_PrivateKey_.*_signed_|^sn__signCurve_|_nistec_Point_.*_WriteX?$' 9 39 || wrong=1
+	answered ecdsa '_ecdsa_(scalarOf|publicPoint|ReadPrivateKey)_|_ecdsa_PrivateKey_.*_signed_|^sn__signCurve_|_nistec_Point_.*_WriteX?$' 9 39 || wrong=1
+	# RSA asks whether the numbers of a key belong together as it is read, and
+	# whether the power was taken without a fault. Decrypting asks whether the
+	# padding is right, and then how long what was in it is, by which it is
+	# copied.
+	answered rsa-read '_rsa_(readPrivate|ReadPrivateKey)$|^sn__main$' 1 || wrong=1
+	answered rsa-sign '_rsa_(readPrivate|ReadPrivateKey|PrivateKey_(raise|Sign.*))$|^sn__signRSA$' 2 4 || wrong=1
+	answered rsa-decrypt '_rsa_(readPrivate|ReadPrivateKey|unpadOAEP_.*|PrivateKey_(raise|Decrypt_.*))$|^sn__decryptRSA$' 4 9 '^(sn_alloc|mem(cpy|move|set)|sn__tell)$' || wrong=1
+	# A file's base64 is asked where it has a dash, white space and padding,
+	# and whether it is right.
+	answered files-read '_keys_(isSpace|decode|readContents|readPEM|ReadPrivateKeyPEM)$|^sn__readFiles$' 4 6 || wrong=1
 	return $wrong
 }
 
 wiped() {
 	build wiped || return 1
 	failed=0
-	for what in key ed25519; do
+	for what in key ed25519 rsa files; do
 		"$programs/wiped" held "$what" || failed=1
 	done
-	for what in x25519 ed25519 p256 ecdsa chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
+	for what in x25519 ed25519 p256 ecdsa rsa files chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
 		"$programs/wiped" after "$what" || failed=1
 	done
 	return $failed

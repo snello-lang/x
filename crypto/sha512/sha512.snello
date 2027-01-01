@@ -56,7 +56,7 @@ const BlockSize = 128
 //	hash := sha512.New()
 //	io.Copy(mut hash, mut file)?
 //	sum := hash.Sum512()
-struct Hash512 impl digest.Digest, io.Writer, Clone {
+struct Hash512 impl digest.Identified, digest.Digest, io.Writer, Clone {
 	state state
 }
 
@@ -75,6 +75,12 @@ func Hash512.Size() int {
 // a time.
 func Hash512.BlockSize() int {
 	return BlockSize
+}
+
+// Hash512.Identifier returns the hash's object identifier in DER, which is
+// 2.16.840.1.101.3.4.2.3.
+func Hash512.Identifier() [digest.IdentifierSize]byte {
+	return digest.NISTIdentifier(3)
 }
 
 // Write adds the bytes of data to the message. It takes them all and
@@ -126,7 +132,7 @@ func (h ref Hash512) Clone() Hash512 {
 //	hash := sha512.New384()
 //	io.Copy(mut hash, mut file)?
 //	sum := hash.Sum384()
-struct Hash384 impl digest.Digest, io.Writer, Clone {
+struct Hash384 impl digest.Identified, digest.Digest, io.Writer, Clone {
 	state state
 }
 
@@ -145,6 +151,12 @@ func Hash384.Size() int {
 // a time.
 func Hash384.BlockSize() int {
 	return BlockSize
+}
+
+// Hash384.Identifier returns the hash's object identifier in DER, which is
+// 2.16.840.1.101.3.4.2.2.
+func Hash384.Identifier() [digest.IdentifierSize]byte {
+	return digest.NISTIdentifier(2)
 }
 
 // Write adds the bytes of data to the message. It takes them all and
@@ -197,7 +209,7 @@ func (h ref Hash384) Clone() Hash384 {
 //	hash := sha512.New512_256()
 //	io.Copy(mut hash, mut file)?
 //	sum := hash.Sum512_256()
-struct Hash512_256 impl digest.Digest, io.Writer, Clone {
+struct Hash512_256 impl digest.Identified, digest.Digest, io.Writer, Clone {
 	state state
 }
 
@@ -216,6 +228,12 @@ func Hash512_256.Size() int {
 // takes at a time.
 func Hash512_256.BlockSize() int {
 	return BlockSize
+}
+
+// Hash512_256.Identifier returns the hash's object identifier in DER, which is
+// 2.16.840.1.101.3.4.2.6.
+func Hash512_256.Identifier() [digest.IdentifierSize]byte {
+	return digest.NISTIdentifier(6)
 }
 
 // Write adds the bytes of data to the message. It takes them all and
@@ -267,7 +285,7 @@ func (h ref Hash512_256) Clone() Hash512_256 {
 //	hash := sha512.New512_224()
 //	io.Copy(mut hash, mut file)?
 //	sum := hash.Sum512_224()
-struct Hash512_224 impl digest.Digest, io.Writer, Clone {
+struct Hash512_224 impl digest.Identified, digest.Digest, io.Writer, Clone {
 	state state
 }
 
@@ -286,6 +304,12 @@ func Hash512_224.Size() int {
 // takes at a time.
 func Hash512_224.BlockSize() int {
 	return BlockSize
+}
+
+// Hash512_224.Identifier returns the hash's object identifier in DER, which is
+// 2.16.840.1.101.3.4.2.5.
+func Hash512_224.Identifier() [digest.IdentifierSize]byte {
+	return digest.NISTIdentifier(5)
 }
 
 // Write adds the bytes of data to the message. It takes them all and

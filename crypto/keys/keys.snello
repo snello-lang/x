@@ -1,0 +1,281 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package keys reads and writes the keys of x/crypto as files have them:
+// private keys as PKCS #8, public keys as SubjectPublicKeyInfo, and both
+// either in DER, which is bytes, or in PEM, which is text.
+//
+//	match keys.ReadPrivateKeyPEM(ref text)? {
+//		keys.Ed25519(key) => serve(key),
+//		keys.P256(key) => serveOlder(key),
+//		_ => return Err(WrongKind),
+//	}
+//
+//	file := keys.WritePrivateKeyPEM(ref keys.Ed25519(key)) // wiped as it is dropped
+//	os.WriteFile("key.pem", file.Expose(), 0o600)?
+//
+// It is what OpenSSL reads and writes, and what servers, certificate
+// authorities and cloud services take and give.
+//
+// # What is read
+//
+// Keys of RSA, of NIST's curves P-256, P-384 and P-521, of Ed25519 and of
+// X25519. A file does not say what a key of NIST's curves is for, and it is
+// read as x/crypto/ecdsa's; one for agreeing is made from it:
+//
+//	agreeing := ecdh.ReadPrivateKey<ecdh.P256>(key.Expose())?
+//
+// The forms are those of these documents:
+//
+//   - RFC 5958, PKCS #8: the algorithm's identifier and its private key. The
+//     key may have its public half with it, which is then held to it, and
+//     attributes, which are passed over.
+//   - RFC 5280 section 4.1.2.7, SubjectPublicKeyInfo: the identifier and the
+//     public key, as in a certificate.
+//   - RFC 8017, RFC 5915 with RFC 5480, and RFC 8410: the keys themselves, of
+//     RSA, of NIST's curves, and of Ed25519 and X25519.
+//   - RFC 7468, PEM: BEGIN and END lines with a name, and base64 between
+//     them. Text before and after is passed over, and so is anything in it
+//     that is no key: certificates, or the curve that OpenSSL writes before
+//     an older key. Two keys are refused, since only one would be used.
+//
+// Three older forms are read in PEM, and never written: EC PRIVATE KEY, RSA
+// PRIVATE KEY and RSA PUBLIC KEY, which are the keys without what PKCS #8 or
+// SubjectPublicKeyInfo has around them.
+//
+// DER is read strictly, by x/crypto/der: each value in its one form, and
+// nothing after the end. A file is at most MostBytes long. What is sent
+// cannot make the reader go deeper than these forms do.
+//
+// A key under a password is not read: its form is in practice AES-CBC, which
+// does not tell a changed file or a wrong password from a right one. OpenSSL
+// turns one into a plain one, with openssl pkey -in sealed.pem -out
+// key.pem, and a program seals a key with x/crypto/aead and x/crypto/argon2.
+//
+// # Secrets
+//
+// A written private key is a Written, which wipes it as it is dropped, and
+// what is read is left for the program to wipe, with crypto/secret's Zeroize.
+// That is why PEM is taken as bytes. The base64 of a key is worked out and
+// not looked up in a table, since the places read in it would be the key's
+// bits. The lengths and the forms of a key's parts are no secret.
+package keys
+
+import (
+	"crypto/secret"
+	"fmt"
+
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+)
+
+// MostBytes is how long a file may be that is read: 64 KiB. The longest key,
+// of RSA with 8,192 bits, is a tenth of it in PEM.
+const MostBytes = 65536
+
+// writtenName is the text a Written prints as, whatever it holds.
+const writtenName = "keys.Written"
+
+// An Error says why no key was read.
+//
+//	if e := keys.ReadPublicKeyPEM("hello".Bytes()).Err() {
+//		fmt.Println(e) // keys: no key is there
+//	}
+enum Error impl Error, Clone {
+	// NoKey says that the text has no key of the kind asked for.
+	NoKey
+	// SeveralKeys says that the text has more than one.
+	SeveralKeys
+	// Encrypted says that the key is under a password.
+	Encrypted
+	// UnknownKind says that the key is of an algorithm or a curve that is
+	// not here.
+	UnknownKind
+	// KeyLength says that the key is of RSA and has a length that x/crypto/rsa
+	// does not take.
+	KeyLength
+	// InvalidKey says that the bytes are not a key in one of the forms, that
+	// its parts do not belong together, or that the key's own package does
+	// not take one of them, as x/crypto/rsa a public exponent of 3.
+	InvalidKey
+	// TooLong says that there are more than MostBytes bytes.
+	TooLong
+}
+
+// Error returns the message, which begins with the package's name.
+//
+//	fmt.Println(keys.Encrypted.Error()) // keys: the key is under a password
+func (e ref Error) Error() string {
+	return match *e {
+		NoKey => "keys: no key is there",
+		SeveralKeys => "keys: more than one key is there",
+		Encrypted => "keys: the key is under a password",
+		UnknownKind => "keys: the key is of a kind that is not read",
+		KeyLength => "keys: the key is not of a length allowed",
+		InvalidKey => "keys: the bytes are no key",
+		TooLong => "keys: the file is too long",
+	}.Clone()
+}
+
+// A PrivateKey is a private key of any kind here, each as the type of its
+// own package. It has no Clone and no ==, prints without the key, and is
+// wiped as it is dropped.
+//
+//	key := keys.ReadPrivateKeyPEM(ref text)?
+enum PrivateKey {
+	// RSA is a key of x/crypto/rsa.
+	RSA(key rsa.PrivateKey)
+	// P256 is a key of x/crypto/ecdsa on the curve P-256.
+	P256(key ecdsa.PrivateKey<ecdsa.P256>)
+	// P384 is a key of x/crypto/ecdsa on the curve P-384.
+	P384(key ecdsa.PrivateKey<ecdsa.P384>)
+	// P521 is a key of x/crypto/ecdsa on the curve P-521.
+	P521(key ecdsa.PrivateKey<ecdsa.P521>)
+	// Ed25519 is a key of x/crypto/ed25519.
+	Ed25519(key ed25519.PrivateKey)
+	// X25519 is a key of x/crypto/ecdh on the curve X25519.
+	X25519(key ecdh.PrivateKey<ecdh.X25519>)
+}
+
+// Public returns the public key of a private one, to write it beside it.
+//
+//	text := keys.WritePublicKeyPEM(ref key.Public())
+func (k ref PrivateKey) Public() PublicKey {
+	return match *k {
+		RSA(key) => PublicRSA(key.Public().Clone()),
+		P256(key) => PublicP256(*key.Public()),
+		P384(key) => PublicP384(*key.Public()),
+		P521(key) => PublicP521(*key.Public()),
+		Ed25519(key) => PublicEd25519(*key.Public()),
+		X25519(key) => PublicX25519(*key.Public()),
+	}
+}
+
+// A PublicKey is a public key of any kind here, each as the type of its own
+// package. It is compared with ==.
+//
+//	key := keys.ReadPublicKeyPEM(ref text)?
+enum PublicKey impl Clone, Eq {
+	// PublicRSA is a key of x/crypto/rsa.
+	PublicRSA(key rsa.PublicKey)
+	// PublicP256 is a key of x/crypto/ecdsa on the curve P-256.
+	PublicP256(key ecdsa.PublicKey<ecdsa.P256>)
+	// PublicP384 is a key of x/crypto/ecdsa on the curve P-384.
+	PublicP384(key ecdsa.PublicKey<ecdsa.P384>)
+	// PublicP521 is a key of x/crypto/ecdsa on the curve P-521.
+	PublicP521(key ecdsa.PublicKey<ecdsa.P521>)
+	// PublicEd25519 is a key of x/crypto/ed25519.
+	PublicEd25519(key ed25519.PublicKey)
+	// PublicX25519 is a key of x/crypto/ecdh on the curve X25519.
+	PublicX25519(key ecdh.PublicKey<ecdh.X25519>)
+}
+
+// A Written is a private key as it is written to a file. It is wiped as it
+// is dropped, and prints as its type's name.
+//
+//	os.WriteFile("key.pem", keys.WritePrivateKeyPEM(ref key).Expose(), 0o600)?
+struct Written impl Drop, fmt.Formatter {
+	bytes []byte
+}
+
+// Expose lends what is written: DER, or the text of PEM.
+//
+//	written := keys.WritePrivateKey(ref key)
+//	store(written.Expose())
+func (w ref Written) Expose() ref []byte {
+	return ref w.bytes
+}
+
+// Format writes the type's name, for every verb, so that a key is not
+// printed by mistake.
+//
+//	fmt.Println(keys.WritePrivateKey(ref key)) // keys.Written
+func (w ref Written) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(writtenName)
+}
+
+// Drop wipes what was written.
+func (w mut Written) Drop() {
+	secret.Zeroize(mut w.bytes)
+}
+
+// ReadPrivateKey returns the private key that bytes hold, a PKCS #8 key in
+// DER; or TooLong, UnknownKind, KeyLength or InvalidKey.
+//
+//	key := keys.ReadPrivateKey(ref stored)?
+func ReadPrivateKey(bytes ref []byte) Result<PrivateKey, Error> {
+	return if len(bytes) > MostBytes { Err(TooLong) } else { readPKCS8(bytes) }
+}
+
+// ReadPrivateKeyPEM returns the private key that a text holds in PEM: a
+// PKCS #8 key, or one of the older forms EC PRIVATE KEY and RSA PRIVATE KEY.
+// It returns what ReadPrivateKey does when it is not read, and NoKey,
+// SeveralKeys or Encrypted. Text around the key is passed over.
+//
+//	text := os.ReadFile("key.pem")?
+//	key := keys.ReadPrivateKeyPEM(ref text)?
+func ReadPrivateKeyPEM(text ref []byte) Result<PrivateKey, Error> {
+	label, contents := readPEM(text, "PRIVATE KEY")?
+	return match label {
+		"PRIVATE KEY" => readPKCS8(contents.Expose()),
+		"EC PRIVATE KEY" => readOlderEC(contents.Expose()),
+		"RSA PRIVATE KEY" => readRSA(contents.Expose()),
+		_ => Err(UnknownKind),
+	}
+}
+
+// ReadPublicKey returns the public key that bytes hold, a
+// SubjectPublicKeyInfo in DER; or TooLong, UnknownKind, KeyLength or
+// InvalidKey.
+//
+//	key := keys.ReadPublicKey(ref received)?
+func ReadPublicKey(bytes ref []byte) Result<PublicKey, Error> {
+	return if len(bytes) > MostBytes { Err(TooLong) } else { readInfo(bytes) }
+}
+
+// ReadPublicKeyPEM returns the public key that a text holds in PEM: a
+// SubjectPublicKeyInfo, or the older form RSA PUBLIC KEY. It returns what
+// ReadPublicKey does when it is not read, and NoKey, SeveralKeys or
+// Encrypted. Text around the key is passed over.
+//
+//	key := keys.ReadPublicKeyPEM(ref text)?
+func ReadPublicKeyPEM(text ref []byte) Result<PublicKey, Error> {
+	label, contents := readPEM(text, "PUBLIC KEY")?
+	return match label {
+		"PUBLIC KEY" => readInfo(contents.Expose()),
+		"RSA PUBLIC KEY" => readPublicRSA(contents.Expose()),
+		_ => Err(UnknownKind),
+	}
+}
+
+// WritePrivateKey returns a private key as PKCS #8 in DER, the bytes that
+// OpenSSL writes for it.
+//
+//	stored := keys.WritePrivateKey(ref key)
+func WritePrivateKey(key ref PrivateKey) Written {
+	return Written{bytes: writePKCS8(key)}
+}
+
+// WritePrivateKeyPEM returns a private key as PKCS #8 in PEM.
+//
+//	os.WriteFile("key.pem", keys.WritePrivateKeyPEM(ref key).Expose(), 0o600)?
+func WritePrivateKeyPEM(key ref PrivateKey) Written {
+	return Written{bytes: writePEM("PRIVATE KEY", WritePrivateKey(key).Expose())}
+}
+
+// WritePublicKey returns a public key as a SubjectPublicKeyInfo in DER.
+//
+//	send(ref keys.WritePublicKey(ref key))
+func WritePublicKey(key ref PublicKey) []byte {
+	return writeInfo(key)
+}
+
+// WritePublicKeyPEM returns a public key as a SubjectPublicKeyInfo in PEM.
+//
+//	fmt.Print(keys.WritePublicKeyPEM(ref key)) // -----BEGIN PUBLIC KEY-----…
+func WritePublicKeyPEM(key ref PublicKey) string {
+	return string(writePEM("PUBLIC KEY", ref writeInfo(key)))
+}

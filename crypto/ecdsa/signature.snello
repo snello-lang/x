@@ -4,17 +4,7 @@
 
 package ecdsa
 
-// The tags of DER's two types that a signature is made of, X.690 section 8,
-// and the byte before a length that takes one byte more: lengths of 128 and
-// above are written so.
-const integerTag byte = 0x02
-const sequenceTag byte = 0x30
-const longLength byte = 0x81
-
-// The first length that is written after longLength, and the first byte of
-// a number that DER takes for a negative one.
-const firstLong = 0x80
-const signBit byte = 0x80
+import "crypto/der"
 
 // A Signature is the two numbers of a signature made on the curve C. There
 // are two ways to write one: in DER, as certificates and TLS do, and as the
@@ -45,17 +35,13 @@ func (s ref Signature<C>) Bytes() []byte {
 //	certificate.Extend(ref signature.DER())
 func (s ref Signature<C>) DER() []byte {
 	size := C.KeySize()
-	first, second := digitsOf(s.first[:size]), digitsOf(s.second[:size])
-	length := integerSize(first) + integerSize(second)
-	der := []byte{sequenceTag}
-	if length >= firstLong {
-		der.Push(longLength)
-	}
-
-	der.Push(byte(length))
-	writeInteger(mut der, first)
-	writeInteger(mut der, second)
-	return der
+	first, second := s.first[:size], s.second[:size]
+	length := der.NumberSize(first) + der.NumberSize(second)
+	var bytes = make([]byte, 0, der.ElementSize(length))
+	der.WriteHeader(mut bytes, der.Sequence, length)
+	der.WriteNumber(mut bytes, first)
+	der.WriteNumber(mut bytes, second)
+	return bytes
 }
 
 // ReadDER returns the signature that bytes hold in DER, or InvalidSignature.
@@ -64,20 +50,9 @@ func (s ref Signature<C>) DER() []byte {
 //
 //	signature := ecdsa.ReadDER<ecdsa.P256>(ref received)?
 func ReadDER<C: Curve>(bytes ref []byte) Result<Signature<C>, Error> {
-	if len(bytes) < 2 || bytes[0] != sequenceTag {
-		return Err(InvalidSignature)
-	}
-
-	// A length is written in the fewest bytes, and no signature's takes more
-	// than two.
-	isLong := bytes[1] == longLength
-	start := if isLong { 3 } else { 2 }
-	if len(bytes) < start || isLong != (bytes[start-1] >= signBit) || int(bytes[start-1]) != len(bytes)-start {
-		return Err(InvalidSignature)
-	}
-
-	first, rest := readInteger(bytes[start:]) ?? return Err(InvalidSignature)
-	second, end := readInteger(rest) ?? return Err(InvalidSignature)
+	numbers := der.ReadOnly(bytes, der.Sequence) ?? return Err(InvalidSignature)
+	first, rest := der.ReadNumber(numbers) ?? return Err(InvalidSignature)
+	second, end := der.ReadNumber(rest) ?? return Err(InvalidSignature)
 	if len(end) != 0 {
 		return Err(InvalidSignature)
 	}
@@ -115,59 +90,4 @@ func newSignature<C: Curve>(first ref []byte, second ref []byte) Result<Signatur
 	}
 
 	return Ok(signature)
-}
-
-// readInteger returns the digits of the number above 0 that bytes begin
-// with in DER, without the 0 that keeps it from being negative, and what
-// follows it; or None when there is none, or it is not in its one form.
-func readInteger(bytes ref []byte) (ref []byte, ref []byte)? {
-	if len(bytes) < 2 || bytes[0] != integerTag || bytes[1] >= signBit {
-		return None
-	}
-
-	length := int(bytes[1])
-	rest := bytes[2:]
-	if length == 0 || length > len(rest) || rest[0] >= signBit {
-		return None
-	}
-
-	number, end := rest[:length], rest[length:]
-	if number[0] != 0 {
-		return Some((number, end))
-	}
-
-	// A 0 comes first only before a digit that would be taken for a sign.
-	if length == 1 || number[1] < signBit {
-		return None
-	}
-
-	return Some((number[1:], end))
-}
-
-// writeInteger writes a number in DER, given its digits.
-func writeInteger(der mut []byte, digits ref []byte) {
-	der.Push(integerTag)
-	der.Push(byte(integerSize(digits) - 2))
-	if digits[0] >= signBit {
-		der.Push(0)
-	}
-
-	der.Extend(digits)
-}
-
-// integerSize returns how many bytes DER writes a number in, its tag and
-// its length among them.
-func integerSize(digits ref []byte) int {
-	return 2 + len(digits) + if digits[0] >= signBit { 1 } else { 0 }
-}
-
-// digitsOf returns the bytes of a number from its first that is not 0. The
-// numbers of a signature are never 0.
-func digitsOf(number ref []byte) ref []byte {
-	var start = 0
-	for start < len(number)-1 && number[start] == 0 {
-		start++
-	}
-
-	return number[start:]
 }

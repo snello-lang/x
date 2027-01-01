@@ -1,0 +1,224 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"encoding/json"
+	"expect"
+	"fmt"
+	"os"
+)
+
+// How many cases NIST's files have of the private power, each.
+const primitiveCases = 90
+
+// wide is the limits of NIST's keys, whose public exponents go up to 56
+// bits.
+const wide = limits{leastBits: LeastBits, leastExponent: 3, mostExponent: 0xffffffffffffffff}
+
+// A primitiveFile is a file of NIST's of the private power alone.
+struct primitiveFile impl Reflect {
+	testGroups []primitiveGroup
+}
+
+// A primitiveGroup is its cases of one length.
+struct primitiveGroup impl Reflect {
+	modulo int
+	tests  []primitiveCase
+}
+
+// A primitiveCase is a key and a number, and what the number is raised to
+// unless it is out of range, all in hexadecimal. The last four numbers of
+// the key are left empty where a program is to work them out.
+struct primitiveCase impl Reflect {
+	tcId       int
+	testPassed bool?
+	n          string
+	e          string
+	p          string
+	q          string
+	d          string
+	dmp1       string
+	dmq1       string
+	iqmp       string
+	ct         string?
+	pt         string?
+	message    string?
+	signature  string?
+}
+
+// What is decrypted is NIST's, and what is not between 1 and the modulus
+// less 1 is refused.
+func TestACVPDecryption() {
+	directory := vectors() ?? return
+	var ran = 0
+	for _, group := range ref readPrimitives(ref (directory + "/acvp/RSA-DecryptionPrimitive-Sp800-56Br2.json")).testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			key := primitiveKey(example)
+			sealed := fromHex(textOf(ref example.ct))
+			isSealed := key.public.isSealed(ref sealed)
+			expect.Equal(isSealed, example.testPassed ?? false)
+			if isSealed {
+				expectPower(ref key, ref sealed, textOf(ref example.pt), example.tcId)
+			}
+		}
+	}
+
+	expect.Equal(ran, primitiveCases)
+}
+
+// What is signed is NIST's, and what is not below the modulus is refused.
+func TestACVPSignature() {
+	directory := vectors() ?? return
+	var ran = 0
+	for _, group := range ref readPrimitives(ref (directory + "/acvp/RSA-SignaturePrimitive-2.0.json")).testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			key := primitiveKey(example)
+			message := fromHex(textOf(ref example.message))
+			isInRange := key.public.isInRange(ref message)
+			expect.Equal(isInRange, example.testPassed ?? false)
+			if isInRange {
+				expectPower(ref key, ref message, textOf(ref example.signature), example.tcId)
+			}
+		}
+	}
+
+	expect.Equal(ran, primitiveCases)
+}
+
+// A key whose numbers are not right gives nothing: the fault is found before
+// the result is given, and the block is as it was.
+func TestFault() {
+	for i := 0; i < 3; i++ {
+		var key = testKey()
+		match i {
+			0 => key.first.exponent[0] ^= 4,
+			1 => key.second.exponent[3] ^= 1 << 40,
+			_ => key.coefficient[1] ^= 1,
+		}
+
+		var block = make([]byte, key.Public().Size())
+		block[200] = 7
+		before := block.Clone()
+		expect.EqualText(ref key.raise(mut block).Err().Expect("an error").Error(), ref Fault.Error())
+		expect.EqualSlice(ref block, ref before)
+	}
+}
+
+// The smallest numbers and the largest are raised right, 0 among them.
+func TestRaiseEnds() {
+	key := testKey()
+	size := key.Public().Size()
+	last := key.Public().Modulus()
+	last[size-1] ^= 1
+	var one = make([]byte, size)
+	one[size-1] = 1
+	for _, number := range [][]byte{make([]byte, size), one, last} {
+		var block = number.Clone()
+		key.raise(mut block).Expect("the power")
+		expect.EqualSlice(ref block, ref number)
+		key.public.raise(mut block)
+		expect.EqualSlice(ref block, ref number)
+	}
+}
+
+// What a number is multiplied by before the private power and after is
+// another for each, and the one undoes the other: what comes after, raised
+// to the public exponent, times what comes before is 1.
+func TestBlind() {
+	key := testKey()
+	m := ref key.public.modulus
+	size := len(m.words)
+	var sum = make([]u64, 2*size)
+	var last = make([]u64, size)
+	for i := 0; i < 3; i++ {
+		var factor, inverse = make([]u64, size), make([]u64, size)
+		key.public.blind(mut factor, mut inverse, mut sum).Expect("a number")
+		expect.False(isEqual(ref factor, ref last).Declassify())
+		last = factor.Clone()
+
+		// The inverse is divided by R twice: once as its number was in the form,
+		// and once more.
+		m.into(mut inverse, mut sum)
+		m.into(mut inverse, mut sum)
+		m.publicPower(mut inverse, key.public.exponent, mut sum)
+		m.times(mut inverse, ref factor, mut sum)
+		m.outOf(mut inverse, mut sum)
+		expect.True(isSmall(ref inverse, 1).Declassify())
+	}
+}
+
+// A number that is drawn is above 0 and below the modulus, which has a bit
+// more than whole bytes here.
+func TestDraw() {
+	m := newModulus(ref []u64{0x1ffffffffffffff, 0, 0, 0, 0, 0, 0, 1}, 449)
+	var number [8]u64
+	for i := 0; i < 200; i++ {
+		draw(mut number[:], ref m).Expect("a number")
+		expect.True(isBelow(ref number[:], ref m.words).Declassify())
+		expect.False(isSmall(ref number[:], 0).Declassify())
+	}
+}
+
+// expectPower checks that the key raises a number to what NIST has, and the
+// public key that back.
+func expectPower(key ref PrivateKey, number ref []byte, want ref string, id int) {
+	var block = number.Clone()
+	key.raise(mut block).Expect("the power")
+	if !block.Equal(ref fromHex(want)) {
+		expect.Fail(ref fmt.Sprintf("case %d: another number", id))
+	}
+
+	key.public.raise(mut block)
+	expect.EqualSlice(ref block, number)
+}
+
+// primitiveKey returns the key of a case, read from an RSAPrivateKey made of
+// its numbers and of those it leaves out.
+func primitiveKey(example ref primitiveCase) PrivateKey {
+	n, e, d, p, q := fromHex(ref example.n), fromHex(ref example.e), fromHex(ref example.d), fromHex(ref example.p), fromHex(ref example.q)
+	first := numberOf(ref example.dmp1, func() []byte { return plainExponent(ref d, ref p) })
+	second := numberOf(ref example.dmq1, func() []byte { return plainExponent(ref d, ref q) })
+	coefficient := numberOf(ref example.iqmp, func() []byte { return plainCoefficient(ref p, ref q) })
+	numbers := privateNumbers{modulus: ref n, publicExponent: ref e, exponent: ref d, first: ref p, second: ref q, firstExponent: ref first, secondExponent: ref second, coefficient: ref coefficient}
+	return readPrivate(ref numbers.bytes(), ref wide).Expect("a key")
+}
+
+// numberOf returns the bytes of a number in hexadecimal, or what other
+// returns when it is left empty.
+func numberOf(text ref string, other func() []byte) []byte {
+	return if len(text) > 0 { fromHex(text) } else { other() }
+}
+
+// plainExponent returns the private exponent modulo a prime less 1.
+func plainExponent(exponent ref []byte, prime ref []byte) []byte {
+	var words, divisor = make([]u64, mostWords), make([]u64, len(prime)/wordBytes)
+	load(mut words, exponent)
+	load(mut divisor, prime)
+	divisor[0] ^= 1
+	var bytes = make([]byte, len(prime))
+	store(mut bytes, ref plainRemainder(ref words, ref divisor))
+	return bytes
+}
+
+// plainCoefficient returns 1 divided by q modulo p.
+func plainCoefficient(p ref []byte, q ref []byte) []byte {
+	var words, other = make([]u64, len(p)/wordBytes), make([]u64, len(p)/wordBytes)
+	load(mut words, p)
+	load(mut other, q)
+	m := newModulus(ref words, bitsOf(ref words))
+	var inverse, divisor = plainRemainder(ref other, ref words), make([]u64, len(words))
+	m.inverted(mut inverse, mut divisor)
+	var bytes = make([]byte, len(p))
+	store(mut bytes, ref inverse)
+	return bytes
+}
+
+// readPrimitives reads a file of NIST's.
+func readPrimitives(path ref string) primitiveFile {
+	return json.Unmarshal<primitiveFile>(ref os.ReadToString(path).Expect("NIST's file")).Expect("a file of cases")
+}

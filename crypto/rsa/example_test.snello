@@ -1,0 +1,37 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"fmt"
+
+	"crypto/sha256"
+)
+
+// The holder of a key signs a message, and sends the signature and the
+// public key; the other side, which has known the key before, verifies it.
+func ExamplePrivateKey() {
+	key := Generate(LeastBits) ?? return
+	message := "pay 10 to Ada".Bytes()
+	signature := key.SignPSS<sha256.Hash256>(message) ?? return
+
+	known := ReadPublicKey(ref key.Public().Bytes()) ?? return
+	fmt.Println(known.VerifyPSS<sha256.Hash256>(message, ref signature))
+	fmt.Println(known.VerifyPSS<sha256.Hash256>("pay 90 to Ada".Bytes(), ref signature))
+	// Output:
+	// true
+	// false
+}
+
+// A secret is sealed for the holder of a key, who alone opens it. It is the
+// key of an AEAD here, which seals what is longer.
+func ExamplePublicKey() {
+	key := Generate(LeastBits) ?? return
+	sealed := key.Public().Encrypt<sha256.Hash256>("sixteen bytes ok".Bytes(), "".Bytes()) ?? return
+	opened := key.Decrypt<sha256.Hash256>(ref sealed, "".Bytes()) ?? return
+	fmt.Println(len(sealed), opened.Equal("sixteen bytes ok".Bytes()))
+	// Output:
+	// 256 true
+}

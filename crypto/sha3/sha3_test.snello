@@ -130,6 +130,18 @@ func TestDigest() {
 	expectDigest<Hash512>(72, ref sum512[:])
 }
 
+// The identifiers are those of NIST's register of algorithms, in DER.
+func TestIdentifier() {
+	identifier224 := Hash224.Identifier()
+	expectHex(ref identifier224[:], "0609608648016503040207")
+	identifier256 := Hash256.Identifier()
+	expectHex(ref identifier256[:], "0609608648016503040208")
+	identifier384 := Hash384.Identifier()
+	expectHex(ref identifier384[:], "0609608648016503040209")
+	identifier512 := Hash512.Identifier()
+	expectHex(ref identifier512[:], "060960864801650304020a")
+}
+
 // The SHAKEs give what another implementation does, of messages and for
 // outputs of every length of the sweep, and an output read in pieces is
 // the one read whole.

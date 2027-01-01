@@ -208,6 +208,18 @@ func TestHashGoesOn() {
 	expectHex(ref sum5[:], ref hex.EncodeToString(ref sum6[:]))
 }
 
+// The identifiers are those of NIST's register of algorithms, in DER.
+func TestIdentifier() {
+	identifier384 := Hash384.Identifier()
+	expectHex(ref identifier384[:], "0609608648016503040202")
+	identifier512 := Hash512.Identifier()
+	expectHex(ref identifier512[:], "0609608648016503040203")
+	identifier512_224 := Hash512_224.Identifier()
+	expectHex(ref identifier512_224[:], "0609608648016503040205")
+	identifier512_256 := Hash512_256.Identifier()
+	expectHex(ref identifier512_256[:], "0609608648016503040206")
+}
+
 // expectHex checks that got is the bytes want writes in hexadecimal.
 func expectHex(got ref []byte, want ref string) {
 	expect.EqualText(ref hex.EncodeToString(got), want)

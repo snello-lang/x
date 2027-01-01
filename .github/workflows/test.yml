@@ -68,7 +68,7 @@ jobs:
         shell: bash
         run: |
           # The vectors are here, so a test that skips did not read them.
-          for package in ecdh ecdsa; do
+          for package in ecdh ecdsa rsa keys; do
             snello test -v "./crypto/$package"
           done | tee "$RUNNER_TEMP/crypto.txt"
           if grep -- '--- SKIP' "$RUNNER_TEMP/crypto.txt"; then

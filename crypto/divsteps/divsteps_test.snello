@@ -1,0 +1,49 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package divsteps
+
+import "expect"
+
+// A batch of steps comes to what its steps do, one at a time, on numbers
+// that fit in a word.
+func TestSteps() {
+	for i := 0; i < 200; i++ {
+		f, g := i64(2*i+1), i64(3*i-250)
+		steps, negative := Steps(Start, u64(f), u64(g))
+		var delta, x, y i64 = 1, f, g
+		for j := 0; j < BatchSteps; j++ {
+			isOdd := y%2 != 0
+			if isOdd && delta > 0 {
+				delta, x, y = 1-delta, y, (y-x)/2
+			} else {
+				delta, y = 1+delta, (if isOdd { y + x } else { y })/2
+			}
+		}
+
+		// The products are modulo 2 to the power 64, and the low bits are
+		// enough to tell x and y.
+		expect.Equal(steps.U*u64(f)+steps.V*u64(g), u64(x)<<u64(BatchSteps))
+		expect.Equal(steps.Q*u64(f)+steps.R*u64(g), u64(y)<<u64(BatchSteps))
+		expect.Equal(i64(0-negative), delta)
+	}
+}
+
+// A word's sign and size are told apart, for the lowest word too.
+func TestMagnitude() {
+	for _, each := range [][3]u64{{0, 0, 0}, {5, 5, 0}, {0 - 5, 5, allOnes}, {1 << 63, 1 << 63, allOnes}} {
+		size, isBelow := Magnitude(each[0])
+		expect.Equal(size, each[1])
+		expect.Equal(isBelow, each[2])
+	}
+}
+
+// The batches of the sizes of curves and of primes are as the theorem
+// gives them.
+func TestBatches() {
+	expect.Equal(Batches(256), 12)
+	expect.Equal(Batches(384), 18)
+	expect.Equal(Batches(521), 25)
+	expect.Equal(Batches(1024), 48)
+}

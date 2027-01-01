@@ -25,7 +25,14 @@ CURVES = {
     "p256": (32, 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551, bytes.fromhex("06082a8648ce3d030107")),
     "p384": (48, 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973, bytes.fromhex("06052b81040022")),
     "p521": (66, 0x01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409, bytes.fromhex("06052b81040023"))}
-SIGNED_WITH = ["sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512"]  # the hashes ECDSA is asked with
+SIGNED_WITH = ["sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512"]  # the hashes ECDSA and RSA are asked with
+RSA_BITS = [2048, 3072, 4096]
+# OpenSSL's kinds of key in files, and what openssl genpkey is told for each
+FILES = {"RSA": ["-pkeyopt", "rsa_keygen_bits:2048"], "ED25519": [], "X25519": [],
+         "P-256": ["-pkeyopt", "ec_paramgen_curve:P-256"], "P-384": ["-pkeyopt", "ec_paramgen_curve:P-384"],
+         "P-521": ["-pkeyopt", "ec_paramgen_curve:P-521"]}
+PSS, OAEP = 6, 4  # RSA_PKCS1_PSS_PADDING and RSA_PKCS1_OAEP_PADDING
+SALT_AS_DIGEST = -1  # RSA_PSS_SALTLEN_DIGEST
 CIPHERS = {"chacha20poly1305": ("EVP_chacha20_poly1305", 32),
            "aes128gcm": ("EVP_aes_128_gcm", 16),
            "aes256gcm": ("EVP_aes_256_gcm", 32)}
@@ -74,6 +81,19 @@ crypto.d2i_AutoPrivateKey.argtypes = [pointer, ctypes.POINTER(text), ctypes.c_lo
 crypto.d2i_PUBKEY.restype = pointer
 crypto.d2i_PUBKEY.argtypes = [pointer, ctypes.POINTER(text), ctypes.c_long]
 crypto.i2d_PublicKey.argtypes = [pointer, ctypes.POINTER(pointer)]
+crypto.d2i_PublicKey.restype = pointer
+crypto.d2i_PublicKey.argtypes = [integer, pointer, ctypes.POINTER(text), ctypes.c_long]
+crypto.EVP_PKEY_encrypt_init.argtypes = [pointer]
+crypto.EVP_PKEY_encrypt.argtypes = [pointer, text, ctypes.POINTER(ctypes.c_size_t), text, ctypes.c_size_t]
+crypto.EVP_PKEY_decrypt_init.argtypes = [pointer]
+crypto.EVP_PKEY_decrypt.argtypes = [pointer, text, ctypes.POINTER(ctypes.c_size_t), text, ctypes.c_size_t]
+crypto.EVP_PKEY_CTX_set_rsa_padding.argtypes = [pointer, integer]
+crypto.EVP_PKEY_CTX_set_rsa_pss_saltlen.argtypes = [pointer, integer]
+crypto.EVP_PKEY_CTX_set_rsa_oaep_md.argtypes = [pointer, pointer]
+crypto.EVP_PKEY_CTX_set_rsa_mgf1_md.argtypes = [pointer, pointer]
+crypto.EVP_PKEY_CTX_set0_rsa_oaep_label.argtypes = [pointer, pointer, integer]
+crypto.CRYPTO_malloc.restype = pointer
+crypto.CRYPTO_malloc.argtypes = [ctypes.c_size_t, text, integer]
 for evp, _ in CIPHERS.values():
     getattr(crypto, evp).restype = pointer
 if system_crypt:
@@ -203,6 +223,75 @@ def curve_verify(curve, name, public, message, signature):
     return "true" if right else "false"
 
 
+def openssl(*arguments, given=b""):
+    """What the command openssl writes."""
+    return subprocess.run(["openssl", *arguments], input=given, capture_output=True, check=True).stdout
+
+
+def rsa_keys(bits):
+    """A new key of OpenSSL's as RFC 8017 writes it in DER: the private one and the public one."""
+    private = openssl("genpkey", "-quiet", "-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{bits}")
+    return (openssl("rsa", "-traditional", "-outform", "DER", given=private),
+            openssl("rsa", "-RSAPublicKey_out", "-outform", "DER", given=private))
+
+
+def rsa_hash(name):
+    """OpenSSL's hash of that name."""
+    return crypto.EVP_get_digestbyname(name.replace("_", "-").encode())
+
+
+def rsa_key(written, is_private):
+    """OpenSSL's key of one in DER."""
+    if is_private:
+        return crypto.d2i_AutoPrivateKey(None, ctypes.byref(text(written)), len(written))
+    return crypto.d2i_PublicKey(6, None, ctypes.byref(text(written)), len(written))  # EVP_PKEY_RSA
+
+
+def rsa_signature(kind, name, private, message):
+    """A signature OpenSSL makes, whose salt is as long as the hash in PSS."""
+    key, context, settings = rsa_key(private, True), crypto.EVP_MD_CTX_new(), pointer()
+    output, length = ctypes.create_string_buffer(1024), ctypes.c_size_t(1024)
+    assert crypto.EVP_DigestSignInit(context, ctypes.byref(settings), rsa_hash(name), None, key) == 1
+    if kind == "pss":
+        assert crypto.EVP_PKEY_CTX_set_rsa_padding(settings, PSS) == 1
+        assert crypto.EVP_PKEY_CTX_set_rsa_pss_saltlen(settings, SALT_AS_DIGEST) == 1
+    assert crypto.EVP_DigestSign(context, output, ctypes.byref(length), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return output.raw[:length.value]
+
+
+def rsa_verify(kind, name, public, message, signature):
+    """Whether OpenSSL takes a signature."""
+    key, context, settings = rsa_key(public, False), crypto.EVP_MD_CTX_new(), pointer()
+    assert crypto.EVP_DigestVerifyInit(context, ctypes.byref(settings), rsa_hash(name), None, key) == 1
+    if kind == "pss":
+        assert crypto.EVP_PKEY_CTX_set_rsa_padding(settings, PSS) == 1
+        assert crypto.EVP_PKEY_CTX_set_rsa_pss_saltlen(settings, SALT_AS_DIGEST) == 1
+    right = crypto.EVP_DigestVerify(context, signature, len(signature), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return "true" if right else "false"
+
+
+def oaep(is_private, name, written, given, label):
+    """What OpenSSL encrypts to a public key, or decrypts with a private one, or refused."""
+    key = rsa_key(written, is_private)
+    context = crypto.EVP_PKEY_CTX_new(key, None)
+    begin, run = (crypto.EVP_PKEY_decrypt_init, crypto.EVP_PKEY_decrypt) if is_private else (crypto.EVP_PKEY_encrypt_init, crypto.EVP_PKEY_encrypt)
+    assert begin(context) == 1 and crypto.EVP_PKEY_CTX_set_rsa_padding(context, OAEP) == 1
+    assert crypto.EVP_PKEY_CTX_set_rsa_oaep_md(context, rsa_hash(name)) == 1 and crypto.EVP_PKEY_CTX_set_rsa_mgf1_md(context, rsa_hash(name)) == 1
+    if label:
+        held = crypto.CRYPTO_malloc(len(label), None, 0)  # which the context frees
+        ctypes.memmove(held, label, len(label))
+        assert crypto.EVP_PKEY_CTX_set0_rsa_oaep_label(context, held, len(label)) == 1
+    output, length = ctypes.create_string_buffer(1024), ctypes.c_size_t(1024)
+    done = run(context, output, ctypes.byref(length), given, len(given)) == 1
+    crypto.EVP_PKEY_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return output.raw[:length.value] if done else "refused"
+
+
 def digest(name):
     """The hash of that name, as hmac takes one."""
     return lambda data=b"": hashlib.new(name, data)
@@ -243,6 +332,39 @@ def questions(choose, count):
         return " ".join(part if isinstance(part, str) else str(part) if isinstance(part, int) else part.hex() or "-" for part in parts)
 
     missing = set()
+    for bits in RSA_BITS:
+        private, public = rsa_keys(bits)
+        for _ in range(max(1, count // 10)):  # which take both longer
+            for kind in ("pss", "pkcs1"):
+                name, message = choose.choice(SIGNED_WITH), some(1000)
+                signature = rsa_signature(kind, name, private, message)
+                yield words("verify", kind, name, public, message, signature), "true"
+                changed = bytearray(signature)
+                changed[choose.randrange(len(signature))] ^= 1 << choose.randrange(8)
+                yield words("verify", kind, name, public, message, bytes(changed)), rsa_verify(kind, name, public, message, bytes(changed))
+                # A signature of PKCS #1 v1.5 is the same each time, and one of PSS another.
+                yield (words("sign", kind, name, private, message),
+                       signature if kind == "pkcs1" else
+                       lambda got, asked=(kind, name, public, message): rsa_verify(*asked, bytes.fromhex(got)) == "true")
+            name, label = choose.choice(SIGNED_WITH), some(100)
+            message = some(bits // 8 - 2 * hashlib.new(name).digest_size - 2)
+            sealed = oaep(False, name, public, message, label)
+            yield words("open", "oaep", name, private, sealed, label), message
+            yield words("open", "oaep", name, private, sealed, label + b"x"), "refused"
+            changed = bytearray(sealed)
+            changed[choose.randrange(1, len(sealed))] ^= 1 << choose.randrange(8)
+            yield words("open", "oaep", name, private, bytes(changed), label), oaep(True, name, private, bytes(changed), label)
+            yield (words("seal", "oaep", name, public, message, label),
+                   lambda got, asked=(name, private), want=message, label=label: oaep(True, *asked, bytes.fromhex(got), label) == want)
+    for kind, options in FILES.items():
+        for _ in range(max(1, count // 100)):
+            private = openssl("genpkey", "-quiet", "-algorithm", "EC" if kind.startswith("P-") else kind, *options)
+            public = openssl("pkey", "-pubout", given=private)
+            yield words("rewrite", "private", private), private + public
+            yield words("rewrite", "public", public), public
+            if kind == "RSA" or kind.startswith("P-"):  # the older forms of OpenSSL's
+                older = openssl("pkey", "-traditional", given=private)
+                yield words("rewrite", "private", older), private + public
     for _ in range(count):
         for name in HASHES + ["sha1", "md5"]:
             message = some(1000)
@@ -336,7 +458,7 @@ def main():
     wrong = 0
     for (question, want), got in zip(asked, answers):
         if callable(want):
-            want = got if want(got) else "a signature that OpenSSL takes"
+            want = got if want(got) else "what OpenSSL takes"
         want = want if isinstance(want, str) else want.hex() or "-"
         if got != want:
             wrong += 1

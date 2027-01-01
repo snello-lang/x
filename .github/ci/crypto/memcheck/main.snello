@@ -17,6 +17,7 @@ import (
 
 	"x/crypto/aead"
 	"x/crypto/blake2b"
+	"x/crypto/der"
 	"x/crypto/digest"
 	"x/crypto/ecdh"
 	"x/crypto/ecdsa"
@@ -24,9 +25,11 @@ import (
 	"x/crypto/edwards25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
+	"x/crypto/keys"
 	"x/crypto/md5"
 	"x/crypto/nistec"
 	"x/crypto/pbkdf2"
+	"x/crypto/rsa"
 	"x/crypto/sha1"
 	"x/crypto/sha256"
 	"x/crypto/sha3"
@@ -36,6 +39,10 @@ import (
 // lengths are those of the messages: none, about a vector and about the
 // blocks of every function, and past a batch of each.
 var lengths = [10]int{0, 1, 16, 63, 64, 70, 128, 137, 300, 1000}
+
+// keyHeader is how many characters of the base64 of an X25519 key are of
+// what comes before the key, which is the same for all, and of its first bits.
+const keyHeader = 22
 
 func main() {
 	if len(os.Args) != 2 {
@@ -48,7 +55,7 @@ func main() {
 		os.Args[1] == "branch" => branch(),
 		os.Args[1] == "hashes" => hashes(),
 		os.Args[1] == "codes" => codes(),
-		os.Args[1] == "keys" => keys(),
+		os.Args[1] == "keys" => deriveKeys(),
 		os.Args[1] == "sign" => sign(),
 		os.Args[1] == "x25519" => x25519(),
 		os.Args[1] == "agree" => shareSecret(),
@@ -67,6 +74,11 @@ func main() {
 			signCurve<ecdsa.P384, sha512.Hash384>()
 			signCurve<ecdsa.P521, sha512.Hash512>()
 		},
+		os.Args[1] == "rsa-read" => tell(rsa.ReadPrivateKey(ref hiddenRSA()).Expect("a key").Expose()),
+		os.Args[1] == "rsa-sign" => signRSA(),
+		os.Args[1] == "rsa-decrypt" => decryptRSA(),
+		os.Args[1] == "files-write" => writeFiles(),
+		os.Args[1] == "files-read" => readFiles(),
 		os.Args[1] == "seal" => {
 			seal<aead.ChaCha20Poly1305>()
 			seal<aead.AES128GCM>()
@@ -140,10 +152,10 @@ func codes() {
 	}
 }
 
-// keys runs the functions that make keys but those whose memory is read
+// deriveKeys runs the functions that make keys but those whose memory is read
 // by the password, scrypt, Argon2id and bcrypt, as their algorithms
 // have it.
-func keys() {
+func deriveKeys() {
 	for _, length := range lengths {
 		tell(ref hkdf.Key<sha256.Hash256>(ref hidden(32), ref hidden(16), ref hidden(length), 100).Expect("a key"))
 		tell(ref pbkdf2.Key<sha256.Hash256>(ref hidden(length), ref hidden(16), 3, 100).Expect("a key"))
@@ -216,6 +228,77 @@ func signCurve<C: ecdsa.Curve, D: digest.Digest>() {
 	key := ecdsa.ReadPrivateKey<C>(ref bytes).Expect("a key")
 	tell(key.Public().Bytes())
 	tell(ref key.Sign<D>(ref hidden(100)).Expect("a signature").Bytes())
+}
+
+// signRSA signs with a key whose private numbers are secret. What is asked is
+// whether the key's numbers belong together, and whether the power was
+// taken without a fault.
+func signRSA() {
+	key := rsa.ReadPrivateKey(ref hiddenRSA()).Expect("a key")
+	tell(ref key.SignPSS<sha256.Hash256>(ref hidden(100)).Expect("a signature"))
+	tell(ref key.SignPKCS1<sha256.Hash256>(ref hidden(100)).Expect("a signature"))
+}
+
+// decryptRSA encrypts a secret and decrypts it again, and once what was
+// encrypted with another label. Whether it is right is what Decrypt answers.
+func decryptRSA() {
+	key := rsa.ReadPrivateKey(ref hiddenRSA()).Expect("a key")
+	sealed := key.Public().Encrypt<sha256.Hash256>(ref hidden(32), ref []byte{}).Expect("sealed")
+	for i := 0; i < len(sealed); i++ {
+		sealed[i] = byte(secret.Show(u64(sealed[i]))) // which everyone sees
+	}
+
+	tell(ref key.Decrypt<sha256.Hash256>(ref sealed, ref []byte{}).Expect("opened"))
+	fmt.Println(key.Decrypt<sha256.Hash256>(ref sealed, ref []byte{1}).IsErr())
+}
+
+// writeFiles writes keys whose private numbers are secret, in PEM, which
+// asks nothing of them.
+func writeFiles() {
+	tell(keys.WritePrivateKeyPEM(ref keys.X25519(ecdh.ReadPrivateKey<ecdh.X25519>(ref hidden(32)).Expect("a key"))).Expose())
+	tell(keys.WritePrivateKeyPEM(ref keys.Ed25519(ed25519.ReadPrivateKey(ref hidden(32)).Expect("a key"))).Expose())
+}
+
+// readFiles reads a key whose base64 is secret. What is asked of a character
+// is whether it is white space, a dash or padding, and of all of them
+// whether they are base64.
+func readFiles() {
+	written := keys.WritePrivateKeyPEM(ref keys.X25519(ecdh.ReadPrivateKey<ecdh.X25519>(ref hidden(32)).Expect("a key")))
+	const begins, ends = 28, 26 // the lines around the base64
+	text := written.Expose().Clone()
+	for i := 0; i < len(text); i++ {
+		shown := secret.Show(u64(text[i]))
+		text[i] = byte(if i >= begins+keyHeader && i < len(text)-ends { secret.Hide(shown) } else { shown })
+	}
+
+	key := keys.ReadPrivateKeyPEM(ref text).Expect("a key")
+	match ref key {
+		keys.X25519(key) => tell(key.Expose()),
+		_ => os.Exit(2),
+	}
+}
+
+// hiddenRSA returns an RSAPrivateKey whose private numbers are secret, but
+// for the bytes at their ends, which say how long they are and that the
+// primes are odd.
+func hiddenRSA() []byte {
+	bytes := rsa.Generate(rsa.LeastBits).Expect("a key").Expose().Clone()
+	starts, ends := []int{}, []int{}
+	var rest = der.ReadOnly(ref bytes, der.Sequence).Expect("a key")
+	for len(rest) > 0 {
+		number, after := der.ReadNumber(rest).Expect("a number")
+		ends.Push(len(bytes) - len(after))
+		starts.Push(len(bytes) - len(after) - len(number))
+		rest = after
+	}
+
+	for i := 3; i < len(starts); i++ { // after the version, the modulus and the public exponent
+		for at := starts[i] + 2; at < ends[i]-1; at++ {
+			bytes[at] = byte(secret.Hide(u64(bytes[at])))
+		}
+	}
+
+	return bytes
 }
 
 // secretScalar returns a secret number modulo a curve's order, which

@@ -1,0 +1,143 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import "expect"
+
+// The lengths of moduli that are tested, in bits: whole words and not, and
+// the longest.
+var testLengths = [9]int{17, 64, 512, 1000, 1024, 1536, 2047, 2048, 8192}
+
+// oddNumber returns an odd number of count bits.
+func oddNumber(numbers mut numbers, count int) []u64 {
+	size := wordsFor(count)
+	var number = numbers.next(size)
+	number[0] |= 1
+	number[size-1] <<= u64(wordBits*size - count)
+	number[size-1] |= 1 << 63
+	number[size-1] >>= u64(wordBits*size - count)
+	return number
+}
+
+// belowModulus returns a number below the modulus.
+func belowModulus(numbers mut numbers, m ref modulus) []u64 {
+	return plainRemainder(ref numbers.next(len(m.words)+1), ref m.words)
+}
+
+// timesR returns a number times R modulo the modulus, by division.
+func timesR(m ref modulus, number ref []u64) []u64 {
+	var wide = make([]u64, 2*len(m.words))
+	copyWords(mut wide[len(m.words):], number)
+	return plainRemainder(ref wide, ref m.words)
+}
+
+// Each step of Montgomery's method is what dividing by the modulus says.
+func TestModulus() {
+	var numbers = numbers{state: 4}
+	for _, count := range testLengths {
+		m := newModulus(ref oddNumber(mut numbers, count), count)
+		var one = make([]u64, len(m.words))
+		one[0] = 1
+		expect.EqualSlice(ref m.square, ref timesR(ref m, ref timesR(ref m, ref one)))
+		for i := 0; i < 5; i++ {
+			a, b := belowModulus(mut numbers, ref m), belowModulus(mut numbers, ref m)
+			var sum [2 * mostWords]u64
+			var product = a.Clone()
+			m.times(mut product, ref b, mut sum[:])
+			expect.EqualSlice(ref timesR(ref m, ref product), ref plainRemainder(ref plainProduct(ref a, ref b), ref m.words))
+			var squared = a.Clone()
+			m.squared(mut squared, mut sum[:])
+			expect.EqualSlice(ref timesR(ref m, ref squared), ref plainRemainder(ref plainProduct(ref a, ref a), ref m.words))
+			var form = a.Clone()
+			m.into(mut form, mut sum[:])
+			expect.EqualSlice(ref form, ref timesR(ref m, ref a))
+			m.outOf(mut form, mut sum[:])
+			expect.EqualSlice(ref form, ref a)
+
+			// A number of twice the words, below the modulus times R.
+			var wide = numbers.next(2 * len(m.words))
+			copyWords(mut wide[len(m.words):], ref b)
+			var remainder = make([]u64, len(m.words))
+			m.remainderOf(mut remainder, ref wide, mut sum[:])
+			expect.EqualSlice(ref remainder, ref plainRemainder(ref wide, ref m.words))
+		}
+	}
+}
+
+// The modulus less 1, the largest number there is, and 0 are multiplied
+// right too.
+func TestModulusEnds() {
+	var numbers = numbers{state: 5}
+	for _, count := range testLengths {
+		m := newModulus(ref oddNumber(mut numbers, count), count)
+		var last = m.words.Clone()
+		last[0] ^= 1
+		var sum [2 * mostWords]u64
+		var product = last.Clone()
+		m.squared(mut product, mut sum[:])
+		expect.EqualSlice(ref timesR(ref m, ref product), ref plainRemainder(ref plainProduct(ref last, ref last), ref m.words))
+		var zero = make([]u64, len(last))
+		m.times(mut zero, ref last, mut sum[:])
+		expect.True(isSmall(ref zero, 0).Declassify())
+	}
+}
+
+// A secret power and a public one are the same, and are what multiplying
+// over and over gives.
+func TestPower() {
+	var numbers = numbers{state: 6}
+	for _, count := range [5]int{64, 512, 1000, 1024, 4096} {
+		m := newModulus(ref oddNumber(mut numbers, count), count)
+		base := belowModulus(mut numbers, ref m)
+		var sum [2 * mostWords]u64
+		var work = newWorkspace()
+		var repeated = make([]u64, len(base))
+		repeated[0] = 1
+		m.into(mut repeated, mut sum[:])
+		for exponent := 0; exponent < 70; exponent++ {
+			var words = make([]u64, len(base))
+			words[0] = u64(exponent)
+			var secret = base.Clone()
+			m.power(mut secret, ref words, mut work)
+			expect.EqualSlice(ref secret, ref repeated)
+			if exponent > 0 {
+				var public = base.Clone()
+				m.publicPower(mut public, u64(exponent), mut sum[:])
+				expect.EqualSlice(ref public, ref repeated)
+			}
+
+			m.times(mut repeated, ref base, mut sum[:])
+		}
+	}
+}
+
+// A power whose exponent is as long as the modulus is the product of the
+// powers of its words.
+func TestLongPower() {
+	var numbers = numbers{state: 7}
+	m := newModulus(ref oddNumber(mut numbers, 1024), 1024)
+	base, exponent := belowModulus(mut numbers, ref m), numbers.next(16)
+	var sum [2 * mostWords]u64
+	var work = newWorkspace()
+	var whole = base.Clone()
+	m.power(mut whole, ref exponent, mut work)
+
+	var parts = make([]u64, 16)
+	parts[0] = 1
+	m.into(mut parts, mut sum[:])
+	for i := 15; i >= 0; i-- {
+		for j := 0; j < wordBits; j++ {
+			m.squared(mut parts, mut sum[:])
+		}
+
+		var part = base.Clone()
+		if exponent[i] > 0 {
+			m.publicPower(mut part, exponent[i], mut sum[:])
+			m.times(mut parts, ref part, mut sum[:])
+		}
+	}
+
+	expect.EqualSlice(ref whole, ref parts)
+}

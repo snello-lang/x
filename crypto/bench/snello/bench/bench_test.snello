@@ -16,8 +16,10 @@ import (
 	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/hmac"
+	"x/crypto/keys"
 	"x/crypto/md5"
 	"x/crypto/pbkdf2"
+	"x/crypto/rsa"
 	"x/crypto/scrypt"
 	"x/crypto/sha1"
 	"x/crypto/sha256"
@@ -385,6 +387,94 @@ func BenchmarkP521Verify() {
 	verify<ecdsa.P521, sha512.Hash512>()
 }
 
+func BenchmarkRSA2048SignPSS() {
+	signPSS(2048)
+}
+
+func BenchmarkRSA2048VerifyPSS() {
+	verifyPSS(2048)
+}
+
+func BenchmarkRSA2048SignPKCS1() {
+	signPKCS1(2048)
+}
+
+func BenchmarkRSA2048VerifyPKCS1() {
+	verifyPKCS1(2048)
+}
+
+func BenchmarkRSA2048Encrypt() {
+	encryptRSA(2048)
+}
+
+func BenchmarkRSA2048Decrypt() {
+	decryptRSA(2048)
+}
+
+func BenchmarkRSA2048Generate() {
+	generateRSA(2048)
+}
+
+func BenchmarkRSA3072SignPSS() {
+	signPSS(3072)
+}
+
+func BenchmarkRSA3072VerifyPSS() {
+	verifyPSS(3072)
+}
+
+func BenchmarkRSA3072Encrypt() {
+	encryptRSA(3072)
+}
+
+func BenchmarkRSA3072Decrypt() {
+	decryptRSA(3072)
+}
+
+func BenchmarkRSA3072Generate() {
+	generateRSA(3072)
+}
+
+func BenchmarkRSA4096SignPSS() {
+	signPSS(4096)
+}
+
+func BenchmarkRSA4096VerifyPSS() {
+	verifyPSS(4096)
+}
+
+func BenchmarkRSA4096Encrypt() {
+	encryptRSA(4096)
+}
+
+func BenchmarkRSA4096Decrypt() {
+	decryptRSA(4096)
+}
+
+func BenchmarkRSA4096Generate() {
+	generateRSA(4096)
+}
+
+func BenchmarkKeysReadRSA() {
+	readKey(ref keys.RSA(rsa.Generate(2048).Expect("a key")))
+}
+
+func BenchmarkKeysReadP256() {
+	readKey(ref keys.P256(ecdsa.Generate<ecdsa.P256>().Expect("a key")))
+}
+
+func BenchmarkKeysReadEd25519() {
+	readKey(ref keys.Ed25519(ed25519.Generate().Expect("a key")))
+}
+
+func BenchmarkKeysWriteRSA() {
+	writeKey(ref keys.RSA(rsa.Generate(2048).Expect("a key")))
+}
+
+func BenchmarkKeysWriteEd25519() {
+	writeKey(ref keys.Ed25519(ed25519.Generate().Expect("a key")))
+}
+
 // generate measures making a key and its public key.
 func generate<C: ecdh.Curve>() {
 	testing.ReportAllocs()
@@ -422,5 +512,92 @@ func verify<C: ecdsa.Curve, D: digest.Digest>() {
 	testing.ReportAllocs()
 	for testing.Loop() {
 		_ = key.Public().Verify<D>(ref message, ref ecdsa.ReadDER<C>(ref der).Expect("a signature"))
+	}
+}
+
+// signPSS measures a signature by RSASSA-PSS of a short message.
+func signPSS(bits int) {
+	key := rsa.Generate(bits).Expect("a key")
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = key.SignPSS<sha256.Hash256>(ref message).Expect("a signature")[8]
+	}
+}
+
+// verifyPSS measures the check of one.
+func verifyPSS(bits int) {
+	key := rsa.Generate(bits).Expect("a key")
+	message := make([]byte, short)
+	signature := key.SignPSS<sha256.Hash256>(ref message).Expect("a signature")
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = key.Public().VerifyPSS<sha256.Hash256>(ref message, ref signature)
+	}
+}
+
+// signPKCS1 measures a signature by RSASSA-PKCS1-v1_5 of a short message.
+func signPKCS1(bits int) {
+	key := rsa.Generate(bits).Expect("a key")
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = key.SignPKCS1<sha256.Hash256>(ref message).Expect("a signature")[8]
+	}
+}
+
+// verifyPKCS1 measures the check of one.
+func verifyPKCS1(bits int) {
+	key := rsa.Generate(bits).Expect("a key")
+	message := make([]byte, short)
+	signature := key.SignPKCS1<sha256.Hash256>(ref message).Expect("a signature")
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = key.Public().VerifyPKCS1<sha256.Hash256>(ref message, ref signature)
+	}
+}
+
+// encryptRSA measures encrypting a key by RSAES-OAEP.
+func encryptRSA(bits int) {
+	key := rsa.Generate(bits).Expect("a key")
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = key.Public().Encrypt<sha256.Hash256>(ref message, ref []byte{}).Expect("sealed")[8]
+	}
+}
+
+// decryptRSA measures decrypting one.
+func decryptRSA(bits int) {
+	key := rsa.Generate(bits).Expect("a key")
+	sealed := key.Public().Encrypt<sha256.Hash256>(ref make([]byte, short), ref []byte{}).Expect("sealed")
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = key.Decrypt<sha256.Hash256>(ref sealed, ref []byte{}).Expect("opened")
+	}
+}
+
+// generateRSA measures making a key, which takes another time for each.
+func generateRSA(bits int) {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = rsa.Generate(bits).Expect("a key")
+	}
+}
+
+// readKey measures reading a private key from PEM.
+func readKey(key ref keys.PrivateKey) {
+	text := keys.WritePrivateKeyPEM(key)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = keys.ReadPrivateKeyPEM(text.Expose()).Expect("a key")
+	}
+}
+
+// writeKey measures writing one.
+func writeKey(key ref keys.PrivateKey) {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = keys.WritePrivateKeyPEM(key)
 	}
 }

@@ -4,7 +4,7 @@
 # license that can be found in the LICENSE file.
 
 # Fetches the test vectors that x/crypto's tests read and the repository
-# does not hold, some 9 MB, into the directory given: the files that
+# does not hold, some 26 MB, into the directory given: the files that
 # vectors.sha256 names, Wycheproof's and those of NIST's ACVP, each at the
 # commit pinned here and checked by its SHA-256. A file that is there and
 # right is not fetched again. Run it by make crypto-vectors.

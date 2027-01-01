@@ -19,6 +19,10 @@ package digest
 
 import "io"
 
+// IdentifierSize is how many bytes the object identifier of each of NIST's
+// hashes takes in DER.
+const IdentifierSize = 11
+
 // A Digest is the hash of the bytes written to it so far. Write, which
 // is io.Writer's, takes them all and never fails. A clone goes on from
 // the bytes written before it was made. What it holds is wiped as it is
@@ -44,4 +48,24 @@ trait Digest: io.Writer, Clone, Send {
 
 	// Reset makes it the hash of no bytes again.
 	func (d mut Self) Reset()
+}
+
+// An Identified is a Digest that has an object identifier, by which a
+// signature of RSA's older form says which hash it was made with. NIST
+// gives them, in its Computer Security Objects Register.
+//
+//	func prefix<D: digest.Identified>() []byte {
+//		return D.Identifier()[:].Clone()
+//	}
+trait Identified: Digest {
+	// Identifier returns the object identifier in DER: its tag, its length
+	// and its bytes.
+	func Identifier() [IdentifierSize]byte
+}
+
+// NISTIdentifier returns the object identifier in DER of the hash to which
+// NIST gives number, below 2.16.840.1.101.3.4.2: SHA-256 is 1 and SHA3-256
+// is 8.
+func NISTIdentifier(number byte) [IdentifierSize]byte {
+	return [IdentifierSize]byte{0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, number}
 }
