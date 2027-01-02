@@ -84,15 +84,15 @@ silent() {
 # not given. An address made of a secret is never one of them. What is in the
 # functions that $5 names is counted apart where one of $2 calls them: they
 # copy what was answered by its length, or count what they draw. $6 and $7
-# are how many branches and addresses may be in one of them, any number if
-# they are not given.
+# are how many branches and addresses may be in one of them for each that
+# calls it, any number if they are not given.
 answered() {
 	right=false
 	if reported "$1" && [ -s "$programs/places" ] &&
 		awk -v names="$2" -v most="$3" -v all="${4:-2}" -v copying="${5:-^$}" \
 			-v branches="${6:-1000}" -v addresses="${7:-1000}" '
 			$2 ~ copying && $4 ~ names {
-				if (!counted[$1]++ && ++copies[$2, $3] > ($3 == "branch" ? branches : addresses)) exit 1
+				if (!copied[$1, $3, $4]++ && ++copies[$2, $3, $4] > ($3 == "branch" ? branches : addresses)) exit 1
 				next
 			}
 			$3 != "branch" || $2 !~ names { exit 1 }
@@ -164,14 +164,15 @@ memchecked() {
 	# Of its secrets ML-DSA asks, as FIPS 204 has it, which halves of bytes
 	# are drawn and which thrown away, which tells nothing of those drawn.
 	# They are counted, so what is asked is the count, and where it is
-	# written to.
-	answered mldsa-read '_mldsa_(sampleUniform|ReadPrivateKey_.*)$' 2 2 '_mldsa_sampleSecret$' 2 1 || wrong=1
+	# written to. What calls what is as the compiler puts one function into
+	# another, which is not the same on both processors.
+	answered mldsa-read '_mldsa_(sampleUniform|(makeKey|ReadPrivateKey)_.*)$' 2 2 '_mldsa_sampleSecret$' 2 1 || wrong=1
 	# Signing asks whether the answer, the low part and what the public key
 	# leaves out are too large, and of the hints, which are in the signature,
 	# where they are, whether there are too many, and that once more where it
 	# is answered: 6 places for each set. The challenge is in the signature
 	# as well.
-	answered mldsa-sign '_mldsa_(sampleUniform|ReadPrivateKey_.*)$|^sn__signLattice_' 6 20 '_mldsa_sample(Secret|Challenge)$' 2 1 || wrong=1
+	answered mldsa-sign '_mldsa_(sampleUniform|(makeKey|ReadPrivateKey|expandedKey_try)_.*)$|^sn__signLattice_' 6 20 '_mldsa_sample(Secret|Challenge)$' 2 1 || wrong=1
 	# A file's base64 is asked where it has a dash, white space and padding,
 	# and whether it is right.
 	answered files-read '_keys_(isSpace|decode|readContents|readPEM|ReadPrivateKeyPEM)$|^sn__readFiles$' 4 6 || wrong=1
