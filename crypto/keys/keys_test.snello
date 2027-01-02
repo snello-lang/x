@@ -16,6 +16,8 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/rsa"
 	"crypto/sha256"
 )
@@ -59,6 +61,39 @@ struct suiteCase impl Reflect {
 	private string
 	shared  string
 	result  string
+}
+
+// A formFile is a file of Wycheproof's of ML-DSA.
+struct formFile impl Reflect {
+	testGroups []formGroup
+}
+
+// A formGroup is the key of its cases in DER, one half of it or the other.
+struct formGroup impl Reflect {
+	publicKey       string?
+	privateKeyPkcs8 string?
+	publicKeyDer    string?
+}
+
+// A longFile is a file of NIST's of keys with their seeds.
+struct longFile impl Reflect {
+	testGroups []longGroup
+}
+
+// A longGroup is its keys of one set of parameters.
+struct longGroup impl Reflect {
+	parameterSet string
+	tests        []longCase
+}
+
+// A longCase is a key: its seed, in two halves for ML-KEM, and its long
+// form.
+struct longCase impl Reflect {
+	seed string?
+	d    string?
+	z    string?
+	sk   string?
+	dk   string?
 }
 
 // A key of each kind is written and read again, in DER and in PEM, and so is
@@ -147,6 +182,11 @@ func TestPrinted() {
 			P521(each) => hex.EncodeToString(each.Expose()),
 			Ed25519(each) => hex.EncodeToString(each.Expose()),
 			X25519(each) => hex.EncodeToString(each.Expose()),
+			MLKEM768(each) => hex.EncodeToString(each.Expose()),
+			MLKEM1024(each) => hex.EncodeToString(each.Expose()),
+			MLDSA44(each) => hex.EncodeToString(each.Expose()),
+			MLDSA65(each) => hex.EncodeToString(each.Expose()),
+			MLDSA87(each) => hex.EncodeToString(each.Expose()),
 		}
 
 		expect.False(fmt.Sprintf("%v", ref key).Contains(held[:32]))
@@ -157,13 +197,55 @@ func TestPrinted() {
 // Each failure begins with the package's name, and a file that is too long
 // is refused before it is read.
 func TestErrors() {
-	for _, failure := range []Error{NoKey, SeveralKeys, Encrypted, UnknownKind, KeyLength, InvalidKey, TooLong} {
+	for _, failure := range []Error{NoKey, SeveralKeys, Encrypted, UnknownKind, KeyLength, InvalidKey, NoSeed, TooLong} {
 		expect.True(failure.Error().HasPrefix("keys: "))
 	}
 
 	long := make([]byte, MostBytes+1)
 	for _, failure := range []Error?{ReadPrivateKey(ref long).Err(), ReadPublicKey(ref long).Err(), ReadPrivateKeyPEM(ref long).Err(), ReadPublicKeyPEM(ref long).Err()} {
 		expect.EqualText(ref failure.Expect("an error").Error(), ref TooLong.Error())
+	}
+}
+
+// A key of ML-KEM or ML-DSA is its seed, and may have its long form with it,
+// which is then held to it: every key of NIST's is read so, and is refused
+// with any other long form, and with that form alone.
+func TestLongForms() {
+	directory := vectors() ?? return
+	expect.Equal(expectLongForms(ref (directory + "/acvp/ML-KEM-keyGen-FIPS203.json")), 50)
+	expect.Equal(expectLongForms(ref (directory + "/acvp/ML-DSA-keyGen-FIPS204.json")), 75)
+}
+
+// Every key of ML-DSA that Wycheproof has in DER is read, and is written as
+// it is there. Its public keys that are a byte too short or too long are
+// refused. A private key of a length that no seed has is an empty text there.
+func TestWycheproofForms() {
+	directory := vectors() ?? return
+	for _, size := range [3](string, int){("44", mldsa.MLDSA44.PublicKeySize()), ("65", mldsa.MLDSA65.PublicKeySize()), ("87", mldsa.MLDSA87.PublicKeySize())} {
+		set, length := size
+		var private, public = 0, 0
+		for _, name := range [2]string{"_sign_seed", "_verify"} {
+			path := directory + "/wycheproof/mldsa_" + set + name + "_test.json"
+			for _, group := range ref json.Unmarshal<formFile>(ref os.ReadToString(ref path).Expect("Wycheproof's file")).Expect("a file of keys").testGroups {
+				if text := textOf(ref group.privateKeyPkcs8); len(text) > 0 {
+					private++
+					bytes := fromHex(text)
+					expect.EqualSlice(WritePrivateKey(ref ReadPrivateKey(ref bytes).Expect("a key")).Expose(), ref bytes)
+				}
+
+				if text := ref group.publicKeyDer {
+					public++
+					bytes := fromHex(text)
+					key := ReadPublicKey(ref bytes)
+					expect.Equal(key.IsOk(), len(textOf(ref group.publicKey)) == 2*length)
+					if read := key.Ok() {
+						expect.EqualSlice(ref WritePublicKey(ref read), ref bytes)
+					}
+				}
+			}
+		}
+
+		expect.True(private >= 16 && public >= 25)
 	}
 }
 
@@ -227,6 +309,53 @@ func agreedBy<C: ecdh.Curve>(example ref suiteCase, isText bool) ([]byte)? {
 	return Some(shared.Expose().Clone())
 }
 
+// expectLongForms reads every key of a file of NIST's that is of a set here,
+// with its long form, and returns how many there are.
+func expectLongForms(path ref string) int {
+	var count = 0
+	for _, group := range ref json.Unmarshal<longFile>(ref os.ReadToString(path).Expect("NIST's file")).Expect("a file of keys").testGroups {
+		algorithm := match group.parameterSet {
+			"ML-KEM-768" => mlkem768Algorithm,
+			"ML-KEM-1024" => mlkem1024Algorithm,
+			"ML-DSA-44" => mldsa44Algorithm,
+			"ML-DSA-65" => mldsa65Algorithm,
+			"ML-DSA-87" => mldsa87Algorithm,
+			_ => continue,
+		}
+
+		for _, each := range ref group.tests {
+			count++
+			seed := fromHex(ref (textOf(ref each.seed) + textOf(ref each.d) + textOf(ref each.z)))
+			var long = fromHex(ref (textOf(ref each.sk) + textOf(ref each.dk)))
+			key := ReadPrivateKey(ref privateBytes(algorithm, ref bothOf(ref seed, ref long))).Expect("a key")
+			expect.EqualSlice(WritePrivateKey(ref key).Expose(), ref privateBytes(algorithm, wrapped(seedTag, ref seed).Expose()))
+			expect.EqualText(ref ReadPrivateKey(ref privateBytes(algorithm, wrapped(der.OctetString, ref long).Expose())).Err().Expect("an error").Error(), ref NoSeed.Error())
+			expect.EqualText(ref ReadPrivateKey(ref privateBytes(algorithm, ref []byte{der.OctetString, 5, 1})).Err().Expect("an error").Error(), ref InvalidKey.Error())
+			long[count] ^= 1
+			expect.EqualText(ref ReadPrivateKey(ref privateBytes(algorithm, ref bothOf(ref seed, ref long))).Err().Expect("an error").Error(), ref InvalidKey.Error())
+		}
+	}
+
+	return count
+}
+
+// bothOf returns a private key with a seed and a long form.
+func bothOf(seed ref []byte, long ref []byte) []byte {
+	var bytes = []byte{}
+	der.WriteHeader(mut bytes, der.Sequence, der.ElementSize(len(seed))+der.ElementSize(len(long)))
+	bytes.Extend(wrapped(der.OctetString, seed).Expose())
+	bytes.Extend(wrapped(der.OctetString, long).Expose())
+	return bytes
+}
+
+// textOf lends a text that a file has or not, and is empty when it has not.
+func textOf(text ref (string?)) ref string {
+	return match text {
+		Some(given) => given,
+		None => "",
+	}
+}
+
 // everyKind returns a new key of each kind.
 func everyKind() []PrivateKey {
 	return []PrivateKey{
@@ -236,6 +365,11 @@ func everyKind() []PrivateKey {
 		P521(ecdsa.Generate<ecdsa.P521>().Expect("a key")),
 		Ed25519(ed25519.Generate().Expect("a key")),
 		X25519(ecdh.Generate<ecdh.X25519>().Expect("a key")),
+		MLKEM768(mlkem.Generate<mlkem.MLKEM768>().Expect("a key")),
+		MLKEM1024(mlkem.Generate<mlkem.MLKEM1024>().Expect("a key")),
+		MLDSA44(mldsa.Generate<mldsa.MLDSA44>().Expect("a key")),
+		MLDSA65(mldsa.Generate<mldsa.MLDSA65>().Expect("a key")),
+		MLDSA87(mldsa.Generate<mldsa.MLDSA87>().Expect("a key")),
 	}
 }
 

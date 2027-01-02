@@ -20,9 +20,9 @@
 //
 // # What is read
 //
-// Keys of RSA, of NIST's curves P-256, P-384 and P-521, of Ed25519 and of
-// X25519. A file does not say what a key of NIST's curves is for, and it is
-// read as x/crypto/ecdsa's; one for agreeing is made from it:
+// Keys of RSA, of NIST's curves P-256, P-384 and P-521, of Ed25519, of X25519,
+// of ML-KEM and of ML-DSA. A file does not say what a key of NIST's curves is
+// for, and it is read as x/crypto/ecdsa's; one for agreeing is made from it:
 //
 //	agreeing := ecdh.ReadPrivateKey<ecdh.P256>(key.Expose())?
 //
@@ -35,6 +35,10 @@
 //     public key, as in a certificate.
 //   - RFC 8017, RFC 5915 with RFC 5480, and RFC 8410: the keys themselves, of
 //     RSA, of NIST's curves, and of Ed25519 and X25519.
+//   - RFC 9935 and RFC 9881: those of ML-KEM and of ML-DSA. A private key is
+//     its seed, which is what is written. One that has the long form with it
+//     is read, and the two are held to each other. One that has the long form
+//     alone is not, NoSeed: a seed cannot be made of it.
 //   - RFC 7468, PEM: BEGIN and END lines with a name, and base64 between
 //     them. Text before and after is passed over, and so is anything in it
 //     that is no key: certificates, or the curve that OpenSSL writes before
@@ -69,6 +73,8 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/rsa"
 )
 
@@ -101,6 +107,9 @@ enum Error impl Error, Clone {
 	// its parts do not belong together, or that the key's own package does
 	// not take one of them, as x/crypto/rsa a public exponent of 3.
 	InvalidKey
+	// NoSeed says that a key of ML-KEM or ML-DSA is in its long form alone,
+	// without the seed that x/crypto/mlkem and x/crypto/mldsa make a key of.
+	NoSeed
 	// TooLong says that there are more than MostBytes bytes.
 	TooLong
 }
@@ -116,6 +125,7 @@ func (e ref Error) Error() string {
 		UnknownKind => "keys: the key is of a kind that is not read",
 		KeyLength => "keys: the key is not of a length allowed",
 		InvalidKey => "keys: the bytes are no key",
+		NoSeed => "keys: the key is without its seed",
 		TooLong => "keys: the file is too long",
 	}.Clone()
 }
@@ -138,6 +148,16 @@ enum PrivateKey {
 	Ed25519(key ed25519.PrivateKey)
 	// X25519 is a key of x/crypto/ecdh on the curve X25519.
 	X25519(key ecdh.PrivateKey<ecdh.X25519>)
+	// MLKEM768 is a key of x/crypto/mlkem with its parameters MLKEM768.
+	MLKEM768(key mlkem.PrivateKey<mlkem.MLKEM768>)
+	// MLKEM1024 is a key of x/crypto/mlkem with its parameters MLKEM1024.
+	MLKEM1024(key mlkem.PrivateKey<mlkem.MLKEM1024>)
+	// MLDSA44 is a key of x/crypto/mldsa with its parameters MLDSA44.
+	MLDSA44(key mldsa.PrivateKey<mldsa.MLDSA44>)
+	// MLDSA65 is a key of x/crypto/mldsa with its parameters MLDSA65.
+	MLDSA65(key mldsa.PrivateKey<mldsa.MLDSA65>)
+	// MLDSA87 is a key of x/crypto/mldsa with its parameters MLDSA87.
+	MLDSA87(key mldsa.PrivateKey<mldsa.MLDSA87>)
 }
 
 // Public returns the public key of a private one, to write it beside it.
@@ -151,6 +171,11 @@ func (k ref PrivateKey) Public() PublicKey {
 		P521(key) => PublicP521(*key.Public()),
 		Ed25519(key) => PublicEd25519(*key.Public()),
 		X25519(key) => PublicX25519(*key.Public()),
+		MLKEM768(key) => PublicMLKEM768(key.Public().Clone()),
+		MLKEM1024(key) => PublicMLKEM1024(key.Public().Clone()),
+		MLDSA44(key) => PublicMLDSA44(key.Public().Clone()),
+		MLDSA65(key) => PublicMLDSA65(key.Public().Clone()),
+		MLDSA87(key) => PublicMLDSA87(key.Public().Clone()),
 	}
 }
 
@@ -171,6 +196,16 @@ enum PublicKey impl Clone, Eq {
 	PublicEd25519(key ed25519.PublicKey)
 	// PublicX25519 is a key of x/crypto/ecdh on the curve X25519.
 	PublicX25519(key ecdh.PublicKey<ecdh.X25519>)
+	// PublicMLKEM768 is a key of x/crypto/mlkem with its parameters MLKEM768.
+	PublicMLKEM768(key mlkem.PublicKey<mlkem.MLKEM768>)
+	// PublicMLKEM1024 is one with its parameters MLKEM1024.
+	PublicMLKEM1024(key mlkem.PublicKey<mlkem.MLKEM1024>)
+	// PublicMLDSA44 is a key of x/crypto/mldsa with its parameters MLDSA44.
+	PublicMLDSA44(key mldsa.PublicKey<mldsa.MLDSA44>)
+	// PublicMLDSA65 is one with its parameters MLDSA65.
+	PublicMLDSA65(key mldsa.PublicKey<mldsa.MLDSA65>)
+	// PublicMLDSA87 is one with its parameters MLDSA87.
+	PublicMLDSA87(key mldsa.PublicKey<mldsa.MLDSA87>)
 }
 
 // A Written is a private key as it is written to a file. It is wiped as it
@@ -203,7 +238,7 @@ func (w mut Written) Drop() {
 }
 
 // ReadPrivateKey returns the private key that bytes hold, a PKCS #8 key in
-// DER; or TooLong, UnknownKind, KeyLength or InvalidKey.
+// DER; or TooLong, UnknownKind, KeyLength, NoSeed or InvalidKey.
 //
 //	key := keys.ReadPrivateKey(ref stored)?
 func ReadPrivateKey(bytes ref []byte) Result<PrivateKey, Error> {

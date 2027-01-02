@@ -10,6 +10,11 @@
 // same time. Past 10 they do not; below 4.5 nothing was found, which
 // proves nothing. It needs a quiet machine, so CI does not run it.
 //
+// Making a key of ML-KEM or ML-DSA is not here, nor signing with ML-DSA: how
+// long they take is as their matrix and their tries have it, which is no
+// secret, and another for each key and each signature. The program memcheck looks
+// at those.
+//
 //	timing [MEASUREMENTS]
 package main
 
@@ -29,6 +34,7 @@ import (
 	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
+	"x/crypto/mlkem"
 	"x/crypto/pbkdf2"
 	"x/crypto/rsa"
 	"x/crypto/sha256"
@@ -67,6 +73,8 @@ func main() {
 	theirs := ecdh.Generate<ecdh.X25519>().Expect("a key")
 	rsaKey := rsa.Generate(rsa.LeastBits).Expect("a key")
 	mislabelled := sealedRSA(rsaKey.Public())
+	kemKey := mlkem.Generate<mlkem.MLKEM768>().Expect("a key")
+	ciphertext, _ := kemKey.Public().Encapsulate().Expect("a secret")
 	found := tested("a comparison that stops early, which leaks", measurements, ref code, func(secret ref []byte) int { return stopsEarly(secret, ref code) })
 	worst := []f64{
 		tested("sha256", measurements, ref key, func(secret ref []byte) int { return int(sha256.Sum256(secret)[0]) }),
@@ -96,6 +104,7 @@ func main() {
 		tested("ed25519, a key and a signature", measurements, ref key, func(secret ref []byte) int { return int(ed25519.ReadPrivateKey(secret).Expect("a key").Sign(ref message)[0]) }),
 		tested("rsa, a hash to sign", measurements/rsaShare, ref key, func(secret ref []byte) int { return int(rsaKey.SignPSSHash<sha256.Hash256>(secret).Expect("a signature")[0]) }),
 		tested("rsa, what is wrong with a padding", measurements/rsaShare, ref mislabelled, func(secret ref []byte) int { return refusedRSA(ref rsaKey, secret) }),
+		tested("mlkem768, whether a ciphertext is right", measurements, ref ciphertext, func(secret ref []byte) int { return int(kemKey.Decapsulate(secret).Expect("a secret").Expose()[0]) }),
 		tested("chacha20poly1305, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.ChaCha20Poly1305>(secret, ref message) }),
 		tested("aes128gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES128GCM>(secret[:secretBytes/2], ref message) }),
 		tested("aes256gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES256GCM>(secret, ref message) }),

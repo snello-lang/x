@@ -27,6 +27,8 @@ import (
 	"x/crypto/hmac"
 	"x/crypto/keys"
 	"x/crypto/md5"
+	"x/crypto/mldsa"
+	"x/crypto/mlkem"
 	"x/crypto/nistec"
 	"x/crypto/pbkdf2"
 	"x/crypto/rsa"
@@ -77,6 +79,20 @@ func main() {
 		os.Args[1] == "rsa-read" => tell(rsa.ReadPrivateKey(ref hiddenRSA()).Expect("a key").Expose()),
 		os.Args[1] == "rsa-sign" => signRSA(),
 		os.Args[1] == "rsa-decrypt" => decryptRSA(),
+		os.Args[1] == "mlkem" => {
+			openSecret<mlkem.MLKEM768>()
+			openSecret<mlkem.MLKEM1024>()
+		},
+		os.Args[1] == "mldsa-read" => {
+			readLattice<mldsa.MLDSA44>()
+			readLattice<mldsa.MLDSA65>()
+			readLattice<mldsa.MLDSA87>()
+		},
+		os.Args[1] == "mldsa-sign" => {
+			signLattice<mldsa.MLDSA44>()
+			signLattice<mldsa.MLDSA65>()
+			signLattice<mldsa.MLDSA87>()
+		},
 		os.Args[1] == "files-write" => writeFiles(),
 		os.Args[1] == "files-read" => readFiles(),
 		os.Args[1] == "seal" => {
@@ -252,6 +268,38 @@ func decryptRSA() {
 	fmt.Println(key.Decrypt<sha256.Hash256>(ref sealed, ref []byte{1}).IsErr())
 }
 
+// openSecret makes a key of ML-KEM of a secret seed, and opens what was made
+// for it and that once more with a bit changed. What is asked is of the
+// matrix, which is drawn from a part of the public key: whether a number of
+// it is below the modulus.
+func openSecret<P: mlkem.Parameters>() {
+	key := mlkem.ReadPrivateKey<P>(ref hidden(mlkem.PrivateKeySize)).Expect("a key")
+	public := mlkem.ReadPublicKey<P>(ref shown(key.Public().Bytes())).Expect("a public key")
+	var ciphertext, shared = public.Encapsulate().Expect("a secret")
+	tell(shared.Expose())
+	tell(key.Decapsulate(ref ciphertext).Expect("a secret").Expose())
+	ciphertext[0] ^= 1
+	tell(key.Decapsulate(ref ciphertext).Expect("a secret").Expose())
+}
+
+// readLattice makes a key of ML-DSA of a secret seed. What is asked is of the
+// matrix, as in openSecret, and which halves of bytes the secret polynomials
+// are drawn from.
+func readLattice<P: mldsa.Parameters>() {
+	tell(mldsa.ReadPrivateKey<P>(ref hidden(mldsa.PrivateKeySize)).Expect("a key").Public().Bytes())
+}
+
+// signLattice signs messages with a key of a secret seed. What is asked beside
+// what readLattice asks is whether a try is thrown away, and what is in the
+// signature, which the challenge and the hints are.
+func signLattice<P: mldsa.Parameters>() {
+	key := mldsa.ReadPrivateKey<P>(ref hidden(mldsa.PrivateKeySize)).Expect("a key")
+	tell(key.Public().Bytes())
+	for _, length := range lengths {
+		tell(ref key.Sign(ref hidden(length)).Expect("a signature"))
+	}
+}
+
 // writeFiles writes keys whose private numbers are secret, in PEM, which
 // asks nothing of them.
 func writeFiles() {
@@ -361,6 +409,16 @@ func hidden(length int) []byte {
 	}
 
 	return bytes
+}
+
+// shown returns bytes as everyone sees them.
+func shown(bytes ref []byte) []byte {
+	seen := bytes.Clone()
+	for i := 0; i < len(seen); i++ {
+		seen[i] = byte(secret.Show(u64(seen[i])))
+	}
+
+	return seen
 }
 
 // tell prints a number made of secret bytes, shown, so that they are

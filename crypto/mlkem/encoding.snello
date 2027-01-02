@@ -1,0 +1,152 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import "crypto/subtle"
+
+// numberBits is how many bits a coefficient has where nothing is left out
+// of it.
+const numberBits = 12
+
+// polynomialBytes is the bytes of a polynomial of such coefficients.
+const polynomialBytes = degree / 8 * numberBits
+
+// messageBytes is the bytes of a message, a bit for each coefficient.
+const messageBytes = degree / 8
+
+// halfPrime is the prime over 2, to the nearest: what a bit of a message
+// that is 1 becomes.
+const halfPrime i16 = 1665
+
+// How compress divides by the prime: by 20642679, which is 2^36 over the
+// prime, rounded up, and a shift of 36 bits. The quotient is exact for
+// every number below 2^36 over the prime, more than compress has.
+const quotientFactor u64 = 20642679
+const quotientBits u64 = 36
+
+// encode writes the coefficients, which are canonical or compressed to Bits
+// bits, one after another from the lowest bit of the first byte, ByteEncode,
+// FIPS 203 algorithm 5. Eight of them fill Bits bytes.
+func (p ref polynomial) encode<Bits: int>(output mut []byte) {
+	for group := 0; group < degree/8; group++ {
+		bytes := mut output[Bits*group : Bits*(group+1)]
+		var held u64 = 0
+		var count = 0
+		var at = 0
+		for i := 8 * group; i < 8*(group+1); i++ {
+			held |= u64(p.numbers[i]) << u64(count)
+			count += Bits
+			for count >= 8 {
+				bytes[at] = byte(held)
+				at++
+				held >>= 8
+				count -= 8
+			}
+		}
+	}
+}
+
+// decode returns the polynomial that encode wrote, ByteDecode, FIPS 203
+// algorithm 6, but for taking no remainder of a number of 12 bits that is
+// not below the prime: isCanonical finds those.
+func decode<Bits: int>(input ref []byte) polynomial {
+	var result polynomial
+	for group := 0; group < degree/8; group++ {
+		bytes := input[Bits*group : Bits*(group+1)]
+		var held u64 = 0
+		var count = 0
+		var at = 0
+		for i := 8 * group; i < 8*(group+1); i++ {
+			for count < Bits {
+				held |= u64(bytes[at]) << u64(count)
+				at++
+				count += 8
+			}
+
+			result.numbers[i] = i16(held & (1<<u64(Bits) - 1))
+			held >>= u64(Bits)
+			count -= Bits
+		}
+	}
+
+	return result
+}
+
+// isCanonical returns whether every coefficient that decode read is below
+// the prime, as those of a public key have to be.
+func (p ref polynomial) isCanonical() bool {
+	var most i16 = 0
+	for i := 0; i < degree; i++ {
+		most = max(most, p.numbers[i])
+	}
+
+	return most < prime
+}
+
+// writeCompressed writes the polynomial with bits bits kept of each
+// coefficient, and readCompressed reads it: the forms a ciphertext has, of
+// 10 or 11 bits for its first part and of 4 or 5 for its second.
+func (p mut polynomial) writeCompressed(bits int, output mut []byte) {
+	match bits {
+		4 => p.compressTo<4>(output),
+		5 => p.compressTo<5>(output),
+		10 => p.compressTo<10>(output),
+		_ => p.compressTo<11>(output),
+	}
+}
+
+// readCompressed returns the polynomial that writeCompressed wrote, near
+// the one that was compressed.
+func readCompressed(bits int, input ref []byte) polynomial {
+	return match bits {
+		4 => decode<4>(input).decompressed<4>(),
+		5 => decode<5>(input).decompressed<5>(),
+		10 => decode<10>(input).decompressed<10>(),
+		_ => decode<11>(input).decompressed<11>(),
+	}
+}
+
+// compressTo is writeCompressed for one number of bits.
+func (p mut polynomial) compressTo<Bits: int>(output mut []byte) {
+	p.compress<Bits>()
+	p.encode<Bits>(output)
+}
+
+// compress makes each coefficient the nearest of the 2^Bits numbers that
+// stand for evenly spaced ones, FIPS 203 equation 4.7: 2^Bits times it over
+// the prime, rounded. The division is by multiplying, since one by the
+// processor's instruction takes a time that tells of the number.
+func (p mut polynomial) compress<Bits: int>() {
+	p.canonical()
+	for i := 0; i < degree; i++ {
+		scaled := u64(p.numbers[i])<<u64(Bits) + u64(prime/2)
+		p.numbers[i] = i16((scaled * quotientFactor) >> quotientBits & (1<<u64(Bits) - 1))
+	}
+}
+
+// decompressed returns the coefficients that the numbers of Bits bits stand
+// for, FIPS 203 equation 4.8: the prime times each over 2^Bits, rounded.
+func (p ref polynomial) decompressed<Bits: int>() polynomial {
+	var result polynomial
+	for i := 0; i < degree; i++ {
+		result.numbers[i] = i16((i32(p.numbers[i])*i32(prime) + 1<<i32(Bits-1)) >> i32(Bits))
+	}
+
+	return result
+}
+
+// messagePolynomial returns the polynomial of a message, half the prime
+// where a bit is 1 and 0 where it is not. The choice is subtle's, since a
+// compiler that is shown a choice between two numbers by a secret bit may
+// make a branch of it.
+func messagePolynomial(message ref []byte) polynomial {
+	var result polynomial
+	for i := 0; i < degree; i++ {
+		bit := subtle.FromBit(u64(message[i/8]>>byte(i%8)) & 1)
+		result.numbers[i] = subtle.Select(bit, halfPrime, 0)
+	}
+
+	return result
+}

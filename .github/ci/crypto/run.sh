@@ -81,14 +81,20 @@ silent() {
 # secret. Each is asked where the answer is made and once more in what
 # called that, in functions whose names are as $2 says, an expression of
 # awk's. $3 is how many may be in one function, and $4 in all, 2 if it is
-# not given. An address made of a secret is never one of them, but in the
-# functions that $5 names where one of $2 calls them, which copy what was
-# answered by its length.
+# not given. An address made of a secret is never one of them. What is in the
+# functions that $5 names is counted apart where one of $2 calls them: they
+# copy what was answered by its length, or count what they draw. $6 and $7
+# are how many branches and addresses may be in one of them, any number if
+# they are not given.
 answered() {
 	right=false
 	if reported "$1" && [ -s "$programs/places" ] &&
-		awk -v names="$2" -v most="$3" -v all="${4:-2}" -v copying="${5:-^$}" '
-			$2 ~ copying && $4 ~ names { next }
+		awk -v names="$2" -v most="$3" -v all="${4:-2}" -v copying="${5:-^$}" \
+			-v branches="${6:-1000}" -v addresses="${7:-1000}" '
+			$2 ~ copying && $4 ~ names {
+				if (!counted[$1]++ && ++copies[$2, $3] > ($3 == "branch" ? branches : addresses)) exit 1
+				next
+			}
 			$3 != "branch" || $2 !~ names { exit 1 }
 			!counted[$1]++ && (++seen[$2] > most || ++places > all) { exit 1 }' "$programs/places"; then
 		right=true
@@ -151,6 +157,21 @@ memchecked() {
 	answered rsa-read '_rsa_(readPrivate|ReadPrivateKey)$|^sn__main$' 1 || wrong=1
 	answered rsa-sign '_rsa_(readPrivate|ReadPrivateKey|PrivateKey_(raise|Sign.*))$|^sn__signRSA$' 2 4 || wrong=1
 	answered rsa-decrypt '_rsa_(readPrivate|ReadPrivateKey|unpadOAEP_.*|PrivateKey_(raise|Decrypt_.*))$|^sn__decryptRSA$' 4 9 '^(sn_alloc|mem(cpy|move|set)|sn__tell)$' || wrong=1
+	# ML-KEM and ML-DSA draw a matrix from a part of the public key, and ask
+	# of each number whether it is below the modulus. ML-KEM draws two at a
+	# time, and a question may be compiled into two places.
+	answered mlkem '_mlkem_sampleUniform$' 4 4 || wrong=1
+	# Of its secrets ML-DSA asks, as FIPS 204 has it, which halves of bytes
+	# are drawn and which thrown away, which tells nothing of those drawn.
+	# They are counted, so what is asked is the count, and where it is
+	# written to.
+	answered mldsa-read '_mldsa_(sampleUniform|ReadPrivateKey_.*)$' 2 2 '_mldsa_sampleSecret$' 2 1 || wrong=1
+	# Signing asks whether the answer, the low part and what the public key
+	# leaves out are too large, and of the hints, which are in the signature,
+	# where they are, whether there are too many, and that once more where it
+	# is answered: 6 places for each set. The challenge is in the signature
+	# as well.
+	answered mldsa-sign '_mldsa_(sampleUniform|ReadPrivateKey_.*)$|^sn__signLattice_' 6 20 '_mldsa_sample(Secret|Challenge)$' 2 1 || wrong=1
 	# A file's base64 is asked where it has a dash, white space and padding,
 	# and whether it is right.
 	answered files-read '_keys_(isSpace|decode|readContents|readPEM|ReadPrivateKeyPEM)$|^sn__readFiles$' 4 6 || wrong=1
@@ -160,10 +181,10 @@ memchecked() {
 wiped() {
 	build wiped || return 1
 	failed=0
-	for what in key ed25519 rsa files; do
+	for what in key ed25519 rsa mlkem mldsa files; do
 		"$programs/wiped" held "$what" || failed=1
 	done
-	for what in x25519 ed25519 p256 ecdsa rsa files chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
+	for what in x25519 ed25519 p256 ecdsa rsa mlkem mldsa files chacha20poly1305 aes128gcm aes256gcm hmac blake2b hashes hkdf pbkdf2 scrypt argon2; do
 		"$programs/wiped" after "$what" || failed=1
 	done
 	return $failed

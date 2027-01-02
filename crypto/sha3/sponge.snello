@@ -94,16 +94,28 @@ func (s mut sponge) end() {
 	s.at = 0
 }
 
-// squeeze fills output with the next bytes of the output.
+// squeeze fills output with the next bytes of the output: a lane at a time
+// where it can, and a byte where it cannot.
 func (s mut sponge) squeeze(output mut []byte) {
-	for i := 0; i < len(*output); i++ {
+	var from = 0
+	for from < len(*output) {
 		if s.at == s.rate {
 			permute(mut s.lanes)
 			s.at = 0
 		}
 
-		output[i] = byte(s.lanes[s.at/laneBytes] >> u64(byteBits*(s.at%laneBytes)))
-		s.at++
+		if len(*output)-from >= laneBytes && s.at%laneBytes == 0 {
+			end := from + min(s.rate-s.at, (len(*output)-from)/laneBytes*laneBytes)
+			for from < end {
+				_ = binary.LittleEndian.PutUint64(mut output[from:], s.lanes[s.at/laneBytes]) // from is a lane or more before the end
+				from += laneBytes
+				s.at += laneBytes
+			}
+		} else {
+			output[from] = byte(s.lanes[s.at/laneBytes] >> u64(byteBits*(s.at%laneBytes)))
+			from++
+			s.at++
+		}
 	}
 }
 

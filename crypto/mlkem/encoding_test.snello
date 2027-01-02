@@ -1,0 +1,130 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import "expect"
+
+// Every number modulo the prime is compressed to what the standard's
+// fraction rounds to, and every compressed one stands for what the other
+// does, in each number of bits a ciphertext or a message has.
+func TestCompress() {
+	expectCompressed<1>()
+	expectCompressed<4>()
+	expectCompressed<5>()
+	expectCompressed<10>()
+	expectCompressed<11>()
+}
+
+// The bits of each number follow those of the one before, and are read back.
+func TestEncode() {
+	expectEncoded<1>()
+	expectEncoded<4>()
+	expectEncoded<5>()
+	expectEncoded<10>()
+	expectEncoded<11>()
+	expectEncoded<12>()
+}
+
+// The forms of a ciphertext are written and read by their number of bits.
+func TestWriteCompressed() {
+	for _, bits := range [4]int{4, 5, 10, 11} {
+		var numbers = sampleOf(sampleKinds - 1)
+		var bytes = make([]byte, degree/8*bits)
+		numbers.writeCompressed(bits, mut bytes)
+		again := readCompressed(bits, ref bytes)
+		original := sampleOf(sampleKinds - 1)
+		for i := 0; i < degree; i++ {
+			distance := modulo(int(again.numbers[i]) - int(original.numbers[i]))
+			expect.True(min(distance, int(prime)-distance) <= int(prime)>>(bits+1)+1)
+		}
+	}
+}
+
+// A number of 12 bits that is not below the prime is found at each place.
+func TestIsCanonical() {
+	var numbers = polynomial{numbers: make([degree]i16, prime-1)}
+	expect.True(numbers.isCanonical())
+	for i := 0; i < degree; i++ {
+		for _, number := range [2]i16{prime, 4095} {
+			numbers.numbers[i] = number
+			expect.False(numbers.isCanonical())
+		}
+
+		numbers.numbers[i] = 0
+		expect.True(numbers.isCanonical())
+	}
+}
+
+// A message becomes half the prime for each bit, and is the message again.
+func TestMessagePolynomial() {
+	var bytes [messageBytes]byte
+	for i := 0; i < len(bytes); i++ {
+		bytes[i] = byte(i*37 + 1)
+	}
+
+	var numbers = messagePolynomial(ref bytes[:])
+	for i := 0; i < degree; i++ {
+		expect.Equal(int(numbers.numbers[i]), int(bytes[i/8]>>byte(i%8)&1)*(int(prime)+1)/2)
+	}
+
+	var again [messageBytes]byte
+	numbers.compress<1>()
+	numbers.encode<1>(mut again[:])
+	expect.EqualSlice(ref again[:], ref bytes[:])
+}
+
+// expectCompressed checks compress and decompressed for one number of bits
+// against the fractions, rounded half up.
+func expectCompressed<Bits: int>() {
+	most := 1 << Bits
+	for start := 0; start < int(prime); start += degree {
+		var numbers, negative polynomial
+		for i := 0; i < degree; i++ {
+			numbers.numbers[i] = i16(modulo(start + i))
+			negative.numbers[i] = numbers.numbers[i] - prime
+		}
+
+		var compressed = numbers
+		compressed.compress<Bits>()
+		negative.compress<Bits>()
+		for i := 0; i < degree; i++ {
+			number := int(numbers.numbers[i])
+			expect.Equal(int(compressed.numbers[i]), (2*most*number+int(prime))/(2*int(prime))%most)
+			expect.Equal(negative.numbers[i], compressed.numbers[i])
+		}
+	}
+
+	for start := 0; start < most; start += degree {
+		var numbers polynomial
+		for i := 0; i < degree; i++ {
+			numbers.numbers[i] = i16((start + i) % most)
+		}
+
+		var whole = numbers.decompressed<Bits>()
+		for i := 0; i < degree; i++ {
+			expect.Equal(int(whole.numbers[i]), (2*int(prime)*int(numbers.numbers[i])+most)/(2*most))
+		}
+
+		whole.compress<Bits>()
+		expect.EqualSlice(ref whole.numbers[:], ref numbers.numbers[:])
+	}
+}
+
+// expectEncoded checks encode and decode for one number of bits.
+func expectEncoded<Bits: int>() {
+	var numbers polynomial
+	for i := 0; i < degree; i++ {
+		numbers.numbers[i] = i16((i*i*2971 + i*1013 + 7) % (1 << Bits))
+	}
+
+	var bytes = make([]byte, degree/8*Bits)
+	numbers.encode<Bits>(mut bytes)
+	for i := 0; i < degree*Bits; i++ {
+		expect.Equal(int(bytes[i/8])>>(i%8)&1, int(numbers.numbers[i/Bits])>>(i%Bits)&1)
+	}
+
+	again := decode<Bits>(ref bytes)
+	expect.EqualSlice(ref again.numbers[:], ref numbers.numbers[:])
+}

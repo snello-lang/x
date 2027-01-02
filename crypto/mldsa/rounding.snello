@@ -1,0 +1,125 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+// droppedBits is d, the bits of each coefficient that a public key leaves
+// out.
+const droppedBits i32 = 13
+
+// How many steps the high part of a coefficient has, (q-1)/2γ2, in the
+// smallest set of parameters, and in the two others.
+const coarseSteps i32 = 44
+const fineSteps i32 = 16
+
+// splitPower returns the polynomial's coefficients, which are canonical, in
+// two parts, Power2Round, FIPS 204 algorithm 35: the high ones, which a
+// public key holds, and the low ones, from -2^12+1 to 2^12, that the high
+// ones times 2^13 leave.
+func (p ref polynomial) splitPower() (polynomial, polynomial) {
+	var high, low polynomial
+	for i := 0; i < degree; i++ {
+		high.numbers[i] = (p.numbers[i] + 1<<(droppedBits-1) - 1) >> droppedBits
+		low.numbers[i] = p.numbers[i] - high.numbers[i]<<droppedBits
+	}
+
+	return (high, low)
+}
+
+// splitSteps returns the polynomial's coefficients, which are canonical, in
+// two parts, Decompose, FIPS 204 algorithm 36: the high ones, which of the
+// steps each is nearest to, and the low ones, how far it is from it.
+func (p ref polynomial) splitSteps<P: Parameters>() (polynomial, polynomial) {
+	var high, low polynomial
+	for i := 0; i < degree; i++ {
+		step := stepOf<P>(p.numbers[i])
+		rest := p.numbers[i] - step*stepSize<P>()
+		high.numbers[i] = step
+		low.numbers[i] = rest - ((prime-1)/2-rest)>>(wordBits-1)&prime
+	}
+
+	return (high, low)
+}
+
+// raise makes the polynomial's coefficients, the high part that splitPower
+// gave, the numbers that they stand for, which are below the prime.
+func (p mut polynomial) raise() {
+	for i := 0; i < degree; i++ {
+		p.numbers[i] <<= droppedBits
+	}
+}
+
+// hinted returns the high part of the polynomial's coefficients, which are
+// canonical, as a signature's hints correct it: places is where the hints
+// are 1.
+func (p ref polynomial) hinted<P: Parameters>(places ref []byte) polynomial {
+	var high polynomial
+	for i := 0; i < degree; i++ {
+		high.numbers[i] = stepOf<P>(p.numbers[i])
+	}
+
+	for _, place := range places {
+		high.numbers[int(place)] = useHint<P>(p.numbers[int(place)])
+	}
+
+	return high
+}
+
+// stepOf returns the high part of a canonical number, HighBits, FIPS 204
+// algorithm 37: the number over the size of a step, rounded, and 0 for those
+// nearest to the prime. The divisions are by multiplying, with the factors
+// of Dilithium's reference implementation: number is divided by 128 first,
+// rounded up, and that by the size of a step over 128.
+func stepOf<P: Parameters>(number i32) i32 {
+	part := (number + 127) >> 7
+	if P.steps() == fineSteps {
+		return (part*1025 + 1<<21) >> 22 & (fineSteps - 1)
+	}
+
+	step := (part*11275 + 1<<23) >> 24
+	return step ^ (coarseSteps-1-step)>>(wordBits-1)&step
+}
+
+// hints returns, for each coefficient, 1 where taking lowBits away from the
+// commitment changes its high part, and 0 elsewhere, MakeHint, FIPS 204
+// algorithm 39. low is what is left of the commitment's low part once the
+// secrets are in it, and high its high part. The high part changes where low
+// is beyond half a step, or is the whole of the half below and the high part
+// is not 0, which is the one that the numbers nearest to the prime have.
+func hints<P: Parameters>(high ref polynomial, low ref polynomial) polynomial {
+	half := stepSize<P>() / 2
+	var result polynomial
+	for i := 0; i < degree; i++ {
+		number := low.numbers[i]
+		fromEdge := number + half
+		isAbove := (half - number) >> (wordBits - 1)
+		isBelow := fromEdge >> (wordBits - 1)
+		isEdge := ^((fromEdge | -fromEdge) >> (wordBits - 1))
+		isStep := -high.numbers[i] >> (wordBits - 1)
+		result.numbers[i] = (isAbove | isBelow | isEdge&isStep) & 1
+	}
+
+	return result
+}
+
+// useHint returns the high part of a canonical number, moved by a step to
+// the side its low part is on where the hint is 1, UseHint, FIPS 204
+// algorithm 40. All of it is public: it is part of verifying.
+func useHint<P: Parameters>(number i32) i32 {
+	step := stepOf<P>(number)
+	rest := number - step*stepSize<P>()
+	isAbove := rest > 0 && rest <= (prime-1)/2
+	most := P.steps() - 1
+	return match {
+		isAbove && step == most => 0,
+		isAbove => step + 1,
+		step == 0 => most,
+		_ => step - 1,
+	}
+}
+
+// stepSize returns 2γ2, how far apart the steps are.
+func stepSize<P: Parameters>() i32 {
+	return (prime - 1) / P.steps()
+}

@@ -18,6 +18,8 @@ import (
 	"x/crypto/hmac"
 	"x/crypto/keys"
 	"x/crypto/md5"
+	"x/crypto/mldsa"
+	"x/crypto/mlkem"
 	"x/crypto/pbkdf2"
 	"x/crypto/rsa"
 	"x/crypto/scrypt"
@@ -455,6 +457,66 @@ func BenchmarkRSA4096Generate() {
 	generateRSA(4096)
 }
 
+func BenchmarkMLKEM768Generate() {
+	generateMLKEM<mlkem.MLKEM768>()
+}
+
+func BenchmarkMLKEM768Encapsulate() {
+	encapsulate<mlkem.MLKEM768>()
+}
+
+func BenchmarkMLKEM768Decapsulate() {
+	decapsulate<mlkem.MLKEM768>()
+}
+
+func BenchmarkMLKEM1024Generate() {
+	generateMLKEM<mlkem.MLKEM1024>()
+}
+
+func BenchmarkMLKEM1024Encapsulate() {
+	encapsulate<mlkem.MLKEM1024>()
+}
+
+func BenchmarkMLKEM1024Decapsulate() {
+	decapsulate<mlkem.MLKEM1024>()
+}
+
+func BenchmarkMLDSA44Generate() {
+	generateMLDSA<mldsa.MLDSA44>()
+}
+
+func BenchmarkMLDSA44Sign() {
+	signMLDSA<mldsa.MLDSA44>()
+}
+
+func BenchmarkMLDSA44Verify() {
+	verifyMLDSA<mldsa.MLDSA44>()
+}
+
+func BenchmarkMLDSA65Generate() {
+	generateMLDSA<mldsa.MLDSA65>()
+}
+
+func BenchmarkMLDSA65Sign() {
+	signMLDSA<mldsa.MLDSA65>()
+}
+
+func BenchmarkMLDSA65Verify() {
+	verifyMLDSA<mldsa.MLDSA65>()
+}
+
+func BenchmarkMLDSA87Generate() {
+	generateMLDSA<mldsa.MLDSA87>()
+}
+
+func BenchmarkMLDSA87Sign() {
+	signMLDSA<mldsa.MLDSA87>()
+}
+
+func BenchmarkMLDSA87Verify() {
+	verifyMLDSA<mldsa.MLDSA87>()
+}
+
 func BenchmarkKeysReadRSA() {
 	readKey(ref keys.RSA(rsa.Generate(2048).Expect("a key")))
 }
@@ -465,6 +527,10 @@ func BenchmarkKeysReadP256() {
 
 func BenchmarkKeysReadEd25519() {
 	readKey(ref keys.Ed25519(ed25519.Generate().Expect("a key")))
+}
+
+func BenchmarkKeysReadMLDSA65() {
+	readKey(ref keys.MLDSA65(mldsa.Generate<mldsa.MLDSA65>().Expect("a key")))
 }
 
 func BenchmarkKeysWriteRSA() {
@@ -582,6 +648,67 @@ func generateRSA(bits int) {
 	testing.ReportAllocs()
 	for testing.Loop() {
 		_ = rsa.Generate(bits).Expect("a key")
+	}
+}
+
+// generateMLKEM measures making a key of ML-KEM and its public key.
+func generateMLKEM<P: mlkem.Parameters>() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		key := mlkem.Generate<P>().Expect("a key")
+		_ = key.Public()
+	}
+}
+
+// encapsulate measures making a secret for a public key that was just
+// received, and so is read.
+func encapsulate<P: mlkem.Parameters>() {
+	bytes := mlkem.Generate<P>().Expect("a key").Public().Bytes().Clone()
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = mlkem.ReadPublicKey<P>(ref bytes).Expect("a public key").Encapsulate()
+	}
+}
+
+// decapsulate measures opening one.
+func decapsulate<P: mlkem.Parameters>() {
+	key := mlkem.Generate<P>().Expect("a key")
+	ciphertext, _ := key.Public().Encapsulate().Expect("a secret")
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = key.Decapsulate(ref ciphertext)
+	}
+}
+
+// generateMLDSA measures making a key of ML-DSA and its public key.
+func generateMLDSA<P: mldsa.Parameters>() {
+	testing.ReportAllocs()
+	for testing.Loop() {
+		key := mldsa.Generate<P>().Expect("a key")
+		_ = key.Public()
+	}
+}
+
+// signMLDSA measures a signature of a short message. Each takes as many
+// tries as it happens to, so the row is the mean of those of many messages.
+func signMLDSA<P: mldsa.Parameters>() {
+	key := mldsa.Generate<P>().Expect("a key")
+	message := make([]byte, short)
+	testing.ReportAllocs()
+	for testing.Loop() {
+		message[0] = key.Sign(ref message).Expect("a signature")[8]
+	}
+}
+
+// verifyMLDSA measures the check of one, with a public key that was just
+// received, and so is read.
+func verifyMLDSA<P: mldsa.Parameters>() {
+	key := mldsa.Generate<P>().Expect("a key")
+	message := make([]byte, short)
+	signature := key.Sign(ref message).Expect("a signature")
+	testing.ReportAllocs()
+	for testing.Loop() {
+		_ = mldsa.ReadPublicKey<P>(key.Public().Bytes()).Expect("a public key").Verify(ref message, ref signature)
 	}
 }
 

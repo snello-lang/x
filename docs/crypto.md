@@ -1,6 +1,6 @@
 # x/crypto: the design
 
-Status: the hashes, message authentication, the functions that make keys, authenticated encryption, X25519 and Ed25519, ECDH and ECDSA on NIST's curves, RSA, and keys in files are built and measured. This note is their design. The post-quantum pair is designed below and not built, and says so where it begins.
+Status: the hashes, message authentication, the functions that make keys, authenticated encryption, X25519 and Ed25519, ECDH and ECDSA on NIST's curves, RSA, ML-KEM and ML-DSA, and keys in files are built and measured. This note is their design.
 
 ## What it is for
 
@@ -27,6 +27,8 @@ The packages are the functions their standards define, and nothing of any use of
 | `x/crypto/ed25519` | signatures | RFC 8032; FIPS 186-5 |
 | `x/crypto/ecdsa` | signatures over P-256, P-384 and P-521 | FIPS 186-5; RFC 6979 |
 | `x/crypto/rsa` | signatures and the encryption of a short secret, for what names it | RFC 8017; FIPS 186-5 |
+| `x/crypto/mlkem` | a secret made for a public key, by ML-KEM-768 or ML-KEM-1024, which no quantum computer is known to break | FIPS 203 |
+| `x/crypto/mldsa` | signatures, by ML-DSA-44, ML-DSA-65 or ML-DSA-87, of which the same is so | FIPS 204 |
 | `x/crypto/keys` | keys read and written as files have them, in DER and in PEM | RFC 5958; RFC 5280; RFC 7468 |
 | `x/crypto/edwards25519` | the arithmetic of X25519 and Ed25519 | RFC 7748; RFC 8032 |
 | `x/crypto/nistec` | the arithmetic of NIST's curves, for a protocol that `ecdh` and `ecdsa` are not | NIST SP 800-186 |
@@ -396,7 +398,7 @@ text := keys.WritePrivateKeyPEM(ref key)            // wiped as it is dropped
 
 - The keys of RFC 8410's section 10, read, and written to the same text.
 - Against OpenSSL, on every change, with new keys of each kind: what it writes, in the newer forms and the older, is read here and written again to the same bytes.
-- Wycheproof's agreements with their keys in DER and PEM, 3,630. Of those it leaves open, the keys on NIST's curves that write out their curve, a compressed point, or DER in another form than its one are refused.
+- Wycheproof's agreements with their keys in DER and PEM, 3,630. Of those it leaves open, the keys on NIST's curves that write out their curve, a compressed point, or DER in another form than its one are refused. Its keys of ML-DSA in DER are read and written to the same bytes, but for public ones of a wrong length, which are refused.
 - Each bit of a key changed, of one byte in eleven for RSA's private key, whose every byte `rsa`'s own tests change: it is refused, or is another key, and is written again as it was read. A key cut short at any length or with a byte after it, and random elements in one another, are refused.
 - Under valgrind, which finds nothing asked as a key of X25519 and of Ed25519 is written, and as one of X25519 is read whether each character is white space, a dash or padding, and whether all are base64. The memory is searched for a key of X25519 and for its base64, after it was written and read; both are found while its file is held.
 
@@ -407,23 +409,19 @@ On the machine and by the way of RSA's table, in PEM and PKCS #8, beside Go's `e
 | | Time | Go | Allocations | Go |
 |---|---|---|---|---|
 | A key of RSA read, 2,048 bits | 72 µs | 129 µs | 20, 4.6 KB | 80, 12.2 KB |
-| A key on P-256 read | 12.1 µs | 13.8 µs | 3, 215 bytes | 32, 1.7 KB |
-| A key of Ed25519 read | 12.6 µs | 17.3 µs | 3, 155 bytes | 13, 560 bytes |
+| A key on P-256 read | 12.2 µs | 13.8 µs | 3, 215 bytes | 32, 1.7 KB |
+| A key of Ed25519 read | 12.7 µs | 17.2 µs | 3, 155 bytes | 13, 560 bytes |
+| A key of ML-DSA-65 read | 73 µs | 157 µs | 4, 48 KB | 10, 197 KB |
 | A key of RSA written | 4.7 µs | 12.4 µs | 3, 2.9 KB | 122, 18.2 KB |
 | A key of Ed25519 written | 0.26 µs | 1.31 µs | 4, 202 bytes | 31, 2.4 KB |
 
-Most of reading a key on a curve is its public half, which is worked out again, and of reading one of RSA the check that its numbers belong together.
+Most of reading a key on a curve or of ML-DSA is its public half, which is worked out again, and of reading one of RSA the check that its numbers belong together.
 
 ## The post-quantum pair: ML-KEM and ML-DSA
 
-Designed, not built.
+A quantum computer would break every curve above, and RSA. None is known that can. But what is sent today can be kept until there is one, so a program that agrees on a key has reason to use ML-KEM now. A forged signature is of use only once there is one, so ML-DSA is for what has to be trusted for many years or cannot be changed later, as a key that is built into a device and checks its updates.
 
-A quantum computer would break every curve above, and RSA. None is known that can. But what is sent today can be kept until there is one, so key agreement is the pressing half. These two are young: ML-KEM is used beside X25519 and not in its place, so that breaking one is not enough.
-
-| Package | What it is | Standard |
-|---|---|---|
-| `x/crypto/mlkem` | key encapsulation: ML-KEM-768 and ML-KEM-1024 | FIPS 203 |
-| `x/crypto/mldsa` | signatures: ML-DSA-44, ML-DSA-65 and ML-DSA-87 | FIPS 204 |
+Both are young. ML-KEM is used beside X25519 and not in its place, and the key is made of both secrets, so that breaking one is not enough; `examples/postquantum` is such a program.
 
 ### The shape of the two
 
@@ -432,18 +430,18 @@ mine := mlkem.Generate<mlkem.MLKEM768>()?
 send(mine.Public().Bytes())                                     // 1,184 bytes
 
 theirs := mlkem.ReadPublicKey<mlkem.MLKEM768>(ref received)?    // the other side
-sealed := theirs.Encapsulate()?                                 // a ciphertext to send, and the secret
+ciphertext, shared := theirs.Encapsulate()?                     // 1,088 bytes to send, and the secret
 shared := mine.Decapsulate(ref ciphertext)?                     // the same secret
 ```
 
 ```go
 key := mldsa.Generate<mldsa.MLDSA65>()?
-signature := key.Sign(ref message)?
+signature := key.Sign(ref message)?                             // 3,309 bytes
 if !key.Public().Verify(ref message, ref signature) { ... }
 ```
 
-- **The names are `ecdh`'s and `ed25519`'s,** `PrivateKey` and `PublicKey`, where FIPS 203 says decapsulation and encapsulation key. Each set of parameters is a type.
-- **A private key is its seed,** 64 bytes for ML-KEM and 32 for ML-DSA. Both standards allow it, and the long form can hold parts that do not belong together. The long form is not read.
+- **The names are `ecdh`'s and `ed25519`'s,** `PrivateKey` and `PublicKey`, where FIPS 203 says decapsulation and encapsulation key. Each set of parameters is a type, so a key of one is not taken for another's.
+- **A private key is its seed,** 64 bytes for ML-KEM and 32 for ML-DSA. Both standards allow it, and the long form can hold parts that do not belong together. The long form is not read; `ExpandsTo` tells whether one is the key's own.
 - **A wrong ciphertext gives a secret all the same,** another one that tells nothing, as FIPS 203 has it. `Decapsulate` fails only on a wrong length. The documentation says so first: the two sides find out when what they seal does not open.
 - **A secret here is a key already,** unlike `ecdh`'s, and is wiped as it is dropped.
 - **Signing mixes in randomness,** FIPS 204's hedged form, so it can fail. The form without is unexported, for the vectors.
@@ -451,35 +449,64 @@ if !key.Public().Verify(ref message, ref signature) { ... }
 
 ### Secrets
 
-- **No division.** A remainder is taken by multiplying: a division by the modulus takes a time that depends on the number, which gave keys away in early versions of ML-KEM's kind.
+- **No division.** A remainder is taken by multiplying: a division by the modulus takes a time that depends on the number, which gave keys away in early versions of ML-KEM's kind (KyberSlash).
 - **What is compared and chosen in `Decapsulate`** is by `subtle`, so that nothing tells a wrong ciphertext from a right one.
-- **ML-DSA tries until a signature may be given,** four to five times on average. How many times is told by the time taken. The tries thrown away are independent of the key, as the scheme's authors show, and the note and the documentation say so. Valgrind's check is told of those questions, one by one, and of nothing else.
+- **ML-DSA tries until a signature may be given,** four to five times on average. How many times is told by the time taken, and tells nothing of the key: each try is with masks of its own. What a try is thrown away for is told as well, which the specification of Dilithium, section 5.5, has as safe. Whether the answer is too large is asked first, and is as likely with any secrets. All that is asked after it can be worked out from the answer, the challenge and the whole of t; the low part of t is not in the public key, but the scheme does not rely on its being secret (appendix B).
+- **What is asked of a secret** is, by valgrind's report: of ML-KEM, nothing. Of ML-DSA, which halves of bytes its secrets are drawn from, which tells nothing of those that are taken; what a try is thrown away for; and what is in the signature, its challenge and its hints. Both also ask about the numbers of their matrix, which are drawn from a part of the public key.
 
 ### The arithmetic
 
-Both multiply polynomials by the number-theoretic transform, with the steps of the standards and the reductions of Montgomery and Barrett. Most of the time is SHAKE, which `sha3` has. Go's two are plain code, so both should be ahead; `simd` is used for the transform only if it is found to gain.
+Both multiply polynomials of 256 coefficients by the number-theoretic transform, with the signed reductions of Montgomery for products, and for sums of Barrett in ML-KEM and a shift in ML-DSA, as the reference implementations of Kyber and Dilithium have them. Each layer of the transform is a function of its own length, which the compiler knows, and so works on as many coefficients at once as a vector holds. `simd` is not used: the compiler's own vectors are ahead of everything measured beside them.
+
+Much of the time is SHAKE's, by which the matrix is drawn. ML-DSA keeps the matrix with a private key, since each signature needs it. ML-KEM draws it again each time, which takes less memory and is less to read, and is ahead all the same.
 
 ### In files
 
-`keys` reads and writes them by RFC 9935 for ML-KEM and RFC 9881 for ML-DSA, in the form that holds the seed. The form with the seed and the long key together is read, and the two are checked to belong together. The form with the long key alone is refused.
+`keys` reads and writes them by RFC 9935 for ML-KEM and RFC 9881 for ML-DSA, in the form that holds the seed. The form with the seed and the long key together, which OpenSSL writes when it is not told otherwise, is read, and the two are checked to belong together. The form with the long key alone is refused, `NoSeed`, since no seed can be made of it.
 
 ### How they are tested
 
-- NIST's ACVP cases and Wycheproof's for each set of parameters. Left out: those that give a private key in its long form alone, where the seed is not given.
-- Against OpenSSL 3.5, both ways, on every change; the reductions for every value they can be given; under valgrind; for the memory left; and by the time taken.
+- NIST's ACVP cases for each set of parameters. For ML-KEM, 50 keys, 50 secrets made, 20 opened and 20 public keys to take or refuse; left out are 20 checks of a private key in its long form. For ML-DSA, 75 keys, 270 signatures, with randomness and without, and 135 to check. Left out: those of a message that is hashed already.
+- Wycheproof's, 1,137 for ML-KEM and 918 for ML-DSA, of which the signatures to make are made to the same bytes. Left out: those that give a private key in its long form alone.
+- 10,000 keys, secrets and ciphertexts of each set of ML-KEM, wrong ones among them, and 100 keys and signatures of each of ML-DSA, each hashed to one value. Those of C2SP's [CCTV](https://github.com/C2SP/CCTV) are the values to have, and for ML-KEM-1024, which it has none for, the one that Go comes to.
+- The arithmetic against the definition of each step: the reductions, the rounding and the compressing for every number they can be given, or every one modulo the prime; the transform against the standard's formula; products against multiplying term by term.
+- Against OpenSSL 3.5 and later, both ways, on every change: keys, secrets made there and opened here and the other way, signatures with contexts, each with a bit changed as well; and its files in both forms. Of the two systems of CI one has an OpenSSL that new, and the other says that it has not.
+- Every long key of NIST's above is read by `keys` with its seed, and refused with a bit changed, and alone.
+- Under valgrind, on x86-64 and arm64, held to the questions above and no other.
+- The memory is searched after a key was made, read and used: for the seeds, for each secret as it is drawn and transformed, for what the two sides share, and for the masks of a signature, which with the signature give the key away. They are worked out apart from the packages. What a key holds is found while it is held, and the seeds and the masks are found when the work is not done in `secret.Do`, and nothing when it is.
+- By the time taken, on an Apple M1: over 200,000 measurements, t was 1.2 for whether a ciphertext is right, where 10 is a leak. How long a key and a signature take to make depends on what is public, so they are not measured so.
+
+### Measured
+
+On an Apple M1, on macOS 27.3, Apple clang 21.0.0 and Go 1.27.5 (`crypto/bench`), the median of five rounds, ours and Go's in turn. Go's rows are its standard library's, as it comes, which has no assembly for either but for SHAKE. OpenSSL's are of its own `speed`, version 4.1.1, on the same machine. A public key is read each time where it is used, here and in Go; OpenSSL has it read already.
+
+| | ML-KEM-768 | Go | OpenSSL | ML-KEM-1024 | Go | OpenSSL |
+|---|---|---|---|---|---|---|
+| A key made | 18 µs | 42 µs | 34 µs | 29 µs | 65 µs | 52 µs |
+| A secret made for one | 16 µs | 45 µs | 23 µs | 25 µs | 71 µs | 32 µs |
+| The same opened | 18 µs | 51 µs | 36 µs | 26 µs | 80 µs | 49 µs |
+
+| | ML-DSA-44 | Go | OpenSSL | ML-DSA-65 | Go | OpenSSL | ML-DSA-87 | Go | OpenSSL |
+|---|---|---|---|---|---|---|---|---|---|
+| A key made | 43 µs | 96 µs | 60 µs | 72 µs | 167 µs | 112 µs | 116 µs | 226 µs | 157 µs |
+| 32 bytes signed | 0.10 ms | 0.27 ms | 0.32 ms | 0.16 ms | 0.44 ms | 0.51 ms | 0.17 ms | 0.49 ms | 0.60 ms |
+| The same verified | 35 µs | 75 µs | 63 µs | 56 µs | 117 µs | 99 µs | 94 µs | 186 µs | 159 µs |
+
+Each row is ahead of both, and of Go by 1.9 times at the least. A key of ML-KEM-768 takes one allocation of 1.6 KB where Go's takes two of 8.2, a secret made for it two of 1.1 KB where Go's takes four of 7.8, and one opened one of 32 bytes where Go's takes two of 64. A key of ML-DSA takes two, of 29 KB, 48 and 81, where Go's takes two of 197 KB; a signature is one allocation, its own bytes, where Go's takes two; and verifying takes none in either.
+
+An ML-DSA-87 public key is 2,592 bytes, which the enum of `keys` has to have room for, so reading a key of any kind takes 0.2 µs longer than it did without.
 
 ### Left out
 
 - **ML-KEM-512, and ML-DSA over a hash already made:** until a protocol asks.
-- **The hybrid with X25519:** it is TLS's, and is made there of this and `ecdh`.
+- **A function for the hybrid with X25519:** the order of the two secrets and what goes in beside them are a protocol's, TLS's for one, so it is made there of this and `ecdh`.
 
 ## The vectors of these parts
 
-Wycheproof's and NIST's files for NIST's curves, RSA and keys in files come to some 26 MB, where those kept in the repository are 3, and the post-quantum pair's will be as many again. They are not added to the repository: `make crypto-vectors` fetches them at a pinned commit, each checked by its SHA-256, as `make xml-suite` does for XML. The tests that read them skip without them, and CI fetches them and fails on a skip. The RFCs' vectors stay in the tests.
+Wycheproof's and NIST's files for NIST's curves, RSA and keys in files come to some 26 MB, and those for ML-KEM and ML-DSA to some 31, where those kept in the repository are 3. They are not added to the repository: `make crypto-vectors` fetches them at a pinned commit, each checked by its SHA-256, as `make xml-suite` does for XML. The tests that read them skip without them, and CI fetches them and fails on a skip. The RFCs' vectors stay in the tests.
 
 ## Not here
 
-- **ML-KEM and ML-DSA,** which a quantum computer is not known to break: the stage of `x/crypto` after this one.
 - **Argon2i and Argon2d,** which RFC 9106 section 4 finds no use for where Argon2id is; and Argon2's secret and associated data, which the code has for the RFC's test vector and the API leaves out until a program asks.
 - **A text form for a kept password,** `$argon2id$v=19$…`: no standard defines it. The salt, the parameters and the key are the program's to keep.
 - **XChaCha20-Poly1305,** whose longer nonce is safer at random and which no standards body has published; **AES-GCM-SIV** (RFC 8452), which forgives a nonce used twice: added when a program or a protocol asks. **AES-CBC, CTR and ECB:** not authenticated.
@@ -574,6 +601,7 @@ AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go
 - [RFC 5116](https://www.rfc-editor.org/rfc/rfc5116), an interface for authenticated encryption; [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), ChaCha20 and Poly1305; NIST, [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final), AES, and [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final), GCM, with its limits on nonces, section 8.
 - Provos and Mazières, [A Future-Adaptable Password Scheme](https://www.usenix.org/legacy/events/usenix99/provos.html), USENIX 1999: bcrypt.
 - Stevens, Bursztein, Karpman, Albertini and Markov, [The first collision for full SHA-1](https://shattered.io/), 2017; and NIST's [retirement of SHA-1](https://www.nist.gov/news-events/news/2022/12/nist-retires-sha-1-cryptographic-algorithm) by the end of 2030.
+- NIST, [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final), ML-KEM, and [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final), ML-DSA; [RFC 9935](https://www.rfc-editor.org/rfc/rfc9935) and [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881), their keys in files.
 
 **The vectors the tests hold them to,** beside FIPS 180-4's:
 
@@ -595,6 +623,7 @@ AES-GCM and SHA-3, on the same Apple M1 but on macOS itself, clang 22.1.8 and Go
 - Erbsen, Philipoom, Gross, Sloan and Chlipala, [Simple High-Level Code for Cryptographic Arithmetic, With Proofs, Without Compromises](https://jasongross.github.io/papers/2019-fiat-crypto-ieee-sp.pdf), IEEE S&P 2019: [fiat-crypto](https://github.com/mit-plv/fiat-crypto), whose method and bounds the field and the scalars of Curve25519 follow.
 - Renes, Costello and Batina, [Complete addition formulas for prime order elliptic curves](https://eprint.iacr.org/2015/1060), EUROCRYPT 2016; Bernstein and Lange's [Explicit-Formulas Database](https://hyperelliptic.org/EFD/); Hankerson, Menezes and Vanstone, Guide to Elliptic Curve Cryptography, 2004: adding, doubling and multiplying on NIST's curves. Koç, Acar and Kaliski, Analyzing and Comparing Montgomery Multiplication Algorithms, IEEE Micro, 1996: their numbers. Bernstein and Yang, [Fast constant-time gcd computation and modular inversion](https://eprint.iacr.org/2019/266), TCHES 2019(3): dividing. [libsecp256k1's account of it](https://github.com/bitcoin-core/secp256k1/blob/master/doc/safegcd_implementation.md): the steps made 62 at a time.
 - Montgomery, [Modular multiplication without trial division](https://www.ams.org/journals/mcom/1985-44-170/S0025-5718-1985-0777282-X/), Mathematics of Computation, 1985. Kocher, [Timing attacks on implementations of Diffie-Hellman, RSA, DSS, and other systems](https://link.springer.com/chapter/10.1007/3-540-68697-5_9), CRYPTO 1996: the blinding. Boneh, DeMillo and Lipton, [On the importance of checking cryptographic protocols for faults](https://link.springer.com/chapter/10.1007/3-540-69053-0_4), EUROCRYPT 1997: the check. Bleichenbacher, [Chosen ciphertext attacks against protocols based on the RSA encryption standard PKCS #1](https://link.springer.com/chapter/10.1007/BFb0055716), CRYPTO 1998, and Manger, [A chosen ciphertext attack on RSA optimal asymmetric encryption padding](https://link.springer.com/chapter/10.1007/3-540-44647-8_14), CRYPTO 2001: why the one is left out and the other fails in one way.
+- Bos and others, [CRYSTALS-Kyber: a CCA-secure module-lattice-based KEM](https://eprint.iacr.org/2017/634), EuroS&P 2018, and Ducas and others, [CRYSTALS-Dilithium: a lattice-based digital signature scheme](https://eprint.iacr.org/2017/633), TCHES 2018(1), with [Dilithium's specification](https://pq-crystals.org/dilithium/data/dilithium-specification-round3-20210208.pdf) of 2021, section 5.5 and appendix B of which say what signing may tell: what the two standards were made of, and whose reference implementations the reductions follow. Bernstein and others, [KyberSlash](https://eprint.iacr.org/2024/1049), 2024: why there is no division.
 - [Wycheproof](https://github.com/C2SP/wycheproof), begun at Google and kept by C2SP: test vectors for what implementations get wrong. NIST's [ACVP-Server](https://github.com/usnistgov/ACVP-Server): the cases of its validation program.
 - Reparaz, Balasch and Verbauwhede, [Dude, is my code constant time?](https://eprint.iacr.org/2016/1123), 2017: the method of the timing test. [dudect](https://github.com/oreparaz/dudect), their program, takes a t past 10 for a leak.
 - Adam Langley's [ctgrind](https://github.com/agl/ctgrind): secrets marked as undefined memory, for valgrind to report a branch or an address made of one.

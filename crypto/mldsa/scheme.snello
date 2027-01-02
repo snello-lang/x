@@ -1,0 +1,356 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+
+	"crypto/sha3"
+)
+
+// mostRows and mostColumns are the size of the matrix of MLDSA87, the
+// largest of the three.
+const mostRows = 8
+const mostColumns = 7
+
+// matrixSeedBytes is the bytes of the seed of the matrix, with which a
+// public key begins, and publicPartBytes those of each polynomial after it.
+const matrixSeedBytes = 32
+const publicPartBytes = degree / 8 * publicBits
+
+// noiseSeedBytes is the bytes of the seed of the secrets, and of that of the
+// masks of a signature.
+const noiseSeedBytes = 64
+
+// signingSeedBytes is the bytes of the standard's K, which the seed of the
+// masks is made of.
+const signingSeedBytes = 32
+
+// An expandedKey is the polynomials that signing needs, transformed: the two
+// secrets s1 and s2, the low part t0 of the public key, and the matrix A, a
+// row after another. They are worked out once, as the key is made, and
+// wiped as it is dropped.
+struct expandedKey impl Drop {
+	polynomials []polynomial
+}
+
+// Drop wipes the polynomials, and with the secrets the matrix, which is
+// none.
+func (k mut expandedKey) Drop() {
+	for i := 0; i < len(k.polynomials); i++ {
+		secret.Zeroize(mut k.polynomials[i].numbers[:])
+	}
+}
+
+// secretAt returns the place of a polynomial of s1, one for each column.
+func secretAt(column int) int {
+	return column
+}
+
+// errorAt returns the place of a polynomial of s2, one for each row.
+func errorAt<P: Parameters>(row int) int {
+	return P.columns() + row
+}
+
+// lowAt returns the place of a polynomial of t0, one for each row.
+func lowAt<P: Parameters>(row int) int {
+	return P.columns() + P.rows() + row
+}
+
+// matrixAt returns the place of a polynomial of the matrix.
+func matrixAt<P: Parameters>(row int, column int) int {
+	return P.columns() + 2*P.rows() + row*P.columns() + column
+}
+
+// makeKey returns the key that a seed gives, ML-DSA.KeyGen_internal, FIPS
+// 204 algorithm 6, and writes the public key to publicKey and the seed of
+// signing to signingSeed. The public key is t = A·s1 + s2 without its lowest
+// bits, which the key keeps.
+func makeKey<P: Parameters>(seed ref []byte, signingSeed mut []byte, publicKey mut []byte) expandedKey {
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(seed)
+	size := [2]byte{byte(P.rows()), byte(P.columns())}
+	_ = shake.Write(ref size[:])
+	output := shake.Output()
+	_ = output.Read(mut publicKey[:matrixSeedBytes])
+	var noiseSeed [noiseSeedBytes]byte
+	_ = output.Read(mut noiseSeed[:])
+	_ = output.Read(signingSeed)
+
+	var key = expandedKey{polynomials: make([]polynomial, matrixAt<P>(P.rows(), 0))}
+	for column := 0; column < P.columns(); column++ {
+		key.polynomials[secretAt(column)] = sampleSecret(ref noiseSeed[:], column, P.secretLimit())
+		key.polynomials[secretAt(column)].transform()
+	}
+
+	for row := 0; row < P.rows(); row++ {
+		var sum = productSum{}
+		for column := 0; column < P.columns(); column++ {
+			place := matrixAt<P>(row, column)
+			key.polynomials[place] = sampleUniform(publicKey[:matrixSeedBytes], row, column)
+			sum.add(ref key.polynomials[place], ref key.polynomials[secretAt(column)])
+		}
+
+		var whole = sum.reduced()
+		whole.untransform()
+		var error = sampleSecret(ref noiseSeed[:], P.columns()+row, P.secretLimit())
+		whole.add(ref error)
+		whole.canonical()
+		high, lowPart := whole.splitPower()
+		high.encode<publicBits>(mut publicKey[matrixSeedBytes+publicPartBytes*row:])
+		var low = lowPart
+		low.transform()
+		error.transform()
+		key.polynomials[lowAt<P>(row)] = low
+		key.polynomials[errorAt<P>(row)] = error
+		secret.Zeroize(mut error.numbers[:])
+	}
+
+	secret.Zeroize(mut noiseSeed[:])
+	return key
+}
+
+// sign writes a signature of a message's representative, ML-DSA.
+// Sign_internal, FIPS 204 algorithm 7: it tries until a signature tells
+// nothing of the secrets, four to five times on average. How many times can
+// be told from the time it takes. Each try is with masks of its own, so those
+// thrown away say nothing of the key or of the signature given.
+func (k ref expandedKey) sign<P: Parameters>(signingSeed ref []byte, random ref []byte, representative ref []byte, signature mut []byte) {
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(signingSeed)
+	_ = shake.Write(random)
+	_ = shake.Write(representative)
+	output := shake.Output()
+	var noiseSeed [noiseSeedBytes]byte
+	_ = output.Read(mut noiseSeed[:])
+	var number = 0
+	for !k.try<P>(ref noiseSeed[:], number, representative, signature) {
+		number += P.columns()
+	}
+
+	secret.Zeroize(mut noiseSeed[:])
+}
+
+// try writes the signature that the masks of a number give, and returns
+// whether it may be given: whether it is the same as it would be with any
+// other secrets, and its hints fit.
+//
+// Its branches are on what Dilithium's specification, section 5.5, has as
+// safe to tell, also for a try that is thrown away: the challenge, which is
+// the output of a hash of what nobody can guess, and which check failed. The
+// answer is checked first, and is as likely to fail with any secrets. Once it
+// passes, all that the other checks look at can be worked out from it, the
+// challenge, and the whole of t with its low part, t0. That is not in the
+// public key, but the scheme does not rely on its being secret, appendix B.
+func (k ref expandedKey) try<P: Parameters>(noiseSeed ref []byte, number int, representative ref []byte, signature mut []byte) bool {
+	// The commitment: the matrix times masks that are random, in a high part,
+	// which is hashed, and a low one.
+	var masks, transformed [mostColumns]polynomial
+	for column := 0; column < P.columns(); column++ {
+		masks[column] = sampleMask(noiseSeed, number+column, P.answerBits())
+		transformed[column] = masks[column]
+		transformed[column].transform()
+	}
+
+	hash := sha3.NewSHAKE256()
+	_ = hash.Write(representative)
+	var highs, lows [mostRows]polynomial
+	var bytes [mostStepBytes]byte
+	for row := 0; row < P.rows(); row++ {
+		var sum = productSum{}
+		for column := 0; column < P.columns(); column++ {
+			sum.add(ref k.polynomials[matrixAt<P>(row, column)], ref transformed[column])
+		}
+
+		var whole = sum.reduced()
+		whole.untransform()
+		whole.canonical()
+		high, low := whole.splitSteps<P>()
+		high.writeSteps(P.steps(), mut bytes[:])
+		_ = hash.Write(bytes[:stepBytes(P.steps())])
+		highs[row] = high
+		lows[row] = low
+	}
+
+	for column := 0; column < P.columns(); column++ {
+		secret.Zeroize(mut transformed[column].numbers[:])
+	}
+
+	output := hash.Output()
+	_ = output.Read(mut signature[:P.hashSize()])
+	var challenge = sampleChallenge(signature[:P.hashSize()], P.weight())
+	challenge.transform()
+
+	// The answer: the masks and the challenge times s1. It is thrown away when
+	// it is so large that it tells of what was added, and so is the commitment
+	// when its low part, less the challenge times s2, is.
+	var isTelling = subtle.FromBit(0)
+	for column := 0; column < P.columns(); column++ {
+		masks[column].add(ref k.turned(secretAt(column), ref challenge))
+		masks[column].shorten()
+		isTelling = isTelling.Or(masks[column].reaches(answerLimit<P>()))
+	}
+
+	if isTelling.Declassify() {
+		return false
+	}
+
+	half := stepSize<P>() / 2
+	for row := 0; row < P.rows(); row++ {
+		lows[row].subtract(ref k.turned(errorAt<P>(row), ref challenge))
+		lows[row].shorten()
+		isTelling = isTelling.Or(lows[row].reaches(half - largestProduct<P>()))
+	}
+
+	if isTelling.Declassify() {
+		return false
+	}
+
+	// The hints: where the bits that the public key leaves out change the high
+	// part, by which who verifies finds the commitment. From here on all is as
+	// public as the signature.
+	partBytes := degree / 8 * P.answerBits()
+	places := P.hashSize() + partBytes*P.columns()
+	secret.Zeroize(mut signature[places:]) // what a try before this one may have left
+	var count = 0
+	for row := 0; row < P.rows(); row++ {
+		var dropped = k.turned(lowAt<P>(row), ref challenge)
+		dropped.shorten()
+		if dropped.reaches(half).Declassify() {
+			return false
+		}
+
+		lows[row].add(ref dropped)
+		count = writeHints(row, ref hints<P>(ref highs[row], ref lows[row]), count, P.mostHints(), mut signature[places:]) ?? return false
+	}
+
+	for column := 0; column < P.columns(); column++ {
+		masks[column].writeAnswer(mut signature[P.hashSize()+partBytes*column:], P.answerBits())
+	}
+
+	return true
+}
+
+// expandsTo returns whether long is the key's secrets and low part as the long
+// form of a private key has them, skEncode, FIPS 204 algorithm 24.
+func (k ref expandedKey) expandsTo<P: Parameters>(long ref []byte) subtle.Choice {
+	var bytes [mostLongBytes]byte
+	var same = subtle.FromBit(1)
+	var from = 0
+	for place := 0; place < matrixAt<P>(0, 0); place++ {
+		var numbers = restored(ref k.polynomials[place])
+		size := degree / 8 * longBits<P>(place)
+		numbers.writeLong<P>(place, mut bytes[:size])
+		same = same.And(subtle.EqualBytes(long[from:from+size], bytes[:size]))
+		from += size
+		secret.Zeroize(mut numbers.numbers[:])
+	}
+
+	secret.Zeroize(mut bytes[:])
+	return same
+}
+
+// turned returns the polynomial of the key at a place times the challenge,
+// within the prime of 0.
+func (k ref expandedKey) turned(place int, challenge ref polynomial) polynomial {
+	var result = k.polynomials[place].times(challenge)
+	result.untransform()
+	return result
+}
+
+// verify returns whether signature is one of a message's representative,
+// ML-DSA.Verify_internal, FIPS 204 algorithm 8. It works the commitment out
+// again from the answer and the hints, and compares its hash. All it is
+// given is public. The signature is as long as one of the set.
+func verify<P: Parameters>(publicKey ref []byte, representative ref []byte, signature ref []byte) bool {
+	partBytes := degree / 8 * P.answerBits()
+	places := signature[P.hashSize()+partBytes*P.columns():]
+	if !areHints(places, P.rows(), P.mostHints()) {
+		return false
+	}
+
+	var answers [mostColumns]polynomial
+	for column := 0; column < P.columns(); column++ {
+		answers[column] = readAnswer(signature[P.hashSize()+partBytes*column:], P.answerBits())
+		if answers[column].reaches(answerLimit<P>()).Declassify() {
+			return false
+		}
+
+		answers[column].transform()
+	}
+
+	var challenge = sampleChallenge(signature[:P.hashSize()], P.weight())
+	challenge.transform()
+	challenge.reflect(0) // negated, as the product with it is taken away
+
+	hash := sha3.NewSHAKE256()
+	_ = hash.Write(representative)
+	var bytes [mostStepBytes]byte
+	var from = 0
+	for row := 0; row < P.rows(); row++ {
+		var sum = productSum{}
+		for column := 0; column < P.columns(); column++ {
+			sum.add(ref sampleUniform(publicKey[:matrixSeedBytes], row, column), ref answers[column])
+		}
+
+		var high = decode<publicBits>(publicKey[matrixSeedBytes+publicPartBytes*row:])
+		high.raise()
+		high.transform()
+		sum.add(ref challenge, ref high)
+		var whole = sum.reduced()
+		whole.untransform()
+		whole.canonical()
+
+		end := int(places[P.mostHints()+row])
+		commitment := whole.hinted<P>(places[from:end])
+		from = end
+		commitment.writeSteps(P.steps(), mut bytes[:])
+		_ = hash.Write(bytes[:stepBytes(P.steps())])
+	}
+
+	var expected [mostHashBytes]byte
+	output := hash.Output()
+	_ = output.Read(mut expected[:P.hashSize()])
+	return signature[:P.hashSize()].Equal(expected[:P.hashSize()])
+}
+
+// representativeOf returns what is signed in a message's place, the
+// standard's µ: the hash of the public key's hash, the context with its
+// length, and the message, FIPS 204 algorithms 2 and 7. The 0 before them
+// says that the message is not hashed already.
+func representativeOf(publicHash ref []byte, message ref []byte, context ref []byte) [representativeBytes]byte {
+	prefix := [2]byte{0, byte(len(context))}
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(publicHash)
+	_ = shake.Write(ref prefix[:])
+	_ = shake.Write(context)
+	_ = shake.Write(message)
+	output := shake.Output()
+	var representative [representativeBytes]byte
+	_ = output.Read(mut representative[:])
+	return representative
+}
+
+// answerLimit returns γ1 - β, below which every number of an answer is.
+func answerLimit<P: Parameters>() i32 {
+	return 1<<i32(P.answerBits()-1) - largestProduct<P>()
+}
+
+// largestProduct returns β, the most that a number of the challenge times a
+// secret is: as many of the secret's numbers as the challenge has, all at
+// their limit.
+func largestProduct<P: Parameters>() i32 {
+	return i32(P.weight()) * P.secretLimit()
+}
+
+// restored returns the polynomial that transform made another of, each
+// coefficient as near to 0 as it may be where it is small.
+func restored(transformed ref polynomial) polynomial {
+	var result = transformed.times(ref polynomial{numbers: make([degree]i32, 1)}) // divided by 2^32, as untransform takes it
+	result.untransform()
+	result.shorten()
+	return result
+}

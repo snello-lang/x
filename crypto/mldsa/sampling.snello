@@ -1,0 +1,143 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import (
+	"crypto/secret"
+	"encoding/binary"
+
+	"crypto/sha3"
+)
+
+// uniformBlocks is the bytes read at a time to draw a uniform polynomial:
+// five blocks of SHAKE128, 280 candidates of which about one in a thousand
+// is thrown away.
+const uniformBlocks = 5 * 168
+
+// candidateMask keeps the 23 bits of a candidate for a uniform coefficient.
+const candidateMask i32 = 1<<23 - 1
+
+// secretBlock is the bytes read at a time to draw a secret polynomial and a
+// challenge: a block of SHAKE256.
+const secretBlock = 136
+
+// The two limits of the secrets' coefficients, the standard's η, and how many
+// of the sixteen values of half a byte each takes: 15 for -2 to 2, three for
+// each, and 9 for -4 to 4.
+const narrowLimit i32 = 2
+const wideLimit i32 = 4
+const narrowValues i32 = 15
+const wideValues i32 = 9
+
+// sampleUniform returns the polynomial of the matrix that the seed gives for
+// a row and a column, already transformed, RejNTTPoly, FIPS 204 algorithm
+// 30. Each three bytes give a candidate, and those below the prime are
+// taken. The seed is public, so what is thrown away tells nothing.
+func sampleUniform(seed ref []byte, row int, column int) polynomial {
+	place := [2]byte{byte(column), byte(row)}
+	shake := sha3.NewSHAKE128()
+	_ = shake.Write(seed)
+	_ = shake.Write(ref place[:])
+	output := shake.Output()
+	var bytes [uniformBlocks]byte
+	var result polynomial
+	var taken = 0
+	for taken < degree {
+		_ = output.Read(mut bytes[:])
+		for i := 0; i+2 < len(bytes) && taken < degree; i += 3 {
+			candidate := (i32(bytes[i]) | i32(bytes[i+1])<<8 | i32(bytes[i+2])<<16) & candidateMask
+			if candidate < prime {
+				result.numbers[taken] = candidate
+				taken++
+			}
+		}
+	}
+
+	return result
+}
+
+// sampleSecret returns the polynomial of small coefficients, from -limit to
+// limit, that the seed gives for a number, RejBoundedPoly, FIPS 204
+// algorithm 31. Which halves of bytes are thrown away can be told from the
+// time it takes, and tells nothing of those that are taken. Each is written
+// and only the count depends on it, as a branch that is taken half the time
+// costs more.
+func sampleSecret(seed ref []byte, number int, limit i32) polynomial {
+	place := [2]byte{byte(number), byte(number >> 8)}
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(seed)
+	_ = shake.Write(ref place[:])
+	output := shake.Output()
+	values := if limit == narrowLimit { narrowValues } else { wideValues }
+	var bytes [secretBlock]byte
+	var result polynomial
+	var taken = 0
+	for taken < degree {
+		_ = output.Read(mut bytes[:])
+		for i := 0; i < 2*len(bytes) && taken < degree; i++ {
+			half := i32(bytes[i/2]>>byte(4*(i%2))) & 15
+			result.numbers[taken] = secretOf(half, limit)
+			taken += int((half-values)>>(wordBits-1)) & 1
+		}
+	}
+
+	return result
+}
+
+// secretOf returns the coefficient that half a byte gives, CoeffFromHalfByte,
+// FIPS 204 algorithm 15. The remainder by 5 is taken by multiplying: a
+// division takes a time that tells of the number.
+func secretOf(half i32, limit i32) i32 {
+	return if limit == narrowLimit { narrowLimit - (half - (half*205>>10)*5) } else { wideLimit - half }
+}
+
+// sampleMask returns the polynomial that hides the secrets in a signature,
+// whose coefficients have bits bits, ExpandMask, FIPS 204 algorithm 34, for
+// one of its rows.
+func sampleMask(seed ref []byte, number int, bits int) polynomial {
+	place := [2]byte{byte(number), byte(number >> 8)}
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(seed)
+	_ = shake.Write(ref place[:])
+	output := shake.Output()
+	var bytes [mostMaskBytes]byte
+	_ = output.Read(mut bytes[:degree/8*bits])
+	result := readAnswer(ref bytes[:], bits)
+	secret.Zeroize(mut bytes[:])
+	return result
+}
+
+// sampleChallenge returns the polynomial that a commitment's hash gives,
+// which has weight coefficients that are 1 or -1 and no others but 0,
+// SampleInBall, FIPS 204 algorithm 29: a shuffle that ends after so many
+// steps. Its branches and addresses are of the hash, which tells nothing of
+// the secrets, of a try that is thrown away either.
+func sampleChallenge(hash ref []byte, weight int) polynomial {
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(hash)
+	output := shake.Output()
+	var bytes [secretBlock]byte
+	_ = output.Read(mut bytes[:])
+	var signs = binary.LittleEndian.Uint64(ref bytes[:]) ?? 0 // there are eight bytes and more
+	var at = 8
+	var result polynomial
+	for i := degree - weight; i < degree; {
+		if at == len(bytes) {
+			_ = output.Read(mut bytes[:])
+			at = 0
+		}
+
+		place := int(bytes[at])
+		at++
+		if place <= i {
+			result.numbers[i] = result.numbers[place]
+			result.numbers[place] = 1 - 2*i32(signs&1)
+			signs >>= 1
+			i++
+		}
+	}
+
+	return result
+}

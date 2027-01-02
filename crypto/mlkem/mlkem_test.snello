@@ -1,0 +1,482 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"expect"
+	"fmt"
+	"os"
+	"testing"
+
+	"crypto/sha3"
+)
+
+// vectorsVariable names the directory that make crypto-vectors fetches
+// Wycheproof's and NIST's files into.
+const vectorsVariable = "CRYPTO_VECTORS"
+
+// How many cases of each of NIST's files are of the two sets here, and how
+// many Wycheproof's files of each set have.
+const acvpKeys = 50
+const acvpEncapsulated = 50
+const acvpDecapsulated = 20
+const acvpPublicKeys = 20
+const wycheproofKeys = 200
+const wycheproof768 = 466
+const wycheproof1024 = 471
+
+// accumulated is how many keys TestAccumulated makes of each set, and the
+// two hashes what they come to: that of ML-KEM-768 is C2SP's, from its
+// Community Cryptography Test Vectors, and that of ML-KEM-1024 was made in
+// the same way by another implementation.
+const accumulated = 10000
+const accumulated768 = "8a518cc63da366322a8e7a818c7a0d63483cb3528d34a4cf42f35d5ad73f22fc"
+const accumulated1024 = "f1a3925c9cf8538bb104c56efb2f5ecb74cc3df25087460b73f6c873e96bcb6a"
+
+// A nistFile is a file of NIST's ACVP.
+struct nistFile impl Reflect {
+	testGroups []nistGroup
+}
+
+// A nistGroup is its cases of one set of parameters, and of one function
+// where a file has several.
+struct nistGroup impl Reflect {
+	parameterSet string
+	function     string?
+	tests        []nistCase
+}
+
+// A nistCase is a case in hexadecimal, as much of it as its function has.
+struct nistCase impl Reflect {
+	tcId       int
+	testPassed bool?
+	d          string?
+	z          string?
+	m          string?
+	ek         string
+	dk         string
+	c          string?
+	k          string?
+}
+
+// A wycheproofFile is a file of Wycheproof's.
+struct wycheproofFile impl Reflect {
+	testGroups []wycheproofGroup
+}
+
+// A wycheproofGroup is its cases of one source.
+struct wycheproofGroup impl Reflect {
+	parameterSet string
+	tests        []wycheproofCase
+}
+
+// A wycheproofCase is a case in hexadecimal, as much of it as its file has.
+struct wycheproofCase impl Reflect {
+	tcId   int
+	result string
+	seed   string?
+	m      string?
+	ek     string?
+	dk     string?
+	c      string?
+	K      string?
+}
+
+// Both sides have the same secret, with a key that was read again, and
+// another key and another encapsulation have others.
+func TestDecapsulate() {
+	expectShared<MLKEM768>()
+	expectShared<MLKEM1024>()
+}
+
+// A wrong ciphertext, whichever bit of it is, gives the secret that the
+// standard says: the hash of it and of the key's second half.
+func TestWrongCiphertext() {
+	expectRejected<MLKEM768>()
+	expectRejected<MLKEM1024>()
+}
+
+// Keys and ciphertexts of another length are refused, and public keys with
+// a number that is not below the modulus.
+func TestKeys() {
+	expectKeys<MLKEM768>()
+	expectKeys<MLKEM1024>()
+}
+
+// Random bytes as a public key or as a ciphertext are taken or refused, and
+// stop nothing.
+func TestRandomBytes() {
+	expectStanding<MLKEM768>()
+	expectStanding<MLKEM1024>()
+}
+
+// A private key and a secret print as their types' names, and a public key
+// as its bytes.
+func TestPrinted() {
+	key := Generate<MLKEM768>().Expect("a key")
+	_, shared := key.Public().Encapsulate().Expect("a secret")
+	expect.EqualText(ref fmt.Sprintf("%v %x", key, shared), "mlkem.PrivateKey mlkem.SharedSecret")
+	expect.EqualText(ref fmt.Sprint(key.Public().Clone()), ref hex.EncodeToString(key.Public().Bytes()))
+}
+
+// Each failure says what is wrong.
+func TestErrors() {
+	expect.EqualText(ref KeyLength.Error(), "mlkem: the key is not as long as the parameters'")
+	expect.EqualText(ref CiphertextLength.Error(), "mlkem: the ciphertext is not as long as the parameters'")
+	expect.EqualText(ref InvalidPublicKey.Error(), "mlkem: the public key has a number out of range")
+}
+
+// Ten thousand keys, encapsulations and wrong ciphertexts of each set, all
+// drawn from one SHAKE128, have the hash that other implementations give.
+func TestAccumulated() {
+	expectAccumulated<MLKEM768>(accumulated768)
+	expectAccumulated<MLKEM1024>(accumulated1024)
+}
+
+// Every case of NIST's is answered as its file says. Those of the long form
+// of a private key, which is not read here, are left out where the form is
+// what they test; where it is what they decapsulate with, it is taken apart.
+func TestACVP() {
+	directory := vectors() ?? return
+	var made, encapsulated, decapsulated, checked = 0, 0, 0, 0
+	for _, group := range ref readFile<nistFile>(ref (directory + "/acvp/ML-KEM-keyGen-FIPS203.json")).testGroups {
+		for _, each := range ref group.tests {
+			made += match group.parameterSet {
+				"ML-KEM-768" => expectMade<MLKEM768>(each),
+				"ML-KEM-1024" => expectMade<MLKEM1024>(each),
+				_ => 0,
+			}
+		}
+	}
+
+	for _, group := range ref readFile<nistFile>(ref (directory + "/acvp/ML-KEM-encapDecap-FIPS203.json")).testGroups {
+		for _, each := range ref group.tests {
+			count := match group.parameterSet {
+				"ML-KEM-768" => expectAnswer<MLKEM768>(textOf(ref group.function), each),
+				"ML-KEM-1024" => expectAnswer<MLKEM1024>(textOf(ref group.function), each),
+				_ => 0,
+			}
+
+			match textOf(ref group.function) {
+				"encapsulation" => encapsulated += count,
+				"decapsulation" => decapsulated += count,
+				_ => checked += count,
+			}
+		}
+	}
+
+	expect.Equal(made, acvpKeys)
+	expect.Equal(encapsulated, acvpEncapsulated)
+	expect.Equal(decapsulated, acvpDecapsulated)
+	expect.Equal(checked, acvpPublicKeys)
+}
+
+// Every case of Wycheproof's is answered as its file says: keys made of a
+// seed, secrets encapsulated to a key and opened with one, keys with a
+// number out of range, and ciphertexts of a wrong length.
+func TestWycheproof() {
+	directory := vectors() ?? return
+	expect.Equal(runKeys<MLKEM768>(ref (directory+"/wycheproof/mlkem_768_keygen_seed_test.json"))+runKeys<MLKEM1024>(ref (directory+"/wycheproof/mlkem_1024_keygen_seed_test.json")), wycheproofKeys)
+	expect.Equal(runEncapsulated<MLKEM768>(ref (directory+"/wycheproof/mlkem_768_encaps_test.json"))+runOpened<MLKEM768>(ref (directory+"/wycheproof/mlkem_768_test.json")), wycheproof768)
+	expect.Equal(runEncapsulated<MLKEM1024>(ref (directory+"/wycheproof/mlkem_1024_encaps_test.json"))+runOpened<MLKEM1024>(ref (directory+"/wycheproof/mlkem_1024_test.json")), wycheproof1024)
+}
+
+// expectShared checks that two sides agree, and no others.
+func expectShared<P: Parameters>() {
+	key, other := Generate<P>().Expect("a key"), Generate<P>().Expect("a key")
+	expect.True(*key.Public() != *other.Public())
+	theirs := ReadPublicKey<P>(key.Public().Bytes()).Expect("a public key")
+	expect.True(theirs == *key.Public())
+	ciphertext, shared := theirs.Encapsulate().Expect("a secret")
+	expect.Equal(len(ciphertext), P.CiphertextSize())
+	expect.Equal(len(shared.Expose()), SharedSecretSize)
+	again := ReadPrivateKey<P>(key.Expose()).Expect("a key")
+	expect.True(*again.Public() == *key.Public())
+	for _, holder := range ref [2]ref PrivateKey<P>{ref key, ref again} {
+		expect.EqualSlice(holder.Decapsulate(ref ciphertext).Expect("a secret").Expose(), shared.Expose())
+	}
+
+	expect.False(other.Decapsulate(ref ciphertext).Expect("a secret").Expose().Equal(shared.Expose()))
+	_, second := theirs.Encapsulate().Expect("a secret")
+	expect.False(second.Expose().Equal(shared.Expose()))
+}
+
+// expectRejected changes a ciphertext by a bit of each of its bytes.
+func expectRejected<P: Parameters>() {
+	key := Generate<P>().Expect("a key")
+	ciphertext, _ := key.Public().Encapsulate().Expect("a secret")
+	for i := 0; i < len(ciphertext); i++ {
+		ciphertext[i] ^= 1 << byte(i%8)
+		hashed := key.Expose()[PrivateKeySize/2:].Clone()
+		hashed.Extend(ref ciphertext)
+		expect.EqualSlice(key.Decapsulate(ref ciphertext).Expect("a secret").Expose(), ref sha3.SumSHAKE256(ref hashed, SharedSecretSize))
+		ciphertext[i] ^= 1 << byte(i%8)
+	}
+}
+
+// expectKeys checks which bytes are keys and ciphertexts of a set.
+func expectKeys<P: Parameters>() {
+	key := Generate<P>().Expect("a key")
+	expect.Equal(len(key.Expose()), PrivateKeySize)
+	expect.Equal(len(key.Public().Bytes()), P.PublicKeySize())
+	for _, length := range [4]int{0, PrivateKeySize - 1, PrivateKeySize + 1, 2400} {
+		expect.True(match ReadPrivateKey<P>(ref make([]byte, length)) {
+			Err(KeyLength) => true,
+			_ => false,
+		})
+	}
+
+	for _, length := range [3]int{0, P.PublicKeySize() - 1, P.PublicKeySize() + 1} {
+		expect.True(match ReadPublicKey<P>(ref make([]byte, length)) {
+			Err(KeyLength) => true,
+			_ => false,
+		})
+	}
+
+	for _, length := range [3]int{0, P.CiphertextSize() - 1, P.CiphertextSize() + 1} {
+		expect.True(match key.Decapsulate(ref make([]byte, length)) {
+			Err(CiphertextLength) => true,
+			_ => false,
+		})
+	}
+
+	// The modulus itself, 0xd01, as the first number of each polynomial and as
+	// the last.
+	for i := 0; i < P.rank(); i++ {
+		bytes := key.Public().Bytes().Clone()
+		bytes[polynomialBytes*i] = 0x01
+		bytes[polynomialBytes*i+1] = bytes[polynomialBytes*i+1]&0xf0 | 0x0d
+		expect.True(isInvalid(ref ReadPublicKey<P>(ref bytes)))
+		bytes = key.Public().Bytes().Clone()
+		bytes[polynomialBytes*(i+1)-1] = 0xd0
+		bytes[polynomialBytes*(i+1)-2] = bytes[polynomialBytes*(i+1)-2]&0x0f | 0x10
+		expect.True(isInvalid(ref ReadPublicKey<P>(ref bytes)))
+	}
+}
+
+// expectStanding gives a set random bytes of every kind it reads.
+func expectStanding<P: Parameters>() {
+	key := Generate<P>().Expect("a key")
+	stream := sha3.NewSHAKE128().Output()
+	var bytes = make([]byte, P.PublicKeySize())
+	var ciphertext = make([]byte, P.CiphertextSize())
+	for i := 0; i < 200; i++ {
+		stream.Read(mut bytes).Expect("bytes")
+		stream.Read(mut ciphertext).Expect("bytes")
+		expect.True(isInvalid(ref ReadPublicKey<P>(ref bytes))) // that all are in range is as good as impossible
+		expect.Equal(len(key.Decapsulate(ref ciphertext).Expect("a secret").Expose()), SharedSecretSize)
+		for j := 0; j < polynomialBytes*P.rank(); j += 3 { // the highest bit of each number cleared
+			bytes[j+1] &= 0xf7
+			bytes[j+2] &= 0x7f
+		}
+
+		public := ReadPublicKey<P>(ref bytes).Expect("a public key")
+		sealed, _ := public.Encapsulate().Expect("a secret")
+		expect.Equal(len(sealed), P.CiphertextSize())
+	}
+}
+
+// expectAccumulated makes a set's keys, encapsulations and wrong
+// ciphertexts, and checks the hash of them all.
+func expectAccumulated<P: Parameters>(want ref string) {
+	source := sha3.NewSHAKE128().Output()
+	all := sha3.NewSHAKE128()
+	var seed = make([]byte, PrivateKeySize)
+	var message [messageBytes]byte
+	var random = make([]byte, P.CiphertextSize())
+	for i := 0; i < accumulated; i++ {
+		source.Read(mut seed).Expect("bytes")
+		key := ReadPrivateKey<P>(ref seed).Expect("a key")
+		all.Write(key.Public().Bytes()).Expect("written")
+		source.Read(mut message[:]).Expect("bytes")
+		ciphertext, shared := key.Public().encapsulate(ref message)
+		all.Write(ref ciphertext).Expect("written")
+		all.Write(shared.Expose()).Expect("written")
+		expect.EqualSlice(key.Decapsulate(ref ciphertext).Expect("a secret").Expose(), shared.Expose())
+		source.Read(mut random).Expect("bytes")
+		all.Write(key.Decapsulate(ref random).Expect("a secret").Expose()).Expect("written")
+	}
+
+	var hash = make([]byte, 32)
+	all.Output().Read(mut hash).Expect("bytes")
+	expect.EqualText(ref hex.EncodeToString(ref hash), want)
+}
+
+// expectMade checks a key that NIST's file makes of a seed, and counts it.
+func expectMade<P: Parameters>(each ref nistCase) int {
+	expectLongKey<P>(ref (textOf(ref each.d) + textOf(ref each.z)), ref each.ek, ref each.dk)
+	return 1
+}
+
+// expectAnswer checks a case of NIST's other file, and counts it if it is of
+// a function that is here.
+func expectAnswer<P: Parameters>(function ref string, each ref nistCase) int {
+	return match function {
+		"encapsulation" => expectEncapsulated<P>(each),
+		"decapsulation" => expectDecapsulated<P>(each),
+		"encapsulationKeyCheck" => expectPublicKey<P>(each),
+		_ => 0,
+	}
+}
+
+// expectEncapsulated checks the ciphertext and the secret of a message.
+func expectEncapsulated<P: Parameters>(each ref nistCase) int {
+	public := ReadPublicKey<P>(ref fromHex(ref each.ek)).Expect("a public key")
+	ciphertext, shared := public.encapsulate(ref messageOf(textOf(ref each.m)))
+	expectText(ref ciphertext, textOf(ref each.c))
+	expectText(shared.Expose(), textOf(ref each.k))
+	return 1
+}
+
+// expectDecapsulated checks the secret of a ciphertext, which the file gives
+// with the long form of a key.
+func expectDecapsulated<P: Parameters>(each ref nistCase) int {
+	key := readLong<P>(ref fromHex(ref each.dk))
+	expectText(key.Decapsulate(ref fromHex(textOf(ref each.c))).Expect("a secret").Expose(), textOf(ref each.k))
+	return 1
+}
+
+// expectPublicKey checks whether a public key is taken.
+func expectPublicKey<P: Parameters>(each ref nistCase) int {
+	expect.Equal(ReadPublicKey<P>(ref fromHex(ref each.ek)).IsOk(), each.testPassed ?? false)
+	return 1
+}
+
+// expectLongKey checks that a seed gives a public key and the long form of
+// the private one.
+func expectLongKey<P: Parameters>(seed ref string, publicKey ref string, long ref string) {
+	key := ReadPrivateKey<P>(ref fromHex(seed)).Expect("a key")
+	expectText(key.Public().Bytes(), publicKey)
+	var bytes = fromHex(long)
+	expect.True(key.ExpandsTo(ref bytes))
+	expect.False(key.ExpandsTo(bytes[1:]))
+	for _, at := range [4]int{0, polynomialBytes * P.rank(), len(bytes) - 2*seedBytes, len(bytes) - 1} {
+		bytes[at] ^= 1
+		expect.False(key.ExpandsTo(ref bytes))
+		bytes[at] ^= 1
+	}
+}
+
+// readLong returns the key that the long form of FIPS 203 holds: the
+// transformed secrets, the public key, its hash, and the seed's second half.
+func readLong<P: Parameters>(bytes ref []byte) PrivateKey<P> {
+	secrets := polynomialBytes * P.rank()
+	public := ReadPublicKey<P>(bytes[secrets : secrets+P.PublicKeySize()]).Expect("a public key")
+	var key = ReadPrivateKey<P>(ref make([]byte, PrivateKeySize)).Expect("a key")
+	(mut key.held.ExposeMut()[rejectionStart:]).Copy(bytes[len(bytes)-seedBytes:])
+	(mut key.held.ExposeMut()[secretsStart:]).Copy(bytes[:secrets])
+	return PrivateKey<P>{held: key.held, public: public}
+}
+
+// runKeys checks every key of a file of Wycheproof's, and counts them.
+func runKeys<P: Parameters>(path ref string) int {
+	var count = 0
+	for _, group := range ref readFile<wycheproofFile>(path).testGroups {
+		for _, each := range ref group.tests {
+			expect.EqualText(ref each.result, "valid")
+			expectLongKey<P>(textOf(ref each.seed), textOf(ref each.ek), textOf(ref each.dk))
+			count++
+		}
+	}
+
+	return count
+}
+
+// runEncapsulated checks every encapsulation of a file, and counts them.
+func runEncapsulated<P: Parameters>(path ref string) int {
+	var count = 0
+	for _, group := range ref readFile<wycheproofFile>(path).testGroups {
+		for _, each := range ref group.tests {
+			count++
+			public := ReadPublicKey<P>(ref fromHex(textOf(ref each.ek))) ?? {
+				expect.EqualText(ref each.result, "invalid")
+				continue
+			}
+
+			expect.EqualText(ref each.result, "valid")
+			ciphertext, shared := public.encapsulate(ref messageOf(textOf(ref each.m)))
+			expectText(ref ciphertext, textOf(ref each.c))
+			expectText(shared.Expose(), textOf(ref each.K))
+		}
+	}
+
+	return count
+}
+
+// runOpened checks every decapsulation of a file, and counts them.
+func runOpened<P: Parameters>(path ref string) int {
+	var count = 0
+	for _, group := range ref readFile<wycheproofFile>(path).testGroups {
+		for _, each := range ref group.tests {
+			count++
+			key := ReadPrivateKey<P>(ref fromHex(textOf(ref each.seed))) ?? {
+				expect.EqualText(ref each.result, "invalid")
+				continue
+			}
+
+			shared := key.Decapsulate(ref fromHex(textOf(ref each.c))) ?? {
+				expect.EqualText(ref each.result, "invalid")
+				continue
+			}
+
+			expect.EqualText(ref each.result, "valid")
+			expectText(key.Public().Bytes(), textOf(ref each.ek))
+			expectText(shared.Expose(), textOf(ref each.K))
+		}
+	}
+
+	return count
+}
+
+// vectors returns the directory of the files, or skips the test.
+func vectors() string? {
+	directory := os.LookupEnv(vectorsVariable) ?? ""
+	if len(directory) == 0 {
+		testing.Skip("the vectors are not here: make crypto-vectors fetches them, and make test reads them")
+		return None
+	}
+
+	return Some(directory)
+}
+
+// readFile returns what a file of vectors holds.
+func readFile<F: Reflect>(path ref string) F {
+	return json.Unmarshal<F>(ref os.ReadToString(path).Expect("the file")).Expect("JSON")
+}
+
+// isInvalid returns whether a public key was refused for a number of it.
+func isInvalid<P: Parameters>(key ref Result<PublicKey<P>, Error>) bool {
+	return match *key {
+		Err(InvalidPublicKey) => true,
+		_ => false,
+	}
+}
+
+// messageOf returns the message that text writes.
+func messageOf(text ref string) [messageBytes]byte {
+	var message [messageBytes]byte
+	(mut message[:]).Copy(ref fromHex(text))
+	return message
+}
+
+// textOf lends a text that a file has or not, and is empty when it has not.
+func textOf(text ref (string?)) ref string {
+	return match text {
+		Some(given) => given,
+		None => "",
+	}
+}
+
+// fromHex returns the bytes text writes.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}
+
+// expectText checks bytes against what they are in hexadecimal.
+func expectText(got ref []byte, want ref string) {
+	expect.EqualSlice(got, ref fromHex(want))
+}

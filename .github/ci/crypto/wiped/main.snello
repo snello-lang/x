@@ -3,13 +3,13 @@
 // license that can be found in the LICENSE file.
 
 // Command wiped looks for a key in the program's own memory, all of it,
-// through Linux's /proc/self/mem. While the program holds the key, or
-// Ed25519's PrivateKey made of it, or a key of RSA, or the key's file, every
-// part has to be found, or the search says nothing. After the function ended
-// in crypto/secret's Do and the key was dropped, nothing of it may be left,
-// as the documentation of x/crypto says.
+// through Linux's /proc/self/mem. While the program holds the key, or a
+// PrivateKey of Ed25519, ML-KEM or ML-DSA made of it, or a key of RSA, or the
+// key's file, every part has to be found, or the search says nothing. After
+// the function ended in crypto/secret's Do and the key was dropped, nothing
+// of it may be left, as the documentation of x/crypto says.
 //
-//	wiped held key|ed25519|rsa|files
+//	wiped held key|ed25519|rsa|mlkem|mldsa|files
 //	wiped after WHAT
 package main
 
@@ -29,6 +29,8 @@ import (
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
 	"x/crypto/keys"
+	"x/crypto/mldsa"
+	"x/crypto/mlkem"
 	"x/crypto/nistec"
 	"x/crypto/pbkdf2"
 	"x/crypto/rsa"
@@ -50,6 +52,10 @@ const ecdsaName = "ecdsa"
 
 // rsaName is the function that makes a key of its own.
 const rsaName = "rsa"
+
+// mlkemName and mldsaName are the functions that make polynomials of the key.
+const mlkemName = "mlkem"
+const mldsaName = "mldsa"
 
 // filesName is the functions that write the key to a file and read it, whose
 // base64 is looked for too.
@@ -99,7 +105,7 @@ struct pattern impl Clone {
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Println("usage: wiped held key|ed25519|rsa|files, or wiped after WHAT")
+		fmt.Println("usage: wiped held key|ed25519|rsa|mlkem|mldsa|files, or wiped after WHAT")
 		os.Exit(2)
 	}
 
@@ -114,6 +120,8 @@ func main() {
 	match {
 		what == ecdsaName => patterns.Extend(secret.Do(func() []pattern { return signedPatterns(ref key.Expose()[:]) })),
 		what == rsaName => patterns.Extend(secret.Do(useRSA)),
+		what == mlkemName => patterns.Extend(secret.Do(func() []pattern { return useMLKEM(ref key.Expose()[:]) })),
+		what == mldsaName => patterns.Extend(secret.Do(func() []pattern { return useMLDSA(ref key.Expose()[:]) })),
 		what == filesName => patterns.Extend(secret.Do(func() []pattern { return readFile(ref key.Expose()[:]) })),
 		secret.Do(func() int { return use(ref what, ref key.Expose()[:]) }) < 0 => {
 			fmt.Println("wiped knows no", what)
@@ -130,7 +138,8 @@ func main() {
 
 // findsHeld reports whether every part of the key is found while the
 // program holds it: as it is, or, of ed25519, as its PrivateKey has it; and
-// of rsa, those of a key of its own, and of files, those of the key's file.
+// of rsa, those of a key of its own; of mlkem and mldsa, what their
+// PrivateKey holds beside it; and of files, those of the key's file.
 func findsHeld(what ref string, key ref []byte) bool {
 	if what == rsaName {
 		made := rsa.Generate(rsa.LeastBits).Expect("a key")
@@ -142,6 +151,18 @@ func findsHeld(what ref string, key ref []byte) bool {
 		written := keyFile(key)
 		patterns := secret.Do(func() []pattern { return filePatterns(written.Expose()) })
 		return findsEach(what, ref patterns, "its file")
+	}
+
+	if what == mlkemName {
+		made := secret.Do(func() mlkem.PrivateKey<mlkem.MLKEM768> { return readMLKEM(key) })
+		patterns := secret.Do(func() []pattern { return heldMLKEM(key) })
+		return findsEach(what, ref patterns, ref made.Public().String())
+	}
+
+	if what == mldsaName {
+		made := secret.Do(func() mldsa.PrivateKey<mldsa.MLDSA65> { return readMLDSA(key) })
+		patterns := secret.Do(func() []pattern { return heldMLDSA(key) })
+		return findsEach(what, ref patterns, ref made.Public().String())
 	}
 
 	isEd25519 := what == ed25519Name

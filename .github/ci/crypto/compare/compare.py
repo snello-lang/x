@@ -31,6 +31,15 @@ RSA_BITS = [2048, 3072, 4096]
 FILES = {"RSA": ["-pkeyopt", "rsa_keygen_bits:2048"], "ED25519": [], "X25519": [],
          "P-256": ["-pkeyopt", "ec_paramgen_curve:P-256"], "P-384": ["-pkeyopt", "ec_paramgen_curve:P-384"],
          "P-521": ["-pkeyopt", "ec_paramgen_curve:P-521"]}
+# The sets of ML-KEM and ML-DSA: OpenSSL's name, the identifier in DER, and for ML-KEM the bytes of a ciphertext
+KEMS = {"mlkem768": ("ML-KEM-768", bytes.fromhex("0609608648016503040402"), 1088),
+        "mlkem1024": ("ML-KEM-1024", bytes.fromhex("0609608648016503040403"), 1568)}
+LATTICE_SIGNATURES = {"mldsa44": ("ML-DSA-44", bytes.fromhex("0609608648016503040311")),
+                      "mldsa65": ("ML-DSA-65", bytes.fromhex("0609608648016503040312")),
+                      "mldsa87": ("ML-DSA-87", bytes.fromhex("0609608648016503040313"))}
+SEED_ONLY = ["-provparam", "ml-kem.output_formats=seed-only", "-provparam", "ml-dsa.output_formats=seed-only"]
+WITH_LATTICES = 0x30500000  # OpenSSL 3.5, the first that has the two
+OCTET_STRING = 5  # OSSL_PARAM_OCTET_STRING
 PSS, OAEP = 6, 4  # RSA_PKCS1_PSS_PADDING and RSA_PKCS1_OAEP_PADDING
 SALT_AS_DIGEST = -1  # RSA_PSS_SALTLEN_DIGEST
 CIPHERS = {"chacha20poly1305": ("EVP_chacha20_poly1305", 32),
@@ -45,6 +54,12 @@ def library(name):
     """The C library of that name, or None."""
     path = ctypes.util.find_library(name)
     return ctypes.CDLL(path) if path else None
+
+
+class Setting(ctypes.Structure):
+    """OpenSSL's OSSL_PARAM."""
+    _fields_ = [("key", ctypes.c_char_p), ("kind", ctypes.c_uint), ("data", ctypes.c_char_p),
+                ("size", ctypes.c_size_t), ("returned", ctypes.c_size_t)]
 
 
 crypto = library("crypto")
@@ -94,6 +109,18 @@ crypto.EVP_PKEY_CTX_set_rsa_mgf1_md.argtypes = [pointer, pointer]
 crypto.EVP_PKEY_CTX_set0_rsa_oaep_label.argtypes = [pointer, pointer, integer]
 crypto.CRYPTO_malloc.restype = pointer
 crypto.CRYPTO_malloc.argtypes = [ctypes.c_size_t, text, integer]
+crypto.OpenSSL_version_num.restype = ctypes.c_ulong
+has_lattices = crypto.OpenSSL_version_num() >= WITH_LATTICES
+if has_lattices:
+    sizes = ctypes.POINTER(ctypes.c_size_t)
+    crypto.EVP_PKEY_new_raw_public_key_ex.restype = pointer
+    crypto.EVP_PKEY_new_raw_public_key_ex.argtypes = [pointer, text, text, text, ctypes.c_size_t]
+    crypto.EVP_PKEY_encapsulate_init.argtypes = [pointer, pointer]
+    crypto.EVP_PKEY_encapsulate.argtypes = [pointer, text, sizes, text, sizes]
+    crypto.EVP_PKEY_decapsulate_init.argtypes = [pointer, pointer]
+    crypto.EVP_PKEY_decapsulate.argtypes = [pointer, text, sizes, text, ctypes.c_size_t]
+    crypto.EVP_DigestSignInit_ex.argtypes = [pointer, pointer, text, pointer, text, pointer, pointer]
+    crypto.EVP_DigestVerifyInit_ex.argtypes = [pointer, pointer, text, pointer, text, pointer, pointer]
 for evp, _ in CIPHERS.values():
     getattr(crypto, evp).restype = pointer
 if system_crypt:
@@ -217,6 +244,75 @@ def curve_verify(curve, name, public, message, signature):
     """Whether OpenSSL takes a signature in DER."""
     key, context = curve_public(curve, public), crypto.EVP_MD_CTX_new()
     assert crypto.EVP_DigestVerifyInit(context, None, crypto.EVP_get_digestbyname(name.replace("_", "-").encode()), None, key) == 1
+    right = crypto.EVP_DigestVerify(context, signature, len(signature), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return "true" if right else "false"
+
+
+def lattice_private(identifier, seed):
+    """OpenSSL's key of ML-KEM or ML-DSA, read as RFC 9935 and RFC 9881 write its seed."""
+    written = der(0x30, der(2, b"\0"), der(0x30, identifier), der(4, der(0x80, seed)))
+    return crypto.d2i_AutoPrivateKey(None, ctypes.byref(text(written)), len(written))
+
+
+def lattice_public_key(identifier, seed):
+    """The public key OpenSSL makes of a seed."""
+    key, length = lattice_private(identifier, seed), ctypes.c_size_t()
+    assert crypto.EVP_PKEY_get_raw_public_key(key, None, ctypes.byref(length)) == 1
+    output = ctypes.create_string_buffer(length.value)
+    assert crypto.EVP_PKEY_get_raw_public_key(key, output, ctypes.byref(length)) == 1
+    crypto.EVP_PKEY_free(key)
+    return output.raw
+
+
+def encapsulate(kind, public):
+    """A ciphertext OpenSSL makes for a public key of ML-KEM, and its secret."""
+    name, _, size = KEMS[kind]
+    key = crypto.EVP_PKEY_new_raw_public_key_ex(None, name.encode(), None, public, len(public))
+    context = crypto.EVP_PKEY_CTX_new(key, None)
+    ciphertext, length = ctypes.create_string_buffer(size), ctypes.c_size_t(size)
+    shared, shared_length = ctypes.create_string_buffer(32), ctypes.c_size_t(32)
+    assert crypto.EVP_PKEY_encapsulate_init(context, None) == 1
+    assert crypto.EVP_PKEY_encapsulate(context, ciphertext, ctypes.byref(length), shared, ctypes.byref(shared_length)) == 1
+    crypto.EVP_PKEY_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return ciphertext.raw, shared.raw
+
+
+def decapsulate(kind, seed, ciphertext):
+    """The secret OpenSSL has for a ciphertext, a wrong one as well."""
+    key = lattice_private(KEMS[kind][1], seed)
+    context = crypto.EVP_PKEY_CTX_new(key, None)
+    shared, length = ctypes.create_string_buffer(32), ctypes.c_size_t(32)
+    assert crypto.EVP_PKEY_decapsulate_init(context, None) == 1
+    assert crypto.EVP_PKEY_decapsulate(context, shared, ctypes.byref(length), ciphertext, len(ciphertext)) == 1
+    crypto.EVP_PKEY_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return shared.raw
+
+
+def context_setting(given):
+    """OpenSSL's settings that give ML-DSA a context."""
+    return (Setting * 2)(Setting(b"context-string", OCTET_STRING, given, len(given), 0), Setting())
+
+
+def lattice_sign(kind, seed, message, given):
+    """A signature of ML-DSA that OpenSSL makes, with a context."""
+    key, context = lattice_private(LATTICE_SIGNATURES[kind][1], seed), crypto.EVP_MD_CTX_new()
+    output, length = ctypes.create_string_buffer(5000), ctypes.c_size_t(5000)
+    assert crypto.EVP_DigestSignInit_ex(context, None, None, None, None, key, context_setting(given)) == 1
+    assert crypto.EVP_DigestSign(context, output, ctypes.byref(length), message, len(message)) == 1
+    crypto.EVP_MD_CTX_free(context)
+    crypto.EVP_PKEY_free(key)
+    return output.raw[:length.value]
+
+
+def lattice_verify(kind, public, message, given, signature):
+    """Whether OpenSSL takes a signature of ML-DSA."""
+    key = crypto.EVP_PKEY_new_raw_public_key_ex(None, LATTICE_SIGNATURES[kind][0].encode(), None, public, len(public))
+    context = crypto.EVP_MD_CTX_new()
+    assert crypto.EVP_DigestVerifyInit_ex(context, None, None, None, None, key, context_setting(given)) == 1
     right = crypto.EVP_DigestVerify(context, signature, len(signature), message, len(message)) == 1
     crypto.EVP_MD_CTX_free(context)
     crypto.EVP_PKEY_free(key)
@@ -365,6 +461,39 @@ def questions(choose, count):
             if kind == "RSA" or kind.startswith("P-"):  # the older forms of OpenSSL's
                 older = openssl("pkey", "-traditional", given=private)
                 yield words("rewrite", "private", older), private + public
+    if not has_lattices:
+        missing.add("ML-KEM and ML-DSA, which this OpenSSL, older than 3.5, does not have")
+    for kind in [name for name, *_ in [*KEMS.values(), *LATTICE_SIGNATURES.values()]] if has_lattices else []:
+        for _ in range(max(1, count // 100)):
+            private = openssl("genpkey", "-quiet", "-algorithm", kind)  # the seed and the long form with it
+            public, seed_only = openssl("pkey", "-pubout", given=private), openssl("pkey", *SEED_ONLY, given=private)
+            yield words("rewrite", "private", private), seed_only + public
+            yield words("rewrite", "private", seed_only), seed_only + public
+            yield words("rewrite", "public", public), public
+    for _ in range(count if has_lattices else 0):
+        for kind, (_, identifier, _) in KEMS.items():
+            seed = choose.randbytes(64)
+            public = lattice_public_key(identifier, seed)
+            yield words("public", kind, seed), public
+            ciphertext, shared = encapsulate(kind, public)
+            yield words("open", kind, seed, ciphertext), shared
+            changed = bytearray(ciphertext)
+            changed[choose.randrange(len(ciphertext))] ^= 1 << choose.randrange(8)
+            yield words("open", kind, seed, bytes(changed)), decapsulate(kind, seed, bytes(changed))
+            # What is sealed here is another each time, so OpenSSL is asked what it opens to.
+            yield (words("seal", kind, public),
+                   lambda got, asked=(kind, seed): decapsulate(*asked, bytes.fromhex(got)[:-32]) == bytes.fromhex(got)[-32:])
+        for kind, (_, identifier) in LATTICE_SIGNATURES.items():
+            seed, message, context = choose.randbytes(32), some(1000), some(255)
+            public = lattice_public_key(identifier, seed)
+            yield words("public", kind, seed), public
+            signature = lattice_sign(kind, seed, message, context)
+            yield words("verify", kind, public, message, context, signature), "true"
+            changed = bytearray(signature)
+            changed[choose.randrange(len(signature))] ^= 1 << choose.randrange(8)
+            yield words("verify", kind, public, message, context, bytes(changed)), lattice_verify(kind, public, message, context, bytes(changed))
+            yield (words("sign", kind, seed, message, context),
+                   lambda got, asked=(kind, public, message, context): lattice_verify(*asked, bytes.fromhex(got)) == "true")
     for _ in range(count):
         for name in HASHES + ["sha1", "md5"]:
             message = some(1000)

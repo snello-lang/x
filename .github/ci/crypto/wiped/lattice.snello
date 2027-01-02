@@ -1,0 +1,355 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// What is looked for of keys of ML-KEM and ML-DSA. It is worked out here
+// apart from x/crypto, as FIPS 203 and FIPS 204 have it, so that the check
+// does not lean on what it checks. The sets of parameters are ML-KEM-768 and
+// ML-DSA-65.
+package main
+
+import (
+	"crypto/secret"
+
+	"x/crypto/mldsa"
+	"x/crypto/mlkem"
+	"x/crypto/sha3"
+)
+
+// degree is how many coefficients a polynomial has.
+const degree = 256
+
+// firstNumbers is how many coefficients are looked for of each polynomial.
+const firstNumbers = 32
+
+// kemPrime, kemRoot and kemRank are ML-KEM-768's q, ζ and k.
+const kemPrime = 3329
+const kemRoot = 17
+const kemRank = 3
+
+// signingPrime and signingRoot are ML-DSA's q and ζ, and signingInverse is
+// what times q is 1 modulo 2^32.
+const signingPrime = 8380417
+const signingRoot = 1753
+const signingInverse i32 = 58728449
+
+// signingRows and signingColumns are ML-DSA-65's k and l, secretLimit its η,
+// challengeWeight its τ, challengeBytes those of its challenge, and
+// answerBits and answerTop those of a coefficient of the answer, and its γ1.
+const signingRows = 6
+const signingColumns = 5
+const secretLimit i32 = 4
+const challengeWeight = 49
+const challengeBytes = 48
+const answerBits = 20
+const answerTop i32 = 524288
+
+// shakeBlock is the bytes of a block of SHAKE256, and noiseBytes are more of
+// them than a small polynomial needs.
+const shakeBlock = 136
+const noiseBytes = 4 * shakeBlock
+
+// useMLKEM makes a key of ML-KEM of the seed that is the key twice, and
+// returns what is looked for. Only then does it read the key again and open
+// what was sealed to it.
+func useMLKEM(key ref []byte) []pattern {
+	made := readMLKEM(key)
+	ciphertext, shared := made.Public().Encapsulate().Expect("a secret")
+	patterns := mlkemPatterns(key)
+	addParts(mut patterns, "what ML-KEM's sides share", shared.Expose())
+	readMLKEM(key).Decapsulate(ref ciphertext).Expect("a secret")
+	return patterns
+}
+
+// readMLKEM returns the key of ML-KEM whose seed is the key twice.
+func readMLKEM(key ref []byte) mlkem.PrivateKey<mlkem.MLKEM768> {
+	seed := secret.New<byte, 64>()
+	(mut seed.ExposeMut()[:keyBytes]).Copy(key)
+	(mut seed.ExposeMut()[keyBytes:]).Copy(key)
+	return mlkem.ReadPrivateKey<mlkem.MLKEM768>(ref seed.Expose()[:]).Expect("a key")
+}
+
+// mlkemPatterns returns what is looked for of a key of ML-KEM: the seed of
+// its secrets, and each of them, FIPS 203 algorithm 13.
+func mlkemPatterns(key ref []byte) []pattern {
+	var input [keyBytes + 1]byte
+	(mut input[:]).Copy(key)
+	input[keyBytes] = byte(kemRank)
+	seeds := sha3.Sum512(ref input[:])
+	patterns := heldMLKEM(key)
+	addParts(mut patterns, "the seed of ML-KEM's secrets", seeds[keyBytes:])
+	for number := 0; number < kemRank; number++ {
+		numbers := kemSecret(seeds[keyBytes:], number)
+		addNumbers(mut patterns, "ML-KEM's secret", ref numbers, 2)
+		addWords(mut patterns, "ML-KEM's secret transformed, in words", ref kemTransformed(ref numbers), 2)
+	}
+
+	return patterns
+}
+
+// heldMLKEM returns what a key of ML-KEM holds of its secrets: each
+// transformed, in 12 bits a coefficient.
+func heldMLKEM(key ref []byte) []pattern {
+	var input [keyBytes + 1]byte
+	(mut input[:]).Copy(key)
+	input[keyBytes] = byte(kemRank)
+	seeds := sha3.Sum512(ref input[:])
+	patterns := []pattern{}
+	for number := 0; number < kemRank; number++ {
+		numbers := kemTransformed(ref kemSecret(seeds[keyBytes:], number))
+		var packed [firstNumbers * 3 / 2]byte
+		for i := 0; i < firstNumbers/2; i++ {
+			packed[3*i] = byte(numbers[2*i])
+			packed[3*i+1] = byte(numbers[2*i]>>8 | numbers[2*i+1]<<4)
+			packed[3*i+2] = byte(numbers[2*i+1] >> 4)
+		}
+
+		addParts(mut patterns, "ML-KEM's secret transformed", ref packed[:])
+	}
+
+	return patterns
+}
+
+// kemSecret returns a secret polynomial: each coefficient is two bits less
+// two others, FIPS 203 algorithm 8.
+func kemSecret(seed ref []byte, number int) [degree]i32 {
+	noise := drawn(seed, number, 1)
+	var numbers [degree]i32
+	for i := 0; i < degree; i++ {
+		half := i32(noise[i/2]>>byte(4*(i%2))) & 15
+		numbers[i] = half&1 + half>>1&1 - half>>2&1 - half>>3
+	}
+
+	return numbers
+}
+
+// kemTransformed returns a polynomial transformed, as the standard defines
+// it, FIPS 203 section 4.3: its even and its odd coefficients as two
+// polynomials, at the odd powers of the root.
+func kemTransformed(numbers ref [degree]i32) [degree]i32 {
+	var result [degree]i32
+	for i := 0; i < degree/2; i++ {
+		point := power(kemRoot, 2*reversed(i, 7)+1, kemPrime)
+		var even, odd = 0, 0
+		for j := degree - 2; j >= 0; j -= 2 {
+			even = (even*point + int(numbers[j]) + kemPrime) % kemPrime
+			odd = (odd*point + int(numbers[j+1]) + kemPrime) % kemPrime
+		}
+
+		result[2*i], result[2*i+1] = i32(even), i32(odd)
+	}
+
+	return result
+}
+
+// useMLDSA makes a key of ML-DSA of the key as its seed and signs with it, and
+// returns what is looked for. Only then does it do so again, so that working
+// out what is looked for does not write over what that leaves.
+func useMLDSA(key ref []byte) []pattern {
+	message := make([]byte, 100)
+	signature := readMLDSA(key).Sign(ref message).Expect("a signature")
+	patterns := mldsaPatterns(key)
+	patterns.Extend(maskPatterns(key, ref signature))
+	readMLDSA(key).Sign(ref message).Expect("a signature")
+	return patterns
+}
+
+// readMLDSA returns the key of ML-DSA whose seed is the key.
+func readMLDSA(key ref []byte) mldsa.PrivateKey<mldsa.MLDSA65> {
+	return mldsa.ReadPrivateKey<mldsa.MLDSA65>(key).Expect("a key")
+}
+
+// mldsaPatterns returns what is looked for of a key of ML-DSA: the seed of
+// its secrets, what it holds, and each of the secrets as it is drawn.
+func mldsaPatterns(key ref []byte) []pattern {
+	seeds := signingSeeds(key)
+	patterns := heldMLDSA(key)
+	addParts(mut patterns, "the seed of ML-DSA's secrets", seeds[keyBytes:3*keyBytes])
+	for number := 0; number < signingColumns+signingRows; number++ {
+		addNumbers(mut patterns, "ML-DSA's secret", ref signingSecret(seeds[keyBytes:3*keyBytes], number), 4)
+	}
+
+	return patterns
+}
+
+// heldMLDSA returns what a key of ML-DSA holds: the seed of signing, and its
+// secrets transformed.
+func heldMLDSA(key ref []byte) []pattern {
+	seeds := signingSeeds(key)
+	patterns := []pattern{}
+	addParts(mut patterns, "ML-DSA's seed of signing", seeds[3*keyBytes:])
+	for number := 0; number < signingColumns+signingRows; number++ {
+		var numbers = signingSecret(seeds[keyBytes:3*keyBytes], number)
+		transformSigning(mut numbers)
+		addWords(mut patterns, "ML-DSA's secret transformed, in words", ref numbers, 4)
+	}
+
+	return patterns
+}
+
+// maskPatterns returns what is looked for of the masks of a signature, which
+// are as secret as the key: with the signature they give it away. They are
+// worked out as who has the key can, the answer less the challenge times the
+// secret.
+func maskPatterns(key ref []byte, signature ref []byte) []pattern {
+	seeds := signingSeeds(key)
+	challenge := challengeOf(signature[:challengeBytes])
+	patterns := []pattern{}
+	for column := 0; column < signingColumns; column++ {
+		numbers := signingSecret(seeds[keyBytes:3*keyBytes], column)
+		answer := signature[challengeBytes+degree/8*answerBits*column:]
+		var masks [degree]i32
+		for i := 0; i < degree; i++ {
+			at := answerBits * i
+			packed := i32(answer[at/8]) | i32(answer[at/8+1])<<8 | i32(answer[at/8+2])<<16
+			masks[i] = answerTop - packed>>i32(at%8)&(2*answerTop-1)
+			for j := 0; j < degree; j++ {
+				product := challenge[j] * numbers[(i-j+degree)%degree]
+				masks[i] -= if j <= i { product } else { -product } // x to the power 256 is -1
+			}
+		}
+
+		addWords(mut patterns, "ML-DSA's masks, in words", ref masks, 4)
+		var packed [firstNumbers / 2 * 5]byte
+		for i := 0; i < firstNumbers/2; i++ {
+			first, second := answerTop-masks[2*i], answerTop-masks[2*i+1]
+			packed[5*i], packed[5*i+1] = byte(first), byte(first>>8)
+			packed[5*i+2] = byte(first>>16 | second<<4)
+			packed[5*i+3], packed[5*i+4] = byte(second>>4), byte(second>>12)
+		}
+
+		addParts(mut patterns, "ML-DSA's masks", ref packed[:])
+	}
+
+	return patterns
+}
+
+// signingSeeds returns the seeds that a key's seed gives: of the matrix, 32
+// bytes, of the secrets, 64, and of signing, 32, FIPS 204 algorithm 6.
+func signingSeeds(key ref []byte) [4 * keyBytes]byte {
+	var input [keyBytes + 2]byte
+	(mut input[:]).Copy(key)
+	input[keyBytes], input[keyBytes+1] = byte(signingRows), byte(signingColumns)
+	var seeds [4 * keyBytes]byte
+	expand(ref input[:], mut seeds[:])
+	return seeds
+}
+
+// signingSecret returns a secret polynomial: a half of a byte is taken where
+// it is less than 9, FIPS 204 algorithm 31.
+func signingSecret(seed ref []byte, number int) [degree]i32 {
+	noise := drawn(seed, number, 2)
+	var numbers [degree]i32
+	var taken = 0
+	for i := 0; i < 2*noiseBytes && taken < degree; i++ {
+		half := i32(noise[i/2]>>byte(4*(i%2))) & 15
+		if half <= 2*secretLimit {
+			numbers[taken] = secretLimit - half
+			taken++
+		}
+	}
+
+	return numbers
+}
+
+// transformSigning transforms a polynomial as the reference implementation
+// of ML-DSA does, by Montgomery's reduction, so that the words are those
+// that a key has.
+func transformSigning(numbers mut [degree]i32) {
+	for blocks := 1; blocks < degree; blocks *= 2 {
+		length := degree / 2 / blocks
+		for block := 0; block < blocks; block++ {
+			whole := power(signingRoot, reversed(blocks+block, 8), signingPrime) * (1 << 32 % signingPrime) % signingPrime
+			root := i64(if whole > signingPrime/2 { whole - signingPrime } else { whole })
+			for i := 2 * length * block; i < 2*length*block+length; i++ {
+				product := i64(numbers[i+length]) * root
+				multiple := i32(product) * signingInverse
+				turned := i32((product - i64(multiple)*i64(signingPrime)) >> 32)
+				numbers[i+length] = numbers[i] - turned
+				numbers[i] += turned
+			}
+		}
+	}
+}
+
+// challengeOf returns the polynomial of a signature's challenge, FIPS 204
+// algorithm 29.
+func challengeOf(hash ref []byte) [degree]i32 {
+	var bytes [2 * shakeBlock]byte
+	expand(hash, mut bytes[:])
+	var numbers [degree]i32
+	var at = 8
+	for i := degree - challengeWeight; i < degree; i++ {
+		for int(bytes[at]) > i {
+			at++
+		}
+
+		sign := i + challengeWeight - degree
+		numbers[i] = numbers[int(bytes[at])]
+		numbers[int(bytes[at])] = 1 - 2*i32(bytes[sign/8]>>byte(sign%8)&1)
+		at++
+	}
+
+	return numbers
+}
+
+// drawn returns what a seed and a number of some bytes give, from which a
+// small polynomial is drawn.
+func drawn(seed ref []byte, number int, numberBytes int) [noiseBytes]byte {
+	var input [2*keyBytes + 2]byte
+	(mut input[:]).Copy(seed)
+	input[len(seed)] = byte(number)
+	var noise [noiseBytes]byte
+	expand(input[:len(seed)+numberBytes], mut noise[:])
+	return noise
+}
+
+// expand fills output with what SHAKE256 gives of input.
+func expand(input ref []byte, output mut []byte) {
+	shake := sha3.NewSHAKE256()
+	shake.Write(input).Ok()
+	shake.Output().Read(output).Ok()
+}
+
+// addNumbers adds the first coefficients of a polynomial, in words of size
+// bytes, as one pattern: they are small, so a few of them are there by
+// chance.
+func addNumbers(patterns mut []pattern, what ref string, numbers ref [degree]i32, size int) {
+	bytes := []byte{}
+	for i := 0; i < firstNumbers*size; i++ {
+		bytes.Push(byte(numbers[i/size]>>i32(8*(i%size))) ^ covered)
+	}
+
+	patterns.Push(pattern{what: what.Clone(), bytes: bytes})
+}
+
+// addWords adds the parts of the first coefficients of a polynomial, in words
+// of size bytes.
+func addWords(patterns mut []pattern, what ref string, numbers ref [degree]i32, size int) {
+	var bytes [4 * firstNumbers]byte
+	for i := 0; i < firstNumbers*size; i++ {
+		bytes[i] = byte(numbers[i/size] >> i32(8*(i%size)))
+	}
+
+	addParts(patterns, what, bytes[:firstNumbers*size])
+}
+
+// power returns base to a power modulo a prime.
+func power(base int, exponent int, prime int) int {
+	var result = 1
+	for i := 0; i < exponent; i++ {
+		result = result * base % prime
+	}
+
+	return result
+}
+
+// reversed returns the lowest bits of number in the opposite order.
+func reversed(number int, bits int) int {
+	var result = 0
+	for i := 0; i < bits; i++ {
+		result = 2*result + number>>i&1
+	}
+
+	return result
+}

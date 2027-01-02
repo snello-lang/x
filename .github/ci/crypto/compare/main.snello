@@ -26,6 +26,8 @@ import (
 	"x/crypto/hmac"
 	"x/crypto/keys"
 	"x/crypto/md5"
+	"x/crypto/mldsa"
+	"x/crypto/mlkem"
 	"x/crypto/pbkdf2"
 	"x/crypto/rsa"
 	"x/crypto/scrypt"
@@ -69,6 +71,11 @@ func answer(parts ref []ref string) string {
 		name == "p384" => curveAnswer<ecdh.P384, ecdsa.P384>(parts),
 		name == "p521" => curveAnswer<ecdh.P521, ecdsa.P521>(parts),
 		name == "ed25519" => signed(parts),
+		name == "mlkem768" => encapsulated<mlkem.MLKEM768>(parts),
+		name == "mlkem1024" => encapsulated<mlkem.MLKEM1024>(parts),
+		name == "mldsa44" => latticeSigned<mldsa.MLDSA44>(parts),
+		name == "mldsa65" => latticeSigned<mldsa.MLDSA65>(parts),
+		name == "mldsa87" => latticeSigned<mldsa.MLDSA87>(parts),
 		name == "sha1" => {
 			sum := sha1.Sum(ref bytesOf(parts[2]))
 			hexOf(ref sum[:])
@@ -253,6 +260,38 @@ func signed(parts ref []ref string) string {
 
 	signature := key.Sign(ref bytesOf(parts[3]))
 	return hexOf(ref signature[:])
+}
+
+// encapsulated answers a question about ML-KEM: a public key, what a
+// ciphertext opens to, or a new ciphertext with its secret after it.
+func encapsulated<P: mlkem.Parameters>(parts ref []ref string) string {
+	if parts[0] == "seal" {
+		ciphertext, shared := mlkem.ReadPublicKey<P>(ref bytesOf(parts[2])).Expect("a public key").Encapsulate().Expect("a secret")
+		return hexOf(ref ciphertext) + hexOf(shared.Expose())
+	}
+
+	key := mlkem.ReadPrivateKey<P>(ref bytesOf(parts[2])).Expect("a private key")
+	if parts[0] == "public" {
+		return hexOf(key.Public().Bytes())
+	}
+
+	return hexOf(key.Decapsulate(ref bytesOf(parts[3])).Expect("a secret").Expose())
+}
+
+// latticeSigned answers a question about ML-DSA: a public key, a signature,
+// or whether one is right. The context comes after the message.
+func latticeSigned<P: mldsa.Parameters>(parts ref []ref string) string {
+	if parts[0] == "verify" {
+		key := mldsa.ReadPublicKey<P>(ref bytesOf(parts[2])).Expect("a public key")
+		return fmt.Sprint(key.VerifyWithContext(ref bytesOf(parts[3]), ref bytesOf(parts[4]), ref bytesOf(parts[5])))
+	}
+
+	key := mldsa.ReadPrivateKey<P>(ref bytesOf(parts[2])).Expect("a private key")
+	if parts[0] == "public" {
+		return hexOf(key.Public().Bytes())
+	}
+
+	return hexOf(ref key.SignWithContext(ref bytesOf(parts[3]), ref bytesOf(parts[4])).Expect("a signature"))
 }
 
 // bytesOf returns the bytes text writes.

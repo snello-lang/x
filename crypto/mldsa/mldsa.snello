@@ -1,0 +1,572 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package mldsa signs messages and verifies signatures with ML-DSA, the
+// signatures of FIPS 204. No way is known by which a quantum computer would
+// forge one, as one would forge those of x/crypto/ed25519, x/crypto/ecdsa
+// and x/crypto/rsa.
+//
+//	key := mldsa.Generate<mldsa.MLDSA65>()?
+//	signature := key.Sign("pay 10 to Ada".Bytes())?
+//
+//	public := mldsa.ReadPublicKey<mldsa.MLDSA65>(ref received)?
+//	if !public.Verify("pay 10 to Ada".Bytes(), ref signature) {
+//		// not signed with the key, or changed
+//	}
+//
+// A signature proves that the holder of the key signed these bytes, and
+// nothing more. What the message is for and when it was signed belong in the
+// message, or it can be sent a second time, or used where another was meant.
+// A context says what for without changing the message: a signature made with
+// one verifies with that one alone.
+//
+//	signature := key.SignWithContext(ref invoice, "invoice 1".Bytes())?
+//	public.VerifyWithContext(ref invoice, "invoice 1".Bytes(), ref signature)
+//
+// A forged signature is of use only once there is a quantum computer, so
+// what is verified today and not kept needs no ML-DSA yet: x/crypto/ed25519
+// is as safe today, with a signature of 64 bytes. Use ML-DSA for what has to
+// be trusted for many years or cannot be changed later, as a key that is
+// built into a device and checks its updates. It is young, and where both
+// are to hold, a message is signed with both, and is right when both
+// signatures are.
+//
+// MLDSA65 is the set of parameters to choose where nothing names another.
+// MLDSA44 is smaller and faster, and MLDSA87 is for what asks for the
+// highest of NIST's categories.
+//
+// Signing mixes in fresh randomness, the hedged form of the standard, so a
+// message has another signature each time. Where the generator is weak the
+// signature is as safe as one made without.
+//
+// No branch and no address depends on a private key, but for two things that
+// tell nothing of it. Making or reading a key throws away those of the random
+// numbers it draws that are out of range, and which those were can be told,
+// but not what the others are. And signing takes several tries: how many, and
+// what each was thrown away for, can be told, but each is with randomness of
+// its own and is as likely to fail with any key. Private keys are
+// wiped as they are dropped; what signing leaves on the stack is wiped by
+// calling Sign in crypto/secret's Do. What is not claimed is anything
+// against someone who measures the machine itself, its power or its
+// radiation, or makes it fail. Messages that are hashed already, HashML-DSA,
+// are not here.
+//
+// # How it works
+//
+// The security rests on two problems over lattices, module learning with
+// errors, by which the key is not found, and module short integer solution,
+// by which no signature is made without it. The public key is a matrix A of
+// polynomials, as the seed it is drawn from, and t = A·s1 + s2, where the
+// coefficients of s1 and s2 are small. t is given without its lowest 13
+// bits.
+//
+// A signature is a proof of knowing s1. The signer draws masks y and hashes
+// the high part of A·y with the message to a challenge c, a polynomial of few
+// coefficients that are 1 or -1. The answer is z = y + c·s1. Who verifies
+// computes A·z - c·t, which is A·y - c·s2 and so has the same high part, but
+// for the bits of t left out, which the hints in the signature make up for.
+// Its hash has to be c again.
+//
+// The answer would tell of s1 where it is larger than the masks alone can
+// make it, and so would the low part of A·y - c·s2 of s2. Such a try is
+// thrown away, and another made with other masks: 4.36 of them are needed
+// on average in MLDSA44, 5.14 in MLDSA65 and 3.91 in MLDSA87.
+//
+// The polynomials have 256 coefficients modulo 8380417, which has a 512th
+// root of unity, so they are multiplied by the number-theoretic transform,
+// and the products are reduced by Montgomery's method.
+//
+// The files follow that: polynomial.snello is the arithmetic, rounding.snello
+// the parts that numbers are split in and the hints, sampling.snello what is
+// drawn from a seed, encoding.snello the bytes of a polynomial,
+// scheme.snello the keys, signing and verifying, and this one what a program
+// calls.
+//
+// # References
+//
+//   - NIST, FIPS 204, Module-Lattice-Based Digital Signature Standard, whose
+//     algorithms the comments name.
+//   - L. Ducas and others, CRYSTALS-Dilithium: a lattice-based digital
+//     signature scheme, 2018, and its specification and reference
+//     implementation of 2021, which ML-DSA was made of.
+//   - V. Lyubashevsky, Fiat-Shamir with aborts: applications to lattice and
+//     factoring-based signatures, 2009, for the tries that are thrown away.
+//   - P. Montgomery, Modular multiplication without trial division, 1985.
+package mldsa
+
+import (
+	"crypto/rand"
+	"crypto/secret"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"io"
+
+	"crypto/sha3"
+)
+
+// PrivateKeySize is the bytes of a private key, of each set of parameters:
+// the seed that FIPS 204 makes the rest from.
+const PrivateKeySize = 32
+
+// MostContextSize is the bytes of the longest context.
+const MostContextSize = 255
+
+// mostPublicBytes is the bytes of the longest public key, MLDSA87's.
+const mostPublicBytes = 2592
+
+// mostHashBytes is the bytes of the longest hash of a commitment.
+const mostHashBytes = 64
+
+// publicHashBytes is the bytes of the hash of a public key, the standard's
+// tr, and representativeBytes those of what is signed in a message's place.
+const publicHashBytes = 64
+const representativeBytes = 64
+
+// randomBytes is the bytes that signing takes from the generator.
+const randomBytes = 32
+
+// heldBytes is the bytes that a PrivateKey holds in its box: its seed, and
+// the seed of signing after it.
+const heldBytes = PrivateKeySize + signingSeedBytes
+
+// privateName is the text a PrivateKey prints as, whatever it holds.
+const privateName = "mldsa.PrivateKey"
+
+// noContext is the context of Sign and Verify.
+var noContext = [0]byte{}
+
+// An Error says why a key was not made, or a message not signed.
+//
+//	if e := mldsa.ReadPublicKey<mldsa.MLDSA65>("short".Bytes()).Err() {
+//		fmt.Println(e) // mldsa: the key is not as long as the parameters'
+//	}
+enum Error impl Error, Clone {
+	// KeyLength says that the bytes are not as many as a key has.
+	KeyLength
+	// ContextLength says that the context is longer than 255 bytes.
+	ContextLength
+	// Random says that the system's generator failed, and holds its error.
+	Random(cause io.Error)
+}
+
+// Error returns the message, which begins with the package's name.
+//
+//	fmt.Println(mldsa.ContextLength.Error()) // mldsa: the context is longer than 255 bytes
+func (e ref Error) Error() string {
+	return match *e {
+		KeyLength => "mldsa: the key is not as long as the parameters'".Clone(),
+		ContextLength => "mldsa: the context is longer than 255 bytes".Clone(),
+		Random(cause) => "mldsa: " + cause.Error(),
+	}
+}
+
+// Parameters are a set of FIPS 204's parameters: MLDSA44, MLDSA65 or
+// MLDSA87. They are a type argument of every key, so a key of one set is not
+// accepted where another's is expected. A program does not implement it.
+//
+//	key := mldsa.Generate<mldsa.MLDSA65>()? // a PrivateKey<mldsa.MLDSA65>
+trait Parameters: Send {
+	// PublicKeySize returns the bytes of a public key.
+	func PublicKeySize() int
+
+	// SignatureSize returns the bytes of a signature.
+	func SignatureSize() int
+
+	// rows returns the standard's k, the rows of the matrix.
+	func rows() int
+
+	// columns returns its l, the columns of the matrix.
+	func columns() int
+
+	// secretLimit returns η, how far from 0 the secrets' coefficients are.
+	func secretLimit() i32
+
+	// weight returns τ, how many coefficients of a challenge are not 0.
+	func weight() int
+
+	// answerBits returns the bits of each coefficient of an answer, one more
+	// than those of γ1 - 1.
+	func answerBits() int
+
+	// steps returns (q-1)/2γ2, how many steps the high part of a commitment
+	// has.
+	func steps() i32
+
+	// hashSize returns λ/4, the bytes of the hash of a commitment.
+	func hashSize() int
+
+	// mostHints returns ω, how many hints a signature has at most.
+	func mostHints() int
+}
+
+// MLDSA44 is ML-DSA-44: a public key of 1,312 bytes and a signature of 2,420,
+// and a strength in NIST's category 2, that of a collision of SHA-256.
+struct MLDSA44 impl Parameters {}
+
+// PublicKeySize returns the bytes of a public key, 1,312.
+func MLDSA44.PublicKeySize() int {
+	return 1312
+}
+
+// SignatureSize returns the bytes of a signature, 2,420.
+func MLDSA44.SignatureSize() int {
+	return 2420
+}
+
+// rows is Parameters' method.
+func MLDSA44.rows() int {
+	return 4
+}
+
+// columns is Parameters' method.
+func MLDSA44.columns() int {
+	return 4
+}
+
+// secretLimit is Parameters' method.
+func MLDSA44.secretLimit() i32 {
+	return 2
+}
+
+// weight is Parameters' method.
+func MLDSA44.weight() int {
+	return 39
+}
+
+// answerBits is Parameters' method.
+func MLDSA44.answerBits() int {
+	return 18
+}
+
+// steps is Parameters' method.
+func MLDSA44.steps() i32 {
+	return coarseSteps
+}
+
+// hashSize is Parameters' method.
+func MLDSA44.hashSize() int {
+	return 32
+}
+
+// mostHints is Parameters' method.
+func MLDSA44.mostHints() int {
+	return 80
+}
+
+// MLDSA65 is ML-DSA-65: a public key of 1,952 bytes and a signature of 3,309,
+// and a strength in NIST's category 3, that of AES-192.
+struct MLDSA65 impl Parameters {}
+
+// PublicKeySize returns the bytes of a public key, 1,952.
+func MLDSA65.PublicKeySize() int {
+	return 1952
+}
+
+// SignatureSize returns the bytes of a signature, 3,309.
+func MLDSA65.SignatureSize() int {
+	return 3309
+}
+
+// rows is Parameters' method.
+func MLDSA65.rows() int {
+	return 6
+}
+
+// columns is Parameters' method.
+func MLDSA65.columns() int {
+	return 5
+}
+
+// secretLimit is Parameters' method.
+func MLDSA65.secretLimit() i32 {
+	return 4
+}
+
+// weight is Parameters' method.
+func MLDSA65.weight() int {
+	return 49
+}
+
+// answerBits is Parameters' method.
+func MLDSA65.answerBits() int {
+	return 20
+}
+
+// steps is Parameters' method.
+func MLDSA65.steps() i32 {
+	return fineSteps
+}
+
+// hashSize is Parameters' method.
+func MLDSA65.hashSize() int {
+	return 48
+}
+
+// mostHints is Parameters' method.
+func MLDSA65.mostHints() int {
+	return 55
+}
+
+// MLDSA87 is ML-DSA-87: a public key of 2,592 bytes and a signature of 4,627,
+// and a strength in NIST's category 5, that of AES-256.
+struct MLDSA87 impl Parameters {}
+
+// PublicKeySize returns the bytes of a public key, 2,592.
+func MLDSA87.PublicKeySize() int {
+	return 2592
+}
+
+// SignatureSize returns the bytes of a signature, 4,627.
+func MLDSA87.SignatureSize() int {
+	return 4627
+}
+
+// rows is Parameters' method.
+func MLDSA87.rows() int {
+	return 8
+}
+
+// columns is Parameters' method.
+func MLDSA87.columns() int {
+	return 7
+}
+
+// secretLimit is Parameters' method.
+func MLDSA87.secretLimit() i32 {
+	return 2
+}
+
+// weight is Parameters' method.
+func MLDSA87.weight() int {
+	return 60
+}
+
+// answerBits is Parameters' method.
+func MLDSA87.answerBits() int {
+	return 20
+}
+
+// steps is Parameters' method.
+func MLDSA87.steps() i32 {
+	return fineSteps
+}
+
+// hashSize is Parameters' method.
+func MLDSA87.hashSize() int {
+	return 64
+}
+
+// mostHints is Parameters' method.
+func MLDSA87.mostHints() int {
+	return 75
+}
+
+// A PrivateKey signs messages. It has no Clone and no ==, prints as its
+// type's name, and is wiped as it is dropped.
+//
+//	key := mldsa.Generate<mldsa.MLDSA65>()?
+//	fmt.Println(key) // mldsa.PrivateKey (never the bytes)
+struct PrivateKey<P: Parameters> impl fmt.Formatter {
+	held     secret.Box<byte, heldBytes> // the seed, and the seed of signing it gives
+	expanded expandedKey
+	public   PublicKey<P>
+}
+
+// Public lends the public key, which verifies what this key signs.
+//
+//	publish(key.Public().Bytes())
+func (k ref PrivateKey<P>) Public() ref PublicKey<P> {
+	return ref k.public
+}
+
+// Sign returns a signature of message, ML-DSA.Sign, FIPS 204 algorithm 2,
+// without a context; or Random when the system's generator failed.
+//
+//	signature := key.Sign("pay 10 to Ada".Bytes())?
+func (k ref PrivateKey<P>) Sign(message ref []byte) Result<[]byte, Error> {
+	return k.SignWithContext(message, ref noContext[:])
+}
+
+// SignWithContext returns a signature of message that verifies with the same
+// context alone, which is any bytes, up to 255 of them; or ContextLength, or
+// Random when the system's generator failed.
+//
+//	signature := key.SignWithContext(ref invoice, "invoice 1".Bytes())?
+func (k ref PrivateKey<P>) SignWithContext(message ref []byte, context ref []byte) Result<[]byte, Error> {
+	if len(context) > MostContextSize {
+		return Err(ContextLength)
+	}
+
+	var random [randomBytes]byte
+	rand.Read(mut random[:])?
+	return Ok(k.sign(ref representativeOf(ref k.public.hash[:], message, context), ref random))
+}
+
+// Expose lends the key's 32 bytes, the seed it is made from, to be stored
+// where only the program can read them. ReadPrivateKey reads them back.
+//
+//	again := mldsa.ReadPrivateKey<mldsa.MLDSA65>(key.Expose())?
+//	fmt.Println(again.Public() == key.Public()) // true
+func (k ref PrivateKey<P>) Expose() ref []byte {
+	return k.held.Expose()[:PrivateKeySize]
+}
+
+// ExpandsTo returns whether long is this key in the longer form that FIPS 204
+// gives a private key, which some files have beside the seed: the seeds, the
+// public key's hash, the secrets, and what the public key leaves out.
+//
+//	if !key.ExpandsTo(ref long) {
+//		// the two are not one key
+//	}
+func (k ref PrivateKey<P>) ExpandsTo(long ref []byte) bool {
+	signing := matrixSeedBytes + signingSeedBytes
+	polynomials := signing + publicHashBytes
+	if len(long) != polynomials+longBytes<P>() {
+		return false
+	}
+
+	isPublic := long[:matrixSeedBytes].Equal(k.public.bytes[:matrixSeedBytes]) && long[signing:polynomials].Equal(ref k.public.hash[:])
+	same := subtle.EqualBytes(long[matrixSeedBytes:signing], k.held.Expose()[PrivateKeySize:])
+	return same.And(k.expanded.expandsTo<P>(long[polynomials:])).Declassify() && isPublic
+}
+
+// Format writes the type's name, for every verb, so that a key is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", key) // mldsa.PrivateKey
+func (k ref PrivateKey<P>) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(privateName)
+}
+
+// sign returns the signature of a message's representative that random
+// gives. The standard's form without randomness is that of zeros.
+func (k ref PrivateKey<P>) sign(representative ref [representativeBytes]byte, random ref [randomBytes]byte) []byte {
+	signature := make([]byte, P.SignatureSize())
+	k.expanded.sign<P>(k.held.Expose()[PrivateKeySize:], ref random[:], ref representative[:], mut signature)
+	return signature
+}
+
+// A PublicKey verifies what its private key signed. It may be sent to
+// anyone, is compared with ==, and prints as its bytes in hexadecimal.
+//
+//	public := mldsa.ReadPublicKey<mldsa.MLDSA65>(ref received)?
+//	fmt.Println(public.Verify(ref message, ref signature))
+struct PublicKey<P: Parameters> impl Clone, Eq, fmt.Stringer {
+	bytes [mostPublicBytes]byte
+	hash  [publicHashBytes]byte // of the bytes, which every signature is of
+}
+
+// Verify returns whether signature is one of message by this key, without a
+// context, ML-DSA.Verify, FIPS 204 algorithm 3. How long it takes depends on
+// what it is given, none of which is secret.
+//
+//	signature := key.Sign("pay 10 to Ada".Bytes())?
+//	fmt.Println(key.Public().Verify("pay 90 to Ada".Bytes(), ref signature)) // false
+func (k ref PublicKey<P>) Verify(message ref []byte, signature ref []byte) bool {
+	return k.VerifyWithContext(message, ref noContext[:], signature)
+}
+
+// VerifyWithContext returns whether signature is one of message by this key
+// with the same context. None is with a context longer than 255 bytes.
+//
+//	public.VerifyWithContext(ref invoice, "invoice 1".Bytes(), ref signature)
+func (k ref PublicKey<P>) VerifyWithContext(message ref []byte, context ref []byte, signature ref []byte) bool {
+	return len(context) <= MostContextSize && k.verify(ref representativeOf(ref k.hash[:], message, context), signature)
+}
+
+// Bytes lends the key's bytes, in the encoding of FIPS 204.
+//
+//	fmt.Println(len(key.Public().Bytes())) // 1952
+func (k ref PublicKey<P>) Bytes() ref []byte {
+	return k.bytes[:P.PublicKeySize()]
+}
+
+// Clone returns a copy of the key.
+//
+//	kept := public.Clone()
+func (k ref PublicKey<P>) Clone() PublicKey<P> {
+	return PublicKey<P>{bytes: k.bytes, hash: k.hash}
+}
+
+// Eq returns whether both keys have the same bytes. It is what == calls.
+//
+//	fmt.Println(key.Public() == key.Public()) // true
+func (k ref PublicKey<P>) Eq(other ref PublicKey<P>) bool {
+	return k.Bytes().Equal(other.Bytes())
+}
+
+// String returns the key's bytes in hexadecimal, which is how a key is
+// printed.
+//
+//	fmt.Println(len(key.Public().String())) // 3904
+func (k ref PublicKey<P>) String() string {
+	return hex.EncodeToString(k.Bytes())
+}
+
+// verify returns whether signature is one of a message's representative.
+func (k ref PublicKey<P>) verify(representative ref [representativeBytes]byte, signature ref []byte) bool {
+	return len(signature) == P.SignatureSize() && verify<P>(k.Bytes(), ref representative[:], signature)
+}
+
+// Generate returns a new private key, ML-DSA.KeyGen, FIPS 204 algorithm 1,
+// from the system's secure generator, or Random when that failed.
+//
+//	key := mldsa.Generate<mldsa.MLDSA65>()?
+func Generate<P: Parameters>() Result<PrivateKey<P>, Error> {
+	held := secret.New<byte, heldBytes>()
+	rand.Read(mut held.ExposeMut()[:PrivateKeySize])?
+	return Ok(newPrivateKey<P>(held))
+}
+
+// ReadPrivateKey returns the private key that bytes hold, the 32 that Expose
+// lent, or KeyLength. The longer form that FIPS 204 describes, which the seed
+// is not in, is not read: its parts may not belong together.
+//
+//	key := mldsa.ReadPrivateKey<mldsa.MLDSA65>(ref stored)?
+func ReadPrivateKey<P: Parameters>(bytes ref []byte) Result<PrivateKey<P>, Error> {
+	if len(bytes) != PrivateKeySize {
+		return Err(KeyLength)
+	}
+
+	held := secret.New<byte, heldBytes>()
+	(mut held.ExposeMut()[:]).Copy(bytes)
+	return Ok(newPrivateKey<P>(held))
+}
+
+// ReadPublicKey returns the public key that bytes hold, as its holder gave
+// them, or KeyLength. Every bytes of that length are a key.
+//
+//	public := mldsa.ReadPublicKey<mldsa.MLDSA65>(ref received)?
+func ReadPublicKey<P: Parameters>(bytes ref []byte) Result<PublicKey<P>, Error> {
+	if len(bytes) != P.PublicKeySize() {
+		return Err(KeyLength)
+	}
+
+	var key [mostPublicBytes]byte
+	(mut key[:]).Copy(bytes)
+	return Ok(newPublicKey<P>(ref key))
+}
+
+// newPrivateKey returns the private key whose seed a box holds, and fills
+// the rest of the box.
+func newPrivateKey<P: Parameters>(held secret.Box<byte, heldBytes>) PrivateKey<P> {
+	var seed [PrivateKeySize]byte
+	(mut seed[:]).Copy(held.Expose()[:PrivateKeySize])
+	var public [mostPublicBytes]byte
+	expanded := makeKey<P>(ref seed[:], mut held.ExposeMut()[PrivateKeySize:], mut public[:P.PublicKeySize()])
+	secret.Zeroize(mut seed[:])
+	return PrivateKey<P>{held: held, expanded: expanded, public: newPublicKey<P>(ref public)}
+}
+
+// newPublicKey returns the public key of bytes, as many as are P's, with
+// their hash.
+func newPublicKey<P: Parameters>(bytes ref [mostPublicBytes]byte) PublicKey<P> {
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(bytes[:P.PublicKeySize()])
+	output := shake.Output()
+	var hash [publicHashBytes]byte
+	_ = output.Read(mut hash[:])
+	return PublicKey<P>{bytes: *bytes, hash: hash}
+}

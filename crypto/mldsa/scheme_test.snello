@@ -1,0 +1,89 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import "expect"
+
+// A key's parts belong together: the public key, with the low part that the
+// key keeps, is the matrix times one secret plus the other, and both secrets
+// are small.
+func TestMakeKey() {
+	expectEquation<MLDSA44>()
+	expectEquation<MLDSA65>()
+	expectEquation<MLDSA87>()
+}
+
+// The same seeds give the same signature, which is verified for what it was
+// made of alone.
+func TestSignAgain() {
+	expectSigned<MLDSA44>()
+	expectSigned<MLDSA65>()
+	expectSigned<MLDSA87>()
+}
+
+// The context is part of what is signed, and is told from the message.
+func TestRepresentativeOf() {
+	hash := make([]byte, publicHashBytes)
+	first := representativeOf(ref hash, "bc".Bytes(), "a".Bytes())
+	second := representativeOf(ref hash, "c".Bytes(), "ab".Bytes())
+	third := representativeOf(ref hash, "abc".Bytes(), "".Bytes())
+	expect.False(first[:].Equal(ref second[:]) || second[:].Equal(ref third[:]) || first[:].Equal(ref third[:]))
+}
+
+// expectEquation checks the key that a seed gives.
+func expectEquation<P: Parameters>() {
+	var signingSeed [signingSeedBytes]byte
+	var publicKey = make([]byte, P.PublicKeySize())
+	key := makeKey<P>("a seed of thirty-two bytes, here".Bytes(), mut signingSeed[:], mut publicKey)
+	expect.Equal(len(key.polynomials), P.columns()+2*P.rows()+P.rows()*P.columns())
+	for row := 0; row < P.rows(); row++ {
+		var sum = productSum{}
+		for column := 0; column < P.columns(); column++ {
+			sum.add(ref key.polynomials[matrixAt<P>(row, column)], ref key.polynomials[secretAt(column)])
+		}
+
+		var whole = sum.reduced()
+		whole.untransform()
+		whole.add(ref restored(ref key.polynomials[errorAt<P>(row)]))
+		var public = decode<publicBits>(publicKey[matrixSeedBytes+publicPartBytes*row:])
+		public.raise()
+		low := restored(ref key.polynomials[lowAt<P>(row)])
+		expect.False(low.reaches(1<<12 + 1).Declassify())
+		public.add(ref low)
+		whole.canonical()
+		public.canonical()
+		expect.EqualSlice(ref whole.numbers[:], ref public.numbers[:])
+	}
+
+	for place := 0; place < P.columns()+P.rows(); place++ {
+		secrets := restored(ref key.polynomials[place])
+		expect.True(secrets.reaches(P.secretLimit()).Declassify())
+		expect.False(secrets.reaches(P.secretLimit() + 1).Declassify())
+	}
+}
+
+// expectSigned signs twice, and changes what the signature is verified with.
+func expectSigned<P: Parameters>() {
+	var signingSeed [signingSeedBytes]byte
+	var publicKey = make([]byte, P.PublicKeySize())
+	key := makeKey<P>("a seed of thirty-two bytes, here".Bytes(), mut signingSeed[:], mut publicKey)
+	representative := make([]byte, representativeBytes)
+	random := make([]byte, randomBytes)
+	var signature, again = make([]byte, P.SignatureSize()), make([]byte, P.SignatureSize())
+	key.sign<P>(ref signingSeed[:], ref random, ref representative, mut signature)
+	key.sign<P>(ref signingSeed[:], ref random, ref representative, mut again)
+	expect.EqualSlice(ref again, ref signature)
+	expect.True(verify<P>(ref publicKey, ref representative, ref signature))
+
+	other := representative.Clone()
+	other[63] ^= 1
+	expect.False(verify<P>(ref publicKey, ref other, ref signature))
+	random[0] = 1
+	key.sign<P>(ref signingSeed[:], ref random, ref representative, mut again)
+	expect.False(again.Equal(ref signature))
+	expect.True(verify<P>(ref publicKey, ref representative, ref again))
+	publicKey[0] ^= 1
+	expect.False(verify<P>(ref publicKey, ref representative, ref signature))
+}

@@ -17,6 +17,8 @@ import (
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/md5"
+	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/rsa"
@@ -351,6 +353,96 @@ func BenchmarkRSA4096Generate(b *testing.B) {
 	generateRSA(b, 4096)
 }
 
+func BenchmarkMLKEM768Generate(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := mlkem.GenerateKey768()
+		_ = key.EncapsulationKey()
+	}
+}
+
+func BenchmarkMLKEM768Encapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey768()
+	bytes := key.EncapsulationKey().Bytes()
+	b.ReportAllocs()
+	for b.Loop() {
+		public, _ := mlkem.NewEncapsulationKey768(bytes)
+		_, _ = public.Encapsulate()
+	}
+}
+
+func BenchmarkMLKEM768Decapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey768()
+	_, ciphertext := key.EncapsulationKey().Encapsulate()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = key.Decapsulate(ciphertext)
+	}
+}
+
+func BenchmarkMLKEM1024Generate(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := mlkem.GenerateKey1024()
+		_ = key.EncapsulationKey()
+	}
+}
+
+func BenchmarkMLKEM1024Encapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey1024()
+	bytes := key.EncapsulationKey().Bytes()
+	b.ReportAllocs()
+	for b.Loop() {
+		public, _ := mlkem.NewEncapsulationKey1024(bytes)
+		_, _ = public.Encapsulate()
+	}
+}
+
+func BenchmarkMLKEM1024Decapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey1024()
+	_, ciphertext := key.EncapsulationKey().Encapsulate()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = key.Decapsulate(ciphertext)
+	}
+}
+
+func BenchmarkMLDSA44Generate(b *testing.B) {
+	generateMLDSA(b, mldsa.MLDSA44())
+}
+
+func BenchmarkMLDSA44Sign(b *testing.B) {
+	signMLDSA(b, mldsa.MLDSA44())
+}
+
+func BenchmarkMLDSA44Verify(b *testing.B) {
+	verifyMLDSA(b, mldsa.MLDSA44())
+}
+
+func BenchmarkMLDSA65Generate(b *testing.B) {
+	generateMLDSA(b, mldsa.MLDSA65())
+}
+
+func BenchmarkMLDSA65Sign(b *testing.B) {
+	signMLDSA(b, mldsa.MLDSA65())
+}
+
+func BenchmarkMLDSA65Verify(b *testing.B) {
+	verifyMLDSA(b, mldsa.MLDSA65())
+}
+
+func BenchmarkMLDSA87Generate(b *testing.B) {
+	generateMLDSA(b, mldsa.MLDSA87())
+}
+
+func BenchmarkMLDSA87Sign(b *testing.B) {
+	signMLDSA(b, mldsa.MLDSA87())
+}
+
+func BenchmarkMLDSA87Verify(b *testing.B) {
+	verifyMLDSA(b, mldsa.MLDSA87())
+}
+
 func BenchmarkKeysReadRSA(b *testing.B) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	readKey(b, key)
@@ -363,6 +455,11 @@ func BenchmarkKeysReadP256(b *testing.B) {
 
 func BenchmarkKeysReadEd25519(b *testing.B) {
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	readKey(b, key)
+}
+
+func BenchmarkKeysReadMLDSA65(b *testing.B) {
+	key, _ := mldsa.GenerateKey(mldsa.MLDSA65())
 	readKey(b, key)
 }
 
@@ -497,6 +594,43 @@ func generateRSA(b *testing.B, bits int) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_, _ = rsa.GenerateKey(rand.Reader, bits)
+	}
+}
+
+// generateMLDSA measures making a key of ML-DSA and its public key.
+func generateMLDSA(b *testing.B, parameters mldsa.Parameters) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := mldsa.GenerateKey(parameters)
+		_ = key.PublicKey()
+	}
+}
+
+// signMLDSA measures a signature of a short message. Each takes as many
+// tries as it happens to, so the row is the mean of those of many messages.
+func signMLDSA(b *testing.B, parameters mldsa.Parameters) {
+	key, _ := mldsa.GenerateKey(parameters)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		signature, _ := key.Sign(rand.Reader, message, nil)
+		message[0] = signature[8]
+	}
+}
+
+// verifyMLDSA measures the check of one, with a public key that was just
+// received, and so is read.
+func verifyMLDSA(b *testing.B, parameters mldsa.Parameters) {
+	key, _ := mldsa.GenerateKey(parameters)
+	message := make([]byte, short)
+	signature, _ := key.Sign(rand.Reader, message, nil)
+	bytes := key.PublicKey().Bytes()
+	b.ReportAllocs()
+	for b.Loop() {
+		public, _ := mldsa.NewPublicKey(parameters, bytes)
+		if mldsa.Verify(public, message, signature, nil) != nil {
+			b.Fatal("refused")
+		}
 	}
 }
 

@@ -1,0 +1,69 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import (
+	"expect"
+
+	"crypto/sha3"
+)
+
+// seedsTried is how many seeds each way of drawing is tried with: some
+// uniform polynomials among as many need a second read.
+const seedsTried = 200
+
+// A uniform polynomial is the numbers below the prime, in order, among those
+// of 12 bits that SHAKE128 gives for the seed and the two places.
+func TestSampleUniform() {
+	var readTwice = 0
+	for number := 0; number < seedsTried; number++ {
+		seed := make([]byte, seedBytes)
+		seed[0] = byte(number)
+		message := seed.Clone()
+		message.Extend(ref []byte{3, 1})
+		bytes := sha3.SumSHAKE128(ref message, 4*uniformBlocks)
+		var want polynomial
+		var taken, at = 0, 0 // at counts half bytes
+		for taken < degree {
+			candidate := half(ref bytes, at) | half(ref bytes, at+1)<<4 | half(ref bytes, at+2)<<8
+			at += 3
+			if candidate < int(prime) {
+				want.numbers[taken] = i16(candidate)
+				taken++
+			}
+		}
+
+		if at > 2*uniformBlocks {
+			readTwice++
+		}
+
+		got := sampleUniform(ref seed, 3, 1)
+		expect.EqualSlice(ref got.numbers[:], ref want.numbers[:])
+	}
+
+	expect.True(readTwice > 0)
+}
+
+// A noise polynomial's coefficients are two bits less the two after them, of
+// what SHAKE256 gives for the seed and the number.
+func TestSampleNoise() {
+	for number := 0; number < seedsTried; number++ {
+		seed := make([]byte, seedBytes)
+		message := seed.Clone()
+		message.Push(byte(number))
+		bytes := sha3.SumSHAKE256(ref message, noiseBytes)
+		got := sampleNoise(ref seed, number)
+		for i := 0; i < degree; i++ {
+			four := half(ref bytes, i)
+			expect.Equal(int(got.numbers[i]), four&1+four>>1&1-four>>2&1-four>>3)
+		}
+	}
+}
+
+// half returns the four bits of bytes at a place counted in halves of a
+// byte, the lower of each first.
+func half(bytes ref []byte, at int) int {
+	return int(bytes[at/2]) >> (4 * (at % 2)) & 15
+}
