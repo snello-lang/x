@@ -1,0 +1,112 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import "expect"
+
+// The bits of each number follow those of the one before, and are read back.
+func TestEncode() {
+	expectEncoded<4>()
+	expectEncoded<6>()
+	expectEncoded<10>()
+	expectEncoded<18>()
+	expectEncoded<20>()
+}
+
+// The high part of a commitment has 6 bits or 4, by how many steps it has.
+func TestWriteSteps() {
+	for _, steps := range [2]i32{coarseSteps, fineSteps} {
+		var numbers polynomial
+		for i := 0; i < degree; i++ {
+			numbers.numbers[i] = i32(i) % steps
+		}
+
+		var bytes = make([]byte, stepBytes(steps))
+		numbers.writeSteps(steps, mut bytes)
+		again := if steps == coarseSteps { decode<coarseBits>(ref bytes) } else { decode<fineBits>(ref bytes) }
+		expect.EqualSlice(ref again.numbers[:], ref numbers.numbers[:])
+	}
+}
+
+// An answer is read as it was written, from its least number to its most.
+func TestWriteAnswer() {
+	for _, bits := range [2]int{narrowAnswerBits, wideAnswerBits} {
+		most := i32(1) << i32(bits-1)
+		var numbers polynomial
+		for i := 0; i < degree; i++ {
+			numbers.numbers[i] = match i % 4 {
+				0 => most,
+				1 => 1 - most,
+				2 => 0,
+				_ => i32(i) - 128,
+			}
+		}
+
+		original := numbers
+		var bytes = make([]byte, degree/8*bits)
+		numbers.writeAnswer(mut bytes, bits)
+		again := readAnswer(ref bytes, bits)
+		expect.EqualSlice(ref again.numbers[:], ref original.numbers[:])
+	}
+}
+
+// Hints are written as the standard's example of them is, and refused when
+// they are too many.
+func TestWriteHints() {
+	var bytes = make([]byte, 6)
+	var first, second polynomial
+	first.numbers[3], first.numbers[255] = 1, 1
+	second.numbers[0], second.numbers[7] = 1, 1
+	count := writeHints(0, ref first, 0, 4, mut bytes).Expect("room")
+	expect.Equal(count, 2)
+	expect.Equal(writeHints(1, ref second, count, 4, mut bytes).Expect("room"), 4)
+	expect.EqualSlice(ref bytes, ref []byte{3, 255, 0, 7, 2, 4})
+	expect.True(areHints(ref bytes, 2, 4))
+	second.numbers[8] = 1
+	expect.True(writeHints(1, ref second, count, 4, mut bytes).IsNone())
+}
+
+// Hints that were written in any other way are refused: each signature has
+// one form.
+func TestAreHints() {
+	for _, right := range [4][6]byte{
+		[6]byte{0, 0, 0, 0, 0, 0},
+		[6]byte{9, 0, 0, 0, 1, 1},
+		[6]byte{9, 0, 0, 0, 0, 1},
+		[6]byte{1, 2, 1, 3, 2, 4},
+	} {
+		expect.True(areHints(ref right[:], 2, 4))
+	}
+
+	for _, wrong := range [8][6]byte{
+		[6]byte{2, 1, 0, 0, 2, 2},   // out of order
+		[6]byte{1, 1, 0, 0, 2, 2},   // one twice
+		[6]byte{1, 2, 3, 3, 2, 4},   // one twice, in the second row
+		[6]byte{1, 2, 0, 0, 2, 1},   // the counts fall
+		[6]byte{1, 2, 3, 4, 2, 5},   // more than there may be
+		[6]byte{1, 2, 3, 4, 255, 4}, // more than there may be, in the first
+		[6]byte{1, 2, 0, 1, 1, 2},   // something after the last
+		[6]byte{0, 0, 1, 0, 0, 0},   // something where there are none
+	} {
+		expect.False(areHints(ref wrong[:], 2, 4))
+	}
+}
+
+// expectEncoded checks encode and decode for one number of bits.
+func expectEncoded<Bits: int>() {
+	var numbers polynomial
+	for i := 0; i < degree; i++ {
+		numbers.numbers[i] = i32((i*i*29717 + i*1013017 + 7) % (1 << Bits))
+	}
+
+	var bytes = make([]byte, degree/8*Bits)
+	numbers.encode<Bits>(mut bytes)
+	for i := 0; i < degree*Bits; i++ {
+		expect.Equal(int(bytes[i/8])>>(i%8)&1, int(numbers.numbers[i/Bits])>>(i%Bits)&1)
+	}
+
+	again := decode<Bits>(ref bytes)
+	expect.EqualSlice(ref again.numbers[:], ref numbers.numbers[:])
+}

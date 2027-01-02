@@ -1,0 +1,65 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import (
+	"expect"
+
+	"crypto/sha3"
+)
+
+// messagesTried is how many messages each set of parameters encrypts.
+const messagesTried = 50
+
+// What is encrypted under a key is decrypted with its other half, and the
+// keys are what the standard says: the public one is the matrix times the
+// secrets, and an error whose numbers are at most 2 from 0.
+func TestEncrypt() {
+	expectEncrypted<MLKEM768>()
+	expectEncrypted<MLKEM1024>()
+}
+
+// expectEncrypted checks the encryption with one set of parameters.
+func expectEncrypted<P: Parameters>() {
+	var secretKey = make([]byte, polynomialBytes*P.rank())
+	var publicKey = make([]byte, P.PublicKeySize())
+	makeKey<P>("a seed of thirty-two bytes, here".Bytes(), mut secretKey, mut publicKey)
+	expectEquation<P>(ref secretKey, ref publicKey)
+	for number := 0; number < messagesTried; number++ {
+		message := sha3.Sum256(ref []byte{byte(number)})
+		noise := sha3.Sum256(ref message[:])
+		var ciphertext = make([]byte, P.CiphertextSize())
+		encrypt<P>(ref publicKey, ref message[:], ref noise[:], mut ciphertext)
+		opened := decrypt<P>(ref secretKey, ref ciphertext)
+		expect.EqualSlice(ref opened[:], ref message[:])
+	}
+}
+
+// expectEquation checks that a public key less the matrix times the secrets
+// is small, and not nothing.
+func expectEquation<P: Parameters>(secretKey ref []byte, publicKey ref []byte) {
+	for i := 0; i < P.rank(); i++ {
+		var sum = productSum{}
+		for j := 0; j < P.rank(); j++ {
+			uniform := sampleUniform(publicKey[polynomialBytes*P.rank():], j, i)
+			sum.add(ref uniform, ref decode<numberBits>(secretKey[polynomialBytes*j:]))
+		}
+
+		var product = sum.reduced()
+		product.scale(standardFactor)
+		var error = decode<numberBits>(publicKey[polynomialBytes*i:])
+		error.subtract(ref product)
+		error.shorten()
+		error.untransform() // times 2^16, which scale by 1 takes out
+		error.scale(1)
+		error.shorten()
+		var most i16 = 0
+		for _, number := range error.numbers {
+			most = max(most, max(number, -number))
+		}
+
+		expect.Equal(most, i16(2))
+	}
+}

@@ -1,0 +1,51 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import "expect"
+
+// A quotient times the divisor, and the remainder, are the number again, and
+// the remainder is below the divisor: no other two numbers are so.
+func TestDivide() {
+	var numbers = numbers{state: 2}
+	for _, sizes := range [][2]int{{1, 1}, {5, 1}, {8, 8}, {16, 16}, {24, 17}, {32, 32}} {
+		for i := 0; i < 20; i++ {
+			number, divisor := numbers.next(sizes[0]), numbers.next(sizes[1])
+			if bitsOf(ref divisor) == 0 {
+				continue
+			}
+
+			var quotient, remainder = make([]u64, sizes[0]), make([]u64, sizes[1])
+			divide(mut quotient, mut remainder, ref number, ref divisor)
+			expect.True(isBelow(ref remainder, ref divisor).Declassify())
+			var again = plainProduct(ref quotient, ref divisor)
+			var padded = make([]u64, len(again))
+			copyWords(mut padded, ref remainder)
+			expect.Equal(add(mut again, ref padded), u64(0))
+			copyWords(mut padded, ref number)
+			expect.EqualSlice(ref again, ref padded)
+		}
+	}
+}
+
+// What the remainder is when it begins is the number's upper words.
+func TestDivideUpper() {
+	var numbers = numbers{state: 3}
+	number, divisor := numbers.next(16), numbers.next(8)
+	var whole, first = make([]u64, 16), make([]u64, 8)
+	divide(mut whole, mut first, ref number, ref divisor)
+	var quotient, second = make([]u64, 9), make([]u64, 8)
+	copyWords(mut second, number[9:])
+	divide(mut quotient, mut second, number[:9], ref divisor)
+	expect.EqualSlice(ref second, ref first)
+	expect.EqualSlice(ref quotient, whole[:9])
+}
+
+// plainRemainder returns a number modulo another.
+func plainRemainder(number ref []u64, divisor ref []u64) []u64 {
+	var quotient, remainder = make([]u64, len(number)), make([]u64, len(divisor))
+	divide(mut quotient, mut remainder, number, divisor)
+	return remainder
+}

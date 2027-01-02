@@ -10,6 +10,11 @@
 // same time. Past 10 they do not; below 4.5 nothing was found, which
 // proves nothing. It needs a quiet machine, so CI does not run it.
 //
+// Making a key of ML-KEM or ML-DSA is not here, nor signing with ML-DSA: how
+// long they take is as their matrix and their tries have it, which is no
+// secret, and another for each key and each signature. The program memcheck looks
+// at those.
+//
 //	timing [MEASUREMENTS]
 package main
 
@@ -23,11 +28,15 @@ import (
 
 	"x/crypto/aead"
 	"x/crypto/blake2b"
+	"x/crypto/digest"
 	"x/crypto/ecdh"
+	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
+	"x/crypto/mlkem"
 	"x/crypto/pbkdf2"
+	"x/crypto/rsa"
 	"x/crypto/sha256"
 	"x/crypto/sha3"
 	"x/crypto/sha512"
@@ -38,6 +47,9 @@ const usual = 200000
 
 // secretBytes is how many bytes a secret is.
 const secretBytes = 32
+
+// rsaShare is how many times fewer measurements RSA has, which takes longer.
+const rsaShare = 20
 
 // blocksBytes is how many bytes a secret of more than one block is, for each
 // hash.
@@ -57,7 +69,12 @@ func main() {
 	measurements := if len(os.Args) > 1 { strconv.Atoi(ref os.Args[1]).Expect("how many measurements") } else { usual }
 	key, message, blocks := make([]byte, secretBytes), make([]byte, 64), make([]byte, blocksBytes)
 	code := hmac.Sum<sha256.Hash256>(ref key, ref message)
+	key384, key521 := make([]byte, ecdh.P384.KeySize()), make([]byte, ecdh.P521.KeySize())
 	theirs := ecdh.Generate<ecdh.X25519>().Expect("a key")
+	rsaKey := rsa.Generate(rsa.LeastBits).Expect("a key")
+	mislabelled := sealedRSA(rsaKey.Public())
+	kemKey := mlkem.Generate<mlkem.MLKEM768>().Expect("a key")
+	ciphertext, _ := kemKey.Public().Encapsulate().Expect("a secret")
 	found := tested("a comparison that stops early, which leaks", measurements, ref code, func(secret ref []byte) int { return stopsEarly(secret, ref code) })
 	worst := []f64{
 		tested("sha256", measurements, ref key, func(secret ref []byte) int { return int(sha256.Sum256(secret)[0]) }),
@@ -75,7 +92,19 @@ func main() {
 		tested("pbkdf2, its password", measurements, ref key, func(secret ref []byte) int { return int(pbkdf2.Key<sha256.Hash256>(secret, ref message, 2, secretBytes).Expect("a key")[0]) }),
 		tested("x25519, a public key", measurements, ref key, func(secret ref []byte) int { return int(ecdh.ReadPrivateKey<ecdh.X25519>(secret).Expect("a key").Public().Bytes()[0]) }),
 		tested("x25519, an agreement", measurements, ref key, func(secret ref []byte) int { return int(ecdh.ReadPrivateKey<ecdh.X25519>(secret).Expect("a key").Agree(theirs.Public()).Expect("a secret").Expose()[0]) }),
+		tested("p256, a public key", measurements, ref key, func(secret ref []byte) int { return publicKey<ecdh.P256>(secret) }),
+		tested("p256, an agreement", measurements, ref key, func(secret ref []byte) int { return agreement<ecdh.P256>(secret) }),
+		tested("p256, a key and a signature", measurements, ref key, func(secret ref []byte) int { return signature<ecdsa.P256, sha256.Hash256>(secret) }),
+		tested("p384, a public key", measurements, ref key384, func(secret ref []byte) int { return publicKey<ecdh.P384>(secret) }),
+		tested("p384, an agreement", measurements, ref key384, func(secret ref []byte) int { return agreement<ecdh.P384>(secret) }),
+		tested("p384, a key and a signature", measurements, ref key384, func(secret ref []byte) int { return signature<ecdsa.P384, sha512.Hash384>(secret) }),
+		tested("p521, a public key", measurements, ref key521, func(secret ref []byte) int { return publicKey<ecdh.P521>(secret) }),
+		tested("p521, an agreement", measurements, ref key521, func(secret ref []byte) int { return agreement<ecdh.P521>(secret) }),
+		tested("p521, a key and a signature", measurements, ref key521, func(secret ref []byte) int { return signature<ecdsa.P521, sha512.Hash512>(secret) }),
 		tested("ed25519, a key and a signature", measurements, ref key, func(secret ref []byte) int { return int(ed25519.ReadPrivateKey(secret).Expect("a key").Sign(ref message)[0]) }),
+		tested("rsa, a hash to sign", measurements/rsaShare, ref key, func(secret ref []byte) int { return int(rsaKey.SignPSSHash<sha256.Hash256>(secret).Expect("a signature")[0]) }),
+		tested("rsa, what is wrong with a padding", measurements/rsaShare, ref mislabelled, func(secret ref []byte) int { return refusedRSA(ref rsaKey, secret) }),
+		tested("mlkem768, whether a ciphertext is right", measurements, ref ciphertext, func(secret ref []byte) int { return int(kemKey.Decapsulate(secret).Expect("a secret").Expose()[0]) }),
 		tested("chacha20poly1305, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.ChaCha20Poly1305>(secret, ref message) }),
 		tested("aes128gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES128GCM>(secret[:secretBytes/2], ref message) }),
 		tested("aes256gcm, its key", measurements, ref key, func(secret ref []byte) int { return sealed<aead.AES256GCM>(secret, ref message) }),
@@ -152,6 +181,57 @@ func sealed<C: aead.AEAD>(key ref []byte, message ref []byte) int {
 	output := []byte{}
 	C.New(key).Expect("a cipher").SealWithNonce(mut output, ref [aead.NonceSize]byte{1}, message, ref []byte{}).Ok()
 	return int(output[0])
+}
+
+// publicKey makes the public key of a secret on one of NIST's curves and
+// returns a byte of it.
+func publicKey<C: ecdh.Curve>(secret ref []byte) int {
+	return int(ecdh.ReadPrivateKey<C>(ref inRange(secret)).Expect("a key").Public().Bytes()[1])
+}
+
+// agreement agrees with the secret's own public key and returns a byte of
+// what both have.
+func agreement<C: ecdh.Curve>(secret ref []byte) int {
+	key := ecdh.ReadPrivateKey<C>(ref inRange(secret)).Expect("a key")
+	return int(key.Agree(key.Public()).Expect("a secret").Expose()[0])
+}
+
+// signature signs the secret's own public key with it and returns a byte
+// of the signature.
+func signature<C: ecdsa.Curve, D: digest.Digest>(secret ref []byte) int {
+	key := ecdsa.ReadPrivateKey<C>(ref inRange(secret)).Expect("a key")
+	return int(key.Sign<D>(key.Public().Bytes()).Expect("a signature").Bytes()[0])
+}
+
+// sealedRSA encrypts to a key with a label that refusedRSA does not have, so
+// that only the label's hash is wrong in it. Its first bit is 0, as
+// refusedRSA makes that of what is random, where already the first byte of
+// the padding is wrong.
+func sealedRSA(public ref rsa.PublicKey) []byte {
+	for {
+		sealed := public.Encrypt<sha256.Hash256>(ref make([]byte, secretBytes), ref []byte{1}).Expect("sealed")
+		if sealed[0] < 0x80 {
+			return sealed
+		}
+	}
+}
+
+// refusedRSA decrypts what has a wrong padding, and returns 1, for its being
+// refused.
+func refusedRSA(key ref rsa.PrivateKey, secret ref []byte) int {
+	sealed := secret.Clone()
+	sealed[0] &= 0x7f
+	return if key.Decrypt<sha256.Hash256>(ref sealed, ref []byte{}).IsErr() { 1 } else { 0 }
+}
+
+// inRange returns a secret as a private key of one of NIST's curves: its
+// first byte is cleared, which puts it below each order, and its last bit
+// set, so that it is not 0.
+func inRange(secret ref []byte) []byte {
+	key := secret.Clone()
+	key[0] = 0
+	key[len(key)-1] |= 1
+	return key
 }
 
 // stopsEarly compares two codes as one must not: how long it takes says

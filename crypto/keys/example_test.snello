@@ -1,0 +1,35 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package keys
+
+import (
+	"fmt"
+
+	"crypto/ed25519"
+)
+
+// A new key is written for a file, and its public half beside it for
+// everyone. Each is read from its file again, and used as what it is.
+func ExampleReadPrivateKeyPEM() {
+	made := Ed25519(ed25519.Generate() ?? return)
+	privateFile := WritePrivateKeyPEM(ref made)
+	publicFile := WritePublicKeyPEM(ref made.Public())
+
+	message := "pay 10 to Ada".Bytes()
+	private := ReadPrivateKeyPEM(privateFile.Expose()) ?? return
+	public := ReadPublicKeyPEM(publicFile.Bytes()) ?? return
+	signature := match ref private {
+		Ed25519(key) => key.Sign(message),
+		_ => return,
+	}
+
+	match ref public {
+		PublicEd25519(known) => fmt.Println(known.Verify(message, ref signature[:])),
+		_ => fmt.Println("another kind of key"),
+	}
+
+	// Output:
+	// true
+}

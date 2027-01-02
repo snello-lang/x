@@ -1,0 +1,116 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import (
+	"crypto/secret"
+
+	"crypto/sha3"
+)
+
+// This file is K-PKE, the encryption that the key encapsulation is made of,
+// FIPS 203 section 5. Alone it is safe against nobody who sends ciphertexts
+// of their own, so nothing of it is exported.
+
+// makeKey writes the two keys that a seed gives, K-PKE.KeyGen, FIPS 203
+// algorithm 13: secretKey is the secrets transformed, and publicKey the
+// matrix times them plus an error, and the seed that the matrix is made of.
+func makeKey<P: Parameters>(seed ref []byte, secretKey mut []byte, publicKey mut []byte) {
+	hash := sha3.New512()
+	_ = hash.Write(seed)
+	rank := [1]byte{byte(P.rank())}
+	_ = hash.Write(ref rank[:])
+	var seeds = hash.Sum512()
+	matrixSeed, noiseSeed := seeds[:seedBytes], seeds[seedBytes:]
+
+	var secrets [mostRank]polynomial
+	for i := 0; i < P.rank(); i++ {
+		secrets[i] = sampleNoise(noiseSeed, i)
+		secrets[i].transform()
+	}
+
+	for i := 0; i < P.rank(); i++ {
+		var sum = productSum{}
+		for j := 0; j < P.rank(); j++ {
+			sum.add(ref sampleUniform(matrixSeed, j, i), ref secrets[j])
+		}
+
+		var row = sum.reduced()
+		row.scale(standardFactor)
+		var error = sampleNoise(noiseSeed, P.rank()+i)
+		error.transform()
+		row.add(ref error)
+		row.canonical()
+		row.encode<numberBits>(mut publicKey[polynomialBytes*i:])
+	}
+
+	for i := 0; i < P.rank(); i++ {
+		secrets[i].canonical()
+		secrets[i].encode<numberBits>(mut secretKey[polynomialBytes*i:])
+		secret.Zeroize(mut secrets[i].numbers[:])
+	}
+
+	(mut publicKey[polynomialBytes*P.rank():]).Copy(matrixSeed)
+	secret.Zeroize(mut seeds[:])
+}
+
+// encrypt writes what message becomes under a public key with the noise
+// that a seed gives, K-PKE.Encrypt, FIPS 203 algorithm 14. The same seed
+// gives the same ciphertext.
+func encrypt<P: Parameters>(publicKey ref []byte, message ref []byte, noiseSeed ref []byte, ciphertext mut []byte) {
+	matrixSeed := publicKey[polynomialBytes*P.rank():]
+	var secrets [mostRank]polynomial
+	for i := 0; i < P.rank(); i++ {
+		secrets[i] = sampleNoise(noiseSeed, i)
+		secrets[i].transform()
+	}
+
+	maskBytes := degree / 8 * P.maskBits()
+	for i := 0; i < P.rank(); i++ {
+		var sum = productSum{}
+		for j := 0; j < P.rank(); j++ {
+			sum.add(ref sampleUniform(matrixSeed, i, j), ref secrets[j])
+		}
+
+		var row = sum.reduced()
+		row.untransform()
+		row.add(ref sampleNoise(noiseSeed, P.rank()+i))
+		row.writeCompressed(P.maskBits(), mut ciphertext[maskBytes*i:maskBytes*(i+1)])
+	}
+
+	var sum = productSum{}
+	for i := 0; i < P.rank(); i++ {
+		sum.add(ref decode<numberBits>(publicKey[polynomialBytes*i:]), ref secrets[i])
+		secret.Zeroize(mut secrets[i].numbers[:])
+	}
+
+	var masked = sum.reduced()
+	masked.untransform()
+	masked.add(ref sampleNoise(noiseSeed, 2*P.rank()))
+	masked.add(ref messagePolynomial(message))
+	masked.writeCompressed(P.messageBits(), mut ciphertext[maskBytes*P.rank():])
+}
+
+// decrypt returns the message of a ciphertext, K-PKE.Decrypt, FIPS 203
+// algorithm 15. One that encrypt did not write gives a message too.
+func decrypt<P: Parameters>(secretKey ref []byte, ciphertext ref []byte) [messageBytes]byte {
+	maskBytes := degree / 8 * P.maskBits()
+	var sum = productSum{}
+	for i := 0; i < P.rank(); i++ {
+		var mask = readCompressed(P.maskBits(), ciphertext[maskBytes*i:maskBytes*(i+1)])
+		mask.transform()
+		sum.add(ref decode<numberBits>(secretKey[polynomialBytes*i:]), ref mask)
+	}
+
+	var product = sum.reduced()
+	product.untransform()
+	var message = readCompressed(P.messageBits(), ciphertext[maskBytes*P.rank():])
+	message.subtract(ref product)
+	message.compress<1>()
+	var bytes [messageBytes]byte
+	message.encode<1>(mut bytes[:])
+	secret.Zeroize(mut message.numbers[:])
+	return bytes
+}

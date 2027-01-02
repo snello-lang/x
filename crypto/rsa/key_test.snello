@@ -1,0 +1,122 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"expect"
+
+	"crypto/der"
+)
+
+// A key with any one of its bytes changed is refused: every number is held
+// to the others.
+func TestChangedKey() {
+	key := testKey()
+	var bytes = key.Expose().Clone()
+	for i := 0; i < len(bytes); i++ {
+		change := byte(1 << u64(i%8))
+		bytes[i] ^= change
+		expect.True(ReadPrivateKey(ref bytes).IsErr())
+		bytes[i] ^= change
+	}
+
+	expect.True(ReadPrivateKey(ref bytes).IsOk())
+}
+
+// A key that is cut short, or has something after it, is refused.
+func TestCutKey() {
+	key := testKey()
+	var bytes = key.Expose().Clone()
+	for length := 0; length < len(bytes); length += 7 {
+		expect.True(ReadPrivateKey(bytes[:length]).IsErr())
+	}
+
+	bytes.Push(0)
+	expect.True(ReadPrivateKey(ref bytes).IsErr())
+}
+
+// A key whose primes are in the other order is a key, and one with a prime
+// twice, or with 1 for a prime, is none.
+func TestOtherPrimes() {
+	key := testKey()
+	p, q := bytesOf(ref key.first.modulus.words), bytesOf(ref key.second.modulus.words)
+	n := key.Public().Modulus()
+	d := exponentOf(ref key)
+	expect.True(ReadPrivateKey(ref keyBytes(ref n, ref d, ref q.bytes, ref p.bytes)).IsOk())
+	expect.True(ReadPrivateKey(ref keyBytes(ref n, ref d, ref p.bytes, ref p.bytes)).IsErr())
+	expect.True(ReadPrivateKey(ref keyBytes(ref n, ref d, ref n, ref []byte{1})).IsErr())
+
+	// The square of a prime is no modulus: q has no inverse.
+	var square = make([]u64, 32)
+	multiply(mut square, ref key.first.modulus.words, ref key.first.modulus.words)
+	expect.True(ReadPrivateKey(ref keyBytes(ref bytesOf(ref square).bytes, ref d, ref p.bytes, ref p.bytes)).IsErr())
+}
+
+// A version other than 0 is of a key with more primes, which is refused.
+func TestVersion() {
+	key := testKey()
+	var bytes = key.Expose().Clone()
+	expect.Equal(bytes[6], twoPrimes)
+	bytes[6] = 1
+	expect.EqualText(ref ReadPrivateKey(ref bytes).Err().Expect("an error").Error(), ref InvalidPrivateKey.Error())
+}
+
+// A public key is read within its limits and in its one form.
+func TestPublicLimits() {
+	var modulus = make([]byte, 256)
+	modulus[0], modulus[255] = 0x80, 1
+	expect.True(NewPublicKey(ref modulus, ref []byte{1, 0, 1}).IsOk())
+	expect.True(NewPublicKey(ref modulus, ref []byte{0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1}).IsOk())
+	expect.True(NewPublicKey(ref modulus, ref []byte{0xff, 0xff, 0xff, 0xff}).IsOk())
+	for _, exponent := range [][]byte{[]byte{}, []byte{0}, []byte{1}, []byte{3}, []byte{0xff, 0xff}, []byte{1, 0, 0}, []byte{1, 0, 2}, []byte{1, 0, 0, 0, 1}, []byte{1, 0, 0, 0, 0, 0, 0, 0, 1}} {
+		expect.EqualText(ref NewPublicKey(ref modulus, ref exponent).Err().Expect("an error").Error(), ref InvalidPublicKey.Error())
+	}
+
+	modulus[255] = 2
+	expect.EqualText(ref NewPublicKey(ref modulus, ref []byte{1, 0, 1}).Err().Expect("an error").Error(), ref InvalidPublicKey.Error())
+	modulus[0], modulus[255] = 0x7f, 1
+	expect.EqualText(ref NewPublicKey(ref modulus, ref []byte{1, 0, 1}).Err().Expect("an error").Error(), ref KeyLength.Error())
+	expect.EqualText(ref NewPublicKey(ref []byte{}, ref []byte{1, 0, 1}).Err().Expect("an error").Error(), ref KeyLength.Error())
+	var long = make([]byte, 1024)
+	long[0], long[1023] = 0x80, 1
+	expect.Equal(NewPublicKey(ref long, ref []byte{1, 0, 1}).Expect("a key").Bits(), MostBits)
+	long.Insert(0, 1)
+	expect.EqualText(ref NewPublicKey(ref long, ref []byte{1, 0, 1}).Err().Expect("an error").Error(), ref KeyLength.Error())
+}
+
+// Bytes that are no public key are refused.
+func TestPublicRefused() {
+	var bytes = testKey().Public().Bytes()
+	for length := 0; length < len(bytes); length++ {
+		expect.True(ReadPublicKey(bytes[:length]).IsErr())
+	}
+
+	bytes.Push(0)
+	expect.True(ReadPublicKey(ref bytes).IsErr())
+	var three = []byte{}
+	der.WriteHeader(mut three, der.Sequence, 9)
+	for i := 0; i < 3; i++ {
+		der.WriteNumber(mut three, ref []byte{1})
+	}
+
+	expect.True(ReadPublicKey(ref three).IsErr())
+}
+
+// keyBytes returns an RSAPrivateKey of two primes, with the numbers that are
+// worked out from them, whether they are a key or not.
+func keyBytes(modulus ref []byte, exponent ref []byte, first ref []byte, second ref []byte) []byte {
+	e := publicExponentBytes
+	var firstExponent, secondExponent, coefficient = []byte{1}, []byte{1}, []byte{1}
+	if len(first) == len(second) {
+		firstExponent, secondExponent, coefficient = plainExponent(exponent, first), plainExponent(exponent, second), plainCoefficient(first, second)
+	}
+
+	return privateNumbers{modulus: modulus, publicExponent: ref e[:], exponent: exponent, first: first, second: second, firstExponent: ref firstExponent, secondExponent: ref secondExponent, coefficient: ref coefficient}.bytes()
+}
+
+// exponentOf returns the private exponent of a key.
+func exponentOf(key ref PrivateKey) []byte {
+	return readNumbers(key.Expose()).Expect("the numbers").exponent.Clone()
+}

@@ -1,0 +1,338 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/subtle"
+	"math/bits"
+)
+
+// p521Words is how many words a number of P-521's field is, and how many
+// its order.
+const p521Words = 9
+
+// p521Bytes is how many bytes a number of the field is written in.
+const p521Bytes = 66
+
+// p521PointWords is how many words a point of the table of the base
+// point's multiples is, its x and its y.
+const p521PointWords = 2 * p521Words
+
+// p521MultipleWords is how many words a multiple of a point is, its three
+// coordinates.
+const p521MultipleWords = 3 * p521Words
+
+// p521BaseSpread is how many digits of a scalar share a row of the table of
+// the base point's multiples.
+const p521BaseSpread = 4
+
+// Each word has 58 bits of the number but the last, which has 57: 521 in
+// all.
+const p521WordBits u64 = 58
+const p521WordMask u64 = 1<<58 - 1
+const p521LastBits u64 = 57
+const p521LastMask u64 = 1<<57 - 1
+
+// times returns the product.
+func (a P521) times(b P521) P521 {
+	// 2 to the power 9*58 is 2 modulo the modulus, so a product of words
+	// whose places add to 9 or more goes 9 places down, doubled.
+	var twice [p521Words]u64
+	for i := 0; i < p521Words; i++ {
+		twice[i] = b.words[i] * 2
+	}
+
+	var words [p521Words]u64
+	var carry u64 = 0
+	for place := 0; place < p521Words; place++ {
+		var sum = wide{high: 0, low: carry}
+		for i := 0; i <= place; i++ {
+			sum = sum.and(a.words[i], b.words[place-i])
+		}
+
+		for i := place + 1; i < p521Words; i++ {
+			sum = sum.and(a.words[i], twice[p521Words+place-i])
+		}
+
+		words[place], carry = p521Split(sum, place)
+	}
+
+	return p521Carried(ref words, carry)
+}
+
+// squared returns the number multiplied by itself. Each product of two
+// different words is computed once and doubled.
+func (a P521) squared() P521 {
+	var twice [p521Words]u64
+	for i := 0; i < p521Words; i++ {
+		twice[i] = a.words[i] * 2
+	}
+
+	var words [p521Words]u64
+	var carry u64 = 0
+	for place := 0; place < p521Words; place++ {
+		// The pairs of places that add to place, and those that add to it and
+		// 9 more, which count twice again. One of the two sums is even and has
+		// a square.
+		var sum = wide{high: 0, low: carry}
+		for i := 0; 2*i < place; i++ {
+			sum = sum.and(twice[i], a.words[place-i])
+		}
+
+		for i := place + 1; 2*i < p521Words+place; i++ {
+			sum = sum.and(twice[i], twice[p521Words+place-i])
+		}
+
+		if place%2 == 0 {
+			sum = sum.and(a.words[place/2], a.words[place/2])
+		} else {
+			middle := (p521Words + place) / 2
+			sum = sum.and(twice[middle], a.words[middle])
+		}
+
+		words[place], carry = p521Split(sum, place)
+	}
+
+	return p521Carried(ref words, carry)
+}
+
+// plus returns the sum.
+func (a P521) plus(b P521) P521 {
+	var words [p521Words]u64
+	for i := 0; i < p521Words; i++ {
+		words[i] = a.words[i] + b.words[i]
+	}
+
+	return p521Carried(ref words, 0)
+}
+
+// minus returns the difference.
+func (a P521) minus(b P521) P521 {
+	// Twice the modulus is added, so that no word goes below zero.
+	var words [p521Words]u64
+	for i := 0; i < p521Words-1; i++ {
+		words[i] = a.words[i] + 2*p521WordMask - b.words[i]
+	}
+
+	words[p521Words-1] = a.words[p521Words-1] + 2*p521LastMask - b.words[p521Words-1]
+	return p521Carried(ref words, 0)
+}
+
+// halved returns the number divided by 2.
+func (a P521) halved() P521 {
+	// The modulus is added to an odd number, which makes it even.
+	isOdd := subtle.FromBit(a.words[0])
+	var words = a.words
+	for i := 0; i < p521Words-1; i++ {
+		words[i] += subtle.Select(isOdd, p521WordMask, 0)
+	}
+
+	words[p521Words-1] += subtle.Select(isOdd, p521LastMask, 0)
+	for i := 0; i < p521Words-1; i++ {
+		words[i] = words[i]>>1 + words[i+1]&1<<(p521WordBits-1)
+	}
+
+	words[p521Words-1] >>= 1
+	return p521Carried(ref words, 0)
+}
+
+// inverted returns 1 divided by the number, or 0 for 0.
+func (a P521) inverted() P521 {
+	return P521.ofPlain(ref inverseIn(ref p521Field, ref a.plain()))
+}
+
+// chosen returns the number when choice is true and other when it is
+// false, with no branch.
+func (a P521) chosen(choice subtle.Choice, other P521) P521 {
+	return P521{words: chosenOf(choice, ref a.words, ref other.words)}
+}
+
+// isZero returns whether the number is 0.
+func (a P521) isZero() subtle.Choice {
+	return isZero(ref a.reduced().words)
+}
+
+// reduced returns the number below the modulus, no word over its bits.
+func (a P521) reduced() P521 {
+	// carry ends as 1 when the number is the modulus or more: adding 1 then
+	// carries past bit 521.
+	tight := p521Carried(ref a.words, 0)
+	var carry u64 = 1
+	for i := 0; i < p521Words-1; i++ {
+		carry = (tight.words[i] + carry) >> p521WordBits
+	}
+
+	carry = (tight.words[p521Words-1] + carry) >> p521LastBits
+	var words [p521Words]u64
+	for i := 0; i < p521Words-1; i++ {
+		word := tight.words[i] + carry
+		words[i] = word & p521WordMask
+		carry = word >> p521WordBits
+	}
+
+	words[p521Words-1] = (tight.words[p521Words-1] + carry) & p521LastMask
+	return P521{words: words}
+}
+
+// plain returns the number below the modulus in words of 64 bits.
+func (a P521) plain() [p521Words]u64 {
+	tight := a.reduced()
+	var words [p521Words]u64
+	for i := 0; i < p521Words; i++ {
+		at := u64(i) * p521WordBits
+		words[at/64] |= tight.words[i] << (at % 64)
+		if at%64 > 64-p521WordBits {
+			words[at/64+1] |= tight.words[i] >> (64 - at%64)
+		}
+	}
+
+	return words
+}
+
+// write writes the number to bytes, the most significant first.
+func (a P521) write(bytes mut []byte) {
+	writeWords(ref a.plain(), bytes)
+}
+
+// ofPlain returns the number, below the modulus, that words of 64 bits
+// hold.
+func P521.ofPlain(words ref [p521Words]u64) P521 {
+	var split [p521Words]u64
+	for i := 0; i < p521Words; i++ {
+		at := u64(i) * p521WordBits
+		var word = words[at/64] >> (at % 64)
+		if at%64 > 64-p521WordBits {
+			word |= words[at/64+1] << (64 - at%64)
+		}
+
+		split[i] = word & p521WordMask
+	}
+
+	return P521{words: split}
+}
+
+// read returns the number that bytes hold, or None when it is not below
+// the modulus.
+func P521.read(bytes ref []byte) P521? {
+	words := wordsOf<p521Words>(bytes)
+	_, borrow := subtracted(ref words, ref p521Field.words)
+	return if borrow == 0 { None } else { Some(P521.ofPlain(ref words)) }
+}
+
+// put writes the number's words to words, as ofWords reads them.
+func (a P521) put(words mut []u64) {
+	(mut words[:p521Words]).Copy(ref a.words[:])
+}
+
+// ofWords returns the number whose nine words a table holds.
+func P521.ofWords(words ref []u64) P521 {
+	return P521{words: [p521Words]u64{words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], words[8]}}
+}
+
+// wordCount returns how many words the number is.
+func P521.wordCount() int {
+	return p521Words
+}
+
+// zero returns 0.
+func P521.zero() P521 {
+	return P521{words: [p521Words]u64{}}
+}
+
+// one returns 1.
+func P521.one() P521 {
+	return P521{words: [p521Words]u64{1, 0, 0, 0, 0, 0, 0, 0, 0}}
+}
+
+// coefficient returns the curve's b.
+func P521.coefficient() P521 {
+	return P521{words: p521Coefficient}
+}
+
+// order returns the order of the curve's base point.
+func P521.order() [scalarWords]u64 {
+	return resized<p521Words, scalarWords>(ref p521Order.words)
+}
+
+// scalarTimes returns the product of two scalars.
+func P521.scalarTimes(a ref [scalarWords]u64, b ref [scalarWords]u64) [scalarWords]u64 {
+	return productIn(ref p521Order, a, b)
+}
+
+// scalarInverted returns 1 divided by a scalar, or 0 for 0.
+func P521.scalarInverted(a ref [scalarWords]u64) [scalarWords]u64 {
+	return inverseIn(ref p521Order, a)
+}
+
+// baseSpread returns 4.
+func P521.baseSpread() int {
+	return p521BaseSpread
+}
+
+// baseChosen returns the x and y of the point at size, from 1 to
+// rowPoints, of a row of the base point's multiples, and numbers of no
+// point for 0. size may be secret.
+func P521.baseChosen(row int, size u64) (P521, P521) {
+	rowWords := rowPoints * p521PointWords
+	words := chosenPoint<p521PointWords>(p521Base[row*rowWords:(row+1)*rowWords], size)
+	return (P521.ofWords(words[:p521Words]), P521.ofWords(words[p521Words:]))
+}
+
+// multipleChosen returns the three numbers of the point at size, from 1 to
+// pointMultiples, of the multiples of a point, and zeros for 0. size may be
+// secret.
+func P521.multipleChosen(multiples ref []u64, size u64) (P521, P521, P521) {
+	words := chosenPoint<p521MultipleWords>(multiples, size)
+	return (P521.ofWords(words[:p521Words]), P521.ofWords(words[p521Words:]), P521.ofWords(words[2*p521Words:]))
+}
+
+// basePublic returns what baseChosen does of a size that is no secret and
+// not 0.
+func P521.basePublic(row int, size u64) (P521, P521) {
+	words := p521Base[(row*rowPoints+int(size)-1)*p521PointWords:]
+	return (P521.ofWords(words), P521.ofWords(words[p521Words:]))
+}
+
+// A wide is a number of 128 bits, which holds a sum of products of words.
+struct wide impl Copy, Clone {
+	high u64
+	low  u64
+}
+
+// and returns the number plus the product of two words.
+func (w wide) and(a u64, b u64) wide {
+	high, low := bits.Mul64(a, b)
+	sum, carry := bits.Add64(w.low, low, 0)
+	return wide{high: w.high + high + carry, low: sum}
+}
+
+// p521Split returns the bits of a sum that stay in the word at place, and
+// those carried to the next.
+func p521Split(sum wide, place int) (u64, u64) {
+	if place == p521Words-1 {
+		return (sum.low&p521LastMask, sum.high<<(64-p521LastBits)|sum.low>>p521LastBits)
+	}
+
+	return (sum.low&p521WordMask, sum.high<<(64-p521WordBits)|sum.low>>p521WordBits)
+}
+
+// p521Carried returns the number of words that may be over their bits,
+// what each has over them carried to the next. What is carried past the
+// last, and carry with it, goes to the first: 2 to the power 521 is 1
+// modulo the modulus.
+func p521Carried(words ref [p521Words]u64, carry u64) P521 {
+	var carried [p521Words]u64
+	var over = carry
+	for i := 0; i < p521Words-1; i++ {
+		word := words[i] + over
+		carried[i] = word & p521WordMask
+		over = word >> p521WordBits
+	}
+
+	last := words[p521Words-1] + over
+	carried[p521Words-1] = last & p521LastMask
+	carried[0] += last >> p521LastBits
+	return P521{words: carried}
+}

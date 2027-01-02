@@ -1,0 +1,74 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "expect"
+
+// p521Over is the most that the first word of a number is over its bits.
+const p521Over u64 = 3
+
+// The field's operations give what another program's integers do.
+func TestP521Field() {
+	expectField<P521>("8164365e55faec30d3a0f5d5ba0447de0420376ec10b7b2e65ec052a961007a6")
+}
+
+// A number of the field is read when it is below the modulus alone.
+func TestP521Read() {
+	expectRead<P521>("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+}
+
+// A number whose words are as high as any operation leaves them gives what
+// it is worth, and leaves words no higher.
+func TestP521Bounds() {
+	var full = P521{words: [p521Words]u64{}}
+	for i := 0; i < p521Words-1; i++ {
+		full.words[i] = p521WordMask
+	}
+
+	full.words[0] += p521Over
+	full.words[p521Words-1] = p521LastMask
+	plain := full.reduced()
+	for i := 0; i < p521Words; i++ {
+		expect.True(plain.words[i] <= p521WordMask)
+	}
+
+	expect.True(plain.words[p521Words-1] <= p521LastMask)
+	expect.True(full.minus(plain).isZero().Declassify())
+	expectSame(full.times(full), plain.times(plain))
+	expectSame(full.squared(), plain.squared())
+	expectSame(full.plus(full), plain.plus(plain))
+	expectSame(full.minus(full), P521.zero())
+	expectSame(P521.zero().minus(full), P521.zero().minus(plain))
+	expectSame(full.halved(), plain.halved())
+}
+
+// The modulus, and numbers about it, are what they are less it.
+func TestP521Reduced() {
+	var modulus = P521{words: [p521Words]u64{}}
+	for i := 0; i < p521Words; i++ {
+		modulus.words[i] = p521WordMask
+	}
+
+	modulus.words[p521Words-1] = p521LastMask
+	expect.True(modulus.isZero().Declassify())
+	modulus.words[0]++ // one more, over the word's bits
+	expectSame(modulus, P521.one())
+	expect.Equal(modulus.reduced().words[0], u64(1))
+	modulus.words[0] -= 2
+	expect.False(modulus.isZero().Declassify())
+	expectSame(modulus, P521.zero().minus(P521.one()))
+}
+
+// expectSame checks that two numbers are equal, and that no word of the
+// first is higher than an operation may leave it.
+func expectSame(got P521, want P521) {
+	expect.True(got.minus(want).isZero().Declassify())
+	expect.True(got.words[0] <= p521WordMask+p521Over)
+	for i := 1; i < p521Words-1; i++ {
+		expect.True(got.words[i] <= p521WordMask)
+	}
+
+	expect.True(got.words[p521Words-1] <= p521LastMask)
+}

@@ -1,0 +1,251 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import "crypto/nistec"
+
+// P256 is the curve P-256 of SP 800-186, which certificates use with
+// SHA-256. A private key is 32 bytes, a public key 65, and a signature 64
+// in the form of Bytes.
+//
+//	key := ecdsa.Generate<ecdsa.P256>()?
+struct P256 impl Curve {}
+
+// P256.KeySize returns 32, the bytes of a private key.
+//
+//	fmt.Println(ecdsa.P256.KeySize()) // 32
+func P256.KeySize() int {
+	return nistec.P256.FieldSize()
+}
+
+// P256.PublicKeySize returns 65, the bytes of a public key.
+//
+//	fmt.Println(ecdsa.P256.PublicKeySize()) // 65
+func P256.PublicKeySize() int {
+	return nistec.PointSize<nistec.P256>()
+}
+
+// trim makes a private key of random bytes, when they are in range.
+func P256.trim(key mut [mostBytes]byte) bool {
+	return trimmed<nistec.P256>(key)
+}
+
+// isInRange returns whether a number is from 1 to the order less 1.
+func P256.isInRange(number ref [mostBytes]byte) bool {
+	return scalarOf<nistec.P256>(number).IsSome()
+}
+
+// isPublic returns whether key is a point of the curve.
+func P256.isPublic(key ref [mostPublicBytes]byte) bool {
+	return pointOf<nistec.P256>(key).IsSome()
+}
+
+// publicOf returns the base point multiplied by the key.
+func P256.publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	return publicPoint<nistec.P256>(key)
+}
+
+// reduce returns the number that a hash is, modulo the order.
+func P256.reduce(hash ref []byte) [mostBytes]byte {
+	return bytesOf(ref nistec.ReduceScalar<nistec.P256>(hash))
+}
+
+// sign returns the two numbers of the signature of a hash made with once.
+func P256.sign(key ref [mostBytes]byte, hash ref []byte, once ref []byte) ([mostBytes]byte, [mostBytes]byte)? {
+	return signedWith<nistec.P256>(key, hash, once)
+}
+
+// verify returns whether two numbers are the signature of a hash.
+func P256.verify(key ref [mostPublicBytes]byte, hash ref []byte, first ref [mostBytes]byte, second ref [mostBytes]byte) bool {
+	return verified<nistec.P256>(key, hash, first, second)
+}
+
+// P384 is the curve P-384 of SP 800-186, which certificates use with
+// SHA-384. A private key is 48 bytes, a public key 97, and a signature 96
+// in the form of Bytes.
+//
+//	key := ecdsa.Generate<ecdsa.P384>()?
+struct P384 impl Curve {}
+
+// P384.KeySize returns 48, the bytes of a private key.
+//
+//	fmt.Println(ecdsa.P384.KeySize()) // 48
+func P384.KeySize() int {
+	return nistec.P384.FieldSize()
+}
+
+// P384.PublicKeySize returns 97, the bytes of a public key.
+//
+//	fmt.Println(ecdsa.P384.PublicKeySize()) // 97
+func P384.PublicKeySize() int {
+	return nistec.PointSize<nistec.P384>()
+}
+
+// trim makes a private key of random bytes, when they are in range.
+func P384.trim(key mut [mostBytes]byte) bool {
+	return trimmed<nistec.P384>(key)
+}
+
+// isInRange returns whether a number is from 1 to the order less 1.
+func P384.isInRange(number ref [mostBytes]byte) bool {
+	return scalarOf<nistec.P384>(number).IsSome()
+}
+
+// isPublic returns whether key is a point of the curve.
+func P384.isPublic(key ref [mostPublicBytes]byte) bool {
+	return pointOf<nistec.P384>(key).IsSome()
+}
+
+// publicOf returns the base point multiplied by the key.
+func P384.publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	return publicPoint<nistec.P384>(key)
+}
+
+// reduce returns the number that a hash is, modulo the order.
+func P384.reduce(hash ref []byte) [mostBytes]byte {
+	return bytesOf(ref nistec.ReduceScalar<nistec.P384>(hash))
+}
+
+// sign returns the two numbers of the signature of a hash made with once.
+func P384.sign(key ref [mostBytes]byte, hash ref []byte, once ref []byte) ([mostBytes]byte, [mostBytes]byte)? {
+	return signedWith<nistec.P384>(key, hash, once)
+}
+
+// verify returns whether two numbers are the signature of a hash.
+func P384.verify(key ref [mostPublicBytes]byte, hash ref []byte, first ref [mostBytes]byte, second ref [mostBytes]byte) bool {
+	return verified<nistec.P384>(key, hash, first, second)
+}
+
+// P521 is the curve P-521 of SP 800-186, which certificates use with
+// SHA-512. A private key is 66 bytes, a public key 133, and a signature 132
+// in the form of Bytes.
+//
+//	key := ecdsa.Generate<ecdsa.P521>()?
+struct P521 impl Curve {}
+
+// P521.KeySize returns 66, the bytes of a private key.
+//
+//	fmt.Println(ecdsa.P521.KeySize()) // 66
+func P521.KeySize() int {
+	return nistec.P521.FieldSize()
+}
+
+// P521.PublicKeySize returns 133, the bytes of a public key.
+//
+//	fmt.Println(ecdsa.P521.PublicKeySize()) // 133
+func P521.PublicKeySize() int {
+	return nistec.PointSize<nistec.P521>()
+}
+
+// trim makes a private key of random bytes, when they are in range.
+func P521.trim(key mut [mostBytes]byte) bool {
+	return trimmed<nistec.P521>(key)
+}
+
+// isInRange returns whether a number is from 1 to the order less 1.
+func P521.isInRange(number ref [mostBytes]byte) bool {
+	return scalarOf<nistec.P521>(number).IsSome()
+}
+
+// isPublic returns whether key is a point of the curve.
+func P521.isPublic(key ref [mostPublicBytes]byte) bool {
+	return pointOf<nistec.P521>(key).IsSome()
+}
+
+// publicOf returns the base point multiplied by the key.
+func P521.publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	return publicPoint<nistec.P521>(key)
+}
+
+// reduce returns the number that a hash is, modulo the order.
+func P521.reduce(hash ref []byte) [mostBytes]byte {
+	return bytesOf(ref nistec.ReduceScalar<nistec.P521>(hash))
+}
+
+// sign returns the two numbers of the signature of a hash made with once.
+func P521.sign(key ref [mostBytes]byte, hash ref []byte, once ref []byte) ([mostBytes]byte, [mostBytes]byte)? {
+	return signedWith<nistec.P521>(key, hash, once)
+}
+
+// verify returns whether two numbers are the signature of a hash.
+func P521.verify(key ref [mostPublicBytes]byte, hash ref []byte, first ref [mostBytes]byte, second ref [mostBytes]byte) bool {
+	return verified<nistec.P521>(key, hash, first, second)
+}
+
+// The functions below are a Curve's for each of the curves.
+
+// signedWith returns the two numbers of the signature of a hash, made with
+// the number that the leftmost bits of once are: FIPS 186-5 section 6.4.1,
+// whose names for what it computes are beside each.
+func signedWith<C: nistec.Curve>(key ref [mostBytes]byte, hash ref []byte, once ref []byte) ([mostBytes]byte, [mostBytes]byte)? {
+	private := scalarOf<C>(key) ?? return None        // d
+	number := nistec.ReadBits<C>(once) ?? return None // k
+	if number.IsZero().Declassify() {
+		return None
+	}
+
+	first := nistec.MultiplyBase(ref number).X() ?? return None                      // r
+	hashed := nistec.ReduceScalar<C>(hash)                                           // e
+	second := hashed.Plus(ref first.Times(ref private)).Times(ref number.Inverted()) // s
+	if first.IsZero().Declassify() || second.IsZero().Declassify() {
+		return None
+	}
+
+	return Some((bytesOf(ref first), bytesOf(ref second)))
+}
+
+// verified returns whether two numbers are the signature of a hash: FIPS
+// 186-5 section 6.4.2. Nothing it takes is secret.
+func verified<C: nistec.Curve>(key ref [mostPublicBytes]byte, hash ref []byte, first ref [mostBytes]byte, second ref [mostBytes]byte) bool {
+	point := pointOf<C>(key) ?? return false                    // Q
+	wanted := scalarOf<C>(first) ?? return false                // r
+	inverse := (scalarOf<C>(second) ?? return false).Inverted() // the inverse of s
+	ofBase := nistec.ReduceScalar<C>(hash).Times(ref inverse)   // u
+	ofPoint := wanted.Times(ref inverse)                        // v
+	return nistec.MultiplyBoth(ref ofPoint, ref point, ref ofBase).HasX(ref wanted)
+}
+
+// trimmed makes a private key of the random bytes in key: as many bits of
+// them as the order has, which are drawn again when the number is 0 or not
+// below the order. So every key is as likely: FIPS 186-5 appendix A.2.2.
+func trimmed<C: nistec.Curve>(key mut [mostBytes]byte) bool {
+	scalar := nistec.ReadBits<C>(key[:C.FieldSize()]) ?? return false
+	scalar.Write(mut key[:C.FieldSize()])
+	return !scalar.IsZero().Declassify()
+}
+
+// scalarOf returns a number from 1 to the order less 1, or None for any
+// other.
+func scalarOf<C: nistec.Curve>(number ref [mostBytes]byte) nistec.Scalar<C>? {
+	scalar := nistec.ReadScalar<C>(number[:C.FieldSize()]) ?? return None
+	if scalar.IsZero().Declassify() {
+		return None
+	}
+
+	return Some(scalar)
+}
+
+// pointOf returns the point that a public key is, or None when it is none
+// of the curve.
+func pointOf<C: nistec.Curve>(key ref [mostPublicBytes]byte) nistec.Point<C>? {
+	return nistec.ReadPoint<C>(key[:nistec.PointSize<C>()])
+}
+
+// publicPoint returns the public key of a private one that is in range.
+func publicPoint<C: nistec.Curve>(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	var public [mostPublicBytes]byte
+	if scalar := scalarOf<C>(key) {
+		nistec.MultiplyBase(ref scalar).Write(mut public[:nistec.PointSize<C>()])
+	}
+
+	return public
+}
+
+// bytesOf returns a number's bytes, as many as the curve's numbers have.
+func bytesOf<C: nistec.Curve>(scalar ref nistec.Scalar<C>) [mostBytes]byte {
+	var bytes [mostBytes]byte
+	scalar.Write(mut bytes[:C.FieldSize()])
+	return bytes
+}

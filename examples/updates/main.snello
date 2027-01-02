@@ -1,0 +1,120 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command updates takes a new version of a program only from who makes it.
+// The maker signs each release with ECDSA over P-256, which keys kept in
+// hardware and most services that sign offer, and every copy of the program
+// carries the maker's public key. What is signed names the version as well
+// as the file, so that an old release, signed once and found wanting since,
+// is not taken for a new one.
+package main
+
+import (
+	"fmt"
+
+	"x/crypto/ecdsa"
+	"x/crypto/sha256"
+)
+
+// purpose is what is signed before a release, so that a signature made here
+// is good for nothing else.
+const purpose = "updates example: "
+
+// A Refusal says why a release is not taken.
+enum Refusal impl Error, Clone {
+	// NotNewer is that the program has that version or a later one.
+	NotNewer
+	// NotSigned is that it is not signed by the maker, as it is.
+	NotSigned
+}
+
+// Error returns what is wrong.
+func (r ref Refusal) Error() string {
+	return match *r {
+		NotNewer => "the release is no newer than the program".Clone(),
+		NotSigned => "the release is not signed by who makes the program".Clone(),
+	}
+}
+
+// A release is what the maker puts where every copy of the program finds
+// it: a version, its file, and the signature of the two in DER, the form
+// other programs write and read.
+struct release impl Clone {
+	version   int
+	file      []byte
+	signature []byte
+}
+
+// An installation is one copy of the program: its version, and the maker's
+// public key, which came with it.
+struct installation {
+	version int
+	maker   ecdsa.PublicKey<ecdsa.P256>
+}
+
+// update takes a release, or refuses it and stays as it is.
+func (i mut installation) update(offered ref release) Result<(), Error> {
+	if offered.version <= i.version {
+		return Err(NotNewer)
+	}
+
+	signature := ecdsa.ReadDER<ecdsa.P256>(ref offered.signature)?
+	if !i.maker.Verify<sha256.Hash256>(ref signed(offered.version, ref offered.file), ref signature) {
+		return Err(NotSigned)
+	}
+
+	i.version = offered.version
+	return Ok(())
+}
+
+func main() {
+	match run() {
+		Ok(_) => {},
+		Err(e) => fmt.Println("failed:", e),
+	}
+}
+
+// run makes two releases, and offers them and what others make of them.
+func run() Result<(), Error> {
+	maker := ecdsa.Generate<ecdsa.P256>()?
+	second := publish(ref maker, 2, "the second version".Bytes())?
+	third := publish(ref maker, 3, "the third version".Bytes())?
+
+	var installed = installation{version: 1, maker: *maker.Public()}
+	tell("version 3", installed.update(ref third))
+
+	tell("version 2, which is older", installed.update(ref second))
+
+	var renamed = second.Clone()
+	renamed.version = 4
+	tell("version 2, called 4", installed.update(ref renamed))
+
+	stranger := ecdsa.Generate<ecdsa.P256>()?
+	tell("version 4 of someone else's", installed.update(ref publish(ref stranger, 4, "not the maker's".Bytes())?))
+
+	fmt.Println("the program is at version", installed.version)
+	return Ok(())
+}
+
+// publish returns a release, signed.
+func publish(maker ref ecdsa.PrivateKey<ecdsa.P256>, version int, file ref []byte) Result<release, Error> {
+	signature := maker.Sign<sha256.Hash256>(ref signed(version, file))?
+	return Ok(release{version: version, file: file.Clone(), signature: signature.DER()})
+}
+
+// signed returns what is signed of a release. The version ends at a
+// newline, so no other version and file make the same bytes.
+func signed(version int, file ref []byte) []byte {
+	message := []byte(fmt.Sprint(purpose, version, "\n"))
+	message.Extend(file)
+	return message
+}
+
+// tell prints what became of a release.
+func tell(what ref string, outcome Result<(), Error>) {
+	match outcome {
+		Ok(_) => fmt.Println(what, "is installed"),
+		Err(e) => fmt.Println(what, "is refused:", e),
+	}
+}

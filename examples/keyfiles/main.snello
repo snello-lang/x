@@ -1,0 +1,97 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command keyfiles signs what a team publishes with a key that it keeps in
+// a file, and checks the signature with the public key that everyone has.
+// The two files are as OpenSSL writes them, so either side may be another
+// program. Of two keys, one of Ed25519 and one of RSA, the code is the same
+// but where the key is used: what a file holds is known once it is read.
+package main
+
+import (
+	"crypto/secret"
+	"fmt"
+	"os"
+
+	"x/crypto/ed25519"
+	"x/crypto/keys"
+	"x/crypto/rsa"
+	"x/crypto/sha256"
+)
+
+// The names of the files.
+const privateName = "/signing.pem"
+const publicName = "/signing.pub.pem"
+
+// onlyOwner and everyone are who may read a file.
+const onlyOwner os.FileMode = 0o600
+const everyone os.FileMode = 0o644
+
+// A Refusal says why nothing was signed.
+enum Refusal impl Error, Clone {
+	// OtherKind is that the file holds a key of a kind this program does not
+	// sign with.
+	OtherKind
+}
+
+// Error returns what is wrong.
+func (r ref Refusal) Error() string {
+	return match *r {
+		OtherKind => "the key is of a kind that this program does not sign with".Clone(),
+	}
+}
+
+func main() {
+	directory := os.MkdirTemp("", "keyfiles") ?? return
+	match run(ref directory) {
+		Ok(_) => {},
+		Err(e) => fmt.Println("failed:", e),
+	}
+
+	os.RemoveAll(ref directory).Ok()
+}
+
+// run publishes with a key of each kind: of Ed25519, the one to choose, and
+// of RSA, for what asks for one.
+func run(directory ref string) Result<(), Error> {
+	publish(directory, ref keys.Ed25519(ed25519.Generate()?))?
+	return publish(directory, ref keys.RSA(rsa.Generate(rsa.LeastBits)?))
+}
+
+// publish keeps a key in files, and signs and checks with what they hold.
+func publish(directory ref string, key ref keys.PrivateKey) Result<(), Error> {
+	private, public := directory+privateName, directory+publicName
+	os.WriteFile(ref private, keys.WritePrivateKeyPEM(key).Expose(), onlyOwner)?
+	os.WriteFile(ref public, keys.WritePublicKeyPEM(ref key.Public()).Bytes(), everyone)?
+
+	release := "version 1.0".Bytes()
+	signature := sign(ref private, release)?
+	fmt.Println("the release is theirs:", verify(ref public, release, ref signature)?)
+	fmt.Println("another is:", verify(ref public, "version 6.6".Bytes(), ref signature)?)
+	return Ok(())
+}
+
+// sign signs a message with the private key in a file.
+func sign(path ref string, message ref []byte) Result<[]byte, Error> {
+	var text = os.ReadFile(path)?
+	key := keys.ReadPrivateKeyPEM(ref text)
+	secret.Zeroize(mut text)
+	return match key? {
+		keys.Ed25519(key) => {
+			signature := key.Sign(message)
+			Ok(signature[:].Clone())
+		},
+		keys.RSA(key) => Ok(key.SignPSS<sha256.Hash256>(message)?),
+		_ => Err(OtherKind),
+	}
+}
+
+// verify checks a signature with the public key in a file.
+func verify(path ref string, message ref []byte, signature ref []byte) Result<bool, Error> {
+	return match keys.ReadPublicKeyPEM(ref os.ReadFile(path)?)? {
+		keys.PublicEd25519(key) => Ok(key.Verify(message, signature)),
+		keys.PublicRSA(key) => Ok(key.VerifyPSS<sha256.Hash256>(message, signature)),
+		_ => Err(OtherKind),
+	}
+}

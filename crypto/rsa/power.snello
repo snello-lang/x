@@ -1,0 +1,221 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"crypto/rand"
+	"crypto/secret"
+	"crypto/subtle"
+	"math/bits"
+
+	"crypto/digest"
+)
+
+// mostBytes is the bytes of the longest key.
+const mostBytes = MostBits / 8
+
+// mostDraws is how many times a number below another is drawn from the
+// system's generator before it is taken to be broken. At least half of all
+// draws serve, so a generator that works comes to it once in 2 to the power
+// 128.
+const mostDraws = 128
+
+// A prime is one of a private key's two, and the exponent of its half of the
+// private power. It is wiped as it is dropped.
+struct prime impl Drop {
+	modulus  modulus
+	exponent []u64   // the private exponent modulo the prime less 1
+}
+
+// Drop wipes the exponent. The modulus wipes itself.
+func (p mut prime) Drop() {
+	secret.Zeroize(mut p.exponent)
+}
+
+// raise sets half, of the prime's words, to number raised to the private
+// exponent modulo the prime. number is below the prime times R.
+func (p ref prime) raise(half mut []u64, number ref []u64, work mut workspace) {
+	p.modulus.remainderOf(half, number, mut work.sum[:])
+	p.modulus.into(half, mut work.sum[:])
+	p.modulus.power(half, ref p.exponent, work)
+	p.modulus.outOf(half, mut work.sum[:])
+}
+
+// undoes returns whether the prime's exponent is the private one modulo the
+// prime less 1, and undoes the public exponent: whether their product is 1
+// modulo the prime less 1.
+func (p ref prime) undoes(private ref []u64, public u64) subtle.Choice {
+	size := wordsFor(p.modulus.bits)
+	words, exponent := p.modulus.words[:size], p.exponent[:size]
+	var remainder [mostPrimeWords]u64
+	remainderLess(mut remainder[:size], private, words)
+	isRemainder := isEqual(remainder[:size], exponent)
+
+	var product [mostPrimeWords + 1]u64
+	var above u64 = 0
+	for i := 0; i < size; i++ {
+		high, low := bits.Mul64(exponent[i], public)
+		word, carry := bits.Add64(low, above, 0)
+		product[i], above = word, high+carry
+	}
+
+	product[size] = above
+	remainderLess(mut remainder[:size], product[:size+1], words)
+	return isRemainder.And(isSmall(remainder[:size], 1))
+}
+
+// raise sets block, a number below the modulus, to it raised to the private
+// exponent: RSASP1 and RSADP, RFC 8017 sections 5.2.1 and 5.1.2, blinded
+// before and checked after. block holds no secret of the key when it fails.
+func (k ref PrivateKey) raise(block mut []byte) Result<(), Error> {
+	m, size := ref k.public.modulus, len(k.public.modulus.words)
+	var number, factor, inverse, result [mostWords]u64
+	load(mut number[:size], block)
+	var work = newWorkspace()
+	k.public.blind(mut factor[:size], mut inverse[:size], mut work.sum[:])?
+
+	// Montgomery form times what is not in it is out of it.
+	m.times(mut factor[:size], number[:size], mut work.sum[:])
+	k.joined(mut result[:size], factor[:size], mut work)
+
+	// The inverse is divided by R, and so is a product: each is made up for
+	// by going into Montgomery form once.
+	m.into(mut result[:size], mut work.sum[:])
+	m.into(mut result[:size], mut work.sum[:])
+	m.times(mut result[:size], inverse[:size], mut work.sum[:])
+
+	copyWords(mut factor[:size], result[:size])
+	k.public.raiseWords(mut factor[:size], mut work.sum[:])
+	if !isEqual(factor[:size], number[:size]).Declassify() {
+		return Err(Fault)
+	}
+
+	store(block, result[:size])
+	return Ok(())
+}
+
+// joined sets result to number raised to the private exponent, from the
+// powers modulo each prime by the Chinese remainder theorem. With a and b the
+// two, h is (a - b)/q modulo p, and the result is b + q*h.
+func (k ref PrivateKey) joined(result mut []u64, number ref []u64, work mut workspace) {
+	p, q, size := ref k.first.modulus, ref k.second.modulus, len(k.first.modulus.words)
+	var a, b, c [mostPrimeWords]u64
+	k.first.raise(mut a[:size], number, work)
+	k.second.raise(mut b[:size], number, work)
+
+	// The primes have as many bits, so b is below twice p.
+	p.reduceOnce(mut c[:size], b[:size], 0)
+	isNegative := subtract(mut a[:size], c[:size])
+	addIf(subtle.FromBit(isNegative), mut a[:size], ref p.words)
+	p.times(mut a[:size], ref k.coefficient, mut work.sum[:])
+
+	multiply(mut work.sum[:2*size], a[:size], ref q.words)
+	var wide [mostWords]u64
+	copyWords(mut wide[:2*size], b[:size])
+	add(mut work.sum[:2*size], wide[:2*size])
+	length := len(result)
+	copyWords(result, work.sum[:length])
+}
+
+// raise sets block, a number below the modulus, to it raised to the public
+// exponent: RSAEP and RSAVP1, RFC 8017 sections 5.1.1 and 5.2.2.
+func (k ref PublicKey) raise(block mut []byte) {
+	size := len(k.modulus.words)
+	var number [mostWords]u64
+	var sum [2 * mostWords]u64
+	load(mut number[:size], block)
+	k.raiseWords(mut number[:size], mut sum[:])
+	store(block, number[:size])
+}
+
+// blind sets factor to a random number raised to the public exponent, in
+// Montgomery form, and inverse to 1 divided by the random number in that
+// form: what a number is multiplied by before the private power, and after.
+// The random number is taken to be in Montgomery form as it is drawn, which
+// it is as well as any.
+func (k ref PublicKey) blind(factor mut []u64, inverse mut []u64, sum mut []u64) Result<(), Error> {
+	draw(factor, ref k.modulus)?
+	copyWords(inverse, factor)
+	var divisor [mostWords]u64
+	size := len(k.modulus.words)
+	k.modulus.inverted(inverse, mut divisor[:size])
+	k.modulus.publicPower(factor, k.exponent, sum)
+	return Ok(())
+}
+
+// raiseWords sets a number below the modulus to it raised to the public
+// exponent.
+func (k ref PublicKey) raiseWords(number mut []u64, sum mut []u64) {
+	k.modulus.into(number, sum)
+	k.modulus.publicPower(number, k.exponent, sum)
+	k.modulus.outOf(number, sum)
+}
+
+// opened returns the block that a signature was made of, or None when it is
+// not as long as the key or not below its modulus.
+func (k ref PublicKey) opened(signature ref []byte) ([]byte)? {
+	if len(signature) != k.Size() || !k.isInRange(signature) {
+		return None
+	}
+
+	var block = signature.Clone()
+	k.raise(mut block)
+	return Some(block)
+}
+
+// isInRange returns whether the number of bytes, as many as the key has, is
+// below the modulus.
+func (k ref PublicKey) isInRange(bytes ref []byte) bool {
+	size := len(k.modulus.words)
+	var number [mostWords]u64
+	load(mut number[:size], bytes)
+	return isBelow(number[:size], ref k.modulus.words).Declassify()
+}
+
+// isSealed returns whether the number of bytes, as many as the key has, may
+// be what something was encrypted to: whether it is above 1 and below the
+// modulus less 1, which SP 800-56B section 7.1.2.1 asks for. Each of the
+// others is its own power.
+func (k ref PublicKey) isSealed(bytes ref []byte) bool {
+	size := len(k.modulus.words)
+	var number, last [mostWords]u64
+	load(mut number[:size], bytes)
+	copyWords(mut last[:], ref k.modulus.words)
+	last[0] ^= 1
+	isOwnPower := isSmall(number[:size], 0).Or(isSmall(number[:size], 1))
+	return isBelow(number[:size], last[:size]).And(isOwnPower.Not()).Declassify()
+}
+
+// verifyPSS returns whether signature is one of a message whose hash by D is
+// hash, with a salt of saltSize bytes.
+func (k ref PublicKey) verifyPSS<D: digest.Digest>(hash ref []byte, signature ref []byte, saltSize int) bool {
+	var block = k.opened(signature) ?? return false
+	return isPSS<D>(mut block, k.Bits(), hash, saltSize)
+}
+
+// draw sets number to one from 1 to the modulus less 1, each as likely as
+// any other: random bits, drawn again when they are not in range.
+func draw(number mut []u64, m ref modulus) Result<(), Error> {
+	var bytes [mostBytes]byte
+	size := (m.bits + 7) / 8
+	for i := 0; i < mostDraws; i++ {
+		fill(mut bytes[:size])?
+		bytes[0] &= firstMask(8*size - m.bits)
+		load(number, bytes[:size])
+		if isBelow(number, ref m.words).And(isSmall(number, 0).Not()).Declassify() {
+			return Ok(())
+		}
+	}
+
+	return Err(UnfitRandom)
+}
+
+// fill fills bytes from the system's generator.
+func fill(bytes mut []byte) Result<(), Error> {
+	return match rand.Read(bytes) {
+		Ok(_) => Ok(()),
+		Err(cause) => Err(Random(cause)),
+	}
+}

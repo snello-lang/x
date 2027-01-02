@@ -1,0 +1,172 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"math/bits"
+)
+
+// The numbers of this package are slices of words, the least significant
+// first, and as many words as how long the key is says, whatever the number
+// is. How long a key is is no secret.
+
+// wordBits and wordBytes are how many bits and bytes a word has.
+const wordBits = 64
+const wordBytes = 8
+
+// A wiped is a number that is wiped as it is dropped, for one that is
+// secret and is not kept on the stack.
+struct wiped impl Drop {
+	words []u64
+}
+
+// Drop wipes the number.
+func (w mut wiped) Drop() {
+	secret.Zeroize(mut w.words)
+}
+
+// newWiped returns the number 0 in size words.
+func newWiped(size int) wiped {
+	return wiped{words: make([]u64, size)}
+}
+
+// A wipedBytes is bytes that are wiped as they are dropped, for a secret.
+struct wipedBytes impl Drop {
+	bytes []byte
+}
+
+// Drop wipes the bytes.
+func (w mut wipedBytes) Drop() {
+	secret.Zeroize(mut w.bytes)
+}
+
+// bytesOf returns a secret number's bytes, the most significant first.
+func bytesOf(number ref []u64) wipedBytes {
+	var bytes = make([]byte, wordBytes*len(number))
+	store(mut bytes, number)
+	return wipedBytes{bytes: bytes}
+}
+
+// load sets words to the number that bytes hold, the most significant
+// first. The words hold all of the bytes.
+func load(words mut []u64, bytes ref []byte) {
+	clear(words)
+	for i := 0; i < len(bytes); i++ {
+		place := len(bytes) - 1 - i
+		words[place/wordBytes] |= u64(bytes[i]) << u64(8*(place%wordBytes))
+	}
+}
+
+// clear sets a number to 0.
+func clear(words mut []u64) {
+	for i := 0; i < len(words); i++ {
+		words[i] = 0
+	}
+}
+
+// store writes the number of words to bytes, the most significant first.
+// The bytes hold all of the number: what is past them is 0, and what they
+// have past it is set to 0.
+func store(bytes mut []byte, words ref []u64) {
+	for i := 0; i < len(bytes); i++ {
+		place := len(bytes) - 1 - i
+		word := if place/wordBytes < len(words) { words[place/wordBytes] } else { u64(0) }
+		bytes[i] = byte(word >> u64(8*(place%wordBytes)))
+	}
+}
+
+// copyWords sets words to a number of no more words, and the rest to 0.
+func copyWords(words mut []u64, number ref []u64) {
+	for i := 0; i < len(words); i++ {
+		words[i] = if i < len(number) { number[i] } else { u64(0) }
+	}
+}
+
+// bitsOf returns how many bits a number has that is no secret, or whose
+// length is none.
+func bitsOf(number ref []u64) int {
+	for i := len(number) - 1; i >= 0; i-- {
+		if number[i] != 0 {
+			return wordBits*i + bits.Len64(number[i])
+		}
+	}
+
+	return 0
+}
+
+// wordsFor returns how many words a number of count bits takes.
+func wordsFor(count int) int {
+	return (count + wordBits - 1) / wordBits
+}
+
+// add adds b, a number of as many words, to a, and returns what is carried
+// out of its last.
+func add(a mut []u64, b ref []u64) u64 {
+	var carry u64 = 0
+	for i := 0; i < len(a); i++ {
+		a[i], carry = bits.Add64(a[i], b[i], carry)
+	}
+
+	return carry
+}
+
+// subtract takes b, a number of as many words, from a, and returns 1 when a
+// was below it.
+func subtract(a mut []u64, b ref []u64) u64 {
+	var borrow u64 = 0
+	for i := 0; i < len(a); i++ {
+		a[i], borrow = bits.Sub64(a[i], b[i], borrow)
+	}
+
+	return borrow
+}
+
+// addIf adds b to a when choice is true, with no branch.
+func addIf(choice subtle.Choice, a mut []u64, b ref []u64) {
+	var carry u64 = 0
+	for i := 0; i < len(a); i++ {
+		a[i], carry = bits.Add64(a[i], subtle.Select(choice, b[i], 0), carry)
+	}
+}
+
+// halve divides a number by 2, and drops the half that is over.
+func halve(a mut []u64) {
+	for i := 0; i < len(a); i++ {
+		above := if i+1 < len(a) { a[i+1] } else { u64(0) }
+		a[i] = a[i]>>1 | above<<u64(wordBits-1)
+	}
+}
+
+// isBelow returns whether a is below b, a number of as many words.
+func isBelow(a ref []u64, b ref []u64) subtle.Choice {
+	var borrow u64 = 0
+	for i := 0; i < len(a); i++ {
+		_, borrow = bits.Sub64(a[i], b[i], borrow)
+	}
+
+	return subtle.FromBit(borrow)
+}
+
+// isEqual returns whether two numbers of as many words are the same.
+func isEqual(a ref []u64, b ref []u64) subtle.Choice {
+	var difference u64 = 0
+	for i := 0; i < len(a); i++ {
+		difference |= a[i] ^ b[i]
+	}
+
+	return subtle.Equal(difference, u64(0))
+}
+
+// isSmall returns whether a number is a word.
+func isSmall(a ref []u64, word u64) subtle.Choice {
+	var difference = a[0] ^ word
+	for i := 1; i < len(a); i++ {
+		difference |= a[i]
+	}
+
+	return subtle.Equal(difference, u64(0))
+}

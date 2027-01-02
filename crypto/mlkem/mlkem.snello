@@ -1,0 +1,493 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package mlkem makes a secret that two sides share over a connection
+// anyone may read, with ML-KEM, the key encapsulation of FIPS 203. No way
+// is known by which a quantum computer would break it, as one would break
+// the curves of x/crypto/ecdh.
+//
+// One side makes a key and sends its public half. The other makes a secret
+// with that, and a ciphertext to send back, which the first side opens to
+// the same secret:
+//
+//	mine := mlkem.Generate<mlkem.MLKEM768>()?
+//	send(mine.Public().Bytes())
+//
+//	theirs := mlkem.ReadPublicKey<mlkem.MLKEM768>(ref received)? // the other side
+//	ciphertext, shared := theirs.Encapsulate()?
+//	send(ref ciphertext)
+//
+//	shared := mine.Decapsulate(ref ciphertext)? // the same secret
+//
+// A wrong ciphertext is not an error. Decapsulate returns a secret for it
+// all the same, one that the other side does not have and that tells
+// nothing of the key, as FIPS 203 requires. The two sides find out when
+// what one seals does not open at the other, so a program goes on to seal
+// something with the secret, or a key made of it, before it trusts that the
+// other side has it.
+//
+// What is sent today can be kept until there is a quantum computer, which
+// is why to use ML-KEM now. It is young all the same, so a program uses it
+// beside X25519 and not in its place: each side makes a secret with both,
+// and a key of the two secrets together with x/crypto/hkdf, which stays
+// secret while either of them does. Put in the info of that key what was
+// sent, both public keys and the ciphertext:
+//
+//	secrets := secret.New<byte, 64>()
+//	(mut secrets.ExposeMut()[:32]).Copy(shared.Expose())
+//	(mut secrets.ExposeMut()[32:]).Copy(agreed.Expose())
+//	key := hkdf.Key<sha256.Hash256>(secrets.Expose()[:], ref []byte{}, ref info, 32)?
+//
+// MLKEM768 is the set of parameters to choose where nothing names another.
+// MLKEM1024 is for what asks for the highest of NIST's categories. The
+// secret is 32 uniform bytes, a key as it is.
+//
+// An encapsulation does not say who the other side is. A program checks
+// whose public key it received, by a signature of x/crypto/mldsa for one.
+//
+// No branch, no address and no division depends on a private key, a secret
+// or what a ciphertext opens to. Private keys and shared secrets are wiped
+// as they are dropped; what the arithmetic leaves on the stack is wiped by
+// calling it in crypto/secret's Do. What is not claimed is anything against
+// someone who measures the machine itself, its power or its radiation, or
+// makes it fail.
+//
+// # How it works
+//
+// The security rests on the module learning with errors problem: given a
+// matrix A of polynomials and A·s + e, where the coefficients of s and e are
+// small, s is hard to find. The public key is A, as the seed it is drawn
+// from, and t = A·s + e. Who encapsulates draws a message of 32 bytes and
+// small r, e1 and e2, and sends u = Aᵀ·r + e1 and v = tᵀ·r + e2 + m, where m
+// has half the modulus for each bit of the message that is 1, both rounded
+// to fewer bits. The holder of s computes v - sᵀ·u, where all that is left
+// beside m is small, and rounds it away.
+//
+// That alone is broken by ciphertexts made on purpose. So r, e1 and e2 are
+// not random but drawn from a hash of the message and the public key, and
+// Decapsulate encrypts the message it found again: a ciphertext that does
+// not come out the same gives the hash of it with a secret kept for that.
+// This is the transform of Fujisaki and Okamoto.
+//
+// The polynomials have 256 coefficients modulo 3329, which has a 256th root
+// of unity, so they are multiplied by the number-theoretic transform. The
+// products are reduced by Montgomery's method and the sums by Barrett's.
+//
+// The files follow that: polynomial.snello is the arithmetic, sampling.snello
+// what is drawn from a seed, encoding.snello the bytes of a polynomial,
+// scheme.snello the encryption, and this one the encapsulation on it.
+//
+// # References
+//
+//   - NIST, FIPS 203, Module-Lattice-Based Key-Encapsulation Mechanism
+//     Standard, whose algorithms the comments name.
+//   - J. Bos and others, CRYSTALS-Kyber: a CCA-secure module-lattice-based
+//     KEM, 2018, which ML-KEM was made of.
+//   - P. Montgomery, Modular multiplication without trial division, 1985,
+//     and P. Barrett, Implementing the Rivest Shamir and Adleman public key
+//     encryption algorithm on a standard digital signal processor, 1986.
+//   - T. Granlund and P. Montgomery, Division by invariant integers using
+//     multiplication, 1994, for the division of compressing.
+//   - D. Bernstein and others, KyberSlash: exploiting secret-dependent
+//     division timings in Kyber implementations, 2024, why there is none.
+package mlkem
+
+import (
+	"crypto/rand"
+	"crypto/secret"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"io"
+
+	"crypto/sha3"
+)
+
+// PrivateKeySize is the bytes of a private key, of either set of
+// parameters: the seed that FIPS 203 makes the rest from.
+const PrivateKeySize = 64
+
+// SharedSecretSize is the bytes of a shared secret, of either.
+const SharedSecretSize = 32
+
+// mostRank is the rank of MLKEM1024, the larger of the two.
+const mostRank = 4
+
+// mostPublicBytes and mostCiphertextBytes are the bytes of its public key
+// and of its ciphertext.
+const mostPublicBytes = 1568
+const mostCiphertextBytes = 1568
+
+// hashBytes is the bytes of the hash of a public key.
+const hashBytes = 32
+
+// Where the two halves of the seed are in what a PrivateKey holds, the
+// standard's d, which the key is made of, and z, which answers a wrong
+// ciphertext; where the transformed secrets are after them; and where those
+// of MLKEM1024 end.
+const rejectionStart = 32
+const secretsStart = PrivateKeySize
+const heldBytes = secretsStart + mostRank*polynomialBytes
+
+// privateName is the text a PrivateKey prints as, and sharedName a
+// SharedSecret, whatever they hold.
+const privateName = "mlkem.PrivateKey"
+const sharedName = "mlkem.SharedSecret"
+
+// An Error says why a key was not made, or a secret not shared. A ciphertext
+// that is as long as it should be and wrong is none: see Decapsulate.
+//
+//	if e := mlkem.ReadPublicKey<mlkem.MLKEM768>("short".Bytes()).Err() {
+//		fmt.Println(e) // mlkem: the key is not as long as the parameters'
+//	}
+enum Error impl Error, Clone {
+	// KeyLength says that the bytes are not as many as a key has.
+	KeyLength
+	// CiphertextLength says that the bytes are not as many as a ciphertext
+	// has.
+	CiphertextLength
+	// InvalidPublicKey says that the bytes are not a public key: one of its
+	// numbers is not below the modulus.
+	InvalidPublicKey
+	// Random says that the system's generator failed, and holds its error.
+	Random(cause io.Error)
+}
+
+// Error returns the message, which begins with the package's name.
+//
+//	fmt.Println(mlkem.InvalidPublicKey.Error()) // mlkem: the public key has a number out of range
+func (e ref Error) Error() string {
+	return match *e {
+		KeyLength => "mlkem: the key is not as long as the parameters'".Clone(),
+		CiphertextLength => "mlkem: the ciphertext is not as long as the parameters'".Clone(),
+		InvalidPublicKey => "mlkem: the public key has a number out of range".Clone(),
+		Random(cause) => "mlkem: " + cause.Error(),
+	}
+}
+
+// Parameters are a set of FIPS 203's parameters: MLKEM768 or MLKEM1024. They
+// are a type argument of every key, so a key of one set is not accepted
+// where another's is expected. A program does not implement it.
+//
+//	key := mlkem.Generate<mlkem.MLKEM768>()? // a PrivateKey<mlkem.MLKEM768>
+trait Parameters: Send {
+	// PublicKeySize returns the bytes of a public key.
+	func PublicKeySize() int
+
+	// CiphertextSize returns the bytes of a ciphertext.
+	func CiphertextSize() int
+
+	// rank returns the standard's k, the rows and columns of the matrix.
+	func rank() int
+
+	// maskBits returns du, the bits kept of each number of a ciphertext's
+	// first part, u.
+	func maskBits() int
+
+	// messageBits returns dv, those of its second part, v.
+	func messageBits() int
+}
+
+// MLKEM768 is ML-KEM-768: a public key of 1,184 bytes and a ciphertext of
+// 1,088, and a strength in NIST's category 3, that of AES-192.
+struct MLKEM768 impl Parameters {}
+
+// PublicKeySize returns the bytes of a public key, 1,184.
+func MLKEM768.PublicKeySize() int {
+	return 1184
+}
+
+// CiphertextSize returns the bytes of a ciphertext, 1,088.
+func MLKEM768.CiphertextSize() int {
+	return 1088
+}
+
+// rank is Parameters' method.
+func MLKEM768.rank() int {
+	return 3
+}
+
+// maskBits is Parameters' method.
+func MLKEM768.maskBits() int {
+	return 10
+}
+
+// messageBits is Parameters' method.
+func MLKEM768.messageBits() int {
+	return 4
+}
+
+// MLKEM1024 is ML-KEM-1024: a public key and a ciphertext of 1,568 bytes
+// each, and a strength in NIST's category 5, that of AES-256.
+struct MLKEM1024 impl Parameters {}
+
+// PublicKeySize returns the bytes of a public key, 1,568.
+func MLKEM1024.PublicKeySize() int {
+	return 1568
+}
+
+// CiphertextSize returns the bytes of a ciphertext, 1,568.
+func MLKEM1024.CiphertextSize() int {
+	return 1568
+}
+
+// rank is Parameters' method.
+func MLKEM1024.rank() int {
+	return 4
+}
+
+// maskBits is Parameters' method.
+func MLKEM1024.maskBits() int {
+	return 11
+}
+
+// messageBits is Parameters' method.
+func MLKEM1024.messageBits() int {
+	return 5
+}
+
+// A PrivateKey opens what was encapsulated to its public key, the
+// standard's decapsulation key. It has no Clone and no ==, prints as its
+// type's name, and is wiped as it is dropped.
+//
+//	key := mlkem.Generate<mlkem.MLKEM768>()?
+//	fmt.Println(key) // mlkem.PrivateKey (never the bytes)
+struct PrivateKey<P: Parameters> impl fmt.Formatter {
+	held   secret.Box<byte, heldBytes> // the seed, and the transformed secrets it gives
+	public PublicKey<P>
+}
+
+// Public lends the public key, which is sent to the other side.
+//
+//	send(key.Public().Bytes())
+func (k ref PrivateKey<P>) Public() ref PublicKey<P> {
+	return ref k.public
+}
+
+// Decapsulate returns the secret of a ciphertext, ML-KEM.Decaps, FIPS 203
+// section 7.3. For one that is wrong it returns a secret too, which is not
+// the other side's and is the same each time: nothing here says so, and the
+// two sides find out when what they seal does not open. The one error is
+// CiphertextLength.
+//
+//	shared := key.Decapsulate(ref ciphertext)?
+func (k ref PrivateKey<P>) Decapsulate(ciphertext ref []byte) Result<SharedSecret, Error> {
+	if len(ciphertext) != P.CiphertextSize() {
+		return Err(CiphertextLength)
+	}
+
+	held := k.held.Expose()
+	var message = decrypt<P>(held[secretsStart:], ciphertext)
+	var derived = deriveKeys(ref message[:], ref k.public.hash[:])
+	var again [mostCiphertextBytes]byte
+	encrypt<P>(k.public.Bytes(), ref message[:], derived[SharedSecretSize:], mut again[:P.CiphertextSize()])
+
+	shared := SharedSecret{bytes: secret.New<byte, SharedSecretSize>()}
+	rejection := sha3.NewSHAKE256()
+	_ = rejection.Write(held[rejectionStart:secretsStart])
+	_ = rejection.Write(ciphertext)
+	output := rejection.Output()
+	_ = output.Read(mut shared.bytes.ExposeMut()[:])
+	same := subtle.EqualBytes(ciphertext, again[:P.CiphertextSize()])
+	_ = subtle.Assign(same, mut shared.bytes.ExposeMut()[:], derived[:SharedSecretSize])
+	secret.Zeroize(mut message[:])
+	secret.Zeroize(mut derived[:])
+	return Ok(shared)
+}
+
+// Expose lends the key's 64 bytes, the seed it is made from, to be stored
+// where only the program can read them. ReadPrivateKey reads them back.
+//
+//	again := mlkem.ReadPrivateKey<mlkem.MLKEM768>(key.Expose())?
+//	fmt.Println(again.Public() == key.Public()) // true
+func (k ref PrivateKey<P>) Expose() ref []byte {
+	return k.held.Expose()[:PrivateKeySize]
+}
+
+// ExpandsTo returns whether long is this key in the longer form that FIPS 203
+// gives a decapsulation key, which some files have beside the seed: the
+// secrets, the public key, its hash, and the seed's second half.
+//
+//	if !key.ExpandsTo(ref long) {
+//		// the two are not one key
+//	}
+func (k ref PrivateKey<P>) ExpandsTo(long ref []byte) bool {
+	public := polynomialBytes * P.rank()
+	hash := public + P.PublicKeySize()
+	rejection := hash + hashBytes
+	if len(long) != rejection+seedBytes {
+		return false
+	}
+
+	held := k.held.Expose()
+	same := subtle.EqualBytes(long[:public], held[secretsStart:secretsStart+public])
+	isPublic := long[public:hash].Equal(k.public.Bytes()) && long[hash:rejection].Equal(ref k.public.hash[:])
+	return same.And(subtle.EqualBytes(long[rejection:], held[rejectionStart:secretsStart])).Declassify() && isPublic
+}
+
+// Format writes the type's name, for every verb, so that a key is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", key) // mlkem.PrivateKey
+func (k ref PrivateKey<P>) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(privateName)
+}
+
+// A PublicKey is what a secret is encapsulated to, the standard's
+// encapsulation key. It may be sent to anyone, is compared with ==, and
+// prints as its bytes in hexadecimal.
+//
+//	theirs := mlkem.ReadPublicKey<mlkem.MLKEM768>(ref received)?
+struct PublicKey<P: Parameters> impl Clone, Eq, fmt.Stringer {
+	bytes [mostPublicBytes]byte
+	hash  [hashBytes]byte       // of the bytes, which every encapsulation mixes in
+}
+
+// Encapsulate returns a new secret, and the ciphertext that the holder of
+// the private key makes the same secret of, ML-KEM.Encaps, FIPS 203 section
+// 7.2; or Random when the system's generator failed.
+//
+//	ciphertext, shared := theirs.Encapsulate()?
+//	send(ref ciphertext)
+func (k ref PublicKey<P>) Encapsulate() Result<([]byte, SharedSecret), Error> {
+	var message [messageBytes]byte
+	rand.Read(mut message[:])?
+	made := k.encapsulate(ref message)
+	secret.Zeroize(mut message[:])
+	return Ok(made)
+}
+
+// Bytes lends the key's bytes, in the encoding of FIPS 203.
+//
+//	fmt.Println(len(key.Public().Bytes())) // 1184
+func (k ref PublicKey<P>) Bytes() ref []byte {
+	return k.bytes[:P.PublicKeySize()]
+}
+
+// Clone returns a copy of the key.
+//
+//	kept := theirs.Clone()
+func (k ref PublicKey<P>) Clone() PublicKey<P> {
+	return PublicKey<P>{bytes: k.bytes, hash: k.hash}
+}
+
+// Eq returns whether both keys have the same bytes. It is what == calls.
+//
+//	fmt.Println(key.Public() == key.Public()) // true
+func (k ref PublicKey<P>) Eq(other ref PublicKey<P>) bool {
+	return k.Bytes().Equal(other.Bytes())
+}
+
+// String returns the key's bytes in hexadecimal, which is how a key is
+// printed.
+//
+//	fmt.Println(len(key.Public().String())) // 2368
+func (k ref PublicKey<P>) String() string {
+	return hex.EncodeToString(k.Bytes())
+}
+
+// encapsulate returns the ciphertext and the secret that a message gives,
+// ML-KEM.Encaps_internal, FIPS 203 algorithm 17.
+func (k ref PublicKey<P>) encapsulate(message ref [messageBytes]byte) ([]byte, SharedSecret) {
+	var derived = deriveKeys(ref message[:], ref k.hash[:])
+	ciphertext := make([]byte, P.CiphertextSize())
+	encrypt<P>(k.Bytes(), ref message[:], derived[SharedSecretSize:], mut ciphertext)
+	shared := SharedSecret{bytes: secret.New<byte, SharedSecretSize>()}
+	(mut shared.bytes.ExposeMut()[:]).Copy(derived[:SharedSecretSize])
+	secret.Zeroize(mut derived[:])
+	return (ciphertext, shared)
+}
+
+// A SharedSecret is the secret that both sides have, 32 uniform bytes, which
+// are a key as they are. Like a PrivateKey, it has no Clone and no ==,
+// prints as its type's name, and is wiped as it is dropped.
+//
+//	shared := key.Decapsulate(ref ciphertext)?
+//	fmt.Println(shared) // mlkem.SharedSecret (never the bytes)
+struct SharedSecret impl fmt.Formatter {
+	bytes secret.Box<byte, SharedSecretSize>
+}
+
+// Expose lends the secret's bytes, to seal with or to derive keys from.
+//
+//	cipher := aead.ChaCha20Poly1305.New(shared.Expose())?
+func (s ref SharedSecret) Expose() ref []byte {
+	return s.bytes.Expose()[:]
+}
+
+// Format writes the type's name, for every verb, so that a secret is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", shared) // mlkem.SharedSecret
+func (s ref SharedSecret) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(sharedName)
+}
+
+// Generate returns a new private key, ML-KEM.KeyGen, FIPS 203 section 7.1,
+// from the system's secure generator, or Random when that failed.
+//
+//	key := mlkem.Generate<mlkem.MLKEM768>()?
+func Generate<P: Parameters>() Result<PrivateKey<P>, Error> {
+	held := secret.New<byte, heldBytes>()
+	rand.Read(mut held.ExposeMut()[:PrivateKeySize])?
+	return Ok(newPrivateKey<P>(held))
+}
+
+// ReadPrivateKey returns the private key that bytes hold, the 64 that Expose
+// lent, or KeyLength. The longer form that FIPS 203 describes, which the
+// seed is not in, is not read: its parts may not belong together.
+//
+//	key := mlkem.ReadPrivateKey<mlkem.MLKEM768>(ref stored)?
+func ReadPrivateKey<P: Parameters>(bytes ref []byte) Result<PrivateKey<P>, Error> {
+	if len(bytes) != PrivateKeySize {
+		return Err(KeyLength)
+	}
+
+	held := secret.New<byte, heldBytes>()
+	(mut held.ExposeMut()[:]).Copy(bytes)
+	return Ok(newPrivateKey<P>(held))
+}
+
+// ReadPublicKey returns the public key that bytes hold, as the other side
+// sent them, or KeyLength or InvalidPublicKey. It makes both checks of FIPS
+// 203 section 7.2.
+//
+//	theirs := mlkem.ReadPublicKey<mlkem.MLKEM768>(ref received)?
+func ReadPublicKey<P: Parameters>(bytes ref []byte) Result<PublicKey<P>, Error> {
+	if len(bytes) != P.PublicKeySize() {
+		return Err(KeyLength)
+	}
+
+	for i := 0; i < P.rank(); i++ {
+		if !decode<numberBits>(bytes[polynomialBytes*i:]).isCanonical() {
+			return Err(InvalidPublicKey)
+		}
+	}
+
+	var key [mostPublicBytes]byte
+	(mut key[:]).Copy(bytes)
+	return Ok(PublicKey<P>{bytes: key, hash: sha3.Sum256(bytes)})
+}
+
+// newPrivateKey returns the private key whose seed a box holds, and fills
+// the rest of it, ML-KEM.KeyGen_internal, FIPS 203 algorithm 16.
+func newPrivateKey<P: Parameters>(held secret.Box<byte, heldBytes>) PrivateKey<P> {
+	var public [mostPublicBytes]byte
+	var seed [seedBytes]byte
+	(mut seed[:]).Copy(held.Expose()[:rejectionStart])
+	makeKey<P>(ref seed[:], mut held.ExposeMut()[secretsStart:], mut public[:P.PublicKeySize()])
+	secret.Zeroize(mut seed[:])
+	hash := sha3.Sum256(public[:P.PublicKeySize()])
+	return PrivateKey<P>{held: held, public: PublicKey<P>{bytes: public, hash: hash}}
+}
+
+// deriveKeys returns the secret of a message and, after it, the seed of the
+// noise it is encrypted with, FIPS 203's G of the message and the hash of
+// the public key.
+func deriveKeys(message ref []byte, publicHash ref []byte) [sha3.Size512]byte {
+	hash := sha3.New512()
+	_ = hash.Write(message)
+	_ = hash.Write(publicHash)
+	return hash.Sum512()
+}

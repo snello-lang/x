@@ -1,0 +1,167 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command generate writes table.snello: what the arithmetic needs of each
+// curve's numbers, and multiples of its base point. Each is worked out from
+// the curve's constants in SP 800-186, which it checks first, by the
+// arithmetic of numbers.snello, which is slow, plain and none of the
+// package's own. Run it in crypto/nistec/; it takes about half a minute:
+//
+//	snello run ./generate
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+
+	"crypto/divsteps"
+)
+
+// What it writes, from crypto/nistec/.
+const targetFile = "table.snello"
+
+// How many bits of a scalar a row of multiples serves, and how many it has:
+// 1 to 32 times its first.
+const digitBits = 6
+const perRow = 32
+
+// The table's text before its constants.
+const header = "// Copyright 2026 The Snello Programming Language. All rights reserved.\n// Use of this source code is governed by a BSD-style\n// license that can be found in the LICENSE file.\n\n// Code written by generate; do not edit.\n\npackage nistec\n"
+
+func main() {
+	output := []byte{}
+	text(mut output, header)
+	var points = 0
+	for _, curve := range ref curves() {
+		if !curve.isRight() {
+			fmt.Println("generate: the constants of", curve.name, "do not belong together")
+			os.Exit(1)
+		}
+
+		writeNumbers(mut output, curve)
+		points += writeBase(mut output, curve)
+	}
+
+	if os.WriteFile(targetFile, ref output, 0o644).IsErr() {
+		fmt.Println("generate: cannot write", targetFile)
+		os.Exit(1)
+	}
+
+	fmt.Println(points, "points written to", targetFile)
+}
+
+// writeNumbers writes what the arithmetic needs of a curve's order and of
+// its field's modulus, and its b.
+func writeNumbers(output mut []byte, c ref curve) {
+	text(output, ref fmt.Sprintf("\n// %sOrder is the order of the curve's base point.\nvar %sOrder = ", c.name, c.name))
+	modulus(output, ref c.order, c.words)
+	text(output, ref fmt.Sprintf("\n// %sField is the modulus of the curve's field.\nvar %sField = ", c.name, c.name))
+	modulus(output, ref c.modulus, c.words)
+
+	text(output, ref fmt.Sprintf("\n// %sCoefficient is the words of the curve's b, as a number of the field is\n// kept.\nvar %sCoefficient = ", c.name, c.name))
+	array(output, ref kept(c, ref c.coefficient), c.words, c.wordBits)
+	text(output, "\n")
+}
+
+// writeBase writes the table of multiples of a curve's base point, and
+// returns how many it has.
+func writeBase(output mut []byte, c ref curve) int {
+	// As many digits as the order's bits need, and one when its highest bit
+	// is a digit's sign.
+	digits := lengthOf(ref c.order)/digitBits + 1
+	rows := (digits + c.spread - 1) / c.spread
+	text(output, ref fmt.Sprintf("\n// %sBase are 1 to %d times each power of 2 whose exponent is a multiple\n// of %d, times the curve's base point: %d rows, and of each point x and y.\nvar %sBase = [%d]u64{\n", c.name, perRow, digitBits*c.spread, rows, c.name, rows*perRow*2*c.words))
+	var first = c.base
+	for row := 0; row < rows; row++ {
+		var multiple = first
+		for i := 0; i < perRow; i++ {
+			text(output, "\t")
+			words(output, ref kept(c, ref multiple.x), c.words, c.wordBits)
+			text(output, ", ")
+			words(output, ref kept(c, ref multiple.y), c.words, c.wordBits)
+			text(output, ",\n")
+			multiple = c.sum(ref multiple, ref first)
+		}
+
+		for i := 0; i < digitBits*c.spread; i++ {
+			first = c.sum(ref first, ref first)
+		}
+	}
+
+	text(output, "}\n")
+	return rows * perRow
+}
+
+// kept returns a number of a curve's field as the package keeps it.
+func kept(c ref curve, value ref [numberWords]u64) [numberWords]u64 {
+	if !c.isMontgomery() {
+		return *value
+	}
+
+	return times(value, ref powerOfTwo(64*c.words, ref c.modulus), ref c.modulus)
+}
+
+// modulus writes a number of count words as a modulus, with what
+// Montgomery's method and dividing need of it.
+func modulus(output mut []byte, value ref [numberWords]u64, count int) {
+	// Each step of Newton's method doubles how many bits of the inverse are
+	// right; an odd number is its own to three.
+	var inverse = value[0]
+	for i := 0; i < 5; i++ {
+		inverse *= 2 - value[0]*inverse
+	}
+
+	text(output, ref fmt.Sprintf("modulus<%d>{\n\twords: ", count))
+	array(output, value, count, 64)
+	text(output, ",\n\tinverse: ")
+	hexadecimal(output, 0-inverse)
+	text(output, ",\n\tone: ")
+	array(output, ref powerOfTwo(64*count, value), count, 64)
+	text(output, ",\n\tsquare: ")
+	array(output, ref powerOfTwo(2*64*count, value), count, 64)
+
+	// Each batch of division steps halves what is divided as many
+	// times as it has steps, and is made with a fold, which takes off 64: two
+	// more, which start puts back, with Montgomery's two powers.
+	batches := divsteps.Batches(lengthOf(value))
+	text(output, ref fmt.Sprintf(",\n\tbatches: %d,\n\tstart: ", batches))
+	array(output, ref powerOfTwo(2*64*count+(64-divsteps.BatchSteps)*batches, value), count, 64)
+	text(output, ",\n}\n")
+}
+
+// array writes a number as an array of count words of wordBits bits.
+func array(output mut []byte, value ref [numberWords]u64, count int, wordBits int) {
+	text(output, ref fmt.Sprintf("[%d]u64{", count))
+	words(output, value, count, wordBits)
+	text(output, "}")
+}
+
+// words writes the count words of wordBits bits of a number, the least
+// significant first.
+func words(output mut []byte, value ref [numberWords]u64, count int, wordBits int) {
+	for i := 0; i < count; i++ {
+		var word u64 = 0
+		for bit := 0; bit < wordBits; bit++ {
+			word |= bitOf(value, i*wordBits+bit) << u64(bit)
+		}
+
+		if i > 0 {
+			text(output, ", ")
+		}
+
+		hexadecimal(output, word)
+	}
+}
+
+// hexadecimal writes a word in hexadecimal.
+func hexadecimal(output mut []byte, word u64) {
+	text(output, "0x")
+	text(output, ref strconv.FormatUint(uint(word), 16).Expect("a base from 2 to 36"))
+}
+
+// text writes text.
+func text(output mut []byte, text ref string) {
+	output.Extend(text.Bytes())
+}

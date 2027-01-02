@@ -1,0 +1,128 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import (
+	"encoding/hex"
+	"expect"
+	"fmt"
+
+	"crypto/digest"
+	"crypto/sha256"
+	"crypto/sha3"
+	"crypto/sha512"
+)
+
+// What a new key signs, its public key verifies, in both forms and read
+// again; another signature of it is another.
+func TestSign() {
+	expectRound<P256, sha256.Hash256>()
+	expectRound<P256, sha512.Hash512>()
+	expectRound<P384, sha512.Hash384>()
+	expectRound<P384, sha256.Hash256>()
+	expectRound<P521, sha512.Hash512>()
+	expectRound<P521, sha3.Hash256>()
+}
+
+// A hash is signed and verified when it is as long as the one named.
+func TestSignHash() {
+	key := Generate<P256>().Expect("a key")
+	hash := sha256.Sum256("message".Bytes())
+	signature := key.SignHash<sha256.Hash256>(ref hash[:]).Expect("a signature")
+	expect.True(key.Public().Verify<sha256.Hash256>("message".Bytes(), ref signature))
+	expect.True(key.Public().VerifyHash<sha256.Hash256>(ref hash[:], ref signature))
+	expect.False(key.Public().VerifyHash<sha512.Hash512>(ref hash[:], ref signature))
+	expect.True(match key.SignHash<sha512.Hash512>(ref hash[:]) {
+		Err(HashLength) => true,
+		_ => false,
+	})
+}
+
+// A key is read when it is right, and refused for its length or its range.
+func TestKeys() {
+	expectKeys<P256>()
+	expectKeys<P384>()
+	expectKeys<P521>()
+}
+
+// A private key prints as its type's name, and a public one as its bytes.
+func TestPrinted() {
+	key := Generate<P384>().Expect("a key")
+	expect.EqualText(ref fmt.Sprintf("%v %x", key, key), "ecdsa.PrivateKey ecdsa.PrivateKey")
+	expect.EqualText(ref fmt.Sprint(*key.Public()), ref hex.EncodeToString(key.Public().Bytes()))
+}
+
+// Each failure says what is wrong.
+func TestErrors() {
+	expect.EqualText(ref KeyLength.Error(), "ecdsa: the key is not as long as the curve's")
+	expect.EqualText(ref InvalidPrivateKey.Error(), "ecdsa: the private key is out of range")
+	expect.EqualText(ref InvalidPublicKey.Error(), "ecdsa: the public key is no point of the curve")
+	expect.EqualText(ref HashLength.Error(), "ecdsa: the hash is not as long as the one named")
+	expect.EqualText(ref InvalidSignature.Error(), "ecdsa: the bytes are no signature")
+}
+
+// expectRound checks a signature by a new key, and that nothing else is
+// verified.
+func expectRound<C: Curve, D: digest.Digest>() {
+	key, other := Generate<C>().Expect("a key"), Generate<C>().Expect("a key")
+	message := "pay 10 to Ada".Bytes()
+	signature := key.Sign<D>(message).Expect("a signature")
+	public := ReadPublicKey<C>(key.Public().Bytes()).Expect("a public key")
+	expect.True(public == *key.Public() && public != *other.Public())
+	expect.True(public.Verify<D>(message, ref ReadDER<C>(ref signature.DER()).Expect("a signature")))
+	expect.True(public.Verify<D>(message, ref ReadSignature<C>(ref signature.Bytes()).Expect("a signature")))
+	expect.False(public.Verify<D>("pay 90 to Ada".Bytes(), ref signature))
+	expect.False(other.Public().Verify<D>(message, ref signature))
+	expect.False(key.Sign<D>(message).Expect("a signature").Bytes().Equal(ref signature.Bytes()))
+
+	// Either number changed, or both in each other's place.
+	swapped := Signature<C>{first: signature.second, second: signature.first}
+	expect.False(public.Verify<D>(message, ref swapped))
+	var changed = signature
+	changed.first[C.KeySize()-1] ^= 1
+	expect.False(public.Verify<D>(message, ref changed))
+	changed = signature
+	changed.second[C.KeySize()-1] ^= 1
+	expect.False(public.Verify<D>(message, ref changed))
+}
+
+// expectKeys checks which bytes are keys of a curve.
+func expectKeys<C: Curve>() {
+	key := Generate<C>().Expect("a key")
+	again := ReadPrivateKey<C>(key.Expose()).Expect("a key")
+	expect.True(*again.Public() == *key.Public())
+	expect.Equal(len(key.Expose()), C.KeySize())
+	expect.True(match ReadPrivateKey<C>(key.Expose()[1:]) {
+		Err(KeyLength) => true,
+		_ => false,
+	})
+
+	expect.True(match ReadPrivateKey<C>(ref make([]byte, C.KeySize())) {
+		Err(InvalidPrivateKey) => true,
+		_ => false,
+	})
+
+	bytes := key.Public().Bytes().Clone()
+	expect.True(match ReadPublicKey<C>(bytes[1:]) {
+		Err(KeyLength) => true,
+		_ => false,
+	})
+
+	bytes[len(bytes)-1] ^= 1
+	expect.True(match ReadPublicKey<C>(ref bytes) {
+		Err(InvalidPublicKey) => true,
+		_ => false,
+	})
+}
+
+// fromHex returns the bytes text writes.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}
+
+// expectText checks bytes against what they are in hexadecimal.
+func expectText(got ref []byte, want ref string) {
+	expect.EqualText(ref hex.EncodeToString(got), want)
+}

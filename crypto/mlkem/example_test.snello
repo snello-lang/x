@@ -1,0 +1,20 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import "fmt"
+
+// One side makes a key and sends its public half, and the other makes a
+// secret with it and sends back what opens to the same secret.
+func ExamplePrivateKey() {
+	mine := Generate<MLKEM768>() ?? return
+	theirs := ReadPublicKey<MLKEM768>(mine.Public().Bytes()) ?? return
+
+	ciphertext, made := theirs.Encapsulate() ?? return
+	opened := mine.Decapsulate(ref ciphertext) ?? return
+
+	fmt.Println(len(mine.Public().Bytes()), len(ciphertext), opened.Expose().Equal(made.Expose()))
+	// Output: 1184 1088 true
+}

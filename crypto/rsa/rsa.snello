@@ -1,0 +1,503 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package rsa signs, verifies and encrypts with RSA, as RFC 8017 and FIPS
+// 186-5 define it. The holder of a private key signs a message, and anyone
+// who has the public key can verify it; and anyone who has the public key
+// can encrypt a short secret that only the holder can read.
+//
+//	key := rsa.Generate(3072)?
+//	signature := key.SignPSS<sha256.Hash256>("pay 10 to Ada".Bytes())?
+//	if !key.Public().VerifyPSS<sha256.Hash256>("pay 10 to Ada".Bytes(), ref signature) {
+//		// not signed with the key, or changed
+//	}
+//
+//	sealed := public.Encrypt<sha256.Hash256>(ref secret, "session 7".Bytes())?
+//	opened := key.Decrypt<sha256.Hash256>(ref sealed, "session 7".Bytes())?
+//
+// It is for what names it: certificates, older services, hardware that has
+// nothing else. A program that may choose signs with x/crypto/ed25519 and
+// agrees on a key with x/crypto/ecdh. Their keys are an eighth as long or
+// less, and they sign many times as quickly.
+//
+// # Which to use
+//
+// Signatures come in two forms. SignPSS makes the one to choose, whose
+// security follows from that of RSA itself. SignPKCS1 makes the older one,
+// which certificates and JSON Web Tokens still name. Both take the hash as a
+// type argument, and both sides use the same one: SHA-256 unless something
+// says otherwise. A key is for one purpose: FIPS 186-5 has a key that signs
+// do nothing else, so one that decrypts is another key.
+//
+// Encrypt takes a few hundred bytes at most, less than the key is long. It
+// is for a key that x/crypto/aead then seals the rest with. The label is not
+// encrypted and not sent: it says what the secret is for, and decrypting
+// fails with another. The older padding of encryption, PKCS #1 v1.5's, is
+// not offered: a receiver that tells in any way, by an error or by its time,
+// that the padding was wrong gives away what was encrypted, and one library
+// after another has.
+//
+// Keys have 2,048 to 8,192 bits. NIST puts 2,048 bits at a strength of 112
+// and 3,072 at 128, that of the other packages here.
+//
+// # How it works
+//
+// A key is two prime numbers, p and q, and a public exponent e, 65537 but
+// for old keys. Their product n is public, and nobody knows how to find
+// them from it. The private exponent d undoes e: a number below n to the
+// power e, and that to the power d, is the number again, modulo n. Signing
+// raises a number made of the message's hash to the power d, and verifying
+// raises the signature to the power e and looks for the same number.
+// Encrypting is the power e and decrypting the power d.
+//
+// The number is never the bare hash or the bare secret, which would be
+// forged by multiplying others. RFC 8017 says how it is made, and the
+// functions of padding.snello follow it step by step: EMSA-PSS and EMSA-
+// PKCS1-v1_5 of its section 9, and OAEP of its section 7.1.
+//
+// The private power is taken in two halves, modulo p and modulo q, and the
+// two joined by the Chinese remainder theorem (section 5.1.2), a quarter of
+// the work. Three things guard it:
+//
+//   - No branch and no address depends on the key. The power is taken five
+//     bits at a time, from a table that is read whole. How long the key is
+//     is not hidden.
+//   - The number is blinded: multiplied by a random number to the power e
+//     before, and divided by the random number after (Kocher, "Timing
+//     attacks on implementations of Diffie-Hellman, RSA, DSS, and other
+//     systems", 1996). What may be measured is then of a number that nobody
+//     knows.
+//   - The result is raised to the power e and compared before it is given.
+//     A fault in one half would give away a prime with a single signature
+//     (Boneh, DeMillo and Lipton, "On the importance of checking
+//     cryptographic protocols for faults", 1997).
+//
+// That is why signing can fail: with Random when the system's generator
+// does, and with Fault when the result was not right.
+//
+// Primes are made as FIPS 186-5 section A.1.3 makes them: drawn at random,
+// left when a small prime divides them, and then tested by Miller and
+// Rabin's test as many times as its table B.1 says.
+//
+// # Secrets
+//
+// A private key is wiped from memory as it is dropped, prints as its name
+// and has no copy made of it. What signing leaves on the stack is wiped by
+// calling it in crypto/secret's Do:
+//
+//	signature := secret.Do(func() Result<[]byte, rsa.Error> {
+//		return key.SignPSS<sha256.Hash256>(ref message)
+//	})?
+//
+// Keys are kept in files by x/crypto/keys.
+package rsa
+
+import (
+	"crypto/secret"
+	"encoding/hex"
+	"fmt"
+	"io"
+
+	"crypto/digest"
+)
+
+// LeastBits and MostBits are how many bits the shortest key and the longest
+// have.
+const LeastBits = 2048
+const MostBits = 8192
+
+// PublicExponent is the public exponent of every key that Generate makes:
+// the least that FIPS 186-5 allows, and a prime.
+const PublicExponent u64 = 65537
+
+// bitsStep is what the bits of a key that is made are a multiple of.
+const bitsStep = 1024
+
+// privateName is the text a PrivateKey prints as, whatever it holds.
+const privateName = "rsa.PrivateKey"
+
+// An Error says why a key was not made, or a message was not signed,
+// encrypted or decrypted.
+//
+//	if e := rsa.Generate(1024).Err() {
+//		fmt.Println(e) // rsa: the key is not of a length allowed
+//	}
+enum Error impl Error, Clone {
+	// KeyLength says that the key has fewer bits than LeastBits, more than
+	// MostBits, or a number that Generate does not make.
+	KeyLength
+	// Random says that the system's generator failed, and holds its error.
+	Random(cause io.Error)
+	// UnfitRandom says that the system's generator gave numbers, and that
+	// none of them served, which happens when they are not random.
+	UnfitRandom
+	// InvalidPrivateKey says that the bytes are not a private key, or that
+	// its numbers do not belong together.
+	InvalidPrivateKey
+	// InvalidPublicKey says that the bytes are not a public key, or that its
+	// numbers are not such as a key has.
+	InvalidPublicKey
+	// HashLength says that what was to be signed as a hash is not as long as
+	// the hash named.
+	HashLength
+	// MessageLength says that what was to be encrypted is longer than the key
+	// takes, which MostSecret tells.
+	MessageLength
+	// Decryption says that the bytes were not encrypted for this key, with
+	// this hash and this label. It does not say which.
+	Decryption
+	// Fault says that the private power was not right: the processor or the
+	// memory made a mistake, or the key's primes are no primes. Nothing of
+	// the result is given, since it might give away the key.
+	Fault
+}
+
+// Error returns the message, which begins with the package's name.
+//
+//	fmt.Println(rsa.Decryption.Error()) // rsa: the bytes were not encrypted for this key
+func (e ref Error) Error() string {
+	return match *e {
+		KeyLength => "rsa: the key is not of a length allowed".Clone(),
+		Random(cause) => "rsa: " + cause.Error(),
+		UnfitRandom => "rsa: the system's random numbers are not random".Clone(),
+		InvalidPrivateKey => "rsa: the bytes are no private key".Clone(),
+		InvalidPublicKey => "rsa: the bytes are no public key".Clone(),
+		HashLength => "rsa: the hash is not as long as the one named".Clone(),
+		MessageLength => "rsa: the message is too long to encrypt".Clone(),
+		Decryption => "rsa: the bytes were not encrypted for this key".Clone(),
+		Fault => "rsa: the private power was not right".Clone(),
+	}
+}
+
+// A PrivateKey signs and decrypts. It has no Clone and no ==, prints as its
+// type's name, and is wiped as it is dropped.
+//
+//	key := rsa.Generate(2048)?
+//	fmt.Println(key) // rsa.PrivateKey (never the numbers)
+struct PrivateKey impl Drop, fmt.Formatter {
+	public      PublicKey
+	first       prime     // p and q
+	second      prime
+	coefficient []u64     // 1 divided by q modulo p, in Montgomery form
+	encoded     []byte    // what Expose lends
+}
+
+// Public lends the public key, which verifies what this key signs and
+// encrypts what it decrypts.
+//
+//	publish(key.Public().Bytes())
+func (k ref PrivateKey) Public() ref PublicKey {
+	return ref k.public
+}
+
+// SignPSS returns a signature of message in the form to choose, RSASSA-PSS,
+// or Random, UnfitRandom or Fault. D hashes the message and makes the mask,
+// and the salt is as long as its hash. Two signatures of one message are
+// not the same.
+//
+//	signature := key.SignPSS<sha256.Hash256>(ref message)?
+func (k ref PrivateKey) SignPSS<D: digest.Digest>(message ref []byte) Result<[]byte, Error> {
+	return k.SignPSSHash<D>(ref hashOf<D>(message))
+}
+
+// SignPSSHash returns what SignPSS does for a message whose hash by D is
+// hash, for one that was hashed as it was read, or HashLength when hash is
+// not as long as D's.
+//
+//	signature := key.SignPSSHash<sha256.Hash256>(ref hash)?
+func (k ref PrivateKey) SignPSSHash<D: digest.Digest>(hash ref []byte) Result<[]byte, Error> {
+	if len(hash) != D.Size() {
+		return Err(HashLength)
+	}
+
+	var salt = make([]byte, D.Size())
+	fill(mut salt)?
+	var block = padPSS<D>(k.public.Bits(), hash, ref salt) ?? return Err(KeyLength)
+	k.raise(mut block)?
+	return Ok(block)
+}
+
+// SignPKCS1 returns a signature of message in the older form, RSASSA-
+// PKCS1-v1_5, for what names it, or Random, UnfitRandom or Fault. Every
+// signature of one message by one key is the same.
+//
+//	signature := key.SignPKCS1<sha256.Hash256>(ref message)?
+func (k ref PrivateKey) SignPKCS1<D: digest.Identified>(message ref []byte) Result<[]byte, Error> {
+	return k.SignPKCS1Hash<D>(ref hashOf<D>(message))
+}
+
+// SignPKCS1Hash returns what SignPKCS1 does for a message whose hash by D is
+// hash, or HashLength when hash is not as long as D's.
+//
+//	signature := key.SignPKCS1Hash<sha256.Hash256>(ref hash)?
+func (k ref PrivateKey) SignPKCS1Hash<D: digest.Identified>(hash ref []byte) Result<[]byte, Error> {
+	if len(hash) != D.Size() {
+		return Err(HashLength)
+	}
+
+	var block = padPKCS1<D>(k.public.Size(), hash) ?? return Err(KeyLength)
+	k.raise(mut block)?
+	return Ok(block)
+}
+
+// Decrypt returns what was encrypted to sealed with the public key, with D
+// and with the same label, by RSAES-OAEP; or Decryption, or Random,
+// UnfitRandom or Fault. What it takes and whether it fails say nothing of
+// why: any other answer would let a stranger who may ask often enough read
+// what was encrypted. What is returned is a secret, which the program wipes.
+//
+//	secret := key.Decrypt<sha256.Hash256>(ref sealed, "session 7".Bytes())?
+func (k ref PrivateKey) Decrypt<D: digest.Digest>(sealed ref []byte, label ref []byte) Result<[]byte, Error> {
+	if len(sealed) != k.public.Size() || k.public.MostSecret<D>() < 0 || !k.public.isSealed(sealed) {
+		return Err(Decryption)
+	}
+
+	var block = sealed.Clone()
+	defer secret.Zeroize(mut block)
+	k.raise(mut block)?
+	start := unpadOAEP<D>(mut block, label) ?? return Err(Decryption)
+	return Ok(block[start:].Clone())
+}
+
+// Expose lends the key's bytes, to store them: the RSAPrivateKey of RFC 8017
+// section A.1.2 in DER, which ReadPrivateKey takes. They are wiped with the
+// key. x/crypto/keys writes the form that other programs read first.
+//
+//	store(key.Expose())
+func (k ref PrivateKey) Expose() ref []byte {
+	return ref k.encoded
+}
+
+// Format writes the type's name, for every verb, so that a key is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", key) // rsa.PrivateKey
+func (k ref PrivateKey) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(privateName)
+}
+
+// Drop wipes the key. The primes wipe themselves.
+func (k mut PrivateKey) Drop() {
+	secret.Zeroize(mut k.coefficient)
+	secret.Zeroize(mut k.encoded)
+}
+
+// A PublicKey verifies what its private key signed and encrypts what only
+// that key decrypts. It may be sent to anyone, is compared with ==, and
+// prints as its bytes in hexadecimal.
+//
+//	public := rsa.ReadPublicKey(ref known)?
+//	fmt.Println(public.VerifyPSS<sha256.Hash256>(ref message, ref signature))
+struct PublicKey impl Clone, Eq, fmt.Stringer {
+	modulus  modulus
+	exponent u64
+	isLegacy bool    // read by ReadLegacyPublicKey: it only verifies
+}
+
+// VerifyPSS returns whether signature is this key's signature of message
+// as SignPSS makes them, RSASSA-PSS with D for the message and the mask and
+// a salt as long as its hash. How long it takes depends on what it is
+// given, none of which is secret.
+//
+//	fmt.Println(public.VerifyPSS<sha256.Hash256>(ref message, ref signature))
+func (k ref PublicKey) VerifyPSS<D: digest.Digest>(message ref []byte, signature ref []byte) bool {
+	return k.VerifyPSSHash<D>(ref hashOf<D>(message), signature)
+}
+
+// VerifyPSSHash returns what VerifyPSS does for a message whose hash by D is
+// hash. It is false for a hash of another length.
+//
+//	fmt.Println(public.VerifyPSSHash<sha256.Hash256>(ref hash, ref signature))
+func (k ref PublicKey) VerifyPSSHash<D: digest.Digest>(hash ref []byte, signature ref []byte) bool {
+	return k.verifyPSS<D>(hash, signature, D.Size())
+}
+
+// VerifyPSSWithSalt returns what VerifyPSS does for a signature whose salt
+// is saltSize bytes, for a signer that takes another length than the
+// hash's. The length is for the verifier to know, and is not taken from the
+// signature, which would leave it to whoever signs.
+//
+//	fmt.Println(public.VerifyPSSWithSalt<sha256.Hash256>(ref message, ref signature, 20))
+func (k ref PublicKey) VerifyPSSWithSalt<D: digest.Digest>(message ref []byte, signature ref []byte, saltSize int) bool {
+	return k.verifyPSS<D>(ref hashOf<D>(message), signature, saltSize)
+}
+
+// VerifyPKCS1 returns whether signature is this key's signature of message
+// as SignPKCS1 makes them, RSASSA-PKCS1-v1_5 with D.
+//
+//	fmt.Println(public.VerifyPKCS1<sha256.Hash256>(ref message, ref signature))
+func (k ref PublicKey) VerifyPKCS1<D: digest.Identified>(message ref []byte, signature ref []byte) bool {
+	return k.VerifyPKCS1Hash<D>(ref hashOf<D>(message), signature)
+}
+
+// VerifyPKCS1Hash returns what VerifyPKCS1 does for a message whose hash by
+// D is hash. It is false for a hash of another length.
+//
+//	fmt.Println(public.VerifyPKCS1Hash<sha256.Hash256>(ref hash, ref signature))
+func (k ref PublicKey) VerifyPKCS1Hash<D: digest.Identified>(hash ref []byte, signature ref []byte) bool {
+	if len(hash) != D.Size() {
+		return false
+	}
+
+	// The block is made again and compared whole, as RFC 8017 section 8.2.2
+	// has it. Reading it instead is how signatures were forged that had
+	// something more in it.
+	raised := k.opened(signature) ?? return false
+	block := padPKCS1<D>(k.Size(), hash) ?? return false
+	return block.Equal(ref raised)
+}
+
+// Encrypt returns message encrypted so that only the private key decrypts
+// it, by RSAES-OAEP with D for the label and the mask; or MessageLength when
+// it is longer than MostSecret, Random, or KeyLength for a key of
+// ReadLegacyPublicKey's. Two encryptions of one message are not the same.
+//
+//	sealed := public.Encrypt<sha256.Hash256>(ref secret, "session 7".Bytes())?
+func (k ref PublicKey) Encrypt<D: digest.Digest>(message ref []byte, label ref []byte) Result<[]byte, Error> {
+	if k.isLegacy {
+		return Err(KeyLength)
+	}
+
+	if len(message) > k.MostSecret<D>() {
+		return Err(MessageLength)
+	}
+
+	var seed = make([]byte, D.Size())
+	defer secret.Zeroize(mut seed)
+	fill(mut seed)?
+	var block = make([]byte, k.Size())
+	padOAEP<D>(mut block, message, label, ref seed)
+	k.raise(mut block)
+	return Ok(block)
+}
+
+// MostSecret returns how many bytes Encrypt takes at most with D: the key's,
+// less two hashes and two bytes. It is below 0 when the key is too short for
+// the hash.
+//
+//	fmt.Println(key.Public().MostSecret<sha256.Hash256>()) // 190 for 2,048 bits
+func (k ref PublicKey) MostSecret<D: digest.Digest>() int {
+	return k.Size() - 2*D.Size() - 2
+}
+
+// Bits returns how many bits the key has, which is how its length is given.
+//
+//	fmt.Println(key.Public().Bits()) // 2048
+func (k ref PublicKey) Bits() int {
+	return k.modulus.bits
+}
+
+// Size returns how many bytes a signature has, and what was encrypted.
+//
+//	fmt.Println(key.Public().Size()) // 256
+func (k ref PublicKey) Size() int {
+	return (k.modulus.bits + 7) / 8
+}
+
+// Modulus returns the bytes of the key's modulus, the most significant
+// first: the n of a JSON Web Key.
+//
+//	fmt.Println(len(key.Public().Modulus())) // 256
+func (k ref PublicKey) Modulus() []byte {
+	var bytes = make([]byte, k.Size())
+	store(mut bytes, ref k.modulus.words)
+	return bytes
+}
+
+// Exponent returns the bytes of the public exponent, the most significant
+// first, and no 0 before them: the e of a JSON Web Key.
+//
+//	fmt.Println(key.Public().Exponent()) // [1 0 1]
+func (k ref PublicKey) Exponent() []byte {
+	var bytes = make([]byte, (bitsOf(ref []u64{k.exponent})+7)/8)
+	store(mut bytes, ref []u64{k.exponent})
+	return bytes
+}
+
+// Bytes returns the key's bytes: the RSAPublicKey of RFC 8017 section A.1.1
+// in DER, which ReadPublicKey takes. x/crypto/keys writes the form that
+// certificates have around it.
+//
+//	send(key.Public().Bytes())
+func (k ref PublicKey) Bytes() []byte {
+	return publicBytes(ref k.Modulus(), ref k.Exponent())
+}
+
+// Clone returns a copy of the key.
+//
+//	mine := key.Public().Clone()
+func (k ref PublicKey) Clone() PublicKey {
+	return PublicKey{modulus: k.modulus.Clone(), exponent: k.exponent, isLegacy: k.isLegacy}
+}
+
+// Eq returns whether both keys have the same numbers. It is what == calls.
+//
+//	fmt.Println(*key.Public() == *key.Public()) // true
+func (k ref PublicKey) Eq(other ref PublicKey) bool {
+	return k.exponent == other.exponent && len(k.modulus.words) == len(other.modulus.words) && isEqual(ref k.modulus.words, ref other.modulus.words).Declassify()
+}
+
+// String returns the key's bytes in hexadecimal, which is how a key is
+// printed.
+//
+//	fmt.Println(key.Public()) // 3082010a…
+func (k ref PublicKey) String() string {
+	return hex.EncodeToString(ref k.Bytes())
+}
+
+// Generate returns a new private key of that many bits, from the system's
+// secure generator: 2048, 3072, 4096 or any other multiple of 1024 up to
+// MostBits. It returns KeyLength for another, and Random or UnfitRandom when
+// the generator fails. It takes a while, and how long is
+// chance: each time as many numbers are drawn as it takes to come upon two
+// primes.
+//
+//	key := rsa.Generate(3072)?
+func Generate(bits int) Result<PrivateKey, Error> {
+	if bits < LeastBits || bits > MostBits || bits%bitsStep != 0 {
+		return Err(KeyLength)
+	}
+
+	return generate(bits)
+}
+
+// ReadPrivateKey returns the private key that bytes hold, as Expose lent
+// them, or KeyLength or InvalidPrivateKey. The key has two primes, each of
+// half its bits, and its numbers are checked to belong together. That the
+// primes are primes is not checked. Nothing is given away when they are
+// not: signing then returns Fault.
+//
+//	key := rsa.ReadPrivateKey(ref stored)?
+func ReadPrivateKey(bytes ref []byte) Result<PrivateKey, Error> {
+	return readPrivate(bytes, ref strict)
+}
+
+// ReadPublicKey returns the public key that bytes hold, as Bytes wrote
+// them, or KeyLength or InvalidPublicKey. Its exponent is odd, and from
+// PublicExponent to 2 to the power 32 less 1, which FIPS 186-5 has at the
+// least and the work of verifying has at the most.
+//
+//	public := rsa.ReadPublicKey(ref known)?
+func ReadPublicKey(bytes ref []byte) Result<PublicKey, Error> {
+	return readPublic(bytes, ref strict)
+}
+
+// ReadLegacyPublicKey returns what ReadPublicKey does, for a key from 1,024
+// bits up and with an exponent from 3 up. It is for verifying what was
+// signed long ago and nothing else: a key of 1,024 bits no longer keeps
+// anyone from signing, and this one does not encrypt.
+//
+//	public := rsa.ReadLegacyPublicKey(ref archived)?
+func ReadLegacyPublicKey(bytes ref []byte) Result<PublicKey, Error> {
+	return readPublic(bytes, ref legacy)
+}
+
+// NewPublicKey returns the public key of a modulus and an exponent, the
+// bytes of each with the most significant first, as a JSON Web Key has them;
+// or what ReadPublicKey returns for them.
+//
+//	public := rsa.NewPublicKey(ref n, ref e)?
+func NewPublicKey(modulus ref []byte, exponent ref []byte) Result<PublicKey, Error> {
+	return newPublic(modulus, exponent, ref strict)
+}

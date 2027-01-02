@@ -1,0 +1,93 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import "crypto/der"
+
+// A Signature is the two numbers of a signature made on the curve C. There
+// are two ways to write one: in DER, as certificates and TLS do, and as the
+// bytes of both numbers, as JSON Web Tokens and the Web Cryptography API do.
+//
+//	signature := key.Sign<sha256.Hash256>(ref message)?
+//	send(ref signature.DER())
+struct Signature<C: Curve> impl Copy, Clone {
+	first  [mostBytes]byte // r, the most significant first, in C.KeySize bytes
+	second [mostBytes]byte // s
+}
+
+// Bytes returns both numbers one after the other, each as long as a private
+// key: the form of IEEE P1363.
+//
+//	fmt.Println(len(signature.Bytes())) // 64
+func (s ref Signature<C>) Bytes() []byte {
+	size := C.KeySize()
+	bytes := make([]byte, 0, 2*size)
+	bytes.Extend(s.first[:size])
+	bytes.Extend(s.second[:size])
+	return bytes
+}
+
+// DER returns the signature as RFC 3279 section 2.2.3 writes it, a sequence
+// of two integers, in DER. Its length is not the same for every one.
+//
+//	certificate.Extend(ref signature.DER())
+func (s ref Signature<C>) DER() []byte {
+	size := C.KeySize()
+	first, second := s.first[:size], s.second[:size]
+	length := der.NumberSize(first) + der.NumberSize(second)
+	var bytes = make([]byte, 0, der.ElementSize(length))
+	der.WriteHeader(mut bytes, der.Sequence, length)
+	der.WriteNumber(mut bytes, first)
+	der.WriteNumber(mut bytes, second)
+	return bytes
+}
+
+// ReadDER returns the signature that bytes hold in DER, or InvalidSignature.
+// It takes the one form that DER has for each signature, with nothing after
+// it, and no other.
+//
+//	signature := ecdsa.ReadDER<ecdsa.P256>(ref received)?
+func ReadDER<C: Curve>(bytes ref []byte) Result<Signature<C>, Error> {
+	numbers := der.ReadOnly(bytes, der.Sequence) ?? return Err(InvalidSignature)
+	first, rest := der.ReadNumber(numbers) ?? return Err(InvalidSignature)
+	second, end := der.ReadNumber(rest) ?? return Err(InvalidSignature)
+	if len(end) != 0 {
+		return Err(InvalidSignature)
+	}
+
+	return newSignature<C>(first, second)
+}
+
+// ReadSignature returns the signature that bytes hold as Bytes writes it,
+// or InvalidSignature.
+//
+//	signature := ecdsa.ReadSignature<ecdsa.P256>(ref received)?
+func ReadSignature<C: Curve>(bytes ref []byte) Result<Signature<C>, Error> {
+	size := C.KeySize()
+	if len(bytes) != 2*size {
+		return Err(InvalidSignature)
+	}
+
+	return newSignature<C>(bytes[:size], bytes[size:])
+}
+
+// newSignature returns the signature of two numbers, or InvalidSignature
+// when one is longer than the curve's or not in range: the first step of
+// FIPS 186-5 section 6.4.2.
+func newSignature<C: Curve>(first ref []byte, second ref []byte) Result<Signature<C>, Error> {
+	size := C.KeySize()
+	if len(first) > size || len(second) > size {
+		return Err(InvalidSignature)
+	}
+
+	var signature = Signature<C>{first: [mostBytes]byte{}, second: [mostBytes]byte{}}
+	(mut signature.first[size-len(first):]).Copy(first)
+	(mut signature.second[size-len(second):]).Copy(second)
+	if !C.isInRange(ref signature.first) || !C.isInRange(ref signature.second) {
+		return Err(InvalidSignature)
+	}
+
+	return Ok(signature)
+}

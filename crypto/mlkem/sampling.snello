@@ -1,0 +1,94 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mlkem
+
+import (
+	"encoding/binary"
+
+	"crypto/sha3"
+)
+
+// seedBytes is how many bytes each of the seeds is that polynomials are
+// drawn from.
+const seedBytes = 32
+
+// uniformBlocks is the bytes read at a time to draw a uniform polynomial:
+// three blocks of SHAKE128, which hold enough more than 99 times in 100.
+const uniformBlocks = 3 * 168
+
+// How many bits a candidate for a uniform coefficient has, and the mask of
+// them.
+const candidateBits u32 = 12
+const candidateMask u32 = 1<<candidateBits - 1
+
+// noiseBytes is the bytes that a noise polynomial is made of, half a byte a
+// coefficient, 64η for the η of 2 that both sets of parameters have.
+const noiseBytes = degree / 2
+
+// Every second bit of a word, and every second pair of bits.
+const everySecondBit u32 = 0x55555555
+const lowPair u32 = 3
+
+// noiseGroup is how many coefficients are made of a word of the noise.
+const noiseGroup = 8
+
+// sampleUniform returns the polynomial of the matrix that the seed gives at
+// two places, already transformed, SampleNTT, FIPS 203 algorithm 7. Each
+// three bytes give two candidates, and those below the prime are taken. The
+// seed is public, so what is thrown away tells nothing.
+func sampleUniform(seed ref []byte, first int, second int) polynomial {
+	place := [2]byte{byte(first), byte(second)}
+	shake := sha3.NewSHAKE128()
+	_ = shake.Write(seed)
+	_ = shake.Write(ref place[:])
+	output := shake.Output()
+	var bytes [uniformBlocks]byte
+	var result polynomial
+	var taken = 0
+	for taken < degree {
+		_ = output.Read(mut bytes[:])
+		for i := 0; i+2 < len(bytes) && taken < degree; i += 3 {
+			pair := u32(bytes[i]) | u32(bytes[i+1])<<8 | u32(bytes[i+2])<<16
+			low := i16(pair & candidateMask)
+			high := i16(pair >> candidateBits)
+			if low < prime {
+				result.numbers[taken] = low
+				taken++
+			}
+
+			if high < prime && taken < degree {
+				result.numbers[taken] = high
+				taken++
+			}
+		}
+	}
+
+	return result
+}
+
+// sampleNoise returns the polynomial of small coefficients, from -2 to 2,
+// that the seed gives for a number: PRF of FIPS 203 section 4.1, and
+// SamplePolyCBD, algorithm 8, for the η of 2. Each coefficient is the sum of
+// two bits less the sum of two more, added for eight at once in a word.
+func sampleNoise(seed ref []byte, number int) polynomial {
+	place := [1]byte{byte(number)}
+	shake := sha3.NewSHAKE256()
+	_ = shake.Write(seed)
+	_ = shake.Write(ref place[:])
+	output := shake.Output()
+	var bytes [noiseBytes]byte
+	_ = output.Read(mut bytes[:])
+	var result polynomial
+	for i := 0; i < degree/noiseGroup; i++ {
+		word := binary.LittleEndian.Uint32(bytes[4*i:]) ?? 0 // there are four bytes for each group
+		sums := word&everySecondBit + (word>>1)&everySecondBit
+		for j := 0; j < noiseGroup; j++ {
+			pair := sums >> u32(4*j)
+			result.numbers[noiseGroup*i+j] = i16(pair&lowPair) - i16((pair>>2)&lowPair)
+		}
+	}
+
+	return result
+}

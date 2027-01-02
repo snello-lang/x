@@ -1,0 +1,69 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import (
+	"encoding/hex"
+	"expect"
+)
+
+// halfText is the number whose 32 bytes are 0x80 and zeros, which DER writes
+// with a 0 before it, and smallText one of two bytes.
+const halfText = "8000000000000000000000000000000000000000000000000000000000000000"
+const smallText = "0000000000000000000000000000000000000000000000000000000000000102"
+
+// A signature is written in DER with no 0 but the one that keeps a number
+// from being negative, and read as it was written.
+func TestDER() {
+	signature := ReadSignature<P256>(ref fromHex(ref (halfText + smallText))).Expect("a signature")
+	expectText(ref signature.DER(), ref ("3027" + "022100" + halfText + "02020102"))
+	again := ReadDER<P256>(ref signature.DER()).Expect("a signature")
+	expectText(ref again.Bytes(), ref (halfText + smallText))
+
+	// P-521's may be longer than a length of one byte says.
+	var bytes = make([]byte, 2*P521.KeySize())
+	bytes[0], bytes[P521.KeySize()] = 1, 1
+	long := ReadSignature<P521>(ref bytes).Expect("a signature")
+	der := long.DER()
+	expectText(der[:6], "308188024201")
+	expectText(ref ReadDER<P521>(ref der).Expect("a signature").Bytes(), ref hex.EncodeToString(ref bytes))
+}
+
+// What DER writes in one way is read in no other.
+func TestReadDER() {
+	expect.True(ReadDER<P256>(ref fromHex("3006020101020102")).IsOk())
+	for _, text := range [22]string{
+		"", "30", "3000", "02",                                           // nothing
+		"3106020101020102",                                               // another tag
+		"300602010102010200",                                             // something after it
+		"30060201010201",                                                 // cut short
+		"3005020101020102", "3007020101020102",                           // another length
+		"308106020101020102", "30820006020101020102", "3080020101020102", // a length in more bytes, or in none
+		"300702020001020102", "300702010102020002",                       // a 0 too many
+		"3006020181020102", "3006020101020182",                           // negative
+		"3006020100020102", "3006020101020100",                           // zero
+		"30050200020102",                                                 // no digits
+		"300602810101020102",                                             // a number's length in more bytes
+		"3006030101020102",                                               // another tag inside
+		"3003020101",                                                     // one number
+	} {
+		expect.True(ReadDER<P256>(ref fromHex(ref text)).IsErr())
+	}
+
+	// A number longer than the curve's, and one that is not below the order.
+	expect.True(ReadDER<P256>(ref fromHex(ref ("3026" + "0221" + "01" + halfText + "020101"))).IsErr())
+	expect.True(ReadDER<P256>(ref fromHex(ref ("3026" + "022100" + "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" + "020101"))).IsErr())
+	expect.True(ReadDER<P256>(ref fromHex(ref ("3026" + "022100" + "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550" + "020101"))).IsOk())
+}
+
+// Both numbers are as long as the curve's, and in range.
+func TestReadSignature() {
+	expect.True(ReadSignature<P256>(ref fromHex(ref (smallText + smallText))).IsOk())
+	expect.True(ReadSignature<P256>(ref fromHex(smallText)).IsErr())
+	expect.True(ReadSignature<P384>(ref fromHex(ref (smallText + smallText))).IsErr())
+	zero := make([]byte, 32)
+	expect.True(ReadSignature<P256>(ref fromHex(ref (hex.EncodeToString(ref zero) + smallText))).IsErr())
+	expect.True(ReadSignature<P256>(ref fromHex(ref (smallText + hex.EncodeToString(ref zero)))).IsErr())
+}

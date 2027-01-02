@@ -1,0 +1,587 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"expect"
+	"fmt"
+	"io"
+	"os"
+	"testing"
+
+	"crypto/der"
+	"crypto/digest"
+	"crypto/sha256"
+	"crypto/sha3"
+	"crypto/sha512"
+)
+
+// vectorsVariable names the directory that make crypto-vectors fetches
+// Wycheproof's and NIST's files into.
+const vectorsVariable = "CRYPTO_VECTORS"
+
+// A key that OpenSSL made of 2,050 bits, and a public one of 1,025, whose
+// numbers are no whole number of words or of bytes; and its signatures with
+// each, of "message" with SHA-256.
+const oddPrivate = "308204a5020100028201010359a97b7115ddb5333002fbb3732c0a6e786ee83347734803308ba146cd53af73311952db4e6747ea1022eab21d1340ad600a9a0531d4c3074c1648c2bbbcf422afe96d28d09499f7d4264bef2a21ec3d097b87b7a9b0263abf8e21c9971b4e4cfbefe34dae1477b45000fa377defe73804acc200274beb8980f5fe58c242acc8ae2456a7ccc4728cbcd499c0e3c34a5761803684be7a9a0d35f9e2843428ec2750dfca579198e883f32b42b879b373e5ab5ca68120e65a570b43b8fb2554a5f90c4edd72becec43e5e9155ad5871ccbafc589a0900fb63c3fb4aa8a85a8fc5e95ccb152e22a3eb7b6a624f01a23c0cc29f7dbd9499d313ffec4f18aeb0f8ae3f0203010001028201001047a34c363a0b22799ad4e4471f62e34deded026c2cc805277abf08f504cda3c61ed0efd0c12d2048462166581ef16f590f5a7516c90f1aa85b13ee7e59cbd88cb645982cbd655ecaec1f2cdf03ddd41ac5f98186fb0cfeb87c1e30116a374646d1fae2929758de57566d69783e818912ada4d113ede0feaf2ffc2ffb2000df8c84a17cfb62aac14bc4e11a457c6328ca37042c428a8772eb76b6cc6ed3f49c2b2f9368bccdf78adcba9882aea23137d351f2d2e6f7378fec2392ffeb511b4be12d2d271de43f8e5efab97f0213d766ac431b26d213c60d291f702f2593f26b6c2569cca256a67bb9615090618884376cf35d2a638819b571ff075f4a2bb70102818101d782cf0a7380d5b5c8a9279d95ff8937e1fea73b767bc0fd3dc349adea0937d7a6559d1973b2d89bb38dea589da406ec24903bc7b337f4ba489a11d861f784e997e443fd81e024c29b8712f1d790bfc5d6d584b95a127a5de152b73d5eebff48a404185e2cf35cd2eeec8ce0c71fcaeef8d6ad7a74a54d309dfecf66e552cde102818101d1a7b3bba020998dff3f05a81f1efdcb40fc8a7f0cfa529730acaa4c7d144bbed5656c8f909552696d693b4d1a70968a4a57e950851dd344bea6899b4a26436e0512ddb81c2301b8f9f73af7ae63a09b7e0bd8d31a70b4865fd029aef120127ccc5c6693d7615d9a844d0619d6cf581052f0b604998dd47c3a75de9de8a9c01f02818101668e5dbd77da3829f5bed4965c93a7186cee46e3cc150dcc462474aa2138035425742374506c6795f7b3eaca9a8e3a8966c09c051fbf64862861a942603566c8702e3099de22c2318f2de7752b5532d052afaa2f7d5461e3744e7f73d6f425fc6a6586d64ede7def15aba2f1e7dac06a7ba65ce3ab426cf194a449b9d897e061028181011f57a6003cb2812eef77fb4ca04fa67adb123b806508bf184ecfed929f887ba939d3896719e81adfb5c53ef3b8420b933087091147e37cb02a196846ac3dea5424cb5c8834cca14e7ce943b8fd22bb43d847053857537f0280735a957a73b914cba2a525cbbd685e660f85994245d668d455776c6538f10aeba43a8824bf432f02818101c9fa8e22f995d16fef2d3a873bb71823af9d0021840568a251b176f8ecf43f24dc7dc3aaf8acc07c110a6072359b828aacd354d5134bcb76200c8a1844f96cec52822493f8530995ca9375cbfa0d5718a208b0a8a4549a19efe4a38ad47a5fe77b7781da9dece68f8a623e8599dc6b2895aaa375bbf81716d52978ba9f0176f4"
+const oddSignature = "016883c0ed746e055980e7ba8f9946de60ce080ee15332e68e106ebd54aa537a16d12e753bee939b0c8b2f71f0f77d4d4425a68bc6fa6dd8b39d273bcee6ccab2ba828ba4572af7d59c1e1683e4e86de8cb58daf8a84e9e435a8ade54dcf11d7ed081936c835f877e4a10dbeba1c703dc03883b050619fe893421f9fca14e2833a2894851484a9f38370feffd28f50001659b31ca3bd341a337a4ecfae987e1bebdd5770eb74b515ff37e5ad38ccc99e9d980828cdba811b5ec18a3339591aebbb53317336fe1948a661c521bdf8bcef01fbeac4c11d24d5f7b07b8f1577e2774312a792e71f54412d3558645d5485d4f3996ca89dc695f6107d78632c21bcd533"
+const oddLegacy = "30818902818101b15e8848953d8a5e14907914179211a0f8bc03484f32abdab0cfcaf45b889a8b46fb6212f11f14baee8dc5f50a8311a1ed56b931bb1a96df0473b77ba639a22b0a68114f74b4c4c7caee6d127b8d12e93f7692d407289e1bd4b61356dc4ee3903689447cd34c0911a5822f43bae38a5d845cd0760593c6bcbfa01766d96538890203010001"
+const oddLegacyOlder = "0052a2987b63e31066853dd1be756b3f932784c2c786e3a2a6cad66cd2687b129cb09b64963577ad8ce681cb10b90cf99de61d7c3e5a8338929783e54bb7b6e17fd8c39ac74bb5e6cadc7459448720c26682cc9b0951dfadc8a15d81482fd4bd844891b121fd8a4efc3e94ba6ea414ff8980b8d6f3077d03c485a88c4579089c5b"
+const oddLegacyPSS = "01a30c52399d5411d2d0c741c5c51fc0a3291678af4fdb373266bf81ef96a5c6817d258344d11e6546ba7d7d4c4a187d77a0d2efa15a9da8a98223f3f49c1475cde98ba80ac9790cbdc8fd7a7f3f109fbeaa280c7c675530c3e9418652046f40694dae76e29a9ca487744b35cd6920fc590578425610d91d53fb4dba08b3e1c442"
+
+// The flags of the cases that Wycheproof calls acceptable and that are
+// refused here: the older form without the NULL that RFC 8017 has in it, and
+// what was encrypted to 0 or 1. The others have a short key.
+const missingNull = "MissingNull"
+const smallSealed = "SmallIntegerCiphertext"
+
+// A scheme is this package's functions with one hash.
+struct scheme {
+	size        int
+	verifyPSS   func(key ref PublicKey, message ref []byte, signature ref []byte, saltSize int) bool
+	verifyOlder func(key ref PublicKey, message ref []byte, signature ref []byte) bool
+	signOlder   func(key ref PrivateKey, message ref []byte) Result<[]byte, Error>
+	decrypt     func(key ref PrivateKey, sealed ref []byte, label ref []byte) Result<[]byte, Error>
+}
+
+// A suite is a file of Wycheproof's.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteGroup is its cases of one key, in DER, and of one hash and mask.
+struct suiteGroup impl Reflect {
+	keySize         int
+	sha             string
+	mgf             string?
+	mgfSha          string?
+	sLen            int?
+	publicKeyAsn    string?
+	keyAsn          string?
+	privateKeyPkcs8 string?
+	tests           []suiteCase
+}
+
+// A suiteCase is a message and what may be its signature, or what was
+// encrypted and its label, in hexadecimal.
+struct suiteCase impl Reflect {
+	tcId   int
+	msg    string
+	sig    string?
+	ct     string?
+	label  string?
+	result string
+	flags  []string
+}
+
+// A nistFile is a file of NIST's ACVP.
+struct nistFile impl Reflect {
+	testGroups []nistGroup
+}
+
+// A nistGroup is its cases of one key and one form.
+struct nistGroup impl Reflect {
+	sigType      string
+	hashAlg      string
+	conformance  string?
+	maskFunction string
+	saltLen      int
+	n            string
+	e            string
+	tests        []nistCase
+}
+
+// A nistCase is a message and what may be its signature, in hexadecimal.
+struct nistCase impl Reflect {
+	tcId       int
+	testPassed bool?
+	message    string
+	signature  string
+}
+
+// What a new key signs, its public key verifies in the same form, and
+// nothing else; and a signature of PSS is another each time.
+func TestSign() {
+	key := testKey()
+	expectSigned<sha256.Hash256>(ref key)
+	expectSigned<sha512.Hash512>(ref key)
+	expectSigned<sha3.Hash384>(ref key)
+}
+
+// A hash is signed and verified when it is as long as the one named.
+func TestSignHash() {
+	key := testKey()
+	hash := hashOf<sha256.Hash256>("message".Bytes())
+	signature := key.SignPSSHash<sha256.Hash256>(ref hash).Expect("a signature")
+	expect.True(key.Public().VerifyPSS<sha256.Hash256>("message".Bytes(), ref signature))
+	expect.True(key.Public().VerifyPSSHash<sha256.Hash256>(ref hash, ref signature))
+	expect.False(key.Public().VerifyPSSHash<sha256.Hash256>(hash[1:], ref signature))
+	older := key.SignPKCS1Hash<sha256.Hash256>(ref hash).Expect("a signature")
+	expect.True(key.Public().VerifyPKCS1<sha256.Hash256>("message".Bytes(), ref older))
+	expect.False(key.Public().VerifyPKCS1Hash<sha256.Hash256>(hash[1:], ref older))
+	expect.True(key.SignPSSHash<sha256.Hash256>(hash[1:]).Err().IsSome())
+	expect.True(key.SignPKCS1Hash<sha256.Hash256>(hash[1:]).Err().IsSome())
+}
+
+// What is encrypted is decrypted with the same hash and label, whatever its
+// length up to the longest, and with no other; and is another each time.
+func TestEncrypt() {
+	key := testKey()
+	most := key.Public().MostSecret<sha256.Hash256>()
+	expect.Equal(most, 190)
+	label := "label".Bytes()
+	for _, length := range [4]int{0, 1, 32, most} {
+		message := make([]byte, length)
+		sealed := key.Public().Encrypt<sha256.Hash256>(ref message, label).Expect("encrypted")
+		expect.EqualSlice(ref key.Decrypt<sha256.Hash256>(ref sealed, label).Expect("decrypted"), ref message)
+		expect.False(sealed.Equal(ref key.Public().Encrypt<sha256.Hash256>(ref message, label).Expect("encrypted")))
+		expect.EqualText(ref key.Decrypt<sha256.Hash256>(ref sealed, "other".Bytes()).Err().Expect("an error").Error(), ref Decryption.Error())
+		expect.True(key.Decrypt<sha256.Hash224>(ref sealed, label).IsErr())
+		expect.True(key.Decrypt<sha256.Hash256>(sealed[1:], label).IsErr())
+	}
+
+	long := make([]byte, most+1)
+	expect.EqualText(ref key.Public().Encrypt<sha256.Hash256>(ref long, label).Err().Expect("an error").Error(), ref MessageLength.Error())
+	high := make([]byte, 256).Clone()
+	expect.True(key.Decrypt<sha256.Hash256>(ref key.Public().Modulus(), label).IsErr())
+	expect.True(key.Decrypt<sha256.Hash256>(ref high, label).IsErr())
+}
+
+// A key is written and read again as it was, in each form.
+func TestKeys() {
+	key := testKey()
+	again := ReadPrivateKey(key.Expose()).Expect("a key")
+	expect.EqualSlice(again.Expose(), key.Expose())
+	expect.True(*again.Public() == *key.Public())
+	public := ReadPublicKey(ref key.Public().Bytes()).Expect("a key")
+	expect.True(public == *key.Public())
+	expect.True(NewPublicKey(ref public.Modulus(), ref public.Exponent()).Expect("a key") == public)
+	expect.EqualSlice(ref public.Exponent(), ref []byte{1, 0, 1})
+	expect.Equal(public.Bits(), 2048)
+	expect.Equal(public.Size(), 256)
+	expect.Equal(len(public.Modulus()), 256)
+}
+
+// A legacy key verifies and does nothing else, and only its own reader
+// takes it.
+func TestLegacy() {
+	modulus := make([]byte, 128)
+	modulus[0], modulus[127] = 0x80, 1
+	bytes := publicBytes(ref modulus, ref []byte{3})
+	key := ReadLegacyPublicKey(ref bytes).Expect("a key")
+	expect.Equal(key.Bits(), 1024)
+	expect.EqualText(ref ReadPublicKey(ref bytes).Err().Expect("an error").Error(), ref KeyLength.Error())
+	expect.EqualText(ref key.Encrypt<sha256.Hash256>(ref []byte{1}, ref []byte{}).Err().Expect("an error").Error(), ref KeyLength.Error())
+	expect.False(key.VerifyPSS<sha256.Hash256>(ref []byte{}, ref make([]byte, 128)))
+
+	// PSS with SHA-512 and its salt does not fit in 1,024 bits.
+	expect.False(key.VerifyPSS<sha512.Hash512>(ref []byte{}, ref make([]byte, 128)))
+	expect.True(key.MostSecret<sha512.Hash512>() < 0)
+	expect.True(ReadLegacyPublicKey(ref publicBytes(modulus[1:], ref []byte{3})).IsErr())
+}
+
+// Keys whose lengths are no whole number of words, or of bytes, do what
+// others do.
+func TestOddLengths() {
+	message := "message".Bytes()
+	key := ReadPrivateKey(ref fromHex(oddPrivate)).Expect("a key")
+	expect.Equal((key.Public().Bits(), key.Public().Size()), (2050, 257))
+	expect.EqualSlice(ref key.SignPKCS1<sha256.Hash256>(message).Expect("a signature"), ref fromHex(oddSignature))
+	expectSigned<sha256.Hash256>(ref key)
+	sealed := key.Public().Encrypt<sha256.Hash256>(message, message).Expect("sealed")
+	expect.EqualSlice(ref key.Decrypt<sha256.Hash256>(ref sealed, message).Expect("opened"), message)
+
+	public := ReadLegacyPublicKey(ref fromHex(oddLegacy)).Expect("a key")
+	expect.Equal((public.Bits(), public.Size()), (1025, 129))
+	expect.True(public.VerifyPKCS1<sha256.Hash256>(message, ref fromHex(oddLegacyOlder)))
+	expect.True(public.VerifyPSS<sha256.Hash256>(message, ref fromHex(oddLegacyPSS)))
+	expect.False(public.VerifyPSS<sha256.Hash256>("another".Bytes(), ref fromHex(oddLegacyPSS)))
+}
+
+// A hash that is too long for the key is an error.
+func TestLongHash() {
+	expect.EqualText(ref testKey().SignPSS<longHash>(ref []byte{}).Err().Expect("an error").Error(), ref KeyLength.Error())
+}
+
+// A private key prints as its type's name, and a public one as its bytes.
+func TestPrinted() {
+	key := testKey()
+	expect.EqualText(ref fmt.Sprintf("%v", ref key), privateName)
+	expect.EqualText(ref fmt.Sprintf("%v", key.Public()), ref hex.EncodeToString(ref key.Public().Bytes()))
+}
+
+// Each failure says what is wrong, and begins with the package's name.
+func TestErrors() {
+	for _, failure := range []Error{KeyLength, UnfitRandom, InvalidPrivateKey, InvalidPublicKey, HashLength, MessageLength, Decryption, Fault} {
+		expect.True(failure.Error().HasPrefix("rsa: "))
+	}
+
+	for _, bits := range [6]int{0, 1024, 2047, 2176, 8193, 9216} {
+		expect.EqualText(ref Generate(bits).Err().Expect("an error").Error(), ref KeyLength.Error())
+	}
+}
+
+// Every case of Wycheproof's of PSS is verified when it is valid and not
+// when it is not. What is left out has SHA-1, SHAKE or a mask by another
+// hash than the message's.
+func TestWycheproofPSS() {
+	directory := vectors() ?? return
+	expect.Equal(runPSS(ref directory, "rsa_pss_2048_sha256_mgf1_0"), (103, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_2048_sha256_mgf1_32"), (108, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_2048_sha384_mgf1_48"), (141, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_2048_sha512_224_mgf1_28"), (100, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_2048_sha512_256_mgf1_32"), (115, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_3072_sha256_mgf1_32"), (108, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_4096_sha256_mgf1_32"), (108, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_4096_sha384_mgf1_48"), (141, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_4096_sha512_mgf1_32"), (177, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_4096_sha512_mgf1_64"), (179, 0))
+	expect.Equal(runPSS(ref directory, "rsa_pss_misc"), (24, 126))
+}
+
+// Every case of Wycheproof's of the older form is verified when it is valid
+// and not when it is not.
+func TestWycheproofPKCS1() {
+	directory := vectors() ?? return
+	for _, each := range [24](string, int){
+		("2048_sha224", 258), ("2048_sha256", 259), ("2048_sha384", 258), ("2048_sha512", 259),
+		("2048_sha512_224", 258), ("2048_sha512_256", 257),
+		("2048_sha3_224", 258), ("2048_sha3_256", 257), ("2048_sha3_384", 258), ("2048_sha3_512", 258),
+		("3072_sha256", 259), ("3072_sha384", 259), ("3072_sha512", 260), ("3072_sha512_256", 258),
+		("3072_sha3_256", 258), ("3072_sha3_384", 259), ("3072_sha3_512", 259),
+		("4096_sha256", 258), ("4096_sha384", 259), ("4096_sha512", 259), ("4096_sha512_256", 258),
+		("8192_sha256", 258), ("8192_sha384", 259), ("8192_sha512", 259),
+	} {
+		name, count := each
+		expect.Equal(runOlder(ref directory, ref ("rsa_signature_"+name)), count)
+	}
+}
+
+// What Wycheproof's private keys sign in the older form is Wycheproof's
+// signature, and that of a key too short to sign with, or with an exponent of
+// 3, is verified. 8 cases in each of two files have SHA-1, and are left out.
+func TestWycheproofMade() {
+	directory := vectors() ?? return
+	expect.Equal(runMade(ref directory, "rsa_pkcs1_1024_sig_gen"), (0, 25))
+	expect.Equal(runMade(ref directory, "rsa_pkcs1_1536_sig_gen"), (0, 32))
+	expect.Equal(runMade(ref directory, "rsa_pkcs1_2048_sig_gen"), (32, 3))
+	expect.Equal(runMade(ref directory, "rsa_pkcs1_3072_sig_gen"), (24, 2))
+	expect.Equal(runMade(ref directory, "rsa_pkcs1_4096_sig_gen"), (24, 0))
+}
+
+// Every case of Wycheproof's of OAEP is decrypted when it is valid and not
+// when it is not. What is left out has SHA-1, a mask by another hash, or a
+// key that is too short.
+func TestWycheproofOAEP() {
+	directory := vectors() ?? return
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_2048_sha224_mgf1sha224"), (35, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_2048_sha256_mgf1sha256"), (37, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_2048_sha384_mgf1sha384"), (34, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_2048_sha512_mgf1sha512"), (33, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_2048_sha512_224_mgf1sha512_224"), (35, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_3072_sha256_mgf1sha256"), (37, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_3072_sha512_mgf1sha512"), (33, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_3072_sha512_256_mgf1sha512_256"), (37, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_4096_sha256_mgf1sha256"), (37, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_4096_sha512_mgf1sha512"), (36, 0))
+	expect.Equal(runOAEP(ref directory, "rsa_oaep_misc"), (62, 333))
+}
+
+// NIST's signatures are right or not as its files say: those it made and
+// those to verify. What is left out has SHAKE for the hash or the mask, or
+// conforms to SP 800-106, where a random value is mixed into the message. The
+// public exponents here go up to 56 bits, which a key that is read has not.
+func TestACVP() {
+	directory := vectors() ?? return
+	expect.Equal(runNIST(ref (directory + "/acvp/RSA-SigGen-FIPS186-5.json")), (21, 75))
+	expect.Equal(runNIST(ref (directory + "/acvp/RSA-SigVer-FIPS186-5.json")), (126, 144))
+}
+
+// expectSigned checks signatures by a key in both forms, and that nothing
+// else is verified.
+func expectSigned<D: digest.Identified>(key ref PrivateKey) {
+	message, other := "pay 10 to Ada".Bytes(), "pay 90 to Ada".Bytes()
+	public := key.Public()
+	signature := key.SignPSS<D>(message).Expect("a signature")
+	expect.True(public.VerifyPSS<D>(message, ref signature))
+	expect.True(public.VerifyPSSWithSalt<D>(message, ref signature, D.Size()))
+	expect.False(public.VerifyPSSWithSalt<D>(message, ref signature, D.Size()-1))
+	expect.False(public.VerifyPSSWithSalt<D>(message, ref signature, 0))
+	expect.False(public.VerifyPSSWithSalt<D>(message, ref signature, -1))
+	expect.False(public.VerifyPSSWithSalt<D>(message, ref signature, 1<<40))
+	expect.False(public.VerifyPSS<D>(other, ref signature))
+	expect.False(signature.Equal(ref key.SignPSS<D>(message).Expect("a signature")))
+
+	older := key.SignPKCS1<D>(message).Expect("a signature")
+	expect.True(public.VerifyPKCS1<D>(message, ref older))
+	expect.False(public.VerifyPKCS1<D>(other, ref older))
+	expect.False(public.VerifyPSS<D>(message, ref older))
+	expect.False(public.VerifyPKCS1<D>(message, ref signature))
+	expect.EqualSlice(ref older, ref key.SignPKCS1<D>(message).Expect("a signature"))
+
+	signature[100] ^= 1
+	older[100] ^= 1
+	expect.False(public.VerifyPSS<D>(message, ref signature))
+	expect.False(public.VerifyPKCS1<D>(message, ref older))
+	expect.False(public.VerifyPSS<D>(message, signature[1:]))
+	expect.False(public.VerifyPSS<D>(message, ref []byte{}))
+	expect.False(public.VerifyPKCS1<D>(message, ref public.Modulus()))
+}
+
+// runPSS runs the cases of a file of Wycheproof's of PSS, and returns how
+// many, and how many it left out.
+func runPSS(directory ref string, name ref string) (int, int) {
+	var ran, left = 0, 0
+	for _, group := range ref readSuite(directory, name).testGroups {
+		saltSize := group.sLen.Expect("a salt's length")
+		scheme := suiteScheme(group)
+		if scheme.IsNone() {
+			left += len(group.tests)
+			continue
+		}
+
+		key := ReadLegacyPublicKey(ref fromHex(textOf(ref group.publicKeyAsn))).Expect("a public key")
+		if each := ref scheme {
+			for _, example := range ref group.tests {
+				ran++
+				isRight := each.verifyPSS(ref key, ref fromHex(ref example.msg), ref fromHex(textOf(ref example.sig)), saltSize)
+				expectResult(name, example, isRight)
+			}
+		}
+	}
+
+	return (ran, left)
+}
+
+// runOlder runs the cases of a file of Wycheproof's of signatures in the
+// older form, and returns how many.
+func runOlder(directory ref string, name ref string) int {
+	var ran = 0
+	for _, group := range ref readSuite(directory, name).testGroups {
+		key := ReadLegacyPublicKey(ref fromHex(textOf(ref group.publicKeyAsn))).Expect("a public key")
+		if each := schemeNamed(ref group.sha) {
+			for _, example := range ref group.tests {
+				ran++
+				expectResult(name, example, each.verifyOlder(ref key, ref fromHex(ref example.msg), ref fromHex(textOf(ref example.sig))))
+			}
+		}
+	}
+
+	return ran
+}
+
+// runMade runs the cases of a file of Wycheproof's of signatures to make in
+// the older form, and returns how many it made and how many it verified.
+func runMade(directory ref string, name ref string) (int, int) {
+	var made, verified = 0, 0
+	for _, group := range ref readSuite(directory, name).testGroups {
+		each := schemeNamed(ref group.sha) ?? continue
+		public := ReadLegacyPublicKey(ref fromHex(textOf(ref group.keyAsn))).Expect("a public key")
+		private := ReadPrivateKey(innerKey(ref fromHex(textOf(ref group.privateKeyPkcs8)))).Ok()
+		for _, example := range ref group.tests {
+			message, signature := fromHex(ref example.msg), fromHex(textOf(ref example.sig))
+			expectResult(name, example, each.verifyOlder(ref public, ref message, ref signature))
+			if key := ref private {
+				made++
+				expect.EqualSlice(ref each.signOlder(key, ref message).Expect("a signature"), ref signature)
+			} else {
+				verified++
+			}
+		}
+	}
+
+	return (made, verified)
+}
+
+// runOAEP runs the cases of a file of Wycheproof's of OAEP, and returns how
+// many, and how many it left out.
+func runOAEP(directory ref string, name ref string) (int, int) {
+	var ran, left = 0, 0
+	for _, group := range ref readSuite(directory, name).testGroups {
+		scheme := suiteScheme(group)
+		if scheme.IsNone() || group.keySize < LeastBits {
+			left += len(group.tests)
+			continue
+		}
+
+		key := ReadPrivateKey(innerKey(ref fromHex(textOf(ref group.privateKeyPkcs8)))).Expect("a private key")
+		if each := ref scheme {
+			for _, example := range ref group.tests {
+				ran++
+				opened := each.decrypt(ref key, ref fromHex(textOf(ref example.ct)), ref fromHex(textOf(ref example.label)))
+				expectResult(name, example, opened.IsOk())
+				if message := opened.Ok() {
+					expect.EqualText(ref hex.EncodeToString(ref message), ref example.msg)
+				}
+			}
+		}
+	}
+
+	return (ran, left)
+}
+
+// runNIST runs the signatures of a file of NIST's, and returns how many, and
+// how many it left out.
+func runNIST(path ref string) (int, int) {
+	anyExponent := limits{leastBits: LeastBits, leastExponent: 3, mostExponent: 0xffffffffffffffff}
+	var ran, left = 0, 0
+	for _, group := range ref json.Unmarshal<nistFile>(ref os.ReadToString(path).Expect("NIST's file")).Expect("a file of cases").testGroups {
+		isOlder := group.sigType == "pkcs1v1.5"
+		scheme := schemeNamed(ref group.hashAlg)
+		if scheme.IsNone() || group.conformance.IsSome() || (!isOlder && group.maskFunction != "mgf1") {
+			left += len(group.tests)
+			continue
+		}
+
+		key := newPublic(ref fromHex(ref group.n), ref fromHex(ref group.e), ref anyExponent).Expect("a public key")
+		if each := ref scheme {
+			for _, example := range ref group.tests {
+				ran++
+				message, signature := fromHex(ref example.message), fromHex(ref example.signature)
+				isRight := if isOlder { each.verifyOlder(ref key, ref message, ref signature) } else { each.verifyPSS(ref key, ref message, ref signature, group.saltLen) }
+				if isRight != (example.testPassed ?? true) {
+					expect.Fail(ref fmt.Sprintf("%s %s: case %d: right is %v", group.sigType, group.hashAlg, example.tcId, isRight))
+				}
+			}
+		}
+	}
+
+	return (ran, left)
+}
+
+// expectResult checks what a case of Wycheproof's came to. Of those it calls
+// acceptable, those with missingNull or smallSealed are refused.
+func expectResult(name ref string, example ref suiteCase, isRight bool) {
+	isRefused := example.flags.Contains(missingNull) || example.flags.Contains(smallSealed)
+	if isRight != (example.result == "valid" || (example.result == "acceptable" && !isRefused)) {
+		expect.Fail(ref fmt.Sprintf("%s: case %d: right is %v", name, example.tcId, isRight))
+	}
+}
+
+// suiteScheme returns the functions of a group of Wycheproof's, or None when
+// its hash is not here or is not the mask's too.
+func suiteScheme(group ref suiteGroup) scheme? {
+	if textOf(ref group.mgf) != "MGF1" || *textOf(ref group.mgfSha) != group.sha {
+		return None
+	}
+
+	return schemeNamed(ref group.sha)
+}
+
+// schemeNamed returns the functions with a hash, by the name that
+// Wycheproof or NIST has for it, or None for one that is not here.
+func schemeNamed(name ref string) scheme? {
+	return match *name {
+		"SHA-224" | "SHA2-224" => Some(schemeOf<sha256.Hash224>()),
+		"SHA-256" | "SHA2-256" => Some(schemeOf<sha256.Hash256>()),
+		"SHA-384" | "SHA2-384" => Some(schemeOf<sha512.Hash384>()),
+		"SHA-512" | "SHA2-512" => Some(schemeOf<sha512.Hash512>()),
+		"SHA-512/224" | "SHA2-512/224" => Some(schemeOf<sha512.Hash512_224>()),
+		"SHA-512/256" | "SHA2-512/256" => Some(schemeOf<sha512.Hash512_256>()),
+		"SHA3-224" => Some(schemeOf<sha3.Hash224>()),
+		"SHA3-256" => Some(schemeOf<sha3.Hash256>()),
+		"SHA3-384" => Some(schemeOf<sha3.Hash384>()),
+		"SHA3-512" => Some(schemeOf<sha3.Hash512>()),
+		_ => None,
+	}
+}
+
+// schemeOf returns the functions with D.
+func schemeOf<D: digest.Identified>() scheme {
+	return scheme{
+		size: D.Size(),
+		verifyPSS: func(key ref PublicKey, message ref []byte, signature ref []byte, saltSize int) bool { return key.VerifyPSSWithSalt<D>(message, signature, saltSize) },
+		verifyOlder: func(key ref PublicKey, message ref []byte, signature ref []byte) bool { return key.VerifyPKCS1<D>(message, signature) },
+		signOlder: func(key ref PrivateKey, message ref []byte) Result<[]byte, Error> { return key.SignPKCS1<D>(message) },
+		decrypt: func(key ref PrivateKey, sealed ref []byte, label ref []byte) Result<[]byte, Error> { return key.Decrypt<D>(sealed, label) },
+	}
+}
+
+// innerKey returns the RSAPrivateKey inside a PKCS #8 key.
+func innerKey(bytes ref []byte) ref []byte {
+	_, rest := der.ReadNumber(der.ReadOnly(bytes, der.Sequence).Expect("a key")).Expect("a version")
+	_, after := der.ReadElement(rest, der.Sequence).Expect("an algorithm")
+	return der.ReadOnly(after, der.OctetString).Expect("a key")
+}
+
+// readSuite reads a file of Wycheproof's.
+func readSuite(directory ref string, name ref string) suite {
+	path := directory + "/wycheproof/" + name + "_test.json"
+	return json.Unmarshal<suite>(ref os.ReadToString(ref path).Expect("Wycheproof's file")).Expect("a suite")
+}
+
+// vectors returns the directory of the files, or skips the test.
+func vectors() string? {
+	directory := os.LookupEnv(vectorsVariable) ?? ""
+	if len(directory) == 0 {
+		testing.Skip("the vectors are not here: make crypto-vectors fetches them, and make test reads them")
+		return None
+	}
+
+	return Some(directory)
+}
+
+// textOf lends a text that a file has or not, and is empty when it has not.
+func textOf(text ref (string?)) ref string {
+	return match text {
+		Some(value) => value,
+		None => "",
+	}
+}
+
+// A longHash is a Digest of more bytes than a block of 2,048 bits has room
+// for twice.
+struct longHash impl digest.Digest, io.Writer, Clone {
+}
+
+// longHash.New returns one.
+func longHash.New() longHash {
+	return longHash{}
+}
+
+// longHash.Size returns 128.
+func longHash.Size() int {
+	return 128
+}
+
+// longHash.BlockSize returns 128.
+func longHash.BlockSize() int {
+	return 128
+}
+
+// Write takes any bytes.
+func (h mut longHash) Write(bytes ref []byte) Result<int, io.Error> {
+	return Ok(len(bytes))
+}
+
+// AppendSum appends zeros.
+func (h ref longHash) AppendSum(output mut []byte) {
+	output.Extend(ref make([]byte, longHash.Size()))
+}
+
+// Finish does what AppendSum does.
+func (h longHash) Finish(output mut []byte) {
+	h.AppendSum(output)
+}
+
+// Reset does nothing.
+func (h mut longHash) Reset() {}
+
+// Clone returns another.
+func (h ref longHash) Clone() longHash {
+	return longHash{}
+}
+
+// testKey returns a new key of the shortest length.
+func testKey() PrivateKey {
+	return Generate(LeastBits).Expect("a key")
+}
+
+// fromHex returns the bytes text writes.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}

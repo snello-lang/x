@@ -1,0 +1,395 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package keys
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"expect"
+	"fmt"
+	"os"
+	"testing"
+
+	"crypto/der"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/mlkem"
+	"crypto/rsa"
+	"crypto/sha256"
+)
+
+// vectorsVariable names the directory that make crypto-vectors fetches
+// Wycheproof's and NIST's files into.
+const vectorsVariable = "CRYPTO_VECTORS"
+
+// The Ed25519 keys of RFC 8410 section 10: the public one, the private one,
+// and the private one with an attribute and its public half.
+const rfcPublic = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\n-----END PUBLIC KEY-----\n"
+const rfcPrivate = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n-----END PRIVATE KEY-----\n"
+const rfcWhole = "-----BEGIN PRIVATE KEY-----\nMHICAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\noB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEAGb9ECWmEzf6FQbrB\nZ9w7lshQhqowtrbLDFw4rXAxZuE=\n-----END PRIVATE KEY-----\n"
+
+// Keys that OpenSSL wrote: one on P-256 in the older form, with its curve
+// before it, the same as PKCS #8 and its public half, one of X25519, and
+// three that are not read: of Ed448, and under a password in both forms.
+const olderCurve = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIB44NtZpUNufJSiL00aAmRI3WsEeTxOp5dhc/7x6S9W7oAoGCCqGSM49\nAwEHoUQDQgAErZh/ZkgV7kjoWZlGgTfPpx5SdqiUWbxskLteOc+bIM5XOnvZLONq\nV379EAFLmQCPnb+CMajfToNj75cyUhH4ng==\n-----END EC PRIVATE KEY-----\n"
+const newerCurve = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHjg21mlQ258lKIvT\nRoCZEjdawR5PE6nl2Fz/vHpL1buhRANCAAStmH9mSBXuSOhZmUaBN8+nHlJ2qJRZ\nvGyQu145z5sgzlc6e9ks42pXfv0QAUuZAI+dv4IxqN9Og2PvlzJSEfie\n-----END PRIVATE KEY-----\n"
+const publicCurve = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErZh/ZkgV7kjoWZlGgTfPpx5SdqiU\nWbxskLteOc+bIM5XOnvZLONqV379EAFLmQCPnb+CMajfToNj75cyUhH4ng==\n-----END PUBLIC KEY-----\n"
+const agreeing = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEICD3sh01YNhfrLvPodRjxoaM5R1K2tL76sTnarj8S0JU\n-----END PRIVATE KEY-----\n"
+const ed448 = "-----BEGIN PRIVATE KEY-----\nMEcCAQAwBQYDK2VxBDsEOdpVNq2DopT+Ftt7OIzxDQdUaOdQ6fJ8yIs0jfRyuCRJ\n1VBaCxw8DRMsx91VsIoQklffli8O62iNIQ==\n-----END PRIVATE KEY-----\n"
+const encrypted = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBBPWYXOYeSkWqUMSMTV\n-----END ENCRYPTED PRIVATE KEY-----\n"
+const olderEncrypted = "-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,63AD681514E23C19C063F14F698C8900\n\nAAAA\n-----END EC PRIVATE KEY-----\n"
+
+// A suite is a file of Wycheproof's of agreements.
+struct suite impl Reflect {
+	testGroups []suiteGroup
+}
+
+// A suiteGroup is its cases.
+struct suiteGroup impl Reflect {
+	tests []suiteCase
+}
+
+// A suiteCase is two keys as the file has them, and the secret they agree
+// on.
+struct suiteCase impl Reflect {
+	tcId    int
+	public  string
+	private string
+	shared  string
+	result  string
+}
+
+// A formFile is a file of Wycheproof's of ML-DSA.
+struct formFile impl Reflect {
+	testGroups []formGroup
+}
+
+// A formGroup is the key of its cases in DER, one half of it or the other.
+struct formGroup impl Reflect {
+	publicKey       string?
+	privateKeyPkcs8 string?
+	publicKeyDer    string?
+}
+
+// A longFile is a file of NIST's of keys with their seeds.
+struct longFile impl Reflect {
+	testGroups []longGroup
+}
+
+// A longGroup is its keys of one set of parameters.
+struct longGroup impl Reflect {
+	parameterSet string
+	tests        []longCase
+}
+
+// A longCase is a key: its seed, in two halves for ML-KEM, and its long
+// form.
+struct longCase impl Reflect {
+	seed string?
+	d    string?
+	z    string?
+	sk   string?
+	dk   string?
+}
+
+// A key of each kind is written and read again, in DER and in PEM, and so is
+// its public half.
+func TestEveryKind() {
+	for _, key := range everyKind() {
+		bytes := WritePrivateKey(ref key)
+		again := ReadPrivateKey(bytes.Expose()).Expect("a key")
+		expect.EqualSlice(WritePrivateKey(ref again).Expose(), bytes.Expose())
+		text := WritePrivateKeyPEM(ref key)
+		expect.EqualSlice(WritePrivateKey(ref ReadPrivateKeyPEM(text.Expose()).Expect("a key")).Expose(), bytes.Expose())
+
+		public := key.Public()
+		expect.True(ReadPublicKey(ref WritePublicKey(ref public)).Expect("a key") == public)
+		expect.True(ReadPublicKeyPEM(WritePublicKeyPEM(ref public).Bytes()).Expect("a key") == public)
+		expect.True(again.Public() == public)
+		expect.EqualText(ref ReadPublicKeyPEM(text.Expose()).Err().Expect("an error").Error(), ref NoKey.Error())
+	}
+}
+
+// The keys of RFC 8410 are read, and written again as the RFC has them. An
+// attribute is passed over.
+func TestRFC8410() {
+	key := ReadPrivateKeyPEM(rfcPrivate.Bytes()).Expect("a key")
+	expect.EqualSlice(WritePrivateKeyPEM(ref key).Expose(), rfcPrivate.Bytes())
+	expect.EqualText(ref WritePublicKeyPEM(ref key.Public()), rfcPublic)
+	expect.True(ReadPublicKeyPEM(rfcPublic.Bytes()).Expect("a key") == key.Public())
+	whole := ReadPrivateKeyPEM(rfcWhole.Bytes()).Expect("a key")
+	expect.EqualSlice(WritePrivateKeyPEM(ref whole).Expose(), rfcPrivate.Bytes())
+
+	// Another public half than the key's is refused.
+	var changed = decode(rfcWhole.Bytes()[28 : len(rfcWhole)-26]).Expect("the key")
+	expect.True(ReadPrivateKey(ref changed.bytes).IsOk())
+	changed.bytes[len(changed.bytes)-1] ^= 1
+	expect.EqualText(ref ReadPrivateKey(ref changed.bytes).Err().Expect("an error").Error(), ref InvalidKey.Error())
+}
+
+// What OpenSSL wrote is read, and written again as OpenSSL writes it. The
+// curve before an older key is passed over.
+func TestOpenSSL() {
+	older := ReadPrivateKeyPEM(olderCurve.Bytes()).Expect("a key")
+	expect.EqualSlice(WritePrivateKeyPEM(ref older).Expose(), newerCurve.Bytes())
+	expect.EqualText(ref WritePublicKeyPEM(ref older.Public()), publicCurve)
+	expect.EqualSlice(WritePrivateKeyPEM(ref ReadPrivateKeyPEM(agreeing.Bytes()).Expect("a key")).Expose(), agreeing.Bytes())
+	expectError(ed448, ref UnknownKind)
+	expectError(encrypted, ref Encrypted)
+	expectError(olderEncrypted, ref Encrypted)
+}
+
+// The older forms of RSA's keys are read.
+func TestOlderRSA() {
+	key := rsa.Generate(rsa.LeastBits).Expect("a key")
+	private := writePEM("RSA PRIVATE KEY", key.Expose())
+	public := writePEM("RSA PUBLIC KEY", ref key.Public().Bytes())
+	expect.True(ReadPublicKeyPEM(ref public).Expect("a key") == ReadPrivateKeyPEM(ref private).Expect("a key").Public())
+
+	// A key of 1,024 bits is a key, and too short.
+	var modulus = make([]byte, 128)
+	modulus[0], modulus[127] = 0x80, 1
+	var short = []byte{}
+	der.WriteHeader(mut short, der.Sequence, der.NumberSize(ref modulus)+der.NumberSize(ref []byte{1, 0, 1}))
+	der.WriteNumber(mut short, ref modulus)
+	der.WriteNumber(mut short, ref []byte{1, 0, 1})
+	expect.EqualText(ref ReadPublicKeyPEM(ref writePEM("RSA PUBLIC KEY", ref short)).Err().Expect("an error").Error(), ref KeyLength.Error())
+}
+
+// A key that is read does what its package does with it.
+func TestUse() {
+	match ReadPrivateKeyPEM(newerCurve.Bytes()).Expect("a key") {
+		P256(key) => {
+			signature := key.Sign<sha256.Hash256>("message".Bytes()).Expect("a signature")
+			expect.True(key.Public().Verify<sha256.Hash256>("message".Bytes(), ref signature))
+			expect.True(ecdh.ReadPrivateKey<ecdh.P256>(key.Expose()).IsOk())
+		},
+		_ => expect.Fail("a key of P-256 is read as another"),
+	}
+}
+
+// Nothing prints a private key.
+func TestPrinted() {
+	for _, key := range everyKind() {
+		held := match ref key {
+			RSA(each) => hex.EncodeToString(each.Expose()),
+			P256(each) => hex.EncodeToString(each.Expose()),
+			P384(each) => hex.EncodeToString(each.Expose()),
+			P521(each) => hex.EncodeToString(each.Expose()),
+			Ed25519(each) => hex.EncodeToString(each.Expose()),
+			X25519(each) => hex.EncodeToString(each.Expose()),
+			MLKEM768(each) => hex.EncodeToString(each.Expose()),
+			MLKEM1024(each) => hex.EncodeToString(each.Expose()),
+			MLDSA44(each) => hex.EncodeToString(each.Expose()),
+			MLDSA65(each) => hex.EncodeToString(each.Expose()),
+			MLDSA87(each) => hex.EncodeToString(each.Expose()),
+		}
+
+		expect.False(fmt.Sprintf("%v", ref key).Contains(held[:32]))
+		expect.EqualText(ref fmt.Sprintf("%v", ref WritePrivateKey(ref key)), writtenName)
+	}
+}
+
+// Each failure begins with the package's name, and a file that is too long
+// is refused before it is read.
+func TestErrors() {
+	for _, failure := range []Error{NoKey, SeveralKeys, Encrypted, UnknownKind, KeyLength, InvalidKey, NoSeed, TooLong} {
+		expect.True(failure.Error().HasPrefix("keys: "))
+	}
+
+	long := make([]byte, MostBytes+1)
+	for _, failure := range []Error?{ReadPrivateKey(ref long).Err(), ReadPublicKey(ref long).Err(), ReadPrivateKeyPEM(ref long).Err(), ReadPublicKeyPEM(ref long).Err()} {
+		expect.EqualText(ref failure.Expect("an error").Error(), ref TooLong.Error())
+	}
+}
+
+// A key of ML-KEM or ML-DSA is its seed, and may have its long form with it,
+// which is then held to it: every key of NIST's is read so, and is refused
+// with any other long form, and with that form alone.
+func TestLongForms() {
+	directory := vectors() ?? return
+	expect.Equal(expectLongForms(ref (directory + "/acvp/ML-KEM-keyGen-FIPS203.json")), 50)
+	expect.Equal(expectLongForms(ref (directory + "/acvp/ML-DSA-keyGen-FIPS204.json")), 75)
+}
+
+// Every key of ML-DSA that Wycheproof has in DER is read, and is written as
+// it is there. Its public keys that are a byte too short or too long are
+// refused. A private key of a length that no seed has is an empty text there.
+func TestWycheproofForms() {
+	directory := vectors() ?? return
+	for _, size := range [3](string, int){("44", mldsa.MLDSA44.PublicKeySize()), ("65", mldsa.MLDSA65.PublicKeySize()), ("87", mldsa.MLDSA87.PublicKeySize())} {
+		set, length := size
+		var private, public = 0, 0
+		for _, name := range [2]string{"_sign_seed", "_verify"} {
+			path := directory + "/wycheproof/mldsa_" + set + name + "_test.json"
+			for _, group := range ref json.Unmarshal<formFile>(ref os.ReadToString(ref path).Expect("Wycheproof's file")).Expect("a file of keys").testGroups {
+				if text := textOf(ref group.privateKeyPkcs8); len(text) > 0 {
+					private++
+					bytes := fromHex(text)
+					expect.EqualSlice(WritePrivateKey(ref ReadPrivateKey(ref bytes).Expect("a key")).Expose(), ref bytes)
+				}
+
+				if text := ref group.publicKeyDer {
+					public++
+					bytes := fromHex(text)
+					key := ReadPublicKey(ref bytes)
+					expect.Equal(key.IsOk(), len(textOf(ref group.publicKey)) == 2*length)
+					if read := key.Ok() {
+						expect.EqualSlice(ref WritePublicKey(ref read), ref bytes)
+					}
+				}
+			}
+		}
+
+		expect.True(private >= 16 && public >= 25)
+	}
+}
+
+// Every agreement of Wycheproof's whose keys are in files is as it says. Of
+// those it leaves open, the keys on NIST's curves are all refused: they write
+// out their curve, or a compressed point, or DER in another way than its one.
+// Those of X25519 are all read, and refused only where the secret is zero.
+func TestWycheproof() {
+	directory := vectors() ?? return
+	expectAgreements<ecdh.P256>(ref directory, "ecdh_secp256r1", 612, 330)
+	expectAgreements<ecdh.P384>(ref directory, "ecdh_secp384r1", 1047, 771)
+	expectAgreements<ecdh.P521>(ref directory, "ecdh_secp521r1", 916, 632)
+	expectAgreements<ecdh.X25519>(ref directory, "x25519", 518, 487)
+	expectAgreements<ecdh.X25519>(ref directory, "x25519_asn", 537, 487)
+}
+
+// expectAgreements runs the cases of a file of Wycheproof's, and checks how
+// many there are and how many agreed.
+func expectAgreements<C: ecdh.Curve>(directory ref string, name ref string, count int, agreed int) {
+	isText := !name.HasSuffix("_asn")
+	path := directory + "/wycheproof/" + name + if isText { "_pem_test.json" } else { "_test.json" }
+	file := json.Unmarshal<suite>(ref os.ReadToString(ref path).Expect("Wycheproof's file")).Expect("a suite")
+	var ran, read = 0, 0
+	for _, group := range ref file.testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			shared := agreedBy<C>(example, isText)
+			if !shared.IsNone() {
+				read++
+			}
+
+			isRight := match ref shared {
+				Some(secret) => example.result != "invalid" && hex.EncodeToString(secret) == example.shared,
+				None => example.result != "valid",
+			}
+
+			if !isRight {
+				expect.Fail(ref fmt.Sprintf("%s: case %d", name, example.tcId))
+			}
+		}
+	}
+
+	expect.Equal((ran, read), (count, agreed))
+}
+
+// agreedBy returns what the keys of a case agree on, or None when one is
+// refused, or is of another curve, or they agree on nothing.
+func agreedBy<C: ecdh.Curve>(example ref suiteCase, isText bool) ([]byte)? {
+	private := if isText { ReadPrivateKeyPEM(example.private.Bytes()) } else { ReadPrivateKey(ref fromHex(ref example.private)) }.Ok() ?? return None
+	public := if isText { ReadPublicKeyPEM(example.public.Bytes()) } else { ReadPublicKey(ref fromHex(ref example.public)) }.Ok() ?? return None
+	mine := ecdh.ReadPrivateKey<C>(match ref private {
+		P256(key) => key.Expose(),
+		P384(key) => key.Expose(),
+		P521(key) => key.Expose(),
+		X25519(key) => key.Expose(),
+		_ => return None,
+	}).Ok() ?? return None
+
+	theirs := ecdh.ReadPublicKey<C>(ref bitsOf(ref public)).Ok() ?? return None
+	shared := mine.Agree(ref theirs).Ok() ?? return None
+	return Some(shared.Expose().Clone())
+}
+
+// expectLongForms reads every key of a file of NIST's that is of a set here,
+// with its long form, and returns how many there are.
+func expectLongForms(path ref string) int {
+	var count = 0
+	for _, group := range ref json.Unmarshal<longFile>(ref os.ReadToString(path).Expect("NIST's file")).Expect("a file of keys").testGroups {
+		algorithm := match group.parameterSet {
+			"ML-KEM-768" => mlkem768Algorithm,
+			"ML-KEM-1024" => mlkem1024Algorithm,
+			"ML-DSA-44" => mldsa44Algorithm,
+			"ML-DSA-65" => mldsa65Algorithm,
+			"ML-DSA-87" => mldsa87Algorithm,
+			_ => continue,
+		}
+
+		for _, each := range ref group.tests {
+			count++
+			seed := fromHex(ref (textOf(ref each.seed) + textOf(ref each.d) + textOf(ref each.z)))
+			var long = fromHex(ref (textOf(ref each.sk) + textOf(ref each.dk)))
+			key := ReadPrivateKey(ref privateBytes(algorithm, ref bothOf(ref seed, ref long))).Expect("a key")
+			expect.EqualSlice(WritePrivateKey(ref key).Expose(), ref privateBytes(algorithm, wrapped(seedTag, ref seed).Expose()))
+			expect.EqualText(ref ReadPrivateKey(ref privateBytes(algorithm, wrapped(der.OctetString, ref long).Expose())).Err().Expect("an error").Error(), ref NoSeed.Error())
+			expect.EqualText(ref ReadPrivateKey(ref privateBytes(algorithm, ref []byte{der.OctetString, 5, 1})).Err().Expect("an error").Error(), ref InvalidKey.Error())
+			long[count] ^= 1
+			expect.EqualText(ref ReadPrivateKey(ref privateBytes(algorithm, ref bothOf(ref seed, ref long))).Err().Expect("an error").Error(), ref InvalidKey.Error())
+		}
+	}
+
+	return count
+}
+
+// bothOf returns a private key with a seed and a long form.
+func bothOf(seed ref []byte, long ref []byte) []byte {
+	var bytes = []byte{}
+	der.WriteHeader(mut bytes, der.Sequence, der.ElementSize(len(seed))+der.ElementSize(len(long)))
+	bytes.Extend(wrapped(der.OctetString, seed).Expose())
+	bytes.Extend(wrapped(der.OctetString, long).Expose())
+	return bytes
+}
+
+// textOf lends a text that a file has or not, and is empty when it has not.
+func textOf(text ref (string?)) ref string {
+	return match text {
+		Some(given) => given,
+		None => "",
+	}
+}
+
+// everyKind returns a new key of each kind.
+func everyKind() []PrivateKey {
+	return []PrivateKey{
+		RSA(rsa.Generate(rsa.LeastBits).Expect("a key")),
+		P256(ecdsa.Generate<ecdsa.P256>().Expect("a key")),
+		P384(ecdsa.Generate<ecdsa.P384>().Expect("a key")),
+		P521(ecdsa.Generate<ecdsa.P521>().Expect("a key")),
+		Ed25519(ed25519.Generate().Expect("a key")),
+		X25519(ecdh.Generate<ecdh.X25519>().Expect("a key")),
+		MLKEM768(mlkem.Generate<mlkem.MLKEM768>().Expect("a key")),
+		MLKEM1024(mlkem.Generate<mlkem.MLKEM1024>().Expect("a key")),
+		MLDSA44(mldsa.Generate<mldsa.MLDSA44>().Expect("a key")),
+		MLDSA65(mldsa.Generate<mldsa.MLDSA65>().Expect("a key")),
+		MLDSA87(mldsa.Generate<mldsa.MLDSA87>().Expect("a key")),
+	}
+}
+
+// expectError checks why a private key in PEM is not read.
+func expectError(text ref string, want ref Error) {
+	expect.EqualText(ref ReadPrivateKeyPEM(text.Bytes()).Err().Expect("an error").Error(), ref want.Error())
+}
+
+// vectors returns the directory of the files, or skips the test.
+func vectors() string? {
+	directory := os.LookupEnv(vectorsVariable) ?? ""
+	if len(directory) == 0 {
+		testing.Skip("the vectors are not here: make crypto-vectors fetches them, and make test reads them")
+		return None
+	}
+
+	return Some(directory)
+}
+
+// fromHex returns the bytes text writes.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}

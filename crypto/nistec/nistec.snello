@@ -1,0 +1,585 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package nistec is the arithmetic of NIST's curves P-256, P-384 and P-521,
+// of SP 800-186, which x/crypto/ecdh and x/crypto/ecdsa are made of. A
+// program that agrees on a key uses ecdh, and one that signs uses ecdsa;
+// this package is for writing another protocol on the same curves.
+//
+//	bytes := make([]byte, nistec.P256.FieldSize())
+//	rand.Read(mut bytes)?
+//	scalar := nistec.ReadBits<nistec.P256>(ref bytes) ?? return Err(Retry)
+//	if scalar.IsZero().Declassify() {
+//		return Err(Retry) // 0 is a number, and no private key
+//	}
+//
+//	public := make([]byte, nistec.PointSize<nistec.P256>())
+//	nistec.MultiplyBase(ref scalar).Write(mut public)
+//
+// # What is computed
+//
+// A curve is the points whose x and y meet y*y = x*x*x - 3*x + b, all of
+// it modulo a prime, the field's modulus. Two points have a sum, which is
+// a point too, and with one more, the neutral point, which adds nothing,
+// they are a group. Adding a point to itself k times is multiplying it by
+// k, a [Scalar]. Going back, from the product to k, is what nobody knows
+// how to do in practice, and it is all the secrecy there is here: k is a
+// private key, and the base point times k its public key.
+//
+// The number of points is a prime, the order, so every point but the
+// neutral one has that order, and a point that is on the curve needs no
+// other check.
+//
+// # The curve as a type
+//
+// [P256], [P384] and [P521] are type arguments: a point of one curve is not
+// taken for a point of another, and the code of each call is compiled for
+// its curve alone. A value of such a type is a number of the curve's field,
+// so the formulas for points are written once, in terms of it, and each
+// curve brings the arithmetic its modulus makes quick.
+//
+// # Numbers
+//
+// P-256's field is four words of 64 bits and P-384's six, by Montgomery's
+// multiplication: a number a is kept as a times 2 to the power of 64 for
+// each word, and a product is divided by that, a word at a time, by adding
+// the multiple of the modulus that makes the lowest word 0. No division is
+// ever done. P-384's folds each word away as the product is made, the CIOS
+// method of Koc, Acar and Kaliski [1]. P-256's makes the product first and
+// folds its four low words after, the SOS method of the same paper: its
+// modulus is 1 less than a multiple of 2 to the power 64, so the multiple
+// is the lowest word itself, and folding takes one multiplication a word.
+// Its square computes each product of two different words once and doubles
+// it.
+//
+// P-521's modulus is 2^521 - 1, so what passes bit 521 is added back at
+// bit 0. Its numbers are nine words of 58 bits, the last of 57, as
+// fiat-crypto [2] has them: a word has room for the carries of a sum, which
+// are passed on at its end.
+//
+// The scalars of all three curves, modulo their orders, are by the same
+// Montgomery's multiplication as P-384's field.
+//
+// 1 divided by a number is by the division steps of Bernstein and Yang [3],
+// one piece of code for the fields and the orders. It is Euclid's algorithm
+// made of steps that look at nothing but the lowest bit of a number and the
+// sign of a counter, and their Theorem 11.2 says how many of them are enough
+// for every number below the modulus: 741 for P-256. The lowest words decide
+// 62 steps at a time, and the long numbers are multiplied once for each 62,
+// as libsecp256k1 does it. So 12 times 62 are taken for P-256, 744, whatever
+// the number is.
+//
+// # Points
+//
+// A [Point] is in homogeneous coordinates, X, Y and Z, where x is X/Z and y
+// is Y/Z, so that adding divides by nothing. Two are added by the complete
+// formulas of Renes, Costello and Batina [4], Algorithm 4, or Algorithm 5
+// when the second has a Z of 1. Complete means that they are right for
+// every two points, the same one twice and the neutral one among them. The
+// older formulas are wrong for those, and a program has to look for them,
+// by a branch that tells of the secret or by an argument that they never
+// come up.
+//
+// A run of doublings is done in Jacobian coordinates, where x is X/Z^2 and
+// y is Y/Z^3, in which a doubling costs less: the first by dbl-2007-bl-2 of
+// the Explicit-Formulas Database [5], and the others by Algorithm 3.21 of
+// Hankerson, Menezes and Vanstone [6]. A doubling fails only for a point of
+// order 2, and a curve whose order is an odd prime has none. The neutral
+// point comes out as three zeros, and its Y is put back to 1.
+//
+// # Multiplying
+//
+// A scalar is read in signed digits, by Booth's recoding [7]: five bits
+// give a digit from -16 to 16, and a point is negated by negating its y, so
+// half the multiples are enough.
+//
+// [Point.Multiply] makes the point times 1 to 16, and for each digit, the
+// highest first, doubles five times and adds a multiple.
+//
+// [MultiplyBase] has the multiples made before, in a table for each curve:
+// a row for each place of a digit of six bits, 1 to 32 times the base point
+// times that place's power of 2. Nothing is left but one addition for each
+// digit. That is the method of Brickell, Gordon, McCurley and Wilson [8].
+// P-384 and P-521 have rows for every second and every fourth place, which
+// keeps each table at about 100 KB, and share the doublings between. The
+// tables are written by the program in generate/, from the constants of SP
+// 800-186, and a program holds those of the curves it uses alone.
+//
+// [MultiplyBoth] is for checking a signature, where nothing is secret. It
+// reads the point's scalar in its non-adjacent form, Algorithm 3.35 of [6],
+// most of whose digits are 0, and skips each digit that is.
+//
+// # Secrets
+//
+// [Point.Multiply], [MultiplyBase] and the methods of a [Scalar] take the
+// same steps and read the same memory whatever the scalar and the point
+// are. That rests on four rules, which a change to this package keeps:
+//
+//   - No branch and no loop's length depends on a secret. What to do is
+//     decided by a [crypto/subtle.Choice], which the compiler does not turn
+//     back into a branch. Every mask is made of one.
+//   - No address depends on a secret. A multiple is chosen by reading all
+//     of them, two words at a time, and keeping one.
+//   - No special case is looked for. The formulas have none, and a digit of
+//     0 adds as any other does, its sum left out.
+//   - No instruction whose time varies is given a secret: there is no
+//     division.
+//
+// [MultiplyBoth] and [Point.HasX] follow none of them, and say so.
+// [ReadPoint], [ReadScalar], [ReadBits], [Point.Write], [Point.WriteX] and
+// [Point.X] tell one thing each: whether what they were given is right.
+//
+// A [Scalar] is wiped as it is dropped. What the arithmetic leaves on the
+// stack is wiped by calling it in [crypto/secret.Do]. Against a fault caused
+// on purpose, and against one who measures the processor's power, there is
+// nothing here.
+//
+// # What comes from outside
+//
+// [ReadPoint] refuses a number that is not below the modulus and a point
+// that is not on the curve. Multiplying such a point gives an answer on
+// another curve, where k can be found a part at a time: the invalid-curve
+// attack of Biehl, Meyer and Müller [9]. There is no other way to make a
+// [Point] of bytes.
+//
+// # Reading the code
+//
+// This file is all that the package offers, and each of the others is one
+// layer of what it rests on. From the top down:
+//
+//   - multiply.snello has the three ways to multiply, and the digits of a
+//     scalar that they go by.
+//   - point.snello adds and doubles points, each formula beside its code.
+//   - scalar.snello is the arithmetic modulo a curve's order.
+//   - number.snello says what a field's number can do, in one trait. Points
+//     know nothing else of a field.
+//   - p256.snello, p384.snello and p521.snello are the three fields, each
+//     with its curve's constants. P-384's is the one to begin with: all its
+//     arithmetic is montgomery.snello's.
+//   - montgomery.snello is Montgomery's multiplication for any modulus,
+//     which P-384's field and the scalars are made of.
+//   - inverse.snello divides, for every field and order.
+//   - words.snello is the few steps on words that the rest shares.
+//   - table.snello is what generate/ writes, and is not for reading.
+//
+// # References
+//
+//  1. C. K. Koc, T. Acar, B. S. Kaliski Jr., "Analyzing and Comparing
+//     Montgomery Multiplication Algorithms", IEEE Micro 16(3), 1996.
+//  2. A. Erbsen, J. Philipoom, J. Gross, R. Sloan, A. Chlipala, "Simple
+//     High-Level Code for Cryptographic Arithmetic", IEEE S&P 2019.
+//     https://github.com/mit-plv/fiat-crypto
+//  3. D. J. Bernstein, B.-Y. Yang, "Fast constant-time gcd computation and
+//     modular inversion", TCHES 2019(3). https://eprint.iacr.org/2019/266
+//  4. J. Renes, C. Costello, L. Batina, "Complete addition formulas for
+//     prime order elliptic curves", EUROCRYPT 2016.
+//     https://eprint.iacr.org/2015/1060
+//  5. D. J. Bernstein, T. Lange, Explicit-Formulas Database.
+//     https://hyperelliptic.org/EFD/
+//  6. D. Hankerson, A. Menezes, S. Vanstone, "Guide to Elliptic Curve
+//     Cryptography", Springer, 2004.
+//  7. A. D. Booth, "A Signed Binary Multiplication Technique", Quarterly
+//     Journal of Mechanics and Applied Mathematics 4(2), 1951.
+//  8. E. F. Brickell, D. M. Gordon, K. S. McCurley, D. B. Wilson, "Fast
+//     Exponentiation with Precomputation", EUROCRYPT 1992.
+//  9. I. Biehl, B. Meyer, V. Müller, "Differential Fault Attacks on
+//     Elliptic Curve Cryptosystems", CRYPTO 2000.
+//
+// The curves are those of NIST's SP 800-186, which took them from FIPS
+// 186-4: https://csrc.nist.gov/pubs/sp/800/186/final. The form a point is
+// written in is SEC 1's: https://www.secg.org/sec1-v2.pdf.
+package nistec
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"fmt"
+)
+
+// scalarName is what a scalar prints as.
+const scalarName = "nistec.Scalar"
+
+// A Curve is one of the curves of this package, [P256], [P384] or [P521],
+// given as a type argument. Its other methods are this package's own, so a
+// program does not implement it. The type is also that of the numbers of
+// the curve's field, which is how a point of one curve is made of other
+// numbers than a point of another.
+//
+//	point := nistec.ReadPoint<nistec.P384>(ref received) ?? return
+trait Curve: number {
+	// FieldSize returns how many bytes a number of the field is written in,
+	// and so a scalar.
+	func FieldSize() int
+
+	// coefficient returns the curve's b: it is y*y = x*x*x - 3*x + b.
+	func coefficient() Self
+
+	// order returns the order of the base point, which every scalar is
+	// below.
+	func order() [scalarWords]u64
+
+	// scalarTimes returns the product of two scalars.
+	func scalarTimes(a ref [scalarWords]u64, b ref [scalarWords]u64) [scalarWords]u64
+
+	// scalarInverted returns 1 divided by a scalar, or 0 for 0.
+	func scalarInverted(a ref [scalarWords]u64) [scalarWords]u64
+
+	// baseSpread returns how many digits of a scalar share a row of the
+	// table of the base point's multiples.
+	func baseSpread() int
+
+	// baseChosen returns the x and y of the point at size, from 1 to
+	// rowPoints, of a row of that table, and numbers of no point for 0. size
+	// may be secret.
+	func baseChosen(row int, size u64) (Self, Self)
+
+	// multipleChosen returns the three numbers of the point at size, from 1
+	// to pointMultiples, of the multiples of a point, and zeros for 0. size
+	// may be secret.
+	func multipleChosen(multiples ref []u64, size u64) (Self, Self, Self)
+
+	// basePublic returns what baseChosen does of a size that is no secret
+	// and not 0.
+	func basePublic(row int, size u64) (Self, Self)
+}
+
+// P256 is the curve P-256 of SP 800-186, which others call secp256r1 and
+// prime256v1. It is a type argument; a value of it is a number of the
+// curve's field, multiplied by 2 to the power 256 as Montgomery's method
+// keeps one, and always below the modulus.
+//
+//	point := nistec.MultiplyBase<nistec.P256>(ref scalar)
+struct P256 impl Curve {
+	word0 u64
+	word1 u64
+	word2 u64
+	word3 u64
+}
+
+// P256.FieldSize returns 32, the bytes of a number of the field.
+func P256.FieldSize() int {
+	return p256Bytes
+}
+
+// P384 is the curve P-384 of SP 800-186, which others call secp384r1. It
+// is a type argument; a value of it is a number of the curve's field,
+// multiplied by 2 to the power 384 as Montgomery's method keeps one, and
+// always below the modulus.
+//
+//	point := nistec.MultiplyBase<nistec.P384>(ref scalar)
+struct P384 impl Curve {
+	words [p384Words]u64
+}
+
+// P384.FieldSize returns 48, the bytes of a number of the field.
+func P384.FieldSize() int {
+	return p384Bytes
+}
+
+// P521 is the curve P-521 of SP 800-186, which others call secp521r1. It
+// is a type argument; a value of it is a number of the curve's field, by
+// fiat-crypto's method for it: words of 58 bits, the least significant
+// first. Every operation leaves each word within its bits but the first,
+// which may be over them by what was carried past the last, 3 at most; so a
+// number is written in more ways than one.
+//
+//	point := nistec.MultiplyBase<nistec.P521>(ref scalar)
+struct P521 impl Curve {
+	words [p521Words]u64
+}
+
+// P521.FieldSize returns 66, the bytes of a number of the field.
+func P521.FieldSize() int {
+	return p521Bytes
+}
+
+// A Point is a point of the curve C, or its neutral point, which the
+// standards call the point at infinity. It is in homogeneous coordinates:
+// x is X/Z and y is Y/Z, and Z is 0 for the neutral point alone.
+//
+//	theirs := nistec.ReadPoint<nistec.P256>(ref received) ?? return
+struct Point<C: Curve> impl Copy, Clone {
+	x C
+	y C
+	z C
+}
+
+// Write writes the point to bytes in the uncompressed form of SEC 1
+// section 2.3.3: the byte 4, x and y. bytes are as many as PointSize
+// returns. It returns false, and writes nothing, for another length and
+// for the neutral point, which has no x and y.
+//
+//	bytes := make([]byte, nistec.PointSize<nistec.P256>())
+//	nistec.MultiplyBase(ref key).Write(mut bytes)
+func (p ref Point<C>) Write(bytes mut []byte) bool {
+	if len(bytes) != PointSize<C>() || p.z.isZero().Declassify() {
+		return false
+	}
+
+	size := C.FieldSize()
+	inverse := p.z.inverted()
+	bytes[0] = uncompressed
+	p.x.times(inverse).write(mut bytes[1 : 1+size])
+	p.y.times(inverse).write(mut bytes[1+size:])
+	return true
+}
+
+// WriteX writes the point's x to bytes, which are as many as C.FieldSize.
+// It returns false, and writes nothing, for another length and for the
+// neutral point.
+//
+//	shared := make([]byte, nistec.P256.FieldSize())
+//	if !theirs.Multiply(ref key).WriteX(mut shared) {
+//		return Err(NoSecret) // the neutral point, which a key of 0 makes
+//	}
+func (p ref Point<C>) WriteX(bytes mut []byte) bool {
+	if len(bytes) != C.FieldSize() || p.z.isZero().Declassify() {
+		return false
+	}
+
+	p.x.times(p.z.inverted()).write(bytes)
+	return true
+}
+
+// X returns the point's x modulo the curve's order, or None for the neutral
+// point, which has none: the first half of a signature, FIPS 186-5 section
+// 6.4.1.
+//
+//	first := nistec.MultiplyBase(ref once).X() ?? continue
+func (p ref Point<C>) X() Scalar<C>? {
+	var bytes [scalarBytes]byte
+	size := C.FieldSize()
+	if !p.WriteX(mut bytes[:size]) {
+		return None
+	}
+
+	// x is below the field's modulus, and that below twice the order.
+	words, _ := reduced<C>(ref wordsOf<scalarWords>(bytes[:size]))
+	return Some(Scalar<C>{words: words})
+}
+
+// HasX returns whether the point's x, modulo the curve's order, is scalar:
+// the question that ends the check of a signature, FIPS 186-5 section
+// 6.4.2. The neutral point's is none. How long it takes depends on both,
+// so neither may be secret.
+//
+//	right := point.HasX(ref first)
+func (p ref Point<C>) HasX(scalar ref Scalar<C>) bool {
+	if p.z.isZero().Declassify() {
+		return false
+	}
+
+	// x is X/Z, so it is compared without dividing. The order is below the
+	// modulus of each curve, and the modulus below twice the order, so x is
+	// the scalar or the order more than it.
+	return p.isX(ref scalar.words) || p.isX(ref summedWords(ref scalar.words, ref C.order()))
+}
+
+// Multiply returns the point multiplied by scalar. Both may be secret: the
+// steps and the memory read are the same for every one.
+//
+//	shared := theirs.Multiply(ref key)
+func (p ref Point<C>) Multiply(scalar ref Scalar<C>) Point<C> {
+	multiples := p.multiples()
+	var index = digitsOf(orderBits<C>(), pointWidth) - 1
+	var total = digitMultiple<C>(ref multiples, ref scalar.words, index)
+	for index > 0 {
+		index--
+		total = total.doubled(pointWidth).plus(digitMultiple<C>(ref multiples, ref scalar.words, index))
+	}
+
+	return total
+}
+
+// Negated returns the point whose sum with this one is the neutral point.
+//
+//	same := point.Negated().Negated() // point again
+func (p ref Point<C>) Negated() Point<C> {
+	return Point<C>{x: p.x, y: C.zero().minus(p.y), z: p.z}
+}
+
+// A Scalar is a number modulo the order of the curve C's base point, the n
+// of SP 800-186. It may be secret, so it has no Clone, prints as its type's
+// name, and is wiped as it is dropped.
+//
+//	scalar := nistec.ReadScalar<nistec.P256>(ref bytes) ?? return
+//	point := nistec.MultiplyBase(ref scalar)
+struct Scalar<C: Curve> impl Drop, fmt.Formatter {
+	words [scalarWords]u64 // the least significant first, 0 past those of the order
+}
+
+// Drop wipes the scalar.
+func (s mut Scalar<C>) Drop() {
+	secret.Zeroize(mut s.words[:])
+}
+
+// IsZero returns whether the scalar is 0.
+//
+//	if scalar.IsZero().Declassify() { ... }
+func (s ref Scalar<C>) IsZero() subtle.Choice {
+	return isZero(ref s.words)
+}
+
+// Times returns the product of two scalars.
+//
+//	nine := three.Times(ref three)
+func (s ref Scalar<C>) Times(other ref Scalar<C>) Scalar<C> {
+	return Scalar<C>{words: C.scalarTimes(ref s.words, ref other.words)}
+}
+
+// Plus returns the sum of two scalars.
+//
+//	six := three.Plus(ref three)
+func (s ref Scalar<C>) Plus(other ref Scalar<C>) Scalar<C> {
+	sum, _ := reduced<C>(ref summedWords(ref s.words, ref other.words))
+	return Scalar<C>{words: sum}
+}
+
+// Inverted returns 1 divided by the scalar, or 0 for 0.
+//
+//	one := three.Times(ref three.Inverted())
+func (s ref Scalar<C>) Inverted() Scalar<C> {
+	return Scalar<C>{words: C.scalarInverted(ref s.words)}
+}
+
+// Write writes the scalar to bytes, the most significant first, 0s before
+// it. bytes are as many as C.FieldSize, which holds any scalar; of fewer,
+// what does not fit is left out.
+//
+//	bytes := make([]byte, nistec.P256.FieldSize())
+//	scalar.Write(mut bytes)
+func (s ref Scalar<C>) Write(bytes mut []byte) {
+	writeWords(ref s.words, mut bytes[max(len(bytes)-scalarBytes, 0):])
+}
+
+// Format writes the type's name, for every verb, so that a scalar is not
+// printed by mistake.
+//
+//	fmt.Printf("%v\n", scalar) // nistec.Scalar
+func (s ref Scalar<C>) Format(state mut fmt.State, verb rune) {
+	_ = state.Pad(scalarName)
+}
+
+// MultiplyBase returns the base point of the curve C multiplied by scalar,
+// which may be secret.
+//
+//	public := nistec.MultiplyBase(ref key)
+func MultiplyBase<C: Curve>(scalar ref Scalar<C>) Point<C> {
+	// The scalar is a sum of digits, each times a power of 64. A row of the
+	// table holds the multiples for one digit of every C.baseSpread, and
+	// serves the others by doublings that they share.
+	spread := C.baseSpread()
+	count := digitsOf(orderBits<C>(), baseWidth)
+	var total = neutral<C>()
+	for first := spread - 1; first >= 0; first-- {
+		for index := first; index < count; index += spread {
+			if index == spread-1 {
+				// The first digit's multiple is what the others are added to.
+				x, y, isNone := baseMultiple<C>(ref scalar.words, index, 0)
+				total = total.chosen(isNone, Point<C>{x: x, y: y, z: C.one()})
+				continue
+			}
+
+			total = total.plusBase(ref scalar.words, index, index/spread)
+		}
+
+		if first > 0 {
+			total = total.doubled(baseWidth)
+		}
+	}
+
+	return total
+}
+
+// MultiplyBoth returns the sum of point multiplied by a and the base point
+// multiplied by b, for less than MultiplyBase and Multiply cost. It is for
+// checking a signature. How long it takes depends on all three, so none of
+// them may be secret.
+//
+//	point := nistec.MultiplyBoth(ref hashed, ref public, ref first)
+func MultiplyBoth<C: Curve>(a ref Scalar<C>, point ref Point<C>, b ref Scalar<C>) Point<C> {
+	return point.multiplyPublic(a).plus(basePublic(b))
+}
+
+// PointSize returns how many bytes a point of the curve C is written in.
+//
+//	fmt.Println(nistec.PointSize<nistec.P256>()) // 65
+func PointSize<C: Curve>() int {
+	return 1 + 2*C.FieldSize()
+}
+
+// ReadPoint returns the point that bytes hold, in the uncompressed form
+// that Write writes, or None when they are of another length or form, when
+// a number is not below the field's modulus, or when the point is not on
+// the curve. That is SP 800-56A section 5.6.2.3.3's whole validation of a
+// public key: the curves have as many points as their order, so the last
+// of its steps, which asks for that, is met by every point of them.
+//
+//	theirs := nistec.ReadPoint<nistec.P256>(ref received) ?? return
+func ReadPoint<C: Curve>(bytes ref []byte) Point<C>? {
+	size := C.FieldSize()
+	if len(bytes) != PointSize<C>() || bytes[0] != uncompressed {
+		return None
+	}
+
+	x := C.read(bytes[1 : 1+size]) ?? return None
+	y := C.read(bytes[1+size:]) ?? return None
+
+	// The curve is y*y = x*x*x - 3*x + b.
+	right := x.squared().times(x).minus(tripled(x)).plus(C.coefficient())
+	if !y.squared().minus(right).isZero().Declassify() {
+		return None
+	}
+
+	return Some(Point<C>{x: x, y: y, z: C.one()})
+}
+
+// ReadScalar returns the scalar that bytes hold, the most significant
+// first, or None when there are not C.FieldSize of them or the number is
+// not below the order. 0 is returned as any other, and is no private key: a
+// program that reads one asks IsZero as well.
+//
+//	scalar := nistec.ReadScalar<nistec.P256>(ref bytes) ?? return Err(InvalidPrivateKey)
+func ReadScalar<C: Curve>(bytes ref []byte) Scalar<C>? {
+	if len(bytes) != C.FieldSize() {
+		return None
+	}
+
+	words := wordsOf<scalarWords>(bytes)
+	_, isBelow := reduced<C>(ref words)
+	if !isBelow.Declassify() {
+		return None
+	}
+
+	return Some(Scalar<C>{words: words})
+}
+
+// ReadBits returns the scalar that the leftmost bits of bytes are, the most
+// significant first, as many as the order has, or None when the number is
+// not below the order. It is the bits2int of RFC 6979 section 2.3.2, by
+// which a scalar is made of random bytes: those that are None, or 0, are
+// thrown away and others drawn, which leaves every scalar as likely.
+//
+//	bytes := make([]byte, nistec.P521.FieldSize())
+//	rand.Read(mut bytes)?
+//	key := nistec.ReadBits<nistec.P521>(ref bytes) ?? continue
+func ReadBits<C: Curve>(bytes ref []byte) Scalar<C>? {
+	words := leftmostBits<C>(bytes)
+	_, isBelow := reduced<C>(ref words)
+	if !isBelow.Declassify() {
+		return None
+	}
+
+	return Some(Scalar<C>{words: words})
+}
+
+// ReduceScalar returns what ReadBits does, modulo the order: the number that
+// a hash is in a signature, FIPS 186-5 section 6.4.1.
+//
+//	hashed := nistec.ReduceScalar<nistec.P256>(ref hash)
+func ReduceScalar<C: Curve>(hash ref []byte) Scalar<C> {
+	// A number of as many bits as the order has is below twice it.
+	words, _ := reduced<C>(ref leftmostBits<C>(hash))
+	return Scalar<C>{words: words}
+}

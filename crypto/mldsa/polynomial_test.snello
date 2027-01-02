@@ -1,0 +1,265 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import "expect"
+
+// rootOfUnity is the number whose powers the transform multiplies by, FIPS
+// 204 section 2.5, and word what Montgomery's reduction divides by.
+const rootOfUnity = 1753
+const word i64 = 1 << 32
+
+// reduceStride is how far apart the numbers are that reduce is tried with: a
+// prime number, so that they fall everywhere.
+const reduceStride i64 = 3600000011
+
+// shortLeast and shortMost are the least and the most that shorten returns,
+// and mostTurns how many times the prime it takes away at most.
+const shortLeast i32 = -6283009
+const shortMost i32 = 6283008
+const mostTurns i32 = 256
+
+// sampleKinds is how many polynomials sampleOf has.
+const sampleKinds = 6
+
+// The table is the powers of 1753 that the standard names, in Montgomery's
+// form.
+func TestRoots() {
+	for i := 0; i < len(roots); i++ {
+		expect.Equal(modulo(int(roots[i])), modulo(power(rootOfUnity, reversed(i))*modulo(int(word))))
+		expect.True(2*int(roots[i]) < int(prime) && 2*int(roots[i]) > -int(prime))
+	}
+
+	expect.Equal(modulo(int(untransformFactor)*degree), modulo(modulo(int(word))*modulo(int(word))))
+}
+
+// The numbers that reduce takes come out as they are times 2^-32, within the
+// prime of 0: ten million of them from one limit to the other, and those
+// next to the limits and to 0.
+func TestReduce() {
+	limit := i64(prime) << i64(wordBits-1)
+	var wrong = 0
+	for number := 1 - limit; number < limit; number += reduceStride {
+		if !isReduced(number) {
+			wrong++
+		}
+	}
+
+	for near := i64(0); near < i64(degree); near++ {
+		if !isReduced(near) || !isReduced(-near) || !isReduced(limit-1-near) || !isReduced(1-limit+near) {
+			wrong++
+		}
+	}
+
+	expect.Equal(wrong, 0)
+}
+
+// Every number that shorten takes comes out as what it is modulo the prime,
+// within its limits, and as the least such number where that is less than
+// 2^22 - 2^13 from 0. What is taken away is a few times the prime where it is
+// a small number when multiplied by the prime's inverse.
+func TestShorten() {
+	var wrong = 0
+	for start := -1 << 31; start < 1<<31-1<<22; start += degree {
+		for i := 0; i < degree; i++ {
+			number := i32(start + i)
+			short := shorten(number)
+			turns := (number - short) * montgomeryInverse
+			if short < shortLeast || short > shortMost || turns > mostTurns || turns < -mostTurns {
+				wrong++
+			}
+		}
+	}
+
+	expect.Equal(wrong, 0)
+	wrong = 0
+	near := 1<<22 - 1<<13
+	for least := 1 - near; least < near; least++ {
+		for turns := -1; turns <= 1; turns++ {
+			if int(shorten(i32(least+turns*int(prime)))) != least {
+				wrong++
+			}
+		}
+	}
+
+	expect.Equal(wrong, 0)
+}
+
+// The transform is the one that the standard describes before it gives an
+// algorithm, equation 7.1: the polynomial's value at each of the roots. It
+// is for the largest coefficients too, of either sign, and what it leaves is
+// within nine times the prime.
+func TestTransform() {
+	for kind := 0; kind < sampleKinds; kind++ {
+		sample := sampleOf(kind)
+		var transformed = sample
+		transformed.transform()
+		for i := 0; i < degree; i++ {
+			root := power(rootOfUnity, 2*reversed(i)+1)
+			var value = 0
+			for j := degree - 1; j >= 0; j-- {
+				value = modulo(value*root + int(sample.numbers[j]))
+			}
+
+			number := int(transformed.numbers[i])
+			expect.Equal(modulo(number), value)
+			expect.True(number < 9*int(prime) && number > -9*int(prime))
+		}
+	}
+}
+
+// What untransform gives is transformed to what it was given, times 2^32,
+// for the largest coefficients too.
+func TestUntransform() {
+	for kind := 0; kind < sampleKinds; kind++ {
+		sample := sampleOf(kind)
+		var again = sample
+		again.untransform()
+		for _, number := range again.numbers {
+			expect.True(number < prime && number > -prime)
+		}
+
+		again.transform()
+		for i := 0; i < degree; i++ {
+			expect.Equal(modulo(int(again.numbers[i])), modulo(int(sample.numbers[i])*modulo(int(word))))
+		}
+	}
+}
+
+// A sum of products is the sum of those worked out term by term, where X^256
+// is -1, and times is one product.
+func TestProducts() {
+	for kind := 0; kind < sampleKinds; kind++ {
+		first, second := sampleOf(kind), sampleOf((kind+1)%sampleKinds)
+		var firstTransformed, secondTransformed = first, second
+		firstTransformed.transform()
+		secondTransformed.transform()
+		var product = firstTransformed.times(ref secondTransformed)
+		product.untransform()
+
+		firstTransformed.canonical() // as a polynomial of the matrix is
+		var sum = productSum{}
+		for column := 0; column < mostColumns; column++ {
+			sum.add(ref firstTransformed, ref secondTransformed)
+		}
+
+		sum.add(ref secondTransformed, ref secondTransformed)
+		var total = sum.reduced()
+		total.untransform()
+		for i := 0; i < degree; i++ {
+			once := coefficientOf(ref first, ref second, i)
+			expect.Equal(modulo(int(product.numbers[i])), once)
+			expect.Equal(modulo(int(total.numbers[i])), modulo(mostColumns*once+coefficientOf(ref second, ref second, i)))
+		}
+	}
+
+	// The limit holds when every number is as far from 0 as it may be: a row of
+	// the matrix, and one product more, as verifying has.
+	most := i64(9) * i64(prime-1)
+	expect.True(i64(mostColumns)*i64(prime-1)*most+most*most < i64(prime)<<i64(wordBits-1))
+}
+
+// A polynomial reaches a limit when one coefficient does, wherever it is and
+// whichever its sign.
+func TestReaches() {
+	var numbers polynomial
+	for i := 0; i < degree; i++ {
+		for _, sign := range [2]i32{1, -1} {
+			numbers.numbers[i] = 999 * sign
+			expect.False(numbers.reaches(1000).Declassify())
+			numbers.numbers[i] = 1000 * sign
+			expect.True(numbers.reaches(1000).Declassify())
+			numbers.numbers[i] = shortMost * sign
+			expect.True(numbers.reaches(1000).Declassify())
+		}
+
+		numbers.numbers[i] = -999
+	}
+}
+
+// Coefficients are added, taken away, reflected, and brought to the range
+// that is encoded.
+func TestCoefficients() {
+	first, second := sampleOf(sampleKinds-1), sampleOf(2)
+	var sum, difference, reflected, whole = first, first, first, second
+	sum.add(ref second)
+	difference.subtract(ref second)
+	reflected.reflect(100)
+	whole.canonical()
+	for i := 0; i < degree; i++ {
+		expect.Equal(sum.numbers[i], first.numbers[i]+second.numbers[i])
+		expect.Equal(difference.numbers[i], first.numbers[i]-second.numbers[i])
+		expect.Equal(reflected.numbers[i], 100-first.numbers[i])
+		expect.Equal(int(whole.numbers[i]), modulo(int(second.numbers[i])))
+	}
+}
+
+// isReduced returns whether reduce gives what it says for a number.
+func isReduced(number i64) bool {
+	reduced := i64(reduce(number))
+	return (number-reduced*word)%i64(prime) == 0 && reduced < i64(prime) && reduced > -i64(prime)
+}
+
+// coefficientOf returns a coefficient of the product of two polynomials,
+// modulo the prime.
+func coefficientOf(first ref polynomial, second ref polynomial, at int) int {
+	var result = 0
+	for j := 0; j < degree; j++ {
+		term := int(first.numbers[j]) * int(second.numbers[(at-j+degree)%degree]) % int(prime)
+		result += if j <= at { term } else { -term }
+	}
+
+	return modulo(result)
+}
+
+// sampleOf returns a polynomial to test with: all of the largest
+// coefficient, all of the smallest, both in turn, two of each in turn, a
+// half of each, and ones that follow no pattern.
+func sampleOf(kind int) polynomial {
+	var result polynomial
+	for i := 0; i < degree; i++ {
+		isLow := match kind {
+			0 => false,
+			1 => true,
+			2 => i%2 == 1,
+			3 => i%4 >= 2,
+			_ => i >= degree/2,
+		}
+
+		result.numbers[i] = match {
+			kind == sampleKinds-1 => i32((i*i*29717 + i*1013017 + 7) % int(prime)),
+			isLow => 1 - prime,
+			_ => prime - 1,
+		}
+	}
+
+	return result
+}
+
+// modulo returns what number is modulo the prime, from 0.
+func modulo(number int) int {
+	return (number%int(prime) + int(prime)) % int(prime)
+}
+
+// power returns base to an exponent, modulo the prime.
+func power(base int, exponent int) int {
+	var result = 1
+	for i := 0; i < exponent; i++ {
+		result = modulo(result * base)
+	}
+
+	return result
+}
+
+// reversed is BitRev8 of FIPS 204: the eight bits of number from the last to
+// the first.
+func reversed(number int) int {
+	var result = 0
+	for bit := 0; bit < 8; bit++ {
+		result |= (number >> bit & 1) << (7 - bit)
+	}
+
+	return result
+}

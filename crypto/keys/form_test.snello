@@ -1,0 +1,126 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package keys
+
+import (
+	"expect"
+
+	"crypto/der"
+	"crypto/ecdsa"
+)
+
+// A key with any bit changed is refused, or is another key that is written
+// as it was read: there is one way to write each.
+func TestChanged() {
+	for _, key := range everyKind() {
+		var private = WritePrivateKey(ref key)
+		step := if len(private.bytes) > 300 { 11 } else { 1 }
+		for i := 0; i < len(private.bytes); i += step {
+			for bit := 0; bit < 8; bit++ {
+				private.bytes[i] ^= byte(1 << u64(bit))
+				if other := ReadPrivateKey(private.Expose()).Ok() {
+					expect.EqualSlice(WritePrivateKey(ref other).Expose(), private.Expose())
+				}
+
+				private.bytes[i] ^= byte(1 << u64(bit))
+			}
+		}
+
+		var public = WritePublicKey(ref key.Public())
+		for i := 0; i < len(public); i++ {
+			for bit := 0; bit < 8; bit++ {
+				public[i] ^= byte(1 << u64(bit))
+				if other := ReadPublicKey(ref public).Ok() {
+					expect.EqualSlice(ref WritePublicKey(ref other), ref public)
+				}
+
+				public[i] ^= byte(1 << u64(bit))
+			}
+		}
+	}
+}
+
+// A key that is cut short or has something after it is refused.
+func TestCut() {
+	for _, key := range everyKind() {
+		var private, public = WritePrivateKey(ref key), WritePublicKey(ref key.Public())
+		for length := 0; length < len(private.bytes); length++ {
+			expect.True(ReadPrivateKey(private.bytes[:length]).IsErr())
+		}
+
+		for length := 0; length < len(public); length++ {
+			expect.True(ReadPublicKey(public[:length]).IsErr())
+		}
+
+		private.bytes.Push(0)
+		public.Push(0)
+		expect.True(ReadPrivateKey(private.Expose()).IsErr())
+		expect.True(ReadPublicKey(ref public).IsErr())
+	}
+}
+
+// Random bytes, and random elements in one another, are refused and nothing
+// worse.
+func TestRandom() {
+	var state u64 = 88172645463325252
+	for i := 0; i < 20000; i++ {
+		var bytes = []byte{}
+		for len(bytes) < 1+i%90 {
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			bytes.Push(match state >> 61 {
+				0 => der.Sequence,
+				1 => der.OctetString,
+				2 => der.Integer,
+				3 => byte(state>>20) % 64,
+				_ => byte(state >> 30),
+			})
+		}
+
+		expect.True(ReadPrivateKey(ref bytes).IsErr())
+		expect.True(ReadPublicKey(ref bytes).IsErr())
+		expect.True(ReadPrivateKeyPEM(ref writePEM("EC PRIVATE KEY", ref bytes)).IsErr())
+	}
+}
+
+// What an ECPrivateKey says of itself is held to its key: its version, its
+// curve, which it has to name when nothing around it does, and its public
+// half.
+func TestOlderCurve() {
+	key := ecdsa.Generate<ecdsa.P256>().Expect("a key")
+	expect.True(readOlderEC(ref olderKey(ref key, 1, p256Curve, key.Public().Bytes())).IsOk())
+	expect.True(readOlderEC(ref olderKey(ref key, 1, p256Curve, ref []byte{})).IsOk())
+	expect.True(readOlderEC(ref olderKey(ref key, 2, p256Curve, key.Public().Bytes())).IsErr())
+	expect.True(readOlderEC(ref olderKey(ref key, 1, p384Curve, ref []byte{})).IsErr())
+	other := ecdsa.Generate<ecdsa.P256>().Expect("a key")
+	expect.True(readOlderEC(ref olderKey(ref key, 1, p256Curve, other.Public().Bytes())).IsErr())
+	expect.EqualText(ref readOlderEC(ref olderKey(ref key, 1, "\x06\x05\x2b\x81\x04\x00\x0a", ref []byte{})).Err().Expect("an error").Error(), ref UnknownKind.Error())
+	expect.EqualText(ref readOlderEC(writeCurve<ecdsa.P256>(ref key).Expose()).Err().Expect("an error").Error(), ref InvalidKey.Error())
+
+	// The curve inside is the one around it.
+	expect.True(ReadPrivateKey(ref privateBytes(p256Algorithm, ref olderKey(ref key, 1, p256Curve, ref []byte{}))).IsOk())
+	expect.True(ReadPrivateKey(ref privateBytes(p256Algorithm, ref olderKey(ref key, 1, p384Curve, ref []byte{}))).IsErr())
+}
+
+// olderKey returns an ECPrivateKey with a curve, and with a public half when
+// it is not empty.
+func olderKey(key ref ecdsa.PrivateKey<ecdsa.P256>, version byte, curve ref string, public ref []byte) []byte {
+	var inner = []byte{}
+	der.WriteNumber(mut inner, ref []byte{version})
+	der.WriteHeader(mut inner, der.OctetString, len(key.Expose()))
+	inner.Extend(key.Expose())
+	der.WriteHeader(mut inner, parametersTag, len(curve))
+	inner.Extend(curve.Bytes())
+	if len(public) > 0 {
+		der.WriteHeader(mut inner, publicHolderTag, der.ElementSize(len(public)+1))
+		writeBits(mut inner, public)
+	}
+
+	var bytes = []byte{}
+	der.WriteHeader(mut bytes, der.Sequence, len(inner))
+	bytes.Extend(ref inner)
+	return bytes
+}

@@ -1,0 +1,113 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"encoding/hex"
+	"expect"
+
+	"crypto/sha256"
+)
+
+// orders are the curves' orders, SP 800-186 section 3.2.1, in hexadecimal.
+const p256OrderText = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+const p384OrderText = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+const p521OrderText = "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"
+
+// Products, sums and inverses, and the scalars that bytes make, are what
+// another program's integers are.
+func TestScalar() {
+	expectScalars<P256>("772dcb2c5d47a882f1e5142d96f1bc8f4ba988c2c69ac51d686332df93b23a9e")
+	expectScalars<P384>("4a1a596bd444bc167955202590ecb9356361310b9c27845e3c5cbe3a7e793202")
+	expectScalars<P521>("23b3cfc413f7b4a45f1bacb91a885918e3df04313334e008844c05f9140a00d5")
+}
+
+// A scalar is read when it is below the order and as long as the curve's
+// numbers are, and in no other case.
+func TestReadScalar() {
+	expectScalarRead<P256>(p256OrderText)
+	expectScalarRead<P384>(p384OrderText)
+	expectScalarRead<P521>(p521OrderText)
+}
+
+// Of bytes longer than the order, the first bits are taken, as many as it
+// has: 521 of 66 bytes, for P-521.
+func TestReadBits() {
+	bytes := make([]byte, P521.FieldSize()+1)
+	bytes[0], bytes[65] = 0x80, 0x80
+	scalar := ReadBits<P521>(ref bytes).Expect("a number below the order")
+	expect.Equal(scalar.words[0], u64(1))
+	expect.Equal(scalar.words[scalarWords-1], u64(0x100))
+	full := filled(P521.FieldSize(), 0xff)
+	expect.True(ReadBits<P521>(ref full).IsNone())
+	expect.True(ReadScalar<P521>(ref full).IsNone())
+	expect.True(ReadBits<P256>(ref hex.DecodeString(p256OrderText).Expect("hexadecimal")).IsNone())
+	expect.True(ReadBits<P256>(ref []byte{}).Expect("no bits").IsZero().Declassify())
+}
+
+// A scalar is 0 or not.
+func TestIsZero() {
+	expect.True(smallScalar<P384>(0).IsZero().Declassify())
+	expect.False(lastScalar<P384>().IsZero().Declassify())
+	expect.True(lastScalar<P384>().Plus(ref smallScalar<P384>(1)).IsZero().Declassify())
+	expect.True(smallScalar<P384>(0).Inverted().IsZero().Declassify())
+}
+
+// A number that is no secret has as many bits as its highest says.
+func TestBitLength() {
+	expect.Equal(bitLength(ref smallScalar<P256>(0).words), 0)
+	expect.Equal(bitLength(ref smallScalar<P256>(5).words), 3)
+	expect.Equal(bitLength(ref lastScalar<P521>().words), 521)
+}
+
+// expectScalars checks the operations on a curve's scalars, by the hash of
+// all they make.
+func expectScalars<C: Curve>(want ref string) {
+	numbers := numbers{state: 3}
+	all := sha256.New()
+	for i := 0; i < 300; i++ {
+		a, b := nextScalar<C>(mut numbers), nextScalar<C>(mut numbers)
+		hashScalar(mut all, ref a.Times(ref b))
+		hashScalar(mut all, ref a.Plus(ref b))
+		if i < 20 {
+			hashScalar(mut all, ref a.Inverted())
+		}
+
+		var bytes [72]byte
+		numbers.fill(mut bytes[:])
+		for _, size := range [3]int{20, C.FieldSize(), len(bytes)} {
+			hashScalar(mut all, ref ReduceScalar<C>(bytes[:size]))
+		}
+	}
+
+	expectHash(ref all, want)
+}
+
+// expectScalarRead checks what of the numbers about an order is read.
+func expectScalarRead<C: Curve>(orderText ref string) {
+	bytes := hex.DecodeString(orderText).Expect("hexadecimal")
+	expect.True(ReadScalar<C>(ref bytes).IsNone())
+	expect.True(ReduceScalar<C>(ref bytes).IsZero().Declassify() || orderBits<C>()%8 != 0)
+	bytes[len(bytes)-1]-- // the orders are odd
+	last, want := ReadScalar<C>(ref bytes).Expect("a number below the order"), lastScalar<C>()
+	expect.EqualSlice(ref last.words[:], ref want.words[:])
+	written := make([]byte, len(bytes))
+	last.Write(mut written)
+	expect.EqualSlice(ref written, ref bytes)
+	expect.True(ReadScalar<C>(bytes[1:]).IsNone())
+	bytes.Push(0)
+	expect.True(ReadScalar<C>(ref bytes).IsNone())
+	longer := filled(80, 1)
+	last.Write(mut longer)
+	expect.EqualSlice(longer[80-C.FieldSize():], ref written)
+	expect.Equal(longer[80-scalarBytes-1], byte(1)) // before the scalar's words nothing is written
+}
+
+// hashScalar writes a scalar to a hash.
+func hashScalar<C: Curve>(all mut sha256.Hash256, scalar ref Scalar<C>) {
+	bytes := make([]byte, C.FieldSize())
+	scalar.Write(mut bytes)
+	all.Write(ref bytes).Ok()
+}

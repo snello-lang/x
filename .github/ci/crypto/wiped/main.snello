@@ -3,13 +3,13 @@
 // license that can be found in the LICENSE file.
 
 // Command wiped looks for a key in the program's own memory, all of it,
-// through Linux's /proc/self/mem: while the program holds the key, or
-// Ed25519's PrivateKey made of it, where every part has to be found, or the
-// search says nothing; or after the function
-// ended in crypto/secret's Do and the key was dropped, where nothing of
-// it may be left, as the documentation of x/crypto says.
+// through Linux's /proc/self/mem. While the program holds the key, or a
+// PrivateKey of Ed25519, ML-KEM or ML-DSA made of it, or a key of RSA, or the
+// key's file, every part has to be found, or the search says nothing. After
+// the function ended in crypto/secret's Do and the key was dropped, nothing
+// of it may be left, as the documentation of x/crypto says.
 //
-//	wiped held key|ed25519
+//	wiped held key|ed25519|rsa|mlkem|mldsa|files
 //	wiped after WHAT
 package main
 
@@ -22,11 +22,18 @@ import (
 	"x/crypto/aead"
 	"x/crypto/argon2"
 	"x/crypto/blake2b"
+	"x/crypto/der"
 	"x/crypto/ecdh"
+	"x/crypto/ecdsa"
 	"x/crypto/ed25519"
 	"x/crypto/hkdf"
 	"x/crypto/hmac"
+	"x/crypto/keys"
+	"x/crypto/mldsa"
+	"x/crypto/mlkem"
+	"x/crypto/nistec"
 	"x/crypto/pbkdf2"
+	"x/crypto/rsa"
 	"x/crypto/scrypt"
 	"x/crypto/sha256"
 	"x/crypto/sha3"
@@ -39,6 +46,24 @@ const keyBytes = 32
 // ed25519Name is the function whose own forms of the key are looked for
 // while they are held.
 const ed25519Name = "ed25519"
+
+// ecdsaName is the function whose number used once is looked for too.
+const ecdsaName = "ecdsa"
+
+// rsaName is the function that makes a key of its own.
+const rsaName = "rsa"
+
+// mlkemName and mldsaName are the functions that make polynomials of the key.
+const mlkemName = "mlkem"
+const mldsaName = "mldsa"
+
+// filesName is the functions that write the key to a file and read it, whose
+// base64 is looked for too.
+const filesName = "files"
+
+// rsaParts is how many parts of each form of a key of RSA are looked for
+// while it is held: each takes a search of its own.
+const rsaParts = 16
 
 // patternBytes is how many bytes of the key are looked for at a time: few
 // enough to find a part of it, and too many to be there by chance.
@@ -73,14 +98,14 @@ const inMemory byte = 0xc0
 const isGuard byte = 0x04
 
 // A pattern is bytes the key is kept as somewhere, covered.
-struct pattern {
+struct pattern impl Clone {
 	what  string
 	bytes []byte
 }
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Println("usage: wiped held key|ed25519, or wiped after WHAT")
+		fmt.Println("usage: wiped held key|ed25519|rsa|mlkem|mldsa|files, or wiped after WHAT")
 		os.Exit(2)
 	}
 
@@ -92,7 +117,19 @@ func main() {
 	}
 
 	patterns := secret.Do(func() []pattern { return patternsOf(ref key.Expose()[:]) })
-	_ = secret.Do(func() int { return use(ref what, ref key.Expose()[:]) })
+	match {
+		what == ecdsaName => patterns.Extend(secret.Do(func() []pattern { return signedPatterns(ref key.Expose()[:]) })),
+		what == rsaName => patterns.Extend(secret.Do(useRSA)),
+		what == mlkemName => patterns.Extend(secret.Do(func() []pattern { return useMLKEM(ref key.Expose()[:]) })),
+		what == mldsaName => patterns.Extend(secret.Do(func() []pattern { return useMLDSA(ref key.Expose()[:]) })),
+		what == filesName => patterns.Extend(secret.Do(func() []pattern { return readFile(ref key.Expose()[:]) })),
+		secret.Do(func() int { return use(ref what, ref key.Expose()[:]) }) < 0 => {
+			fmt.Println("wiped knows no", what)
+			os.Exit(2)
+		},
+		_ => {},
+	}
+
 	drop(key)
 	found := look(ref patterns)
 	fmt.Println(what, "found", found, "after it")
@@ -100,17 +137,49 @@ func main() {
 }
 
 // findsHeld reports whether every part of the key is found while the
-// program holds it: as it is, or, of ed25519, as its PrivateKey has it.
+// program holds it: as it is, or, of ed25519, as its PrivateKey has it; and
+// of rsa, those of a key of its own; of mlkem and mldsa, what their
+// PrivateKey holds beside it; and of files, those of the key's file.
 func findsHeld(what ref string, key ref []byte) bool {
+	if what == rsaName {
+		made := rsa.Generate(rsa.LeastBits).Expect("a key")
+		patterns := secret.Do(func() []pattern { return heldRSA(ref made) })
+		return findsEach(what, ref patterns, ref made.Public().String())
+	}
+
+	if what == filesName {
+		written := keyFile(key)
+		patterns := secret.Do(func() []pattern { return filePatterns(written.Expose()) })
+		return findsEach(what, ref patterns, "its file")
+	}
+
+	if what == mlkemName {
+		made := secret.Do(func() mlkem.PrivateKey<mlkem.MLKEM768> { return readMLKEM(key) })
+		patterns := secret.Do(func() []pattern { return heldMLKEM(key) })
+		return findsEach(what, ref patterns, ref made.Public().String())
+	}
+
+	if what == mldsaName {
+		made := secret.Do(func() mldsa.PrivateKey<mldsa.MLDSA65> { return readMLDSA(key) })
+		patterns := secret.Do(func() []pattern { return heldMLDSA(key) })
+		return findsEach(what, ref patterns, ref made.Public().String())
+	}
+
 	isEd25519 := what == ed25519Name
 	patterns := secret.Do(func() []pattern { return if isEd25519 { ed25519Patterns(key) } else { keyPatterns(key) } })
 	made := ed25519.ReadPrivateKey(key).Expect("a key")
+	return findsEach(what, ref patterns, ref made.Public().String())
+}
+
+// findsEach reports whether each of the patterns is found, while the key
+// that holder stands for is held.
+func findsEach(what ref string, patterns ref []pattern, holder ref string) bool {
 	var found = 0
 	for i := 0; i < len(patterns); i++ {
 		found += if look(patterns[i:i+1]) > 0 { 1 } else { 0 }
 	}
 
-	fmt.Println(what, "found", found, "parts of", len(patterns), "while it is held, by", made.Public())
+	fmt.Println(what, "found", found, "parts of", len(patterns), "while it is held, by", holder)
 	return found == len(patterns)
 }
 
@@ -118,17 +187,16 @@ func findsHeld(what ref string, key ref []byte) bool {
 func drop(key secret.Box<u8, keyBytes>) {}
 
 // use runs what with the key as its key, its password or its message,
-// and returns a number made of what it gives.
+// and returns a number made of what it gives, or -1 for a what there is
+// none of.
 func use(what ref string, key ref []byte) int {
 	message := make([]byte, 1000)
 	return match {
 		what == "chacha20poly1305" => seal<aead.ChaCha20Poly1305>(key),
 		what == "aes128gcm" => seal<aead.AES128GCM>(key[:16]),
 		what == "aes256gcm" => seal<aead.AES256GCM>(key),
-		what == "x25519" => {
-			mine := ecdh.ReadPrivateKey<ecdh.X25519>(key).Expect("a key")
-			len(mine.Agree(mine.Public()).Expect("a secret").Expose())
-		},
+		what == "x25519" => agree<ecdh.X25519>(key),
+		what == "p256" => agree<ecdh.P256>(key),
 		what == ed25519Name => len(ed25519.ReadPrivateKey(key).Expect("a key").Sign(ref message)),
 		what == "hmac" => len(hmac.Sum<sha256.Hash256>(key, ref message)) + len(hmac.Sum<sha512.Hash512>(key, ref message)),
 		what == "blake2b" => {
@@ -145,6 +213,205 @@ func use(what ref string, key ref []byte) int {
 	}
 }
 
+// agree agrees with the key's own public key on the curve C.
+func agree<C: ecdh.Curve>(key ref []byte) int {
+	mine := ecdh.ReadPrivateKey<C>(key).Expect("a key")
+	return len(mine.Agree(mine.Public()).Expect("a secret").Expose())
+}
+
+// signedPatterns signs a message with ECDSA, and returns what is looked for
+// of the number k that the signature was made with, which is as secret as
+// the key. It is worked out of the signature as who has the key can: k is
+// (e + r*d)/s, FIPS 186-5 section 6.4.1.
+func signedPatterns(key ref []byte) []pattern {
+	hash := sha256.Sum256(key)
+	signature := ecdsa.ReadPrivateKey<ecdsa.P256>(key).Expect("a key").SignHash<sha256.Hash256>(ref hash[:]).Expect("a signature").Bytes()
+	private := nistec.ReadScalar<nistec.P256>(key).Expect("a key")
+	first := nistec.ReadScalar<nistec.P256>(signature[:keyBytes]).Expect("a number")
+	second := nistec.ReadScalar<nistec.P256>(signature[keyBytes:]).Expect("a number")
+	once := nistec.ReduceScalar<nistec.P256>(ref hash[:]).Plus(ref first.Times(ref private)).Times(ref second.Inverted())
+	if !nistec.MultiplyBase(ref once).HasX(ref first) {
+		fmt.Println("the number used once was not worked out")
+		os.Exit(2)
+	}
+
+	var bytes [keyBytes]byte
+	once.Write(mut bytes[:])
+	patterns := []pattern{}
+	addParts(mut patterns, "the number used once", ref bytes[:])
+	reverse(mut bytes[:])
+	addParts(mut patterns, "the number used once, in words", ref bytes[:])
+	secret.Zeroize(mut bytes[:])
+	return patterns
+}
+
+// useRSA makes a key of RSA, and returns what is looked for: each of its
+// private numbers, and what gives its primes away. Only then does it read
+// the key, sign and decrypt with it, so that working out what is looked for
+// does not write over what they leave.
+func useRSA() []pattern {
+	made := rsa.Generate(rsa.LeastBits).Expect("a key")
+	patterns := allRSA(ref made)
+	key := rsa.ReadPrivateKey(made.Expose()).Expect("a key")
+	message := make([]byte, 100)
+	sealed := key.Public().Encrypt<sha256.Hash256>(ref message, ref []byte{}).Expect("sealed")
+	key.SignPSS<sha256.Hash256>(ref message).Expect("a signature")
+	key.Decrypt<sha256.Hash256>(ref sealed, ref []byte{}).Expect("opened")
+	return patterns
+}
+
+// allRSA returns all that is looked for of a key of RSA.
+func allRSA(key ref rsa.PrivateKey) []pattern {
+	var patterns = rsaPatterns(key, false)
+	patterns.Extend(rsaPatterns(key, true))
+	patterns.Extend(montgomeryPatterns(key))
+	return patterns
+}
+
+// heldRSA returns parts of what a key of RSA holds: of its file, and of R
+// times R modulo its first prime.
+func heldRSA(key ref rsa.PrivateKey) []pattern {
+	var patterns = rsaPatterns(key, false)
+	patterns.Truncate(rsaParts)
+	for _, pattern := range montgomeryPatterns(key) {
+		if pattern.what.HasPrefix("R to the power 2 of RSA's number 4 ") {
+			patterns.Push(pattern)
+		}
+	}
+
+	return patterns
+}
+
+// rsaPatterns returns the parts of the private numbers of a key of RSA, as
+// its file has them, or in words.
+func rsaPatterns(key ref rsa.PrivateKey, inWords bool) []pattern {
+	patterns := []pattern{}
+	var rest = der.ReadOnly(key.Expose(), der.Sequence).Expect("a key")
+	for i := 0; len(rest) > 0; i++ {
+		number, after := der.ReadNumber(rest).Expect("a number")
+		rest = after
+		if i < 3 { // the version, the modulus and the public exponent
+			continue
+		}
+
+		var bytes = number[len(number)%patternBytes:].Clone()
+		if inWords {
+			reverse(mut bytes)
+		}
+
+		addParts(mut patterns, ref fmt.Sprint("RSA's number ", i, if inWords { ", in words," } else { "" }), ref bytes)
+		secret.Zeroize(mut bytes)
+	}
+
+	return patterns
+}
+
+// montgomeryPatterns returns the parts of what Montgomery's multiplication
+// makes of the primes of a key, and of half of each prime less 1: with m one
+// of those and R the number 2 to the power of its bits in whole words, R and
+// R times R modulo m, and m less the first. Who has one of them and the
+// public key has the prime: it is a divisor of a difference.
+func montgomeryPatterns(key ref rsa.PrivateKey) []pattern {
+	patterns := []pattern{}
+	var rest = der.ReadOnly(key.Expose(), der.Sequence).Expect("a key")
+	for i := 0; i < 6; i++ {
+		number, after := der.ReadNumber(rest).Expect("a number")
+		rest = after
+		if i < 4 { // what comes before the primes
+			continue
+		}
+
+		var m = number.Clone()
+		addMontgomery(mut patterns, ref fmt.Sprint("of RSA's number ", i), ref m)
+		var above byte = 0
+		for j := 0; j < len(m); j++ {
+			m[j], above = m[j]>>1|above<<7, m[j]&1
+		}
+
+		addMontgomery(mut patterns, ref fmt.Sprint("of half of RSA's number ", i), ref m)
+		secret.Zeroize(mut m)
+	}
+
+	return patterns
+}
+
+// addMontgomery adds the parts of R and R times R modulo m, and of m less
+// the first, in words. R is 2 doubled once for each bit but one.
+func addMontgomery(patterns mut []pattern, what ref string, m ref []byte) {
+	var power = make([]byte, len(m))
+	power[len(m)-1] = 1
+	for i := 1; i <= 16*len(m); i++ {
+		double(mut power, m)
+		if i%(8*len(m)) != 0 {
+			continue
+		}
+
+		var words = power.Clone()
+		reverse(mut words)
+		addParts(patterns, ref fmt.Sprint("R to the power ", i/(8*len(m)), " ", what), ref words)
+		secret.Zeroize(mut words)
+		if i == 8*len(m) {
+			var opposite = m.Clone()
+			subtract(mut opposite, ref power)
+			reverse(mut opposite)
+			addParts(patterns, ref fmt.Sprint("minus R ", what), ref opposite)
+			secret.Zeroize(mut opposite)
+		}
+	}
+
+	secret.Zeroize(mut power)
+}
+
+// double sets a number below m to twice it modulo m.
+func double(number mut []byte, m ref []byte) {
+	var above byte = 0
+	for i := len(number) - 1; i >= 0; i-- {
+		number[i], above = number[i]<<1|above, number[i]>>7
+	}
+
+	var less = number.Clone()
+	borrow := subtract(mut less, m)
+	if above == 1 || borrow == 0 {
+		number.Copy(ref less)
+	}
+
+	secret.Zeroize(mut less)
+}
+
+// subtract takes b from a, and returns 1 when a was below it.
+func subtract(a mut []byte, b ref []byte) int {
+	var borrow = 0
+	for i := len(a) - 1; i >= 0; i-- {
+		left := int(a[i]) - int(b[i]) - borrow
+		borrow = if left < 0 { 1 } else { 0 }
+		a[i] = byte(left & 0xff)
+	}
+
+	return borrow
+}
+
+// readFile writes the key's file and reads it again, and returns what is
+// looked for.
+func readFile(key ref []byte) []pattern {
+	written := keyFile(key)
+	keys.ReadPrivateKeyPEM(written.Expose()).Expect("a key")
+	return filePatterns(written.Expose())
+}
+
+// keyFile returns the key as one of X25519 in PEM.
+func keyFile(key ref []byte) keys.Written {
+	return keys.WritePrivateKeyPEM(ref keys.X25519(ecdh.ReadPrivateKey<ecdh.X25519>(key).Expect("a key")))
+}
+
+// filePatterns returns the characters of the key's file that only the key
+// makes.
+func filePatterns(text ref []byte) []pattern {
+	const first, last = 52, 92 // in its one line of base64, after the 28 characters of the line before
+	patterns := []pattern{}
+	addParts(mut patterns, "the key in base64", text[first:last])
+	return patterns
+}
+
 // seal seals a message with C and opens it.
 func seal<C: aead.AEAD>(key ref []byte) int {
 	cipher := C.New(key).Expect("a cipher")
@@ -155,12 +422,17 @@ func seal<C: aead.AEAD>(key ref []byte) int {
 
 // patternsOf returns what is looked for: the parts of the key as it is;
 // each of its words four times over, as ChaCha20 has them in its
-// vectors; as HMAC pads it; as X25519 clamps it; the scalar and the prefix
+// vectors; as HMAC pads it; in words, as NIST's curves have a scalar; as
+// X25519 clamps it; the scalar and the prefix
 // Ed25519 makes of it; and the first vectors of AES's first round key,
 // bitsliced.
 func patternsOf(key ref []byte) []pattern {
 	patterns := ed25519Patterns(key)
 	addParts(mut patterns, "the key", key)
+	var turned [keyBytes]byte
+	(mut turned[:]).Copy(key)
+	reverse(mut turned[:])
+	addParts(mut patterns, "the key in words", ref turned[:])
 	var clamped [keyBytes]byte
 	(mut clamped[:]).Copy(key)
 	clamp(mut clamped[:])
@@ -222,6 +494,14 @@ func addParts(patterns mut []pattern, what ref string, bytes ref []byte) {
 		}
 
 		patterns.Push(pattern{what: fmt.Sprint(what, " from ", at), bytes: part})
+	}
+}
+
+// reverse puts bytes in the opposite order: the most significant first
+// become words, whose least significant byte is first in memory.
+func reverse(bytes mut []byte) {
+	for i := 0; i < len(bytes)/2; i++ {
+		bytes[i], bytes[len(bytes)-1-i] = bytes[len(bytes)-1-i], bytes[i]
 	}
 }
 
@@ -287,10 +567,16 @@ func read(memory ref os.File, from u64, until u64, patterns ref []pattern, line 
 // count returns how many times the patterns are in a window, uncovering
 // nothing to compare them.
 func count(window ref []byte, patterns ref []pattern, line ref string) int {
+	// The patterns by their first byte, so that there may be many.
+	var beginning = make([][]int, 256)
+	for i := 0; i < len(patterns); i++ {
+		beginning[int(patterns[i].bytes[0])].Push(i)
+	}
+
 	var found = 0
 	for at := 0; at < len(window); at++ {
-		for i := 0; i < len(patterns); i++ {
-			if window[at]^covered == patterns[i].bytes[0] && same(window[at:], ref patterns[i].bytes) {
+		for _, i := range ref beginning[int(window[at]^covered)] {
+			if same(window[at:], ref patterns[i].bytes) {
 				found++
 				fmt.Println("  ", patterns[i].what, "in", line)
 			}

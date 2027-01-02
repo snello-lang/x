@@ -1,0 +1,83 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"encoding/hex"
+	"expect"
+
+	"crypto/sha256"
+)
+
+// The tests of a curve's field, which each curve's file runs for it.
+
+// expectField checks the operations of a field on many pairs of numbers, by
+// the hash of all they make.
+func expectField<C: Curve>(want ref string) {
+	numbers := numbers{state: 1}
+	all := sha256.New()
+	for i := 0; i < 1000; i++ {
+		a, b := nextNumber<C>(mut numbers), nextNumber<C>(mut numbers)
+		hashNumber(mut all, a.plus(b))
+		hashNumber(mut all, a.minus(b))
+		hashNumber(mut all, a.times(b))
+		hashNumber(mut all, a.squared())
+		hashNumber(mut all, a.halved())
+		if i < 50 {
+			hashNumber(mut all, a.inverted())
+		}
+	}
+
+	expectHash(ref all, want)
+}
+
+// expectRead checks that a number is read when it is below the modulus,
+// which modulusText is, and written as it was.
+func expectRead<C: Curve>(modulusText ref string) {
+	bytes := hex.DecodeString(modulusText).Expect("hexadecimal")
+	expect.Equal(len(bytes), C.FieldSize())
+	expect.True(C.read(ref bytes).IsNone())
+	bytes[len(bytes)-1]-- // the moduli are odd
+	last := C.read(ref bytes).Expect("a number below the modulus")
+	var written = make([]byte, len(bytes))
+	last.write(mut written)
+	expect.EqualSlice(ref written, ref bytes)
+	expect.True(last.plus(C.one()).isZero().Declassify())
+	expect.False(last.isZero().Declassify())
+	expect.True(C.zero().isZero().Declassify())
+	for i := 0; i < len(bytes); i++ {
+		bytes[i] = 0xff
+	}
+
+	expect.True(C.read(ref bytes).IsNone())
+}
+
+// nextNumber returns a number of a field.
+func nextNumber<C: Curve>(numbers mut numbers) C {
+	if edge := numbers.edge() {
+		return match edge {
+			0 => C.zero(),
+			1 => C.one(),
+			2 => C.zero().minus(C.one()),
+			_ => C.zero().minus(C.one()).minus(C.one()),
+		}
+	}
+
+	// The modulus has as many bits as the order.
+	bytes := make([]byte, C.FieldSize())
+	for {
+		numbers.draw(mut bytes, orderBits<C>())
+		if number := C.read(ref bytes) {
+			return number
+		}
+	}
+}
+
+// hashNumber writes a number to a hash.
+func hashNumber<C: Curve>(all mut sha256.Hash256, number C) {
+	bytes := make([]byte, C.FieldSize())
+	number.write(mut bytes)
+	all.Write(ref bytes).Ok()
+}

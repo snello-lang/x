@@ -1,0 +1,217 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+
+	"crypto/der"
+	"crypto/digest"
+)
+
+// What is signed and encrypted, as RFC 8017 pads it. Each function says the
+// section it follows, whose letters are in its comments where a step is not
+// plain.
+
+// pssEnd is the last byte of every block of PSS.
+const pssEnd byte = 0xbc
+
+// separator is the byte between what fills a block of PSS or OAEP and what
+// it holds.
+const separator byte = 0x01
+
+// filler is the byte that fills a block of PKCS #1 v1.5, and leastFiller how
+// many of them there are at least.
+const filler byte = 0xff
+const leastFiller = 8
+
+// pssZeros is how many zeros come before the hash and the salt as they are
+// hashed.
+const pssZeros = 8
+
+// hashOf returns the hash of a message.
+func hashOf<D: digest.Digest>(message ref []byte) []byte {
+	sum := make([]byte, 0, D.Size())
+	hash := D.New()
+	hash.Write(message).Ok()
+	hash.Finish(mut sum)
+	return sum
+}
+
+// mask adds the mask of a seed to target, bit by bit: MGF1, section B.2.1.
+// Adding it again takes it off. target may be a secret, and so may the seed.
+func mask<D: digest.Digest>(target mut []byte, seed ref []byte) {
+	size := D.Size()
+	var block = make([]byte, 0, size)
+	for at := 0; at < len(target); at += size {
+		number := at / size
+		counter := [4]byte{byte(number >> 24), byte(number >> 16), byte(number >> 8), byte(number)}
+		hash := D.New()
+		hash.Write(seed).Ok()
+		hash.Write(ref counter[:]).Ok()
+		block.Truncate(0)
+		hash.Finish(mut block)
+		for i := 0; i < min(size, len(target)-at); i++ {
+			target[at+i] ^= block[i]
+		}
+	}
+
+	secret.Zeroize(mut block)
+}
+
+// pssHash returns the hash that a block of PSS holds: of zeros, the
+// message's hash and the salt.
+func pssHash<D: digest.Digest>(hash ref []byte, salt ref []byte) []byte {
+	sum := make([]byte, 0, D.Size())
+	whole := D.New()
+	zeros := [pssZeros]byte{}
+	whole.Write(ref zeros[:]).Ok()
+	whole.Write(hash).Ok()
+	whole.Write(salt).Ok()
+	whole.Finish(mut sum)
+	return sum
+}
+
+// padPSS returns the block to sign for a key of bits bits: EMSA-PSS-ENCODE,
+// section 9.1.1. The block is zeros, the separator and the salt, all masked,
+// and then their hash and pssEnd. It has a bit less than the key, so that it
+// is below the modulus; when that leaves its first byte empty, the byte is
+// 0. It returns None when the block is too short for the hash and the salt,
+// which it is for none of x/crypto's hashes.
+func padPSS<D: digest.Digest>(bits int, hash ref []byte, salt ref []byte) ([]byte)? {
+	var block = make([]byte, (bits+7)/8)
+	unused := len(block)*8 - (bits - 1)
+	padded := mut block[unused/8:]
+	masked := len(padded) - D.Size() - 1
+	if masked <= len(salt) {
+		return None
+	}
+
+	sum := pssHash<D>(hash, salt)
+	padded[masked-len(salt)-1] = separator
+	(mut padded[masked-len(salt) : masked]).Copy(salt)
+	mask<D>(mut padded[:masked], ref sum)
+	padded[0] &= firstMask(unused)
+	(mut padded[masked:]).Copy(ref sum)
+	padded[len(padded)-1] = pssEnd
+	return Some(block)
+}
+
+// isPSS returns whether a block is the padding of a message whose hash is
+// hash, with a salt of saltSize bytes: EMSA-PSS-VERIFY, section 9.1.2. It
+// takes the mask off the block.
+func isPSS<D: digest.Digest>(block mut []byte, bits int, hash ref []byte, saltSize int) bool {
+	unused := len(block)*8 - (bits - 1)
+	isEmpty := unused < 8 || block[0] == 0
+	padded := mut block[unused/8:]
+	masked := len(padded) - D.Size() - 1
+	if !isEmpty || len(hash) != D.Size() || saltSize < 0 || saltSize >= masked || padded[len(padded)-1] != pssEnd {
+		return false
+	}
+
+	unusedMask := firstMask(unused)
+	if padded[0]&^unusedMask != 0 {
+		return false
+	}
+
+	sum := padded[masked : masked+D.Size()].Clone()
+	mask<D>(mut padded[:masked], ref sum)
+	padded[0] &= unusedMask
+	for i := 0; i < masked-saltSize-1; i++ {
+		if padded[i] != 0 {
+			return false
+		}
+	}
+
+	return padded[masked-saltSize-1] == separator && pssHash<D>(hash, padded[masked-saltSize:masked]).Equal(ref sum)
+}
+
+// firstMask returns the bits that the first byte of a number uses, which
+// leaves the unused highest bits of its first whole bytes.
+func firstMask(unused int) byte {
+	return byte(0xff >> u64(unused%8))
+}
+
+// padPKCS1 returns the block of size bytes to sign in the older form:
+// EMSA-PKCS1-v1_5, section 9.2. It is 0, 1, the filler, 0, and the hash with
+// its name, in DER. It returns None when the block is too short for the
+// hash, which only a legacy key's can be.
+func padPKCS1<D: digest.Identified>(size int, hash ref []byte) ([]byte)? {
+	// DigestInfo ::= SEQUENCE { SEQUENCE { identifier, NULL }, OCTET STRING }
+	identifier := D.Identifier()
+	algorithm := len(identifier) + der.ElementSize(0)
+	contents := der.ElementSize(algorithm) + der.ElementSize(len(hash))
+	fillers := size - der.ElementSize(contents) - 3
+	if fillers < leastFiller {
+		return None
+	}
+
+	var block = make([]byte, 0, size)
+	block.Push(0)
+	block.Push(1)
+	for i := 0; i < fillers; i++ {
+		block.Push(filler)
+	}
+
+	block.Push(0)
+	der.WriteHeader(mut block, der.Sequence, contents)
+	der.WriteHeader(mut block, der.Sequence, algorithm)
+	block.Extend(ref identifier[:])
+	der.WriteHeader(mut block, der.Null, 0)
+	der.WriteHeader(mut block, der.OctetString, len(hash))
+	block.Extend(hash)
+	return Some(block)
+}
+
+// padOAEP makes the block to encrypt: steps 1 and 2 of RSAES-OAEP-ENCRYPT,
+// section 7.1.1. It is 0, the seed, and then the label's hash, zeros, the
+// separator and the message. The seed masks what follows it, and is then
+// masked by that.
+func padOAEP<D: digest.Digest>(block mut []byte, message ref []byte, label ref []byte, seed ref []byte) {
+	size := D.Size()
+	(mut block[1+size : 1+2*size]).Copy(ref hashOf<D>(label))
+	block[len(block)-len(message)-1] = separator
+	(mut block[len(block)-len(message):]).Copy(message)
+	mask<D>(mut block[1+size:], seed)
+	(mut block[1 : 1+size]).Copy(seed)
+	maskSeed<D>(block)
+}
+
+// unpadOAEP takes the masks off a block and returns where the message in it
+// begins, or None when the block is not one made with the label: step 3 of
+// RSAES-OAEP-DECRYPT, section 7.1.2. The whole block is read whatever is
+// wrong with it, and the one branch is on whether all of it was right: the
+// note to that section.
+func unpadOAEP<D: digest.Digest>(block mut []byte, label ref []byte) int? {
+	size := D.Size()
+	maskSeed<D>(block)
+	seed := block[1 : 1+size].Clone()
+	mask<D>(mut block[1+size:], ref seed)
+	secret.Zeroize(mut seed)
+
+	var isRight = subtle.Equal(block[0], byte(0)).And(subtle.EqualBytes(block[1+size:1+2*size], ref hashOf<D>(label)))
+	var isBefore = subtle.FromBit(1) // whether the separator is still to come
+	var start u64 = 0
+	for i := 1 + 2*size; i < len(block); i++ {
+		isSeparator := subtle.Equal(block[i], separator)
+		isZero := subtle.Equal(block[i], byte(0))
+		start = subtle.Select(isBefore.And(isSeparator), u64(i+1), start)
+		isRight = isRight.And(isBefore.Not().Or(isSeparator).Or(isZero))
+		isBefore = isBefore.And(isSeparator.Not())
+	}
+
+	return if isRight.And(isBefore.Not()).Declassify() { Some(int(start)) } else { None }
+}
+
+// maskSeed adds the mask that the rest of a block of OAEP gives to its seed,
+// or takes it off.
+func maskSeed<D: digest.Digest>(block mut []byte) {
+	size := D.Size()
+	seed := block[1 : 1+size].Clone()
+	mask<D>(mut seed, block[1+size:])
+	(mut block[1 : 1+size]).Copy(ref seed)
+	secret.Zeroize(mut seed)
+}

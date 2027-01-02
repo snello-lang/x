@@ -1,0 +1,137 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import "math/bits"
+
+// Multiplying is nearly all of RSA's work. It is schoolbook
+// multiplication, a row for each word of one number: at the lengths of a
+// key that is still as quick as the ways that save products. A row is taken
+// eight words at a time. The eight products of a block are made whole
+// first, and then added to the sum, so that there is one chain of carries
+// at a time and a compiler keeps it in the processor's flag.
+
+// blockWords is how many words of a number are taken at a time. Every
+// number that is multiplied has a multiple of it.
+const blockWords = 8
+
+// addRow adds word times number to sum, which has as many words, and
+// returns the word above them.
+func addRow(sum mut []u64, word u64, number ref []u64) u64 {
+	row := mut sum[:len(number)] // one view, so that where it is is read once
+	var above u64 = 0
+	for at := 0; at+blockWords <= len(number); at += blockWords {
+		block := number[at : at+blockWords]
+		part := mut row[at : at+blockWords]
+		var uppers, lowers [blockWords]u64
+		for i := 0; i < blockWords; i++ {
+			uppers[i], lowers[i] = bits.Mul64(word, block[i])
+		}
+
+		// The upper half of each product is a word above its lower half.
+		var carry u64 = 0
+		lowers[0], carry = bits.Add64(lowers[0], above, 0)
+		for i := 1; i < blockWords; i++ {
+			lowers[i], carry = bits.Add64(lowers[i], uppers[i-1], carry)
+		}
+
+		above = uppers[blockWords-1] + carry
+		carry = 0
+		for i := 0; i < blockWords; i++ {
+			part[i], carry = bits.Add64(part[i], lowers[i], carry)
+		}
+
+		above += carry
+	}
+
+	return above
+}
+
+// multiply sets sum, which has twice as many words, to a times b.
+func multiply(sum mut []u64, a ref []u64, b ref []u64) {
+	size := len(a)
+	clear(mut sum[:size])
+	for i := 0; i < size; i++ {
+		above := addRow(mut sum[i:i+size], a[i], b)
+		sum[i+size] = above
+	}
+}
+
+// square sets sum, which has twice as many words, to a times a. Each product
+// of two different blocks of a stands in it twice, so it is worked out once
+// and doubled, and what each block is by itself is then added.
+func square(sum mut []u64, a ref []u64) {
+	size := len(a)
+	clear(mut sum[:2*size])
+	for at := 0; at+blockWords < size; at += blockWords {
+		after := at + blockWords
+		for i := at; i < after; i++ {
+			above := addRow(mut sum[i+after:i+size], a[i], a[after:])
+			sum[i+size] = above
+		}
+	}
+
+	var carry, top u64 = 0, 0
+	for at := 0; at < size; at += blockWords {
+		own := squareBlock(a[at : at+blockWords])
+		part := mut sum[2*at : 2*at+2*blockWords]
+		for i := 0; i < 2*blockWords; i++ {
+			word := part[i]
+			part[i], carry = bits.Add64(word<<1|top, own[i], carry)
+			top = word >> 63
+		}
+	}
+}
+
+// squareBlock returns a block times itself: the products of two different
+// words, doubled, and the squares.
+func squareBlock(words ref []u64) [2 * blockWords]u64 {
+	block := words[:blockWords]
+	var sum [2 * blockWords]u64
+	addShortRow<7>(mut sum[1:], block[0], block[1:])
+	addShortRow<6>(mut sum[3:], block[1], block[2:])
+	addShortRow<5>(mut sum[5:], block[2], block[3:])
+	addShortRow<4>(mut sum[7:], block[3], block[4:])
+	addShortRow<3>(mut sum[9:], block[4], block[5:])
+	addShortRow<2>(mut sum[11:], block[5], block[6:])
+	addShortRow<1>(mut sum[13:], block[6], block[7:])
+
+	var squares, whole [2 * blockWords]u64
+	for i := 0; i < blockWords; i++ {
+		squares[2*i+1], squares[2*i] = bits.Mul64(block[i], block[i])
+	}
+
+	var carry u64 = 0
+	whole[0] = squares[0]
+	for i := 1; i < 2*blockWords; i++ {
+		whole[i], carry = bits.Add64(sum[i]<<1|sum[i-1]>>63, squares[i], carry)
+	}
+
+	return whole
+}
+
+// addShortRow adds word times a number of L words to sum, and sets the word
+// above them.
+func addShortRow<L: int>(sum mut []u64, word u64, number ref []u64) {
+	block := number[:L]
+	part := mut sum[:L+1]
+	var uppers, lowers [L]u64
+	for i := 0; i < L; i++ {
+		uppers[i], lowers[i] = bits.Mul64(word, block[i])
+	}
+
+	var carry u64 = 0
+	for i := 1; i < L; i++ {
+		lowers[i], carry = bits.Add64(lowers[i], uppers[i-1], carry)
+	}
+
+	above := uppers[L-1] + carry
+	carry = 0
+	for i := 0; i < L; i++ {
+		part[i], carry = bits.Add64(part[i], lowers[i], carry)
+	}
+
+	part[L] = above + carry
+}

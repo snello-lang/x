@@ -8,18 +8,26 @@
 package bench
 
 import (
+	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/md5"
+	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/pbkdf2"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha3"
 	"crypto/sha512"
+	"crypto/x509"
+	"encoding/pem"
 	"testing"
 )
 
@@ -208,5 +216,440 @@ func BenchmarkEd25519Verify(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = ed25519.Verify(public, message, signature)
+	}
+}
+
+func BenchmarkP256Generate(b *testing.B) {
+	generate(b, ecdh.P256())
+}
+
+func BenchmarkP256Agree(b *testing.B) {
+	agree(b, ecdh.P256())
+}
+
+func BenchmarkP256Sign(b *testing.B) {
+	sign(b, elliptic.P256(), func(message []byte) []byte {
+		hash := sha256.Sum256(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP256Verify(b *testing.B) {
+	verify(b, elliptic.P256(), func(message []byte) []byte {
+		hash := sha256.Sum256(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP384Generate(b *testing.B) {
+	generate(b, ecdh.P384())
+}
+
+func BenchmarkP384Agree(b *testing.B) {
+	agree(b, ecdh.P384())
+}
+
+func BenchmarkP384Sign(b *testing.B) {
+	sign(b, elliptic.P384(), func(message []byte) []byte {
+		hash := sha512.Sum384(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP384Verify(b *testing.B) {
+	verify(b, elliptic.P384(), func(message []byte) []byte {
+		hash := sha512.Sum384(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP521Generate(b *testing.B) {
+	generate(b, ecdh.P521())
+}
+
+func BenchmarkP521Agree(b *testing.B) {
+	agree(b, ecdh.P521())
+}
+
+func BenchmarkP521Sign(b *testing.B) {
+	sign(b, elliptic.P521(), func(message []byte) []byte {
+		hash := sha512.Sum512(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkP521Verify(b *testing.B) {
+	verify(b, elliptic.P521(), func(message []byte) []byte {
+		hash := sha512.Sum512(message)
+		return hash[:]
+	})
+}
+
+func BenchmarkRSA2048SignPSS(b *testing.B) {
+	signPSS(b, 2048)
+}
+
+func BenchmarkRSA2048VerifyPSS(b *testing.B) {
+	verifyPSS(b, 2048)
+}
+
+func BenchmarkRSA2048SignPKCS1(b *testing.B) {
+	signPKCS1(b, 2048)
+}
+
+func BenchmarkRSA2048VerifyPKCS1(b *testing.B) {
+	verifyPKCS1(b, 2048)
+}
+
+func BenchmarkRSA2048Encrypt(b *testing.B) {
+	encryptRSA(b, 2048)
+}
+
+func BenchmarkRSA2048Decrypt(b *testing.B) {
+	decryptRSA(b, 2048)
+}
+
+func BenchmarkRSA2048Generate(b *testing.B) {
+	generateRSA(b, 2048)
+}
+
+func BenchmarkRSA3072SignPSS(b *testing.B) {
+	signPSS(b, 3072)
+}
+
+func BenchmarkRSA3072VerifyPSS(b *testing.B) {
+	verifyPSS(b, 3072)
+}
+
+func BenchmarkRSA3072Encrypt(b *testing.B) {
+	encryptRSA(b, 3072)
+}
+
+func BenchmarkRSA3072Decrypt(b *testing.B) {
+	decryptRSA(b, 3072)
+}
+
+func BenchmarkRSA3072Generate(b *testing.B) {
+	generateRSA(b, 3072)
+}
+
+func BenchmarkRSA4096SignPSS(b *testing.B) {
+	signPSS(b, 4096)
+}
+
+func BenchmarkRSA4096VerifyPSS(b *testing.B) {
+	verifyPSS(b, 4096)
+}
+
+func BenchmarkRSA4096Encrypt(b *testing.B) {
+	encryptRSA(b, 4096)
+}
+
+func BenchmarkRSA4096Decrypt(b *testing.B) {
+	decryptRSA(b, 4096)
+}
+
+func BenchmarkRSA4096Generate(b *testing.B) {
+	generateRSA(b, 4096)
+}
+
+func BenchmarkMLKEM768Generate(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := mlkem.GenerateKey768()
+		_ = key.EncapsulationKey()
+	}
+}
+
+func BenchmarkMLKEM768Encapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey768()
+	bytes := key.EncapsulationKey().Bytes()
+	b.ReportAllocs()
+	for b.Loop() {
+		public, _ := mlkem.NewEncapsulationKey768(bytes)
+		_, _ = public.Encapsulate()
+	}
+}
+
+func BenchmarkMLKEM768Decapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey768()
+	_, ciphertext := key.EncapsulationKey().Encapsulate()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = key.Decapsulate(ciphertext)
+	}
+}
+
+func BenchmarkMLKEM1024Generate(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := mlkem.GenerateKey1024()
+		_ = key.EncapsulationKey()
+	}
+}
+
+func BenchmarkMLKEM1024Encapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey1024()
+	bytes := key.EncapsulationKey().Bytes()
+	b.ReportAllocs()
+	for b.Loop() {
+		public, _ := mlkem.NewEncapsulationKey1024(bytes)
+		_, _ = public.Encapsulate()
+	}
+}
+
+func BenchmarkMLKEM1024Decapsulate(b *testing.B) {
+	key, _ := mlkem.GenerateKey1024()
+	_, ciphertext := key.EncapsulationKey().Encapsulate()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = key.Decapsulate(ciphertext)
+	}
+}
+
+func BenchmarkMLDSA44Generate(b *testing.B) {
+	generateMLDSA(b, mldsa.MLDSA44())
+}
+
+func BenchmarkMLDSA44Sign(b *testing.B) {
+	signMLDSA(b, mldsa.MLDSA44())
+}
+
+func BenchmarkMLDSA44Verify(b *testing.B) {
+	verifyMLDSA(b, mldsa.MLDSA44())
+}
+
+func BenchmarkMLDSA65Generate(b *testing.B) {
+	generateMLDSA(b, mldsa.MLDSA65())
+}
+
+func BenchmarkMLDSA65Sign(b *testing.B) {
+	signMLDSA(b, mldsa.MLDSA65())
+}
+
+func BenchmarkMLDSA65Verify(b *testing.B) {
+	verifyMLDSA(b, mldsa.MLDSA65())
+}
+
+func BenchmarkMLDSA87Generate(b *testing.B) {
+	generateMLDSA(b, mldsa.MLDSA87())
+}
+
+func BenchmarkMLDSA87Sign(b *testing.B) {
+	signMLDSA(b, mldsa.MLDSA87())
+}
+
+func BenchmarkMLDSA87Verify(b *testing.B) {
+	verifyMLDSA(b, mldsa.MLDSA87())
+}
+
+func BenchmarkKeysReadRSA(b *testing.B) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	readKey(b, key)
+}
+
+func BenchmarkKeysReadP256(b *testing.B) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	readKey(b, key)
+}
+
+func BenchmarkKeysReadEd25519(b *testing.B) {
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	readKey(b, key)
+}
+
+func BenchmarkKeysReadMLDSA65(b *testing.B) {
+	key, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	readKey(b, key)
+}
+
+func BenchmarkKeysWriteRSA(b *testing.B) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	writeKey(b, key)
+}
+
+func BenchmarkKeysWriteEd25519(b *testing.B) {
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	writeKey(b, key)
+}
+
+// generate measures making a key and its public key.
+func generate(b *testing.B, curve ecdh.Curve) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := curve.GenerateKey(rand.Reader)
+		_ = key.PublicKey()
+	}
+}
+
+// agree measures an agreement.
+func agree(b *testing.B, curve ecdh.Curve) {
+	mine, _ := curve.GenerateKey(rand.Reader)
+	other, _ := curve.GenerateKey(rand.Reader)
+	theirs := other.PublicKey()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = mine.ECDH(theirs)
+	}
+}
+
+// sign measures a signature of a short message, hashed and in DER.
+func sign(b *testing.B, curve elliptic.Curve, hash func([]byte) []byte) {
+	key, _ := ecdsa.GenerateKey(curve, rand.Reader)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		signature, _ := ecdsa.SignASN1(rand.Reader, key, hash(message))
+		message[0] = signature[8]
+	}
+}
+
+// verify measures the check of a short message's signature, read from DER.
+func verify(b *testing.B, curve elliptic.Curve, hash func([]byte) []byte) {
+	key, _ := ecdsa.GenerateKey(curve, rand.Reader)
+	message := make([]byte, short)
+	signature, _ := ecdsa.SignASN1(rand.Reader, key, hash(message))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = ecdsa.VerifyASN1(&key.PublicKey, hash(message), signature)
+	}
+}
+
+// salted is the salt of x/crypto's signatures, as long as the hash.
+var salted = &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}
+
+// signPSS measures a signature by RSASSA-PSS of a short message.
+func signPSS(b *testing.B, bits int) {
+	key, _ := rsa.GenerateKey(rand.Reader, bits)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		hash := sha256.Sum256(message)
+		signature, _ := rsa.SignPSS(rand.Reader, key, crypto.SHA256, hash[:], salted)
+		message[0] = signature[8]
+	}
+}
+
+// verifyPSS measures the check of one.
+func verifyPSS(b *testing.B, bits int) {
+	key, _ := rsa.GenerateKey(rand.Reader, bits)
+	message := make([]byte, short)
+	hash := sha256.Sum256(message)
+	signature, _ := rsa.SignPSS(rand.Reader, key, crypto.SHA256, hash[:], salted)
+	b.ReportAllocs()
+	for b.Loop() {
+		hash := sha256.Sum256(message)
+		_ = rsa.VerifyPSS(&key.PublicKey, crypto.SHA256, hash[:], signature, salted)
+	}
+}
+
+// signPKCS1 measures a signature by RSASSA-PKCS1-v1_5 of a short message.
+func signPKCS1(b *testing.B, bits int) {
+	key, _ := rsa.GenerateKey(rand.Reader, bits)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		hash := sha256.Sum256(message)
+		signature, _ := rsa.SignPKCS1v15(nil, key, crypto.SHA256, hash[:])
+		message[0] = signature[8]
+	}
+}
+
+// verifyPKCS1 measures the check of one.
+func verifyPKCS1(b *testing.B, bits int) {
+	key, _ := rsa.GenerateKey(rand.Reader, bits)
+	message := make([]byte, short)
+	hash := sha256.Sum256(message)
+	signature, _ := rsa.SignPKCS1v15(nil, key, crypto.SHA256, hash[:])
+	b.ReportAllocs()
+	for b.Loop() {
+		hash := sha256.Sum256(message)
+		_ = rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, hash[:], signature)
+	}
+}
+
+// encryptRSA measures encrypting a key by RSAES-OAEP.
+func encryptRSA(b *testing.B, bits int) {
+	key, _ := rsa.GenerateKey(rand.Reader, bits)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		sealed, _ := rsa.EncryptOAEP(sha256.New(), rand.Reader, &key.PublicKey, message, nil)
+		message[0] = sealed[8]
+	}
+}
+
+// decryptRSA measures decrypting one.
+func decryptRSA(b *testing.B, bits int) {
+	key, _ := rsa.GenerateKey(rand.Reader, bits)
+	sealed, _ := rsa.EncryptOAEP(sha256.New(), rand.Reader, &key.PublicKey, make([]byte, short), nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = rsa.DecryptOAEP(sha256.New(), nil, key, sealed, nil)
+	}
+}
+
+// generateRSA measures making a key, which takes another time for each.
+func generateRSA(b *testing.B, bits int) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = rsa.GenerateKey(rand.Reader, bits)
+	}
+}
+
+// generateMLDSA measures making a key of ML-DSA and its public key.
+func generateMLDSA(b *testing.B, parameters mldsa.Parameters) {
+	b.ReportAllocs()
+	for b.Loop() {
+		key, _ := mldsa.GenerateKey(parameters)
+		_ = key.PublicKey()
+	}
+}
+
+// signMLDSA measures a signature of a short message. Each takes as many
+// tries as it happens to, so the row is the mean of those of many messages.
+func signMLDSA(b *testing.B, parameters mldsa.Parameters) {
+	key, _ := mldsa.GenerateKey(parameters)
+	message := make([]byte, short)
+	b.ReportAllocs()
+	for b.Loop() {
+		signature, _ := key.Sign(rand.Reader, message, nil)
+		message[0] = signature[8]
+	}
+}
+
+// verifyMLDSA measures the check of one, with a public key that was just
+// received, and so is read.
+func verifyMLDSA(b *testing.B, parameters mldsa.Parameters) {
+	key, _ := mldsa.GenerateKey(parameters)
+	message := make([]byte, short)
+	signature, _ := key.Sign(rand.Reader, message, nil)
+	bytes := key.PublicKey().Bytes()
+	b.ReportAllocs()
+	for b.Loop() {
+		public, _ := mldsa.NewPublicKey(parameters, bytes)
+		if mldsa.Verify(public, message, signature, nil) != nil {
+			b.Fatal("refused")
+		}
+	}
+}
+
+// readKey measures reading a private key from PEM.
+func readKey(b *testing.B, key any) {
+	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	text := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	b.ReportAllocs()
+	for b.Loop() {
+		block, _ := pem.Decode(text)
+		_, _ = x509.ParsePKCS8PrivateKey(block.Bytes)
+	}
+}
+
+// writeKey measures writing one.
+func writeKey(b *testing.B, key any) {
+	b.ReportAllocs()
+	for b.Loop() {
+		der, _ := x509.MarshalPKCS8PrivateKey(key)
+		_ = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 	}
 }

@@ -1,0 +1,234 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/subtle"
+	"simd"
+)
+
+// pointWidth is how many bits of the scalar a digit has.
+const pointWidth = 5
+
+// pointMultiples is how many multiples of the point are made: 1 to 16.
+const pointMultiples = 1 << (pointWidth - 1)
+
+// multiplesWords is how many words those are, for the curve whose numbers
+// have the most.
+const multiplesWords = pointMultiples * 3 * scalarWords
+
+// baseWidth is how many bits of the scalar a digit has.
+const baseWidth = 6
+
+// rowPoints is how many points a row of a curve's table has: 1 to 32 times
+// its first.
+const rowPoints = 1 << (baseWidth - 1)
+
+// oddWidth is how many bits a digit of the point's scalar has.
+const oddWidth = 5
+
+// oddMultiples is how many odd multiples of the point are made: 1, 3 and
+// on to 15.
+const oddMultiples = 1 << (oddWidth - 2)
+
+// scalarPlaces is how many digits a scalar in signed form may have: the
+// bits of the longest and one carried past them.
+const scalarPlaces = 522
+
+// multiples returns the point multiplied by 1 to 16, as the words of the
+// three coordinates of each, one point after the other.
+func (p ref Point<C>) multiples() [multiplesWords]u64 {
+	var points = make([pointMultiples]Point<C>, *p)
+	size := 3 * C.wordCount()
+	var words [multiplesWords]u64
+	for i := 0; i < pointMultiples; i++ {
+		if i > 0 {
+			points[i] = if i%2 == 1 { points[i/2].doubled(1) } else { points[i-1].plus(*p) }
+		}
+
+		at := i * size
+		points[i].x.put(mut words[at:])
+		points[i].y.put(mut words[at+size/3:])
+		points[i].z.put(mut words[at+2*size/3:])
+	}
+
+	return words
+}
+
+// digitMultiple returns the multiple that the digit of a scalar at index
+// asks for. It reads every multiple and takes no branch by the digit.
+func digitMultiple<C: Curve>(multiples ref [multiplesWords]u64, words ref [scalarWords]u64, index int) Point<C> {
+	size, isNegative := signedDigit(words, index, pointWidth)
+	x, y, z := C.multipleChosen(multiples[:pointMultiples*3*C.wordCount()], size)
+	multiple := Point<C>{x: x, y: C.one().chosen(subtle.Equal(size, u64(0)), y), z: z}
+	return multiple.Negated().chosen(subtle.FromBit(isNegative), multiple)
+}
+
+// plusBase returns the sum of a point and the multiple of a row's first
+// point that the digit of a scalar at index asks for. It takes no branch
+// by the digit.
+func (p Point<C>) plusBase(words ref [scalarWords]u64, index int, row int) Point<C> {
+	x, y, isNone := baseMultiple<C>(words, index, row)
+
+	// The neutral point has no x and y, so for a digit of 0 the sum is of
+	// nothing, and the point stays as it is.
+	return p.chosen(isNone, p.plusAffine(x, y))
+}
+
+// baseMultiple returns the x and y of the multiple of a row's first point
+// that the digit of a scalar at index asks for, and whether the digit is 0,
+// which asks for none. It takes no branch by the digit.
+func baseMultiple<C: Curve>(words ref [scalarWords]u64, index int, row int) (C, C, subtle.Choice) {
+	size, isNegative := signedDigit(words, index, baseWidth)
+	x, y := C.baseChosen(row, size)
+	return (x, C.zero().minus(y).chosen(subtle.FromBit(isNegative), y), subtle.Equal(size, u64(0)))
+}
+
+// chosenPoint returns the M words of the point at size, from 1 up, of the
+// points that words hold, and zeros for 0. It reads every point and takes no
+// branch by size. M is a constant so that a compiler keeps the point in
+// registers.
+func chosenPoint<M: int>(words ref []u64, size u64) [M]u64 {
+	var chosen [M]u64
+	var rest = words
+	for i := 1; len(rest) >= M; i++ {
+		// The words of each point are added to what is chosen, two at a time,
+		// kept by all ones for the one asked for and by zeros for the others.
+		isWanted, point := maskOf(subtle.Equal(size, u64(i))), rest[:M]
+		kept := simd.Vector<u64, 2>.Splat(isWanted)
+		for j := 0; j+1 < M; j += 2 {
+			before := simd.Vector<u64, 2>.Load(ref chosen[:], j) ?? continue
+			pair := simd.Vector<u64, 2>.Load(point, j) ?? continue
+			_ = before.Or(pair.And(kept)).Store(mut chosen[:], j)
+		}
+
+		if M%2 == 1 {
+			chosen[M-1] |= point[M-1] & isWanted
+		}
+
+		rest = rest[M:]
+	}
+
+	return chosen
+}
+
+// multiplyPublic returns the point multiplied by a scalar that is no
+// secret: a doubling for each bit, and an addition for each digit that is
+// not 0.
+func (p ref Point<C>) multiplyPublic(scalar ref Scalar<C>) Point<C> {
+	twice := p.doubled(1)
+	var odds = make([oddMultiples]Point<C>, *p)
+	for i := 1; i < oddMultiples; i++ {
+		odds[i] = odds[i-1].plus(twice)
+	}
+
+	places := oddDigits(ref scalar.words)
+	var total = neutral<C>()
+	var doublings = 0
+	for i := orderBits<C>(); i >= 0; i-- {
+		doublings++
+		digit := int(places[i])
+		if digit == 0 {
+			continue
+		}
+
+		multiple := odds[abs(digit)/2]
+		total = total.doubled(doublings).plus(if digit > 0 { multiple } else { multiple.Negated() })
+		doublings = 0
+	}
+
+	return if doublings > 0 { total.doubled(doublings) } else { total }
+}
+
+// basePublic returns the base point multiplied by a scalar that is no
+// secret, as MultiplyBase does but for digits of 0, which it skips.
+func basePublic<C: Curve>(scalar ref Scalar<C>) Point<C> {
+	spread := C.baseSpread()
+	count := digitsOf(orderBits<C>(), baseWidth)
+	var total = neutral<C>()
+	for first := spread - 1; first >= 0; first-- {
+		for index := first; index < count; index += spread {
+			size, isNegative := signedDigit(ref scalar.words, index, baseWidth)
+			if size == 0 {
+				continue
+			}
+
+			x, y := C.basePublic(index/spread, size)
+			total = total.plusAffine(x, if isNegative == 1 { C.zero().minus(y) } else { y })
+		}
+
+		if first > 0 {
+			total = total.doubled(baseWidth)
+		}
+	}
+
+	return total
+}
+
+// abs returns a digit without its sign.
+func abs(digit int) int {
+	return if digit < 0 { -digit } else { digit }
+}
+
+// oddDigits returns the non-adjacent form of a scalar in digits of
+// oddWidth bits: a digit for each power of 2, which is 0, or odd and
+// between plus and minus 2 to the power oddWidth-1. At least oddWidth-1
+// zeros follow each that is not 0.
+func oddDigits(words ref [scalarWords]u64) [scalarPlaces]i8 {
+	var places [scalarPlaces]i8
+	size := 1 << oddWidth
+	var carry = 0
+	var at = 0
+	for at < scalarPlaces {
+		digit := int(bitsOf(words, at, oddWidth)) + carry
+		if digit%2 == 0 {
+			at++
+			continue
+		}
+
+		carry = if digit >= size/2 { 1 } else { 0 }
+		places[at] = i8(digit - carry*size)
+		at += oddWidth
+	}
+
+	return places
+}
+
+// signedDigit returns the digit of a scalar at index, in signed digits of
+// width bits, as its size, from 0 to 2 to the power width-1, and 1 when it
+// is below zero. The scalar is the sum of each digit times 2 to the power
+// of width times its index, as many digits as digitsOf says. It is Booth's
+// recoding: a digit is what its bits say, with the bit below them added,
+// less 2 to the power width when the highest of them is set.
+func signedDigit(words ref [scalarWords]u64, index int, width int) (u64, u64) {
+	at := index*width - 1
+	window := bitsOf(words, at, width+1)
+	isNegative := window >> u64(width)
+	size := subtle.Select(subtle.FromBit(isNegative), 1<<u64(width+1)-1-window, window)
+	return ((size+1)>>1, isNegative)
+}
+
+// digitsOf returns how many signed digits of width bits a number of bits
+// has: one more than its bits need when the highest is a sign.
+func digitsOf(bits int, width int) int {
+	return bits/width + 1
+}
+
+// bitsOf returns count bits of a scalar, no more than 63, from the place
+// at, which is no secret and may be -1. Places past the scalar are 0.
+func bitsOf(words ref [scalarWords]u64, at int, count int) u64 {
+	mask := u64(1)<<u64(count) - 1
+	if at < 0 {
+		return words[0] << 1 & mask
+	}
+
+	word, shift := at/64, at%64
+	var found = words[word] >> u64(shift)
+	if shift > 64-count && word+1 < scalarWords {
+		found |= words[word+1] << u64(64-shift)
+	}
+
+	return found & mask
+}

@@ -1,0 +1,161 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "crypto/subtle"
+
+// p384Words is how many words a number of P-384's field is, and how many
+// its order.
+const p384Words = 6
+
+// p384Bytes is how many bytes a number of the field is written in.
+const p384Bytes = 48
+
+// p384PointWords is how many words a point of the table of the base
+// point's multiples is, its x and its y.
+const p384PointWords = 2 * p384Words
+
+// p384MultipleWords is how many words a multiple of a point is, its three
+// coordinates.
+const p384MultipleWords = 3 * p384Words
+
+// p384BaseSpread is how many digits of a scalar share a row of the table of
+// the base point's multiples.
+const p384BaseSpread = 2
+
+// times returns the product.
+func (a P384) times(b P384) P384 {
+	return P384{words: p384Field.times(ref a.words, ref b.words)}
+}
+
+// squared returns the number multiplied by itself.
+func (a P384) squared() P384 {
+	return a.times(a)
+}
+
+// plus returns the sum.
+func (a P384) plus(b P384) P384 {
+	return P384{words: p384Field.plus(ref a.words, ref b.words)}
+}
+
+// minus returns the difference.
+func (a P384) minus(b P384) P384 {
+	return P384{words: p384Field.minus(ref a.words, ref b.words)}
+}
+
+// halved returns the number divided by 2.
+func (a P384) halved() P384 {
+	return P384{words: p384Field.halved(ref a.words)}
+}
+
+// inverted returns 1 divided by the number, or 0 for 0.
+func (a P384) inverted() P384 {
+	return P384{words: p384Field.inverted(ref a.words)}
+}
+
+// chosen returns the number when choice is true and other when it is
+// false, with no branch.
+func (a P384) chosen(choice subtle.Choice, other P384) P384 {
+	return P384{words: chosenOf(choice, ref a.words, ref other.words)}
+}
+
+// isZero returns whether the number is 0.
+func (a P384) isZero() subtle.Choice {
+	return isZero(ref a.words)
+}
+
+// write writes the number to bytes, the most significant first.
+func (a P384) write(bytes mut []byte) {
+	// Multiplying by 1 takes the power of 2 off.
+	plain := a.times(P384{words: [p384Words]u64{1, 0, 0, 0, 0, 0}})
+	writeWords(ref plain.words, bytes)
+}
+
+// read returns the number that bytes hold, or None when it is not below
+// the modulus.
+func P384.read(bytes ref []byte) P384? {
+	words := wordsOf<p384Words>(bytes)
+	_, borrow := subtracted(ref words, ref p384Field.words)
+	if borrow == 0 {
+		return None
+	}
+
+	return Some(P384{words: p384Field.times(ref words, ref p384Field.square)})
+}
+
+// put writes the number's words to words, as ofWords reads them.
+func (a P384) put(words mut []u64) {
+	(mut words[:p384Words]).Copy(ref a.words[:])
+}
+
+// ofWords returns the number whose six words, as Montgomery's method keeps
+// it, a table holds.
+func P384.ofWords(words ref []u64) P384 {
+	return P384{words: [p384Words]u64{words[0], words[1], words[2], words[3], words[4], words[5]}}
+}
+
+// wordCount returns how many words the number is.
+func P384.wordCount() int {
+	return p384Words
+}
+
+// zero returns 0.
+func P384.zero() P384 {
+	return P384{words: [p384Words]u64{}}
+}
+
+// one returns 1.
+func P384.one() P384 {
+	return P384{words: p384Field.one}
+}
+
+// coefficient returns the curve's b.
+func P384.coefficient() P384 {
+	return P384{words: p384Coefficient}
+}
+
+// order returns the order of the curve's base point.
+func P384.order() [scalarWords]u64 {
+	return resized<p384Words, scalarWords>(ref p384Order.words)
+}
+
+// scalarTimes returns the product of two scalars.
+func P384.scalarTimes(a ref [scalarWords]u64, b ref [scalarWords]u64) [scalarWords]u64 {
+	return productIn(ref p384Order, a, b)
+}
+
+// scalarInverted returns 1 divided by a scalar, or 0 for 0.
+func P384.scalarInverted(a ref [scalarWords]u64) [scalarWords]u64 {
+	return inverseIn(ref p384Order, a)
+}
+
+// baseSpread returns 2.
+func P384.baseSpread() int {
+	return p384BaseSpread
+}
+
+// baseChosen returns the x and y of the point at size, from 1 to
+// rowPoints, of a row of the base point's multiples, and numbers of no
+// point for 0. size may be secret.
+func P384.baseChosen(row int, size u64) (P384, P384) {
+	rowWords := rowPoints * p384PointWords
+	words := chosenPoint<p384PointWords>(p384Base[row*rowWords:(row+1)*rowWords], size)
+	return (P384.ofWords(words[:p384Words]), P384.ofWords(words[p384Words:]))
+}
+
+// multipleChosen returns the three numbers of the point at size, from 1 to
+// pointMultiples, of the multiples of a point, and zeros for 0. size may be
+// secret.
+func P384.multipleChosen(multiples ref []u64, size u64) (P384, P384, P384) {
+	words := chosenPoint<p384MultipleWords>(multiples, size)
+	return (P384.ofWords(words[:p384Words]), P384.ofWords(words[p384Words:]), P384.ofWords(words[2*p384Words:]))
+}
+
+// basePublic returns what baseChosen does of a size that is no secret and
+// not 0.
+func P384.basePublic(row int, size u64) (P384, P384) {
+	words := p384Base[(row*rowPoints+int(size)-1)*p384PointWords:]
+	return (P384.ofWords(words), P384.ofWords(words[p384Words:]))
+}

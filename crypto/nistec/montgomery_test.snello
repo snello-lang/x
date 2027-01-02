@@ -1,0 +1,72 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "crypto/sha256"
+
+// Every operation gives what another program's integers do, modulo each
+// number it is used for, with numbers at the ends of what is allowed.
+func TestModulus() {
+	expectModulus(ref p256Order, "c5ade847a119a5a13e67fb818cfbfbb3ce801f3d8fd45ba5932e578d2b61958d")
+	expectModulus(ref p384Order, "d26afd2dc8a2ae61f707f5fb0098e0fd12b87ab03ea86142e8118e97be2e0807")
+	expectModulus(ref p384Field, "def553c062557d7e322ebc148459dc2670e059a61bedaa739aea8ef48ced670e")
+	expectModulus(ref p521Order, "6a8f0f0bbb7e1a682c548de52b29c668e79e47cc50f84ffaa167969e9e28188c")
+}
+
+// expectModulus checks the operations modulo a number on many pairs, by the
+// hash of all they make.
+func expectModulus<N: int>(m ref modulus<N>, want ref string) {
+	numbers := numbers{state: 2}
+	all := sha256.New()
+	for i := 0; i < 1000; i++ {
+		a, b := nextBelow(mut numbers, m), nextBelow(mut numbers, m)
+		writeTo(mut all, ref m.plus(ref a, ref b))
+		writeTo(mut all, ref m.minus(ref a, ref b))
+		writeTo(mut all, ref m.times(ref a, ref b))
+		writeTo(mut all, ref m.halved(ref a))
+		if i < 20 {
+			writeTo(mut all, ref m.inverted(ref a))
+		}
+	}
+
+	expectHash(ref all, want)
+}
+
+// nextBelow returns a number below a modulus.
+func nextBelow<N: int>(numbers mut numbers, m ref modulus<N>) [N]u64 {
+	var zero, one, two [N]u64
+	one[0], two[0] = 1, 2
+	if edge := numbers.edge() {
+		return match edge {
+			0 => zero,
+			1 => one,
+			2 => m.minus(ref zero, ref one),
+			_ => m.minus(ref zero, ref two),
+		}
+	}
+
+	var wide [scalarWords]u64
+	for i := 0; i < N; i++ {
+		wide[i] = m.words[i]
+	}
+
+	count := bitLength(ref wide)
+	bytes := make([]byte, (count+7)/8)
+	for {
+		numbers.draw(mut bytes, count)
+		words := wordsOf<N>(ref bytes)
+		_, borrow := subtracted(ref words, ref m.words)
+		if borrow == 1 {
+			return words
+		}
+	}
+}
+
+// writeTo writes a number to a hash, the most significant byte first.
+func writeTo<N: int>(all mut sha256.Hash256, words ref [N]u64) {
+	bytes := make([]byte, N*wordBytes)
+	writeWords(words, mut bytes)
+	all.Write(ref bytes).Ok()
+}

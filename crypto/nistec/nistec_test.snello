@@ -1,0 +1,23 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"expect"
+	"fmt"
+)
+
+// A scalar prints as its type's name, whatever the verb.
+func TestScalarPrinted() {
+	scalar := ReadBits<P256>(ref filled(P256.FieldSize(), 7)).Expect("a scalar")
+	expect.EqualText(ref fmt.Sprintf("%v %x %s", scalar, scalar, scalar), "nistec.Scalar nistec.Scalar nistec.Scalar")
+}
+
+// A point is as long as its form and both its numbers.
+func TestPointSize() {
+	expect.Equal(PointSize<P256>(), 65)
+	expect.Equal(PointSize<P384>(), 97)
+	expect.Equal(PointSize<P521>(), 133)
+}

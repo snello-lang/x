@@ -1,0 +1,115 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import (
+	"expect"
+
+	"crypto/sha3"
+)
+
+// seedsTried is how many seeds each way of drawing is tried with.
+const seedsTried = 200
+
+// A uniform polynomial is the numbers below the prime, in order, among those
+// of 23 bits that SHAKE128 gives for the seed, the column and the row.
+func TestSampleUniform() {
+	for number := 0; number < seedsTried; number++ {
+		seed := make([]byte, matrixSeedBytes)
+		seed[0] = byte(number)
+		message := seed.Clone()
+		message.Extend(ref []byte{3, 1})
+		bytes := sha3.SumSHAKE128(ref message, 2*uniformBlocks)
+		var want polynomial
+		var taken, at = 0, 0
+		for taken < degree {
+			candidate := int(bytes[at]) + int(bytes[at+1])<<8 + int(bytes[at+2]&127)<<16
+			at += 3
+			if candidate < int(prime) {
+				want.numbers[taken] = i32(candidate)
+				taken++
+			}
+		}
+
+		got := sampleUniform(ref seed, 1, 3)
+		expect.EqualSlice(ref got.numbers[:], ref want.numbers[:])
+	}
+}
+
+// A secret polynomial's coefficients are made, in order, of the halves of
+// bytes that are in range, by both limits.
+func TestSampleSecret() {
+	for number := 0; number < seedsTried; number++ {
+		seed := make([]byte, noiseSeedBytes)
+		message := seed.Clone()
+		message.Extend(ref []byte{byte(number * 300), byte(number * 300 >> 8)})
+		bytes := sha3.SumSHAKE256(ref message, 1000)
+		for _, limit := range [2]int{2, 4} {
+			got := sampleSecret(ref seed, number*300, i32(limit))
+			var taken, at = 0, 0
+			for taken < degree {
+				half := int(bytes[at/2]) >> (4 * (at % 2)) & 15
+				at++
+				if limit == 2 && half < 15 || limit == 4 && half < 9 {
+					expect.Equal(int(got.numbers[taken]), if limit == 2 { 2 - half%5 } else { 4 - half })
+					taken++
+				}
+			}
+		}
+	}
+}
+
+// A mask's coefficients are 2^17 or 2^19 less numbers of 18 or 20 bits.
+func TestSampleMask() {
+	for _, bits := range [2]int{18, 20} {
+		seed := make([]byte, noiseSeedBytes)
+		message := seed.Clone()
+		message.Extend(ref []byte{0x34, 0x12})
+		bytes := sha3.SumSHAKE256(ref message, degree/8*bits)
+		got := sampleMask(ref seed, 0x1234, bits)
+		for i := 0; i < degree; i++ {
+			var number = 0
+			for bit := 0; bit < bits; bit++ {
+				number |= int(bytes[(i*bits+bit)/8]) >> ((i*bits + bit) % 8) & 1 << bit
+			}
+
+			expect.Equal(int(got.numbers[i]), 1<<(bits-1)-number)
+		}
+	}
+}
+
+// A challenge is the shuffle that the standard writes, a byte at a time, and
+// has as many coefficients that are not 0 as its set says.
+func TestSampleChallenge() {
+	for _, weight := range [3]int{39, 49, 60} {
+		for number := 0; number < seedsTried; number++ {
+			hash := make([]byte, 48)
+			hash[0] = byte(number)
+			bytes := sha3.SumSHAKE256(ref hash, 2000)
+			var want polynomial
+			var at = 8
+			for i := degree - weight; i < degree; i++ {
+				for int(bytes[at]) > i {
+					at++
+				}
+
+				place := int(bytes[at])
+				at++
+				sign := i + weight - degree
+				want.numbers[i] = want.numbers[place]
+				want.numbers[place] = if bytes[sign/8]>>byte(sign%8)&1 == 1 { -1 } else { 1 }
+			}
+
+			got := sampleChallenge(ref hash, weight)
+			expect.EqualSlice(ref got.numbers[:], ref want.numbers[:])
+			var count i32 = 0
+			for _, each := range got.numbers {
+				count += each * each
+			}
+
+			expect.Equal(int(count), weight)
+		}
+	}
+}

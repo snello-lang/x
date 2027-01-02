@@ -1,0 +1,66 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import "expect"
+
+// longestPlain is the longest modulus whose divisors are looked for by
+// Euclid's own algorithm too, which divides once for each of its steps.
+const longestPlain = 1024
+
+// A number times its inverse is 1 when nothing divides it and the modulus,
+// and otherwise what divides both is found.
+func TestInverted() {
+	var numbers = numbers{state: 8}
+	for _, count := range [6]int{512, 1000, 1024, 1536, 2048, 8192} {
+		m := newModulus(ref oddNumber(mut numbers, count), count)
+		for i := 0; i < 8; i++ {
+			number := belowModulus(mut numbers, ref m)
+			var inverse, divisor = number.Clone(), make([]u64, len(number))
+			m.inverted(mut inverse, mut divisor)
+			expect.True(isBelow(ref inverse, ref m.words).Declassify())
+			if count <= longestPlain && i < 2 {
+				expect.EqualSlice(ref divisor, ref plainDivisor(ref m.words, ref number))
+			}
+
+			// Whatever divides both, the product is that, modulo the modulus.
+			product := plainRemainder(ref plainProduct(ref inverse, ref number), ref m.words)
+			expect.EqualSlice(ref product, ref divisor)
+		}
+	}
+}
+
+// What divides both is found when it is long.
+func TestDivisor() {
+	var numbers = numbers{state: 9}
+	common := oddNumber(mut numbers, 448)
+	first, second := oddNumber(mut numbers, 512), oddNumber(mut numbers, 512)
+	a, b := plainProduct(ref common, ref first), plainProduct(ref common, ref second)
+	m := newModulus(ref a, bitsOf(ref a))
+	var inverse, divisor = make([]u64, 16), make([]u64, 16)
+	copyWords(mut inverse, ref b)
+	m.inverted(mut inverse, mut divisor)
+	expect.EqualSlice(ref divisor, ref plainDivisor(ref m.words, ref inverseInput(ref b)))
+	expect.True(bitsOf(ref divisor) >= 448)
+}
+
+// inverseInput returns a number in 16 words.
+func inverseInput(number ref []u64) []u64 {
+	var words = make([]u64, 16)
+	copyWords(mut words, number)
+	return words
+}
+
+// plainDivisor returns the greatest number that divides two, by Euclid's
+// algorithm.
+func plainDivisor(a ref []u64, b ref []u64) []u64 {
+	var first, second = a.Clone(), b.Clone()
+	for bitsOf(ref second) != 0 {
+		next := plainRemainder(ref first, ref second)
+		first, second = second, next
+	}
+
+	return first
+}

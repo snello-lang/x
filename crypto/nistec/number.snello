@@ -1,0 +1,62 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "crypto/subtle"
+
+// A number is a number of a curve's field. The formulas for points are
+// written in terms of it, once for the three curves, and each curve brings
+// the arithmetic that its modulus makes quick. None of its methods takes a
+// branch, or reads an address, by what the number is.
+trait number: Copy, Clone {
+	// wordCount returns how many words the package keeps a number in.
+	func wordCount() int
+
+	// zero returns 0.
+	func zero() Self
+
+	// one returns 1.
+	func one() Self
+
+	// read returns the number that bytes hold, FieldSize of them, or None
+	// when it is not below the field's modulus.
+	func read(bytes ref []byte) Self?
+
+	// write writes the number to bytes, the most significant first.
+	func (a Self) write(bytes mut []byte)
+
+	// times returns the product.
+	func (a Self) times(b Self) Self
+
+	// squared returns the number multiplied by itself.
+	func (a Self) squared() Self
+
+	// plus returns the sum.
+	func (a Self) plus(b Self) Self
+
+	// minus returns the difference.
+	func (a Self) minus(b Self) Self
+
+	// halved returns the number divided by 2.
+	func (a Self) halved() Self
+
+	// inverted returns 1 divided by the number, or 0 for 0.
+	func (a Self) inverted() Self
+
+	// chosen returns the number when choice is true and other when it is
+	// false, with no branch.
+	func (a Self) chosen(choice subtle.Choice, other Self) Self
+
+	// put writes the words of the number to words, as the package keeps it.
+	func (a Self) put(words mut []u64)
+
+	// isZero returns whether the number is 0.
+	func (a Self) isZero() subtle.Choice
+}
+
+// tripled returns three times a number.
+func tripled<N: number>(a N) N {
+	return a.plus(a).plus(a)
+}

@@ -1,0 +1,59 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"crypto/subtle"
+	"math/bits"
+)
+
+// divide divides a number by a divisor: long division, one bit at a time,
+// with the same steps for every number. The number is the words of
+// remainder above those of number, and what it is when it begins in
+// remainder is below the divisor; it is then left the remainder, and
+// quotient, of as many words as number, is set to the quotient. remainder
+// and divisor have as many words. Each step doubles what is left, brings in
+// the next bit, and takes the divisor off when it can be taken.
+//
+// It is slow, and serves for the few divisions that making or reading a key
+// takes.
+func divide(quotient mut []u64, remainder mut []u64, number ref []u64, divisor ref []u64) {
+	size := len(divisor)
+	var less [2 * mostWords]u64
+	for i := len(number) - 1; i >= 0; i-- {
+		var word, digits u64 = number[i], 0
+		for j := 0; j < wordBits; j++ {
+			var top, borrow = word >> 63, u64(0)
+			word <<= 1
+			for k := 0; k < size; k++ {
+				doubled := remainder[k]<<1 | top
+				top = remainder[k] >> 63
+				remainder[k] = doubled
+				less[k], borrow = bits.Sub64(doubled, divisor[k], borrow)
+			}
+
+			// The bit that left the last word makes up for what was borrowed.
+			isTaken := top | (borrow ^ 1)
+			subtle.Assign(subtle.FromBit(isTaken), remainder, less[:size])
+			digits = digits<<1 | isTaken
+		}
+
+		quotient[i] = digits
+	}
+}
+
+// remainderLess sets remainder to a number modulo a prime less 1. The prime
+// has its highest word, and the number no fewer words. The division starts
+// with as many of the number's upper words as are sure to be below the
+// divisor: one fewer than it has.
+func remainderLess(remainder mut []u64, number ref []u64, prime ref []u64) {
+	size := len(prime)
+	var less, quotient [mostWords]u64
+	copyWords(mut less[:size], prime)
+	less[0] ^= 1
+	low := len(number) - size + 1
+	copyWords(remainder, number[low:])
+	divide(mut quotient[:low], remainder, number[:low], less[:size])
+}

@@ -1,0 +1,157 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// The sum of every two of a few points, each with itself, with its opposite
+// and with the neutral one among them, and a point doubled 1 to 6 times,
+// are what another program makes them.
+func TestPlus() {
+	expectSums<P256>("515ceb8950d00c9ebbb1be807abb950d50ed193d0e4b14f1800cb73267f87a3b")
+	expectSums<P384>("36089a6be458ea854392626518aae65ddc2c735efd6e534f6e98b48367000ab5")
+	expectSums<P521>("00cc5ad6b2e37f579368fe9c46f30ed308bcab2bdea90f6e9416f2cc962ac177")
+}
+
+// A point is read as it was written, and nothing else is a point.
+func TestReadPoint() {
+	expectPointRead<P256>()
+	expectPointRead<P384>()
+	expectPointRead<P521>()
+}
+
+// The neutral point is written in no form, and has no x.
+func TestNeutral() {
+	point := neutral<P256>()
+	var bytes [65]byte
+	expect.False(point.Write(mut bytes[:]))
+	expect.False(point.WriteX(mut bytes[:32]))
+	expect.True(point.X().IsNone())
+	expect.False(point.HasX(ref smallScalar<P256>(0)))
+	expect.Equal(bytes[0], byte(0))
+	expect.False(basePoint<P256>().Write(mut bytes[:64]))
+	expect.False(basePoint<P256>().WriteX(mut bytes[:31]))
+}
+
+// An x that is the order or more, which hardly any point has, is compared
+// as the scalar it is modulo the order.
+func TestHasX() {
+	expectOverOrder<P256>()
+	expectOverOrder<P384>()
+	expectOverOrder<P521>()
+}
+
+// expectSums checks the sums of a curve's points, by the hash of them all.
+func expectSums<C: Curve>(want ref string) {
+	points := []Point<C>{neutral<C>()}
+	for _, factor := range [4]u64{1, 2, 3, 5} {
+		points.Push(MultiplyBase(ref smallScalar<C>(factor)))
+	}
+
+	for _, factor := range [3]u64{1, 2, 3} {
+		points.Push(MultiplyBase(ref smallScalar<C>(factor)).Negated())
+	}
+
+	all := sha256.New()
+	for _, first := range ref points {
+		for _, second := range ref points {
+			hashPoint(mut all, ref first.plus(*second))
+			expectAffine(first, second)
+		}
+
+		for count := 1; count <= 6; count++ {
+			hashPoint(mut all, ref first.doubled(count))
+		}
+	}
+
+	expectHash(ref all, want)
+}
+
+// expectAffine checks that a sum with a point whose Z is 1 is the sum.
+func expectAffine<C: Curve>(first ref Point<C>, second ref Point<C>) {
+	if second.z.isZero().Declassify() {
+		return
+	}
+
+	inverse := second.z.inverted()
+	got := first.plusAffine(second.x.times(inverse), second.y.times(inverse))
+	expect.True(got.plus(first.plus(*second).Negated()).z.isZero().Declassify())
+}
+
+// expectPointRead checks what is read as a point of a curve.
+func expectPointRead<C: Curve>() {
+	size := C.FieldSize()
+	point := MultiplyBase(ref smallScalar<C>(7))
+	bytes := make([]byte, PointSize<C>())
+	expect.True(point.Write(mut bytes))
+	read := ReadPoint<C>(ref bytes).Expect("a point")
+	again := make([]byte, len(bytes))
+	expect.True(read.Write(mut again))
+	expect.EqualSlice(ref again, ref bytes)
+	x := make([]byte, size)
+	expect.True(point.WriteX(mut x))
+	expect.EqualSlice(ref x, bytes[1:1+size])
+	expect.True(point.HasX(ref point.X().Expect("a point with an x")))
+	expect.False(point.HasX(ref smallScalar<C>(1)))
+
+	// Another first byte, a length of one more or less, and the compressed,
+	// hybrid and neutral forms.
+	expect.True(ReadPoint<C>(bytes[1:]).IsNone())
+	expect.True(ReadPoint<C>(bytes[:1+size]).IsNone())
+	expect.True(ReadPoint<C>(ref []byte{0}).IsNone())
+	expect.True(ReadPoint<C>(ref []byte{}).IsNone())
+	for _, form := range [5]byte{0, 2, 3, 6, 7} {
+		bytes[0] = form
+		expect.True(ReadPoint<C>(ref bytes).IsNone())
+	}
+
+	// One bit changed puts it off the curve, and a number that is the
+	// modulus or more is not read.
+	bytes[0] = uncompressed
+	bytes[len(bytes)-1] ^= 1
+	expect.True(ReadPoint<C>(ref bytes).IsNone())
+	bytes[len(bytes)-1] ^= 1
+	bytes[size] ^= 1
+	expect.True(ReadPoint<C>(ref bytes).IsNone())
+	bytes[size] ^= 1
+	bytes.Push(0)
+	expect.True(ReadPoint<C>(ref bytes).IsNone())
+	expect.True(ReadPoint<C>(ref filled(PointSize<C>(), 0xff)).IsNone())
+	var nothing = make([]byte, PointSize<C>())
+	nothing[0] = uncompressed
+	expect.True(ReadPoint<C>(ref nothing).IsNone())
+}
+
+// expectOverOrder checks a made point whose x is the order plus 1, which
+// need not be on the curve for what is asked of it.
+func expectOverOrder<C: Curve>() {
+	var bytes [scalarBytes]byte
+	writeWords(ref summedWords(ref smallScalar<C>(1).words, ref C.order()), mut bytes[:])
+	z := C.coefficient()
+	x := C.read(bytes[scalarBytes-C.FieldSize():]).Expect("a number of the field")
+	point := Point<C>{x: x.times(z), y: C.one(), z: z}
+	expect.True(point.HasX(ref smallScalar<C>(1)))
+	expect.False(point.HasX(ref smallScalar<C>(2)))
+	one := smallScalar<C>(1)
+	reduced := point.X().Expect("an x")
+	expect.EqualSlice(ref reduced.words[:], ref one.words[:])
+}
+
+// basePoint returns a curve's base point.
+func basePoint<C: Curve>() Point<C> {
+	x, y := C.basePublic(0, 1)
+	return Point<C>{x: x, y: y, z: C.one()}
+}
+
+// hashPoint writes a point to a hash, or zeros for the neutral one.
+func hashPoint<C: Curve>(all mut sha256.Hash256, point ref Point<C>) {
+	bytes := make([]byte, PointSize<C>())
+	_ = point.Write(mut bytes)
+	all.Write(ref bytes).Ok()
+}

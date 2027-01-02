@@ -1,0 +1,153 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package keys
+
+import "crypto/subtle"
+
+// PEM, RFC 7468: a key is a line that begins it and names it, lines of
+// base64, and a line that ends it with the same name.
+
+// What the two lines are made of.
+const beginning = "-----BEGIN "
+const ending = "-----END "
+const dashes = "-----"
+const dash byte = '-'
+
+// lineLength is how many characters a line of base64 has, but the last.
+const lineLength = 64
+
+// encryptedLabel is the name of a PKCS #8 key under a password, and
+// encryptedHeader what comes first in an older key under one.
+const encryptedLabel = "ENCRYPTED PRIVATE KEY"
+const encryptedHeader = "Proc-Type:"
+
+// readPEM returns the name of the one key of a kind that a text holds, and
+// its bytes. The kind is PRIVATE KEY or PUBLIC KEY, which its name ends
+// with. Everything else in the text is passed over.
+func readPEM(text ref []byte, kind ref string) Result<(string, Written), Error> {
+	if len(text) > MostBytes {
+		return Err(TooLong)
+	}
+
+	var found (string, Written)? = None
+	var rest = text
+	for {
+		label, after := nextLabel(rest) ?? break
+		rest = after
+		if !isKind(label, kind) {
+			continue
+		}
+
+		if found.IsSome() {
+			return Err(SeveralKeys)
+		}
+
+		if label.Equal(encryptedLabel.Bytes()) || trimmed(after).HasPrefix(encryptedHeader.Bytes()) {
+			return Err(Encrypted)
+		}
+
+		contents, next := readContents(after, label)?
+		found, rest = Some((string(label), contents)), next
+	}
+
+	return Ok(found ?? return Err(NoKey))
+}
+
+// nextLabel returns the name in the next line that begins something, and
+// what follows that line; or None when there is none.
+func nextLabel(text ref []byte) (ref []byte, ref []byte)? {
+	var at = 0
+	for at < len(text) {
+		line := lineOf(text[at:])
+		at += len(line)
+		content := trimmedEnd(line)
+		size := len(content) - len(beginning) - len(dashes)
+		if size >= 0 && content.HasPrefix(beginning.Bytes()) && content.HasSuffix(dashes.Bytes()) {
+			return Some((content[len(beginning):len(beginning)+size], text[at:]))
+		}
+	}
+
+	return None
+}
+
+// readContents returns the bytes whose base64 a text begins with, up to the
+// line that ends what has this name, and what follows that line.
+func readContents(keep text ref []byte, label ref []byte) Result<(Written, ref []byte), Error> {
+	// No character of base64 is a dash, so that none is one is all that
+	// looking for the first tells.
+	var end = 0
+	for end < len(text) && !subtle.Equal(text[end], dash).Declassify() {
+		end++
+	}
+
+	line := lineOf(text[end:])
+	content := trimmedEnd(line)
+	size := len(ending) + len(label) + len(dashes)
+	isEnd := len(content) == size && content.HasPrefix(ending.Bytes()) && content.HasSuffix(dashes.Bytes())
+	if !isEnd || !content[len(ending):size-len(dashes)].Equal(label) {
+		return Err(InvalidKey)
+	}
+
+	contents := decode(text[:end]) ?? return Err(InvalidKey)
+	return Ok((contents, text[end+len(line):]))
+}
+
+// isKind returns whether a name is that of a kind, or ends with it after a
+// space.
+func isKind(label ref []byte, kind ref string) bool {
+	return label.HasSuffix(kind.Bytes()) && (len(label) == len(kind) || label[len(label)-len(kind)-1] == ' ')
+}
+
+// lineOf returns the line that a text begins with, and its end with it.
+func lineOf(text ref []byte) ref []byte {
+	for i := 0; i < len(text); i++ {
+		if subtle.Equal(text[i], byte('\n')).Or(subtle.Equal(text[i], byte('\r'))).Declassify() {
+			return text[:i+1]
+		}
+	}
+
+	return text
+}
+
+// trimmed returns a text from its first character that is no white space.
+func trimmed(text ref []byte) ref []byte {
+	var start = 0
+	for start < len(text) && isSpace(text[start]) {
+		start++
+	}
+
+	return text[start:]
+}
+
+// trimmedEnd returns a text up to its last character that is no white
+// space.
+func trimmedEnd(text ref []byte) ref []byte {
+	var end = len(text)
+	for end > 0 && isSpace(text[end-1]) {
+		end--
+	}
+
+	return text[:end]
+}
+
+// writePEM returns what bytes are in PEM, with a name. It is made at its
+// full length, so that no shorter copy of it is left behind.
+func writePEM(label ref string, bytes ref []byte) []byte {
+	encoded := (len(bytes) + 2) / 3 * 4
+	lines := (encoded + lineLength - 1) / lineLength
+	var text = make([]byte, 0, len(beginning)+len(ending)+2*(len(label)+len(dashes)+1)+encoded+lines)
+	writeLine(mut text, beginning, label)
+	encode(mut text, bytes)
+	writeLine(mut text, ending, label)
+	return text
+}
+
+// writeLine writes a line that begins or ends something.
+func writeLine(text mut []byte, start ref string, label ref string) {
+	text.Extend(start.Bytes())
+	text.Extend(label.Bytes())
+	text.Extend(dashes.Bytes())
+	text.Push('\n')
+}

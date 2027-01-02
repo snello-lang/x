@@ -1,0 +1,15 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+// The field's operations give what another program's integers do.
+func TestP384Field() {
+	expectField<P384>("ccba865deca6c150c7a8d663be5dc69506baafc2c27b92b50ed6ded0796c05e3")
+}
+
+// A number of the field is read when it is below the modulus alone.
+func TestP384Read() {
+	expectRead<P384>("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+}

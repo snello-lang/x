@@ -1,0 +1,198 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// keyGenCases is how many keys NIST's file has, and keyGenPrimes how many of
+// their primes are 3 modulo 4, which the test for primes here takes.
+const keyGenCases = 15
+const keyGenPrimes = 15
+
+// A new key has primes as FIPS 186-5 asks for, and the least private
+// exponent there is.
+func TestGenerate() {
+	for _, bits := range [3]int{2048, 3072, 4096} {
+		key := Generate(bits).Expect("a key")
+		expect.Equal(key.Public().Bits(), bits)
+		size := bits / 2 / wordBits
+		p, q := key.first.modulus.words[:size], key.second.modulus.words[:size]
+		for _, prime := range [2]ref []u64{p, q} {
+			expect.Equal(prime[0]&7, primeEnd)
+			expect.True(prime[size-1] >= leastTop)
+			expect.True(isPrime(prime).Expect("an answer"))
+		}
+
+		expect.False(isNear(p, q))
+		var exponent = make([]u64, 2*size)
+		load(mut exponent, ref exponentOf(ref key))
+		expect.True(isBelow(ref exponent, ref commonMultiple(p, q).words).Declassify())
+		signature := key.SignPSSHash<sha256.Hash256>(ref make([]byte, 32)).Expect("a signature")
+		expect.True(key.Public().VerifyPSSHash<sha256.Hash256>(ref make([]byte, 32), ref signature))
+	}
+}
+
+// A prime is found in as many tries as the standard allows, those not
+// counted that are too low: of 100 searches, each of which fails once in 300,
+// no more than 4 do. If they were counted, 18 would.
+func TestFindPrime() {
+	groups := smallPrimes()
+	var failed = 0
+	for i := 0; i < 100; i++ {
+		var prime = make([]u64, blockWords)
+		failed += if findPrime(mut prime, ref []u64{}, ref groups, 2*wordBits*blockWords).IsErr() { 1 } else { 0 }
+	}
+
+	expect.True(failed <= 4)
+}
+
+// NIST's keys have the numbers that raising needs, and their primes pass.
+func TestACVPKeys() {
+	directory := vectors() ?? return
+	var ran, primes = 0, 0
+	for _, group := range ref readPrimitives(ref (directory + "/acvp/RSA-KeyGen-FIPS186-5.json")).testGroups {
+		for _, example := range ref group.tests {
+			ran++
+			half := group.modulo / 2
+			p, q := fromHex(ref example.p), fromHex(ref example.q)
+			key := PrivateKey{
+				public: newPublic(ref fromHex(ref example.n), ref fromHex(ref example.e), ref wide).Expect("a public key"),
+				first: newPrime(ref p, ref fromHex(ref example.dmp1), half).Expect("a prime"),
+				second: newPrime(ref q, ref fromHex(ref example.dmq1), half).Expect("a prime"),
+				coefficient: montgomeryForm(ref p, ref fromHex(ref example.iqmp)),
+				encoded: []byte{},
+			}
+
+			expect.EqualSlice(ref fromHex(ref example.iqmp), ref plainCoefficient(ref p, ref q))
+
+			// The public power of what is raised is looked at before it is given.
+			var block = make([]byte, group.modulo/8)
+			block[9] = 1
+			key.raise(mut block).Expect("the power")
+			for _, prime := range [2]ref prime{ref key.first, ref key.second} {
+				if prime.modulus.words[0]&3 == 3 {
+					primes++
+					expect.True(isPrime(ref prime.modulus.words).Expect("an answer"))
+				}
+			}
+		}
+	}
+
+	expect.Equal(ran, keyGenCases)
+	expect.Equal(primes, keyGenPrimes)
+}
+
+// Mersenne's primes pass the test for primes, and his numbers that are none,
+// and a product of three primes, do not.
+func TestIsPrime() {
+	for _, power := range [5]int{521, 607, 1279, 2203, 2281} {
+		expect.True(isPrime(ref mersenne(power)).Expect("an answer"))
+	}
+
+	for _, power := range [5]int{523, 613, 1283, 2207, 2287} {
+		expect.False(isPrime(ref mersenne(power)).Expect("an answer"))
+	}
+
+	expect.False(isPrime(ref plainProduct(ref plainProduct(ref mersenne(521), ref mersenne(607)), ref mersenne(1279))).Expect("an answer"))
+}
+
+// The groups have each odd prime below the limit once, and say of a number
+// what dividing it by each says.
+func TestSmallPrimes() {
+	groups := smallPrimes()
+	var numbers = numbers{state: 10}
+	var count = 0
+	var last u64 = 1
+	for _, group := range ref groups {
+		for _, prime := range ref group.primes {
+			count++
+			expect.True(prime > last)
+			last = prime
+		}
+
+		for i := 0; i < 20; i++ {
+			number := numbers.next(5)
+			var isDivided = false
+			for _, prime := range ref group.primes {
+				isDivided = isDivided || isSmall(ref plainRemainder(ref number, ref []u64{prime}), 0).Declassify()
+			}
+
+			expect.Equal(group.divides(ref number), isDivided)
+		}
+	}
+
+	expect.Equal(count, 1228)
+	expect.Equal(last, u64(9973))
+}
+
+// Two primes are near when the highest bits of their difference are 0, or
+// 1 in the last.
+func TestIsNear() {
+	a := []u64{5, 0, 1 << 40, 1 << 63}
+	expect.True(isNear(ref a, ref a))
+	expect.True(isNear(ref a, ref []u64{7, 9, 1 << 40, 1 << 63}))
+	expect.True(isNear(ref []u64{5, 0, 1<<40 + 1<<28, 1 << 63}, ref a))
+	expect.True(isNear(ref a, ref []u64{5, 0, 1<<40 + 1<<28, 1 << 63}))
+	expect.False(isNear(ref a, ref []u64{5, 0, 1<<40 + 1<<29, 1 << 63}))
+	expect.False(isNear(ref []u64{5, 0, 1 << 40, 1<<63 + 1}, ref a))
+}
+
+// The common multiple times what divides both is the product, also when a
+// long number divides both.
+func TestCommonMultiple() {
+	var numbers = numbers{state: 11}
+	common := oddNumber(mut numbers, 192)
+	for i := 0; i < 2; i++ {
+		factor := if i == 0 { []u64{1, 0, 0} } else { common.Clone() }
+		rest := 1023 - bitsOf(ref factor)
+		first, second := halfNumber(mut numbers, ref factor, rest), halfNumber(mut numbers, ref factor, rest)
+		divisor := plainDivisor(ref first, ref second)
+		multiple := commonMultiple(ref primeOf(ref first), ref primeOf(ref second))
+		product := plainProduct(ref first, ref second)
+		var twice = product.Clone()
+		add(mut twice, ref product)
+		expect.EqualSlice(plainProduct(ref multiple.words, ref divisor)[:32], ref twice)
+	}
+}
+
+// mersenne returns 2 to a power less 1.
+func mersenne(power int) []u64 {
+	var number = make([]u64, wordsFor(power))
+	for i := 0; i < power; i++ {
+		number[i/wordBits] |= 1 << u64(i%wordBits)
+	}
+
+	return number
+}
+
+// halfNumber returns an odd multiple of a number, in 16 words, of no more
+// than 1,023 bits.
+func halfNumber(numbers mut numbers, factor ref []u64, count int) []u64 {
+	var number = make([]u64, 16)
+	copyWords(mut number, ref plainProduct(factor, ref oddNumber(numbers, count-1)))
+	return number
+}
+
+// primeOf returns twice a number and 1.
+func primeOf(half ref []u64) []u64 {
+	var number = half.Clone()
+	add(mut number, half)
+	number[0] |= 1
+	return number
+}
+
+// montgomeryForm returns the Montgomery form of a number modulo a prime.
+func montgomeryForm(prime ref []byte, number ref []byte) []u64 {
+	m := newPrime(prime, ref []byte{}, 8*len(prime)).Expect("a prime")
+	var words = make([]u64, len(m.modulus.words))
+	var sum [2 * mostWords]u64
+	load(mut words, number)
+	m.modulus.into(mut words, mut sum[:])
+	return words
+}

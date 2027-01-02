@@ -1,0 +1,228 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"expect"
+
+	"crypto/sha256"
+)
+
+// The three ways to multiply give what another program makes of the same
+// scalars and points, 0, 1 and the order less 1 and the neutral point among
+// them.
+func TestMultiply() {
+	expectProducts<P256>("71a8f611c23962e109bc7ff30cbbd88371da28ff33fa5d2169bbd52235574730", "66892198ab66c76deecd21fdaad373f670d678bac5404d9b55d19de926f13bf0", "f5975fae692cb5feb0b4056e23be0ad6a63933fed1c6e71eeb55d4dbb93e9480")
+	expectProducts<P384>("cd7bd7cc4d6db1322a2a41dad3b42dd7b6307e7cd4e8b26eec4bd56a7827b40d", "f2a99c220a0204328cf42deab0d10880b87dd89772aaaf71caac1490ccd411d1", "2d58575b1c79171ce5efde84c9da2f443f81acd7c2058c0a0ae5aca5afd1a1ca")
+	expectProducts<P521>("911f4792b789cb519c5c70549d4751df4a4124c25a2e3f1ae1de548c83a842e8", "48429577d0c7287dd5a5bb7c007f3f4699e7ec7a68a64135f14a97f637e5d35f", "e9bbef859c8dbbc97cce0085a2e66bdb0cc9cc37d5e4adccbf804846b55031d5")
+}
+
+// The multiple asked for is the point added to itself as many times, and
+// the neutral point for none.
+func TestDigitMultiple() {
+	expectMultiples<P256>()
+	expectMultiples<P384>()
+	expectMultiples<P521>()
+}
+
+// expectMultiples checks every multiple that a digit may ask for, and its
+// negative.
+func expectMultiples<C: Curve>() {
+	multiples := basePoint<C>().multiples()
+	var total = neutral<C>()
+	for size := 0; size <= pointMultiples; size++ {
+		// The digit at index 0 is its bits, and the one of 2 to the power
+		// pointWidth less them is its negative.
+		var words [scalarWords]u64
+		words[0] = u64(size)
+		found := digitMultiple<C>(ref multiples, ref words, 0)
+		if size < pointMultiples {
+			expect.True(total.plus(found.Negated()).z.isZero().Declassify())
+		}
+
+		words[0] = u64(1<<pointWidth - size)
+		opposite := digitMultiple<C>(ref multiples, ref words, 0)
+		expect.True(total.plus(opposite).z.isZero().Declassify())
+		total = total.plus(basePoint<C>())
+	}
+}
+
+// expectProducts checks the multiplications of a curve, by the hash of what
+// each makes.
+func expectProducts<C: Curve>(base ref string, each ref string, both ref string) {
+	numbers := numbers{state: 4}
+	allBase, allEach, allBoth := sha256.New(), sha256.New(), sha256.New()
+	for i := 0; i < 40; i++ {
+		hashPoint(mut allBase, ref MultiplyBase(ref nextScalar<C>(mut numbers)))
+		a := nextScalar<C>(mut numbers)
+		point := MultiplyBase(ref nextScalar<C>(mut numbers))
+		hashPoint(mut allEach, ref point.Multiply(ref a))
+		b := nextScalar<C>(mut numbers)
+		hashPoint(mut allBoth, ref MultiplyBoth(ref a, ref point, ref b))
+	}
+
+	expectHash(ref allBase, base)
+	expectHash(ref allEach, each)
+	expectHash(ref allBoth, both)
+}
+
+// Each row of a curve's table is 1 to 32 times its first point, which is
+// the one of the row before, doubled for each bit between them.
+func TestBase() {
+	expectTable<P256>()
+	expectTable<P384>()
+	expectTable<P521>()
+}
+
+// The point of a secret size is the one of the same size that is no secret,
+// and zeros for 0.
+func TestBaseChosen() {
+	for size := 1; size <= rowPoints; size++ {
+		x, y := P521.baseChosen(3, u64(size))
+		wantX, wantY := P521.basePublic(3, u64(size))
+		expect.EqualSlice(ref x.words[:], ref wantX.words[:])
+		expect.EqualSlice(ref y.words[:], ref wantY.words[:])
+	}
+
+	x, y := P384.baseChosen(3, 0)
+	expect.True(x.isZero().And(y.isZero()).Declassify())
+}
+
+// expectTable checks the whole table of a curve.
+func expectTable<C: Curve>() {
+	rows := (digitsOf(orderBits<C>(), baseWidth) + C.baseSpread() - 1) / C.baseSpread()
+	var first = basePoint<C>()
+	for row := 0; row < rows; row++ {
+		var multiple = first
+		for size := 1; size <= rowPoints; size++ {
+			x, y := C.basePublic(row, u64(size))
+			expect.True(multiple.x.minus(x.times(multiple.z)).isZero().Declassify())
+			expect.True(multiple.y.minus(y.times(multiple.z)).isZero().Declassify())
+			multiple = multiple.plus(first)
+		}
+
+		first = first.doubled(baseWidth * C.baseSpread())
+	}
+}
+
+// The digits of a scalar are 0 or odd, within their width, with zeros
+// after each, and make it again.
+func TestOddDigits() {
+	numbers := numbers{state: 6}
+	two := smallScalar<P521>(2)
+	for i := 0; i < 100; i++ {
+		scalar := nextScalar<P521>(mut numbers)
+		places := oddDigits(ref scalar.words)
+		var total = smallScalar<P521>(0)
+		var zeros = oddWidth - 1
+		for at := scalarPlaces - 1; at >= 0; at-- {
+			digit := int(places[at])
+			total = total.Times(ref two)
+			if digit == 0 {
+				zeros++
+				continue
+			}
+
+			expect.True(digit%2 != 0 && abs(digit) < 1<<(oddWidth-1))
+			expect.True(zeros >= oddWidth-1)
+			zeros = 0
+			size := smallScalar<P521>(u64(abs(digit)))
+			total = total.Plus(ref if digit < 0 { size.Times(ref lastScalar<P521>()) } else { size })
+		}
+
+		expect.EqualSlice(ref total.words[:], ref scalar.words[:])
+	}
+}
+
+// Both parts that come to opposite points, or to the same one, are added as
+// any others are.
+func TestMultiplyBothMeeting() {
+	base := basePoint<P256>()
+	five := smallScalar<P256>(5)
+	none := MultiplyBoth(ref five, ref base.Negated(), ref five)
+	expect.True(none.z.isZero().Declassify())
+	ten := MultiplyBoth(ref five, ref base, ref five)
+	expect.True(ten.HasX(ref MultiplyBase(ref smallScalar<P256>(10)).X().Expect("an x")))
+}
+
+// The digits of a scalar are within their width, and make it again.
+func TestSignedDigit() {
+	expectDigits<P256>(pointWidth)
+	expectDigits<P256>(baseWidth)
+	expectDigits<P384>(pointWidth)
+	expectDigits<P384>(baseWidth)
+	expectDigits<P521>(pointWidth)
+	expectDigits<P521>(baseWidth)
+}
+
+// Bits are taken across two words, before the first and past the last.
+func TestBitsOf() {
+	var words [scalarWords]u64
+	words[0], words[1], words[scalarWords-1] = 0xa000000000000001, 0x3, 0x8000000000000000
+	expect.Equal(bitsOf(ref words, -1, 3), u64(0b010))
+	expect.Equal(bitsOf(ref words, 0, 3), u64(0b001))
+	expect.Equal(bitsOf(ref words, 61, 6), u64(0b011101))
+	expect.Equal(bitsOf(ref words, 64*scalarWords-1, 6), u64(1))
+}
+
+// There is a digit for the sign of the highest bit.
+func TestDigitsOf() {
+	expect.Equal(digitsOf(256, 5), 52)
+	expect.Equal(digitsOf(255, 5), 52)
+	expect.Equal(digitsOf(384, 6), 65)
+	expect.Equal(digitsOf(521, 6), 87)
+}
+
+// expectDigits checks the digits of scalars of a curve, by adding them up.
+func expectDigits<C: Curve>(width int) {
+	numbers := numbers{state: 5}
+	power := smallScalar<C>(u64(1) << u64(width))
+	for i := 0; i < 100; i++ {
+		scalar := nextScalar<C>(mut numbers)
+		var total = smallScalar<C>(0)
+		for index := digitsOf(orderBits<C>(), width) - 1; index >= 0; index-- {
+			size, isNegative := signedDigit(ref scalar.words, index, width)
+			expect.True(size <= 1<<u64(width-1))
+			digit := smallScalar<C>(size)
+			total = total.Times(ref power).Plus(ref if isNegative == 1 { digit.Times(ref lastScalar<C>()) } else { digit })
+		}
+
+		expect.EqualSlice(ref total.words[:], ref scalar.words[:])
+	}
+}
+
+// smallScalar returns a small number as a scalar.
+func smallScalar<C: Curve>(value u64) Scalar<C> {
+	var words [scalarWords]u64
+	words[0] = value
+	return Scalar<C>{words: words}
+}
+
+// lastScalar returns the order less 1, which is -1.
+func lastScalar<C: Curve>() Scalar<C> {
+	var words = C.order()
+	words[0]-- // the orders are odd
+	return Scalar<C>{words: words}
+}
+
+// nextScalar returns a scalar.
+func nextScalar<C: Curve>(numbers mut numbers) Scalar<C> {
+	if edge := numbers.edge() {
+		return match edge {
+			0 => smallScalar<C>(0),
+			1 => smallScalar<C>(1),
+			2 => lastScalar<C>(),
+			_ => lastScalar<C>().Plus(ref lastScalar<C>()),
+		}
+	}
+
+	bytes := make([]byte, C.FieldSize())
+	for {
+		numbers.draw(mut bytes, orderBits<C>())
+		if scalar := ReadScalar<C>(ref bytes) {
+			return scalar
+		}
+	}
+}

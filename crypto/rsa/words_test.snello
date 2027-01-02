@@ -1,0 +1,65 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"encoding/hex"
+	"expect"
+)
+
+// Bytes are read and written with the most significant first, whether they
+// fill their words or not.
+func TestLoad() {
+	var words = [3]u64{9, 9, 9}
+	load(mut words[:], ref fromHex("0102030405060708090a"))
+	expect.EqualSlice(ref words[:], ref []u64{0x030405060708090a, 0x0102, 0})
+	var bytes = make([]byte, 10)
+	store(mut bytes, ref words[:])
+	expect.EqualText(ref hex.EncodeToString(ref bytes), "0102030405060708090a")
+	var long = make([]byte, 26)
+	long[0] = 9
+	store(mut long, ref words[:])
+	expect.EqualText(ref hex.EncodeToString(ref long), "00000000000000000000000000000000"+"0102030405060708090a")
+	expect.EqualSlice(ref bytesOf(ref words[:]).bytes, long[2:])
+}
+
+// The bits of a number are counted to its highest.
+func TestBits() {
+	expect.Equal(bitsOf(ref []u64{0, 0}), 0)
+	expect.Equal(bitsOf(ref []u64{1, 0}), 1)
+	expect.Equal(bitsOf(ref []u64{0, 1}), 65)
+	expect.Equal(wordsFor(1), 1)
+	expect.Equal(wordsFor(64), 1)
+	expect.Equal(wordsFor(65), 2)
+}
+
+// Carries and borrows go through every word.
+func TestAdd() {
+	var most u64 = 0xffffffffffffffff
+	var number = [3]u64{most, most, 1}
+	expect.Equal(add(mut number[:], ref []u64{1, 0, 0}), u64(0))
+	expect.EqualSlice(ref number[:], ref []u64{0, 0, 2})
+	expect.Equal(subtract(mut number[:], ref []u64{1, 0, 2}), u64(1))
+	expect.EqualSlice(ref number[:], ref []u64{most, most, most})
+	addIf(isSmall(ref []u64{1}, 1), mut number[:], ref []u64{2, 0, 0})
+	expect.EqualSlice(ref number[:], ref []u64{1, 0, 0})
+	addIf(isSmall(ref []u64{1}, 0), mut number[:], ref []u64{2, 0, 0})
+	expect.EqualSlice(ref number[:], ref []u64{1, 0, 0})
+	var halved = [2]u64{3, 3}
+	halve(mut halved[:])
+	expect.EqualSlice(ref halved[:], ref []u64{0x8000000000000001, 1})
+}
+
+// Numbers are compared by every word.
+func TestCompare() {
+	low, high := []u64{5, 1}, []u64{4, 2}
+	expect.True(isBelow(ref low, ref high).Declassify())
+	expect.False(isBelow(ref high, ref low).Declassify())
+	expect.False(isBelow(ref low, ref low).Declassify())
+	expect.True(isEqual(ref low, ref low).Declassify())
+	expect.False(isEqual(ref low, ref []u64{5, 2}).Declassify())
+	expect.False(isSmall(ref low, 5).Declassify())
+	expect.True(isSmall(ref []u64{5, 0}, 5).Declassify())
+}

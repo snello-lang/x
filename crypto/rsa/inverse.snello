@@ -1,0 +1,145 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"crypto/subtle"
+	"math/bits"
+
+	"crypto/divsteps"
+)
+
+// Dividing modulo an odd number, by the division steps of
+// x/crypto/divsteps, which begin as the modulus and a, f and g. After them g
+// is 0, and f is the greatest number that divides both, or minus that. Each
+// of f and g is all along a multiple of a, modulo the modulus. d and e say
+// which: they take the same steps, and in the end d is 1 divided by a, or
+// minus that, when f is 1 or -1. This is the method of x/crypto/nistec,
+// for numbers as long as a key's.
+
+// An euclid is the four numbers of the division steps. f and g are in two's
+// complement, each with a word past its last.
+struct euclid {
+	f      [mostWords]u64
+	g      [mostWords]u64
+	d      [mostWords]u64
+	e      [mostWords]u64
+	fAbove u64
+	gAbove u64
+}
+
+// take sets the numbers to another's, of size words.
+func (n mut euclid) take(other ref euclid, size int) {
+	copyWords(mut n.f[:size], other.f[:size])
+	copyWords(mut n.g[:size], other.g[:size])
+	copyWords(mut n.d[:size], other.d[:size])
+	copyWords(mut n.e[:size], other.e[:size])
+	n.fAbove, n.gAbove = other.fAbove, other.gAbove
+}
+
+// mix sets sum to f times u and g times v, for u and v in two's complement,
+// divided by 2 to the power BatchSteps, which the sum is a multiple of. It
+// returns the sum's word past its last.
+func (n ref euclid) mix(sum mut []u64, u u64, v u64) u64 {
+	size := len(sum)
+	clear(sum)
+	first, isFirstBelow := divsteps.Magnitude(u)
+	second, isSecondBelow := divsteps.Magnitude(v)
+	var number [mostWords]u64
+	numberAbove := (n.fAbove ^ isFirstBelow) + setSigned(mut number[:size], n.f[:size], isFirstBelow&1)
+	var above = first*numberAbove + addRow(sum, first, number[:size])
+	otherAbove := (n.gAbove ^ isSecondBelow) + setSigned(mut number[:size], n.g[:size], isSecondBelow&1)
+	above += second*otherAbove + addRow(sum, second, number[:size])
+	for i := 0; i < size; i++ {
+		next := if i+1 < size { sum[i+1] } else { above }
+		sum[i] = sum[i]>>u64(divsteps.BatchSteps) | next<<u64(wordBits-divsteps.BatchSteps)
+	}
+
+	return u64(i64(above) >> i64(divsteps.BatchSteps))
+}
+
+// inverted sets a, a number of no more bits than the modulus, to 1 divided
+// by it, and divisor to the greatest number that divides both: a has no
+// inverse when that is not 1. It makes the same steps for every a.
+func (m ref modulus) inverted(a mut []u64, divisor mut []u64) {
+	size := len(m.words)
+	batches := divsteps.Batches(m.bits)
+	var now = newEuclid()
+	copyWords(mut now.f[:], ref m.words)
+	copyWords(mut now.g[:], a)
+
+	// A batch halves what is divided BatchSteps times, and folding takes off
+	// a word, so each is to be made up for by the bits between them. That
+	// many bits are far fewer than the modulus has.
+	spare := batches * (wordBits - divsteps.BatchSteps)
+	now.e[spare/wordBits] = 1 << u64(spare%wordBits)
+
+	var next = newEuclid()
+	var negative = divsteps.Start
+	for i := 0; i < batches; i++ {
+		steps, after := divsteps.Steps(negative, now.f[0], now.g[0])
+		next.fAbove = now.mix(mut next.f[:size], steps.U, steps.V)
+		next.gAbove = now.mix(mut next.g[:size], steps.Q, steps.R)
+		m.mixInto(mut next.d[:size], now.d[:size], now.e[:size], steps.U, steps.V)
+		m.mixInto(mut next.e[:size], now.d[:size], now.e[:size], steps.Q, steps.R)
+		now.take(ref next, size)
+		negative = after
+	}
+
+	isNegative := subtle.FromBit(now.fAbove >> 63)
+	setSigned(divisor, now.f[:size], now.fAbove>>63)
+	m.setOpposite(isNegative, a, now.d[:size])
+}
+
+// mixInto sets sum to d times u and e times v modulo the modulus, for u and
+// v in two's complement, divided by 2 to the power 64. The sum is below the
+// modulus times 2 to the power 62, so that folding its lowest word away
+// leaves it below twice the modulus.
+func (m ref modulus) mixInto(sum mut []u64, d ref []u64, e ref []u64, u u64, v u64) {
+	size := len(sum)
+	clear(sum)
+	first, isFirstBelow := divsteps.Magnitude(u)
+	second, isSecondBelow := divsteps.Magnitude(v)
+	var number [mostWords]u64
+	m.setOpposite(subtle.FromBit(isFirstBelow), mut number[:size], d)
+	var above = addRow(sum, first, number[:size])
+	m.setOpposite(subtle.FromBit(isSecondBelow), mut number[:size], e)
+	above += addRow(sum, second, number[:size])
+
+	factor := sum[0] * m.inverse[0]
+	high, over := bits.Add64(above, addRow(sum, factor, ref m.words), 0)
+	for i := 0; i < size; i++ {
+		number[i] = if i+1 < size { sum[i+1] } else { high }
+	}
+
+	m.reduceOnce(sum, number[:size], over)
+}
+
+// setOpposite sets a to the modulus less a number when choice is true, and
+// to the number when it is false.
+func (m ref modulus) setOpposite(choice subtle.Choice, a mut []u64, number ref []u64) {
+	var borrow u64 = 0
+	for i := 0; i < len(a); i++ {
+		opposite, next := bits.Sub64(m.words[i], number[i], borrow)
+		a[i], borrow = subtle.Select(choice, opposite, number[i]), next
+	}
+}
+
+// setSigned sets a to minus a number in two's complement when isBelow is 1,
+// and to the number when it is 0, and returns what is carried out of it.
+func setSigned(a mut []u64, number ref []u64, isBelow u64) u64 {
+	flipped := subtle.Select(subtle.FromBit(isBelow), 0xffffffffffffffff, u64(0))
+	var carry = isBelow
+	for i := 0; i < len(a); i++ {
+		a[i], carry = bits.Add64(number[i]^flipped, 0, carry)
+	}
+
+	return carry
+}
+
+// newEuclid returns four numbers that are 0.
+func newEuclid() euclid {
+	return euclid{f: [mostWords]u64{}, g: [mostWords]u64{}, d: [mostWords]u64{}, e: [mostWords]u64{}, fAbove: 0, gAbove: 0}
+}

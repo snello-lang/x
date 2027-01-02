@@ -1,0 +1,204 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdh
+
+import (
+	"crypto/subtle"
+
+	"crypto/nistec"
+)
+
+// P256 is key agreement on the curve P-256 of SP 800-186, by the
+// cofactor Diffie-Hellman of SP 800-56A section 5.7.1.2, whose cofactor
+// here is 1. A private key is a number from 1 to the order less 1 in 32
+// bytes, the most significant first, and a public key 65 bytes.
+//
+//	key := ecdh.Generate<ecdh.P256>()?
+struct P256 impl Curve {}
+
+// P256.KeySize returns 32, the bytes of a private key.
+//
+//	fmt.Println(ecdh.P256.KeySize()) // 32
+func P256.KeySize() int {
+	return nistec.P256.FieldSize()
+}
+
+// P256.PublicKeySize returns 65, the bytes of a public key.
+//
+//	fmt.Println(ecdh.P256.PublicKeySize()) // 65
+func P256.PublicKeySize() int {
+	return nistec.PointSize<nistec.P256>()
+}
+
+// trim makes a private key of random bytes, when they are in range.
+func P256.trim(key mut [mostBytes]byte) bool {
+	return trimmed<nistec.P256>(key)
+}
+
+// isPrivate returns whether key is from 1 to the order less 1.
+func P256.isPrivate(key ref [mostBytes]byte) bool {
+	return scalarOf<nistec.P256>(key).IsSome()
+}
+
+// isPublic returns whether key is a point of the curve.
+func P256.isPublic(key ref [mostPublicBytes]byte) bool {
+	return pointOf<nistec.P256>(key).IsSome()
+}
+
+// publicOf returns the base point multiplied by the key.
+func P256.publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	return publicPoint<nistec.P256>(key)
+}
+
+// agree writes the x of the other side's point multiplied by the key to
+// shared.
+func P256.agree(key ref [mostBytes]byte, theirs ref [mostPublicBytes]byte, shared mut [mostBytes]byte) subtle.Choice {
+	return agreedPoint<nistec.P256>(key, theirs, shared)
+}
+
+// P384 is key agreement on the curve P-384 of SP 800-186, by the
+// cofactor Diffie-Hellman of SP 800-56A section 5.7.1.2, whose cofactor
+// here is 1. A private key is a number from 1 to the order less 1 in 48
+// bytes, the most significant first, and a public key 97 bytes.
+//
+//	key := ecdh.Generate<ecdh.P384>()?
+struct P384 impl Curve {}
+
+// P384.KeySize returns 48, the bytes of a private key.
+//
+//	fmt.Println(ecdh.P384.KeySize()) // 48
+func P384.KeySize() int {
+	return nistec.P384.FieldSize()
+}
+
+// P384.PublicKeySize returns 97, the bytes of a public key.
+//
+//	fmt.Println(ecdh.P384.PublicKeySize()) // 97
+func P384.PublicKeySize() int {
+	return nistec.PointSize<nistec.P384>()
+}
+
+// trim makes a private key of random bytes, when they are in range.
+func P384.trim(key mut [mostBytes]byte) bool {
+	return trimmed<nistec.P384>(key)
+}
+
+// isPrivate returns whether key is from 1 to the order less 1.
+func P384.isPrivate(key ref [mostBytes]byte) bool {
+	return scalarOf<nistec.P384>(key).IsSome()
+}
+
+// isPublic returns whether key is a point of the curve.
+func P384.isPublic(key ref [mostPublicBytes]byte) bool {
+	return pointOf<nistec.P384>(key).IsSome()
+}
+
+// publicOf returns the base point multiplied by the key.
+func P384.publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	return publicPoint<nistec.P384>(key)
+}
+
+// agree writes the x of the other side's point multiplied by the key to
+// shared.
+func P384.agree(key ref [mostBytes]byte, theirs ref [mostPublicBytes]byte, shared mut [mostBytes]byte) subtle.Choice {
+	return agreedPoint<nistec.P384>(key, theirs, shared)
+}
+
+// P521 is key agreement on the curve P-521 of SP 800-186, by the
+// cofactor Diffie-Hellman of SP 800-56A section 5.7.1.2, whose cofactor
+// here is 1. A private key is a number from 1 to the order less 1 in 66
+// bytes, the most significant first, and a public key 133 bytes.
+//
+//	key := ecdh.Generate<ecdh.P521>()?
+struct P521 impl Curve {}
+
+// P521.KeySize returns 66, the bytes of a private key.
+//
+//	fmt.Println(ecdh.P521.KeySize()) // 66
+func P521.KeySize() int {
+	return nistec.P521.FieldSize()
+}
+
+// P521.PublicKeySize returns 133, the bytes of a public key.
+//
+//	fmt.Println(ecdh.P521.PublicKeySize()) // 133
+func P521.PublicKeySize() int {
+	return nistec.PointSize<nistec.P521>()
+}
+
+// trim makes a private key of random bytes, when they are in range.
+func P521.trim(key mut [mostBytes]byte) bool {
+	return trimmed<nistec.P521>(key)
+}
+
+// isPrivate returns whether key is from 1 to the order less 1.
+func P521.isPrivate(key ref [mostBytes]byte) bool {
+	return scalarOf<nistec.P521>(key).IsSome()
+}
+
+// isPublic returns whether key is a point of the curve.
+func P521.isPublic(key ref [mostPublicBytes]byte) bool {
+	return pointOf<nistec.P521>(key).IsSome()
+}
+
+// publicOf returns the base point multiplied by the key.
+func P521.publicOf(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	return publicPoint<nistec.P521>(key)
+}
+
+// agree writes the x of the other side's point multiplied by the key to
+// shared.
+func P521.agree(key ref [mostBytes]byte, theirs ref [mostPublicBytes]byte, shared mut [mostBytes]byte) subtle.Choice {
+	return agreedPoint<nistec.P521>(key, theirs, shared)
+}
+
+// The functions below are a Curve's for each of NIST's curves.
+
+// trimmed makes a private key of the random bytes in key: as many bits of
+// them as the order has, which are drawn again when the number is 0 or not
+// below the order. So every key is as likely: FIPS 186-5 appendix A.2.2.
+func trimmed<C: nistec.Curve>(key mut [mostBytes]byte) bool {
+	scalar := nistec.ReadBits<C>(key[:C.FieldSize()]) ?? return false
+	scalar.Write(mut key[:C.FieldSize()])
+	return !scalar.IsZero().Declassify()
+}
+
+// scalarOf returns the number that a private key is, or None when it is 0
+// or not below the order.
+func scalarOf<C: nistec.Curve>(key ref [mostBytes]byte) nistec.Scalar<C>? {
+	scalar := nistec.ReadScalar<C>(key[:C.FieldSize()]) ?? return None
+	if scalar.IsZero().Declassify() {
+		return None
+	}
+
+	return Some(scalar)
+}
+
+// pointOf returns the point that a public key is, or None when it is none
+// of the curve.
+func pointOf<C: nistec.Curve>(key ref [mostPublicBytes]byte) nistec.Point<C>? {
+	return nistec.ReadPoint<C>(key[:nistec.PointSize<C>()])
+}
+
+// publicPoint returns the public key of a private one that is in range.
+func publicPoint<C: nistec.Curve>(key ref [mostBytes]byte) [mostPublicBytes]byte {
+	var public [mostPublicBytes]byte
+	if scalar := scalarOf<C>(key) {
+		nistec.MultiplyBase(ref scalar).Write(mut public[:nistec.PointSize<C>()])
+	}
+
+	return public
+}
+
+// agreedPoint writes the secret of a private key and a public one to shared. It
+// is false for a product that is the neutral point, as SP 800-56A has it,
+// which no two keys that were read make.
+func agreedPoint<C: nistec.Curve>(key ref [mostBytes]byte, theirs ref [mostPublicBytes]byte, shared mut [mostBytes]byte) subtle.Choice {
+	none := subtle.FromBit(0)
+	scalar := scalarOf<C>(key) ?? return none
+	point := pointOf<C>(theirs) ?? return none
+	wasWritten := point.Multiply(ref scalar).WriteX(mut shared[:C.FieldSize()])
+	return if wasWritten { none.Not() } else { none }
+}

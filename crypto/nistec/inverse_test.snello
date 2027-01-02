@@ -1,0 +1,32 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import "expect"
+
+// A number times its inverse is 1, modulo every number that is divided by,
+// for 1 and the modulus less 1 and less 2 among others, and 0 has 0.
+func TestInverted() {
+	expectInverses(ref p256Field)
+	expectInverses(ref p256Order)
+	expectInverses(ref p384Field)
+	expectInverses(ref p384Order)
+	expectInverses(ref p521Field)
+	expectInverses(ref p521Order)
+}
+
+// expectInverses checks the inverses of many numbers, and that the inverse
+// of each inverse is the number.
+func expectInverses<N: int>(m ref modulus<N>) {
+	numbers := numbers{state: 7}
+	for i := 0; i < 300; i++ {
+		a := nextBelow(mut numbers, m)
+		inverse := m.inverted(ref a)
+		product, again := m.times(ref a, ref inverse), m.inverted(ref inverse)
+		want := if isZero(ref a).Declassify() { a } else { m.one }
+		expect.EqualSlice(ref product[:], ref want[:])
+		expect.EqualSlice(ref again[:], ref a[:])
+	}
+}

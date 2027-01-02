@@ -1,0 +1,197 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+// How many bits the coefficients have in the forms of a key and of a
+// signature: the high part in a public key; the high part of a commitment,
+// of 44 steps and of 16; and the answer, of the standard's γ1 of 2^17 and of
+// 2^19, which is one bit less.
+const publicBits = 10
+const coarseBits = 6
+const fineBits = 4
+const narrowAnswerBits = 18
+const wideAnswerBits = 20
+
+// mostStepBytes and mostMaskBytes are the bytes of the longest polynomial of
+// a commitment and of an answer.
+const mostStepBytes = degree / 8 * coarseBits
+const mostMaskBytes = degree / 8 * wideAnswerBits
+
+// How many bits the coefficients have in the long form of a private key: the
+// secrets, from -2 to 2 and from -4 to 4, and the low part.
+const narrowSecretBits = 3
+const wideSecretBits = 4
+const lowBits = 13
+
+// mostLongBytes is the bytes of the longest polynomial of that form.
+const mostLongBytes = degree / 8 * lowBits
+
+// encode writes the coefficients, which are from 0 and have Bits bits at
+// most, one after another from the lowest bit of the first byte,
+// SimpleBitPack, FIPS 204 algorithm 16. Eight of them fill Bits bytes.
+func (p ref polynomial) encode<Bits: int>(output mut []byte) {
+	for group := 0; group < degree/8; group++ {
+		bytes := mut output[Bits*group : Bits*(group+1)]
+		var held u64 = 0
+		var count = 0
+		var at = 0
+		for i := 8 * group; i < 8*(group+1); i++ {
+			held |= u64(p.numbers[i]) << u64(count)
+			count += Bits
+			for count >= 8 {
+				bytes[at] = byte(held)
+				at++
+				held >>= 8
+				count -= 8
+			}
+		}
+	}
+}
+
+// decode returns the polynomial that encode wrote, SimpleBitUnpack, FIPS 204
+// algorithm 18.
+func decode<Bits: int>(input ref []byte) polynomial {
+	var result polynomial
+	for group := 0; group < degree/8; group++ {
+		bytes := input[Bits*group : Bits*(group+1)]
+		var held u64 = 0
+		var count = 0
+		var at = 0
+		for i := 8 * group; i < 8*(group+1); i++ {
+			for count < Bits {
+				held |= u64(bytes[at]) << u64(count)
+				at++
+				count += 8
+			}
+
+			result.numbers[i] = i32(held & (1<<u64(Bits) - 1))
+			held >>= u64(Bits)
+			count -= Bits
+		}
+	}
+
+	return result
+}
+
+// writeSteps writes the high part of a commitment to output, w1Encode, FIPS
+// 204 algorithm 28, for one of its rows.
+func (p ref polynomial) writeSteps(steps i32, output mut []byte) {
+	if steps == coarseSteps {
+		p.encode<coarseBits>(output)
+	} else {
+		p.encode<fineBits>(output)
+	}
+}
+
+// stepBytes returns how many bytes writeSteps writes.
+func stepBytes(steps i32) int {
+	return degree / 8 * if steps == coarseSteps { coarseBits } else { fineBits }
+}
+
+// writeAnswer writes a polynomial of a signature's answer, whose
+// coefficients are from -2^(bits-1)+1 to 2^(bits-1), BitPack, FIPS 204
+// algorithm 17.
+func (p mut polynomial) writeAnswer(output mut []byte, bits int) {
+	p.reflect(1 << i32(bits-1))
+	if bits == narrowAnswerBits {
+		p.encode<narrowAnswerBits>(output)
+	} else {
+		p.encode<wideAnswerBits>(output)
+	}
+}
+
+// readAnswer returns the polynomial that writeAnswer wrote, BitUnpack, FIPS
+// 204 algorithm 19. Any bytes are one.
+func readAnswer(input ref []byte, bits int) polynomial {
+	var result = if bits == narrowAnswerBits { decode<narrowAnswerBits>(input) } else { decode<wideAnswerBits>(input) }
+	result.reflect(1 << i32(bits-1))
+	return result
+}
+
+// writeLong writes a polynomial of a key, by its place, as the long form of a
+// private key has it, BitPack, FIPS 204 algorithm 17.
+func (p mut polynomial) writeLong<P: Parameters>(place int, output mut []byte) {
+	p.reflect(longTop<P>(place))
+	match longBits<P>(place) {
+		3 => p.encode<narrowSecretBits>(output),
+		4 => p.encode<wideSecretBits>(output),
+		_ => p.encode<lowBits>(output),
+	}
+}
+
+// longBits returns how many bits the long form has for each coefficient of a
+// polynomial of a key.
+func longBits<P: Parameters>(place int) int {
+	return match {
+		place >= lowAt<P>(0) => lowBits,
+		P.secretLimit() == narrowLimit => narrowSecretBits,
+		_ => wideSecretBits,
+	}
+}
+
+// longTop returns what the long form takes the coefficients of a polynomial
+// of a key away from.
+func longTop<P: Parameters>(place int) i32 {
+	return if place >= lowAt<P>(0) { 1 << (droppedBits - 1) } else { P.secretLimit() }
+}
+
+// longBytes returns the bytes of all the polynomials in the long form.
+func longBytes<P: Parameters>() int {
+	secrets := (P.columns() + P.rows()) * longBits<P>(0)
+	return degree / 8 * (secrets + P.rows()*lowBits)
+}
+
+// writeHints adds where the coefficients of a row's hints are 1 to output,
+// which has room for most places and after them, for each row, how many
+// places there are up to its end, HintBitPack, FIPS 204 algorithm 20. It
+// returns how many there are, or None when there are more than most. Which
+// they are is public: it is part of the signature.
+func writeHints(row int, places ref polynomial, before int, most int, output mut []byte) int? {
+	var count = before
+	for i := 0; i < degree; i++ {
+		if places.numbers[i] != 0 {
+			if count == most {
+				return None
+			}
+
+			output[count] = byte(i)
+			count++
+		}
+	}
+
+	output[most+row] = byte(count)
+	return Some(count)
+}
+
+// areHints returns whether input is what writeHints writes for rows rows and
+// nothing else, the checks of HintBitUnpack, FIPS 204 algorithm 21: the
+// counts grow and are most at most, the places of each row grow, and the
+// bytes that are left are 0. Without them one signature could be written in
+// several ways.
+func areHints(input ref []byte, rows int, most int) bool {
+	var from = 0
+	for row := 0; row < rows; row++ {
+		end := int(input[most+row])
+		if end < from || end > most {
+			return false
+		}
+
+		for i := from + 1; i < end; i++ {
+			if input[i-1] >= input[i] {
+				return false
+			}
+		}
+
+		from = end
+	}
+
+	for i := from; i < most; i++ {
+		if input[i] != 0 {
+			return false
+		}
+	}
+
+	return true
+}

@@ -1,0 +1,58 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package keys
+
+import "expect"
+
+// A key is found whatever comes before and after it, and with any end of
+// line.
+func TestAround() {
+	want := ReadPrivateKeyPEM(rfcPrivate.Bytes()).Expect("a key").Public()
+	certificate := "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+	windows := rfcPrivate.ReplaceAll("\n", "\r\n")
+	older := rfcPrivate.ReplaceAll("\n", "\r")
+	for _, text := range []string{
+		"Bag Attributes\n    friendlyName: a - key\n" + rfcPrivate,
+		rfcPrivate + "and more\n",
+		certificate + rfcPrivate + certificate,
+		rfcPrivate + rfcPublic,
+		rfcPrivate[:len(rfcPrivate)-1].Clone(),
+		"-----BEGIN nothing that ends-----\n" + rfcPrivate,
+		"-----BEGIN -----\n" + rfcPrivate,
+		"a -----BEGIN PRIVATE KEY----- in a line\n" + rfcPrivate,
+		windows,
+		older,
+	} {
+		expect.True(ReadPrivateKeyPEM(text.Bytes()).Expect("a key").Public() == want)
+	}
+}
+
+// Two keys are refused, and so is a text with none, or with one that does
+// not end as it began.
+func TestPEMRefused() {
+	expectError(ref (rfcPrivate + rfcPrivate), ref SeveralKeys)
+	expectError(ref (rfcPrivate + olderCurve), ref SeveralKeys)
+	expectError("", ref NoKey)
+	expectError("-----BEGIN PRIVATE KEY----", ref NoKey)
+	expectError("-----BEGIN  PRIVATE KEYS-----\n", ref NoKey)
+	expectError("-----BEGIN NOPRIVATE KEY-----\n", ref NoKey)
+	expectError(rfcPublic, ref NoKey)
+	expectError("-----BEGIN PRIVATE KEY-----\n", ref InvalidKey)
+	expectError("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", ref InvalidKey)
+	expectError("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY----\n", ref InvalidKey)
+	expectError("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----x\n", ref InvalidKey)
+	expectError("-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY-----\n", ref InvalidKey)
+	expectError("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", ref InvalidKey)
+	expectError("-----BEGIN DSA PRIVATE KEY-----\nAAAA\n-----END DSA PRIVATE KEY-----\n", ref UnknownKind)
+}
+
+// What is written has its full length from the start, so that no copy of it
+// is left where it was shorter.
+func TestWrittenOnce() {
+	for length := 1; length < 200; length++ {
+		text := writePEM("PRIVATE KEY", ref make([]byte, length))
+		expect.Equal(cap(text), len(text))
+	}
+}

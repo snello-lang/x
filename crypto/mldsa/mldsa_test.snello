@@ -1,0 +1,439 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"expect"
+	"fmt"
+	"os"
+	"testing"
+
+	"crypto/sha3"
+)
+
+// vectorsVariable names the directory that make crypto-vectors fetches
+// Wycheproof's and NIST's files into.
+const vectorsVariable = "CRYPTO_VECTORS"
+
+// How many cases of NIST's files are run. Those of messages that are hashed
+// already are left out.
+const acvpKeys = 75
+const acvpSigned = 270
+const acvpVerified = 135
+
+// How many cases Wycheproof's files of each set have.
+const wycheproof44 = 266
+const wycheproof65 = 315
+const wycheproof87 = 337
+
+// accumulated is how many keys TestAccumulated makes of each set, and the
+// hashes what they come to: C2SP's, from its Community Cryptography Test
+// Vectors.
+const accumulated = 100
+const accumulated44 = "d51148e1f9f4fa1a723a6cf42e25f2a99eb5c1b378b3d2dbbd561b1203beeae4"
+const accumulated65 = "8358a1843220194417cadbc2651295cd8fc65125b5a5c1a239a16dc8b57ca199"
+const accumulated87 = "8c3ad714777622b8f21ce31bb35f71394f23bc0fcf3c78ace5d608990f3b061b"
+
+// A nistFile is a file of NIST's ACVP.
+struct nistFile impl Reflect {
+	testGroups []nistGroup
+}
+
+// A nistGroup is its cases of one set of parameters and of one form of
+// message.
+struct nistGroup impl Reflect {
+	parameterSet       string
+	signatureInterface string?
+	preHash            string?
+	tests              []nistCase
+}
+
+// A nistCase is a case in hexadecimal, as much of it as its file has. mu is
+// the representative, where it is given in the message's place.
+struct nistCase impl Reflect {
+	tcId       int
+	testPassed bool?
+	seed       string?
+	pk         string
+	sk         string
+	message    string?
+	mu         string?
+	context    string?
+	rnd        string?
+	signature  string?
+}
+
+// A wycheproofFile is a file of Wycheproof's.
+struct wycheproofFile impl Reflect {
+	testGroups []wycheproofGroup
+}
+
+// A wycheproofGroup is its cases of one key.
+struct wycheproofGroup impl Reflect {
+	privateSeed string?
+	publicKey   string?
+	tests       []wycheproofCase
+}
+
+// A wycheproofCase is a signature in hexadecimal.
+struct wycheproofCase impl Reflect {
+	tcId   int
+	result string
+	msg    string?
+	mu     string?
+	ctx    string?
+	rnd    string?
+	sig    string
+}
+
+// What a new key signs, its public key verifies, read again, and nothing
+// else does.
+func TestSign() {
+	expectRound<MLDSA44>()
+	expectRound<MLDSA65>()
+	expectRound<MLDSA87>()
+}
+
+// A signature with a context verifies with that one alone, which may have
+// 255 bytes and no more.
+func TestSignWithContext() {
+	key := Generate<MLDSA44>().Expect("a key")
+	message := "message".Bytes()
+	longest := make([]byte, MostContextSize)
+	signature := key.SignWithContext(message, ref longest).Expect("a signature")
+	public := key.Public()
+	expect.True(public.VerifyWithContext(message, ref longest, ref signature))
+	expect.False(public.VerifyWithContext(message, longest[1:], ref signature))
+	expect.False(public.Verify(message, ref signature))
+	expect.True(public.VerifyWithContext(message, "".Bytes(), ref key.Sign(message).Expect("a signature")))
+
+	tooLong := make([]byte, MostContextSize+1)
+	expect.False(public.VerifyWithContext(message, ref tooLong, ref signature))
+	expect.True(match key.SignWithContext(message, ref tooLong) {
+		Err(ContextLength) => true,
+		_ => false,
+	})
+}
+
+// A key is refused when it is not as long as its set's.
+func TestKeys() {
+	expectKeys<MLDSA44>()
+	expectKeys<MLDSA65>()
+	expectKeys<MLDSA87>()
+}
+
+// A signature with one of every seventh of its bytes changed, cut short or
+// random is refused, and random bytes as a public key stop nothing.
+func TestChangedBytes() {
+	expectStanding<MLDSA44>()
+	expectStanding<MLDSA65>()
+	expectStanding<MLDSA87>()
+}
+
+// A private key prints as its type's name, and a public one as its bytes.
+func TestPrinted() {
+	key := Generate<MLDSA44>().Expect("a key")
+	expect.EqualText(ref fmt.Sprintf("%v %x", key, key), "mldsa.PrivateKey mldsa.PrivateKey")
+	expect.EqualText(ref fmt.Sprint(key.Public().Clone()), ref hex.EncodeToString(key.Public().Bytes()))
+}
+
+// Each failure says what is wrong.
+func TestErrors() {
+	expect.EqualText(ref KeyLength.Error(), "mldsa: the key is not as long as the parameters'")
+	expect.EqualText(ref ContextLength.Error(), "mldsa: the context is longer than 255 bytes")
+}
+
+// A hundred keys and signatures of each set, all drawn from one SHAKE128,
+// have the hash that other implementations give.
+func TestAccumulated() {
+	expectAccumulated<MLDSA44>(accumulated44)
+	expectAccumulated<MLDSA65>(accumulated65)
+	expectAccumulated<MLDSA87>(accumulated87)
+}
+
+// Every case of NIST's is answered as its file says: keys made of a seed,
+// with the long form they have there, and signatures made and verified, of
+// messages with a context, of messages as they are, and of representatives.
+// The keys that sign are in the long form, which is taken apart here alone.
+func TestACVP() {
+	directory := vectors() ?? return
+	expect.Equal(runNIST(ref (directory + "/acvp/ML-DSA-keyGen-FIPS204.json")), acvpKeys)
+	expect.Equal(runNIST(ref (directory + "/acvp/ML-DSA-sigGen-FIPS204.json")), acvpSigned)
+	expect.Equal(runNIST(ref (directory + "/acvp/ML-DSA-sigVer-FIPS204.json")), acvpVerified)
+}
+
+// Every case of Wycheproof's is answered as its file says, among them those
+// that take many tries, that need all the hints there may be, and that are
+// at the limits of each check.
+func TestWycheproof() {
+	directory := vectors() ?? return
+	expect.Equal(runSuite<MLDSA44>(ref (directory + "/wycheproof/mldsa_44_")), wycheproof44)
+	expect.Equal(runSuite<MLDSA65>(ref (directory + "/wycheproof/mldsa_65_")), wycheproof65)
+	expect.Equal(runSuite<MLDSA87>(ref (directory + "/wycheproof/mldsa_87_")), wycheproof87)
+}
+
+// expectRound checks a signature by a new key, and that nothing else is
+// verified.
+func expectRound<P: Parameters>() {
+	key, other := Generate<P>().Expect("a key"), Generate<P>().Expect("a key")
+	message := "pay 10 to Ada".Bytes()
+	signature := key.Sign(message).Expect("a signature")
+	expect.Equal(len(signature), P.SignatureSize())
+	public := ReadPublicKey<P>(key.Public().Bytes()).Expect("a public key")
+	expect.True(public == *key.Public() && public != *other.Public())
+	expect.True(public.Verify(message, ref signature))
+	expect.False(public.Verify("pay 90 to Ada".Bytes(), ref signature))
+	expect.False(other.Public().Verify(message, ref signature))
+	expect.False(key.Sign(message).Expect("a signature").Equal(ref signature))
+
+	again := ReadPrivateKey<P>(key.Expose()).Expect("a key")
+	expect.True(*again.Public() == public)
+	expect.True(public.Verify(message, ref again.Sign(message).Expect("a signature")))
+}
+
+// expectKeys checks which bytes are keys of a set.
+func expectKeys<P: Parameters>() {
+	for _, length := range [4]int{0, PrivateKeySize - 1, PrivateKeySize + 1, 2560} {
+		expect.True(match ReadPrivateKey<P>(ref make([]byte, length)) {
+			Err(KeyLength) => true,
+			_ => false,
+		})
+	}
+
+	for _, length := range [3]int{0, P.PublicKeySize() - 1, P.PublicKeySize() + 1} {
+		expect.True(match ReadPublicKey<P>(ref make([]byte, length)) {
+			Err(KeyLength) => true,
+			_ => false,
+		})
+	}
+}
+
+// expectStanding gives a set signatures and keys that are wrong.
+func expectStanding<P: Parameters>() {
+	key := Generate<P>().Expect("a key")
+	message := "message".Bytes()
+	signature := key.Sign(message).Expect("a signature")
+	for i := 0; i < len(signature); i += 7 {
+		signature[i] ^= 1 << byte(i%8)
+		expect.False(key.Public().Verify(message, ref signature))
+		signature[i] ^= 1 << byte(i%8)
+	}
+
+	expect.True(key.Public().Verify(message, ref signature))
+	expect.False(key.Public().Verify(message, signature[1:]))
+	expect.False(key.Public().Verify(message, signature[:0]))
+
+	stream := sha3.NewSHAKE128().Output()
+	var bytes = make([]byte, P.PublicKeySize())
+	var random = make([]byte, P.SignatureSize())
+	for i := 0; i < 50; i++ {
+		stream.Read(mut bytes).Expect("bytes")
+		stream.Read(mut random).Expect("bytes")
+		public := ReadPublicKey<P>(ref bytes).Expect("a public key")
+		expect.False(public.Verify(message, ref random))
+		expect.False(public.Verify(message, ref signature))
+		expect.False(key.Public().Verify(message, ref random))
+	}
+}
+
+// expectAccumulated makes a set's keys and signatures of an empty message
+// without randomness, and checks the hash of them all.
+func expectAccumulated<P: Parameters>(want ref string) {
+	source := sha3.NewSHAKE128().Output()
+	all := sha3.NewSHAKE128()
+	var seed = make([]byte, PrivateKeySize)
+	var random [randomBytes]byte
+	for i := 0; i < accumulated; i++ {
+		source.Read(mut seed).Expect("bytes")
+		key := ReadPrivateKey<P>(ref seed).Expect("a key")
+		all.Write(key.Public().Bytes()).Expect("written")
+		signature := key.sign(ref representativeOf(ref key.public.hash[:], "".Bytes(), "".Bytes()), ref random)
+		all.Write(ref signature).Expect("written")
+		expect.True(key.Public().Verify("".Bytes(), ref signature))
+	}
+
+	var hash = make([]byte, 32)
+	all.Output().Read(mut hash).Expect("bytes")
+	expect.EqualText(ref hex.EncodeToString(ref hash), want)
+}
+
+// runNIST runs the cases of a file of NIST's that are of what is here, and
+// returns how many.
+func runNIST(path ref string) int {
+	var count = 0
+	for _, group := range ref readFile<nistFile>(path).testGroups {
+		if textOf(ref group.preHash) == "preHash" {
+			continue
+		}
+
+		isInternal := textOf(ref group.signatureInterface) == "internal"
+		for _, each := range ref group.tests {
+			count++
+			match group.parameterSet {
+				"ML-DSA-44" => expectNIST<MLDSA44>(each, isInternal),
+				"ML-DSA-65" => expectNIST<MLDSA65>(each, isInternal),
+				_ => expectNIST<MLDSA87>(each, isInternal),
+			}
+		}
+	}
+
+	return count
+}
+
+// expectNIST checks a case of NIST's: a key where it has a seed, a signature
+// verified where it says whether it is right, and one made where it does not.
+func expectNIST<P: Parameters>(each ref nistCase, isInternal bool) {
+	public := ReadPublicKey<P>(ref fromHex(ref each.pk)).Expect("a public key")
+	if each.seed.IsSome() {
+		key := ReadPrivateKey<P>(ref fromHex(textOf(ref each.seed))).Expect("a key")
+		expect.True(*key.Public() == public)
+		var long = fromHex(ref each.sk)
+		expect.True(key.ExpandsTo(ref long))
+		expect.False(key.ExpandsTo(long[1:]))
+		for at := 0; at < len(long); at += 31 { // each of its parts is longer
+			long[at] ^= 1
+			expect.False(key.ExpandsTo(ref long))
+			long[at] ^= 1
+		}
+
+		return
+	}
+
+	representative := match {
+		each.mu.IsSome() => arrayOf<representativeBytes>(textOf(ref each.mu)),
+		isInternal => internalOf(ref public.hash[:], ref fromHex(textOf(ref each.message))),
+		_ => representativeOf(ref public.hash[:], ref fromHex(textOf(ref each.message)), ref fromHex(textOf(ref each.context))),
+	}
+
+	signature := fromHex(textOf(ref each.signature))
+	if each.testPassed.IsSome() {
+		expect.Equal(public.verify(ref representative, ref signature), each.testPassed ?? false)
+	} else {
+		key := readLong<P>(ref fromHex(ref each.sk), ref public)
+		expect.EqualSlice(ref key.sign(ref representative, ref arrayOf<randomBytes>(textOf(ref each.rnd))), ref signature)
+	}
+}
+
+// readLong returns the key that the long form holds, skDecode, FIPS 204
+// algorithm 25. Its seed is not in the form, and is zeros.
+func readLong<P: Parameters>(bytes ref []byte, public ref PublicKey<P>) PrivateKey<P> {
+	var key = ReadPrivateKey<P>(ref make([]byte, PrivateKeySize)).Expect("a key")
+	(mut key.held.ExposeMut()[PrivateKeySize:]).Copy(bytes[matrixSeedBytes : matrixSeedBytes+signingSeedBytes])
+	var from = matrixSeedBytes + signingSeedBytes + publicHashBytes
+	for place := 0; place < P.columns()+2*P.rows(); place++ {
+		var numbers = match longBits<P>(place) {
+			3 => decode<3>(bytes[from:]),
+			4 => decode<4>(bytes[from:]),
+			_ => decode<13>(bytes[from:]),
+		}
+
+		from += degree / 8 * longBits<P>(place)
+		numbers.reflect(longTop<P>(place))
+		numbers.transform()
+		key.expanded.polynomials[place] = numbers
+	}
+
+	for row := 0; row < P.rows(); row++ {
+		for column := 0; column < P.columns(); column++ {
+			key.expanded.polynomials[matrixAt<P>(row, column)] = sampleUniform(bytes[:matrixSeedBytes], row, column)
+		}
+	}
+
+	return PrivateKey<P>{held: key.held, expanded: key.expanded, public: public.Clone()}
+}
+
+// internalOf returns the representative of a message that has no context
+// and no prefix, as the standard's internal functions take it.
+func internalOf(publicHash ref []byte, message ref []byte) [representativeBytes]byte {
+	all := publicHash.Clone()
+	all.Extend(message)
+	var representative [representativeBytes]byte
+	(mut representative[:]).Copy(ref sha3.SumSHAKE256(ref all, representativeBytes))
+	return representative
+}
+
+// runSuite runs both files of Wycheproof's of a set, whose names begin with
+// a path, and returns how many cases they have.
+func runSuite<P: Parameters>(path ref string) int {
+	var count = 0
+	for _, group := range ref readFile<wycheproofFile>(ref (path + "sign_seed_test.json")).testGroups {
+		for _, each := range ref group.tests {
+			count++
+			key := ReadPrivateKey<P>(ref fromHex(textOf(ref group.privateSeed))) ?? {
+				expect.EqualText(ref each.result, "invalid")
+				continue
+			}
+
+			expect.EqualSlice(key.Public().Bytes(), ref fromHex(textOf(ref group.publicKey)))
+			context := fromHex(textOf(ref each.ctx))
+			if each.result == "invalid" {
+				expect.True(key.SignWithContext(ref fromHex(textOf(ref each.msg)), ref context).IsErr())
+				continue
+			}
+
+			var representative = arrayOf<representativeBytes>(textOf(ref each.mu))
+			if each.msg.IsSome() {
+				representative = representativeOf(ref key.public.hash[:], ref fromHex(textOf(ref each.msg)), ref context)
+				if each.mu.IsSome() {
+					expect.EqualSlice(ref representative[:], ref fromHex(textOf(ref each.mu)))
+				}
+			}
+
+			expect.EqualSlice(ref key.sign(ref representative, ref arrayOf<randomBytes>(textOf(ref each.rnd))), ref fromHex(ref each.sig))
+		}
+	}
+
+	for _, group := range ref readFile<wycheproofFile>(ref (path + "verify_test.json")).testGroups {
+		for _, each := range ref group.tests {
+			count++
+			isRight := match ReadPublicKey<P>(ref fromHex(textOf(ref group.publicKey))) {
+				Ok(public) => public.VerifyWithContext(ref fromHex(textOf(ref each.msg)), ref fromHex(textOf(ref each.ctx)), ref fromHex(ref each.sig)),
+				Err(_) => false,
+			}
+
+			expect.Equal(isRight, each.result == "valid")
+		}
+	}
+
+	return count
+}
+
+// vectors returns the directory of the files, or skips the test.
+func vectors() string? {
+	directory := os.LookupEnv(vectorsVariable) ?? ""
+	if len(directory) == 0 {
+		testing.Skip("the vectors are not here: make crypto-vectors fetches them, and make test reads them")
+		return None
+	}
+
+	return Some(directory)
+}
+
+// readFile returns what a file of vectors holds.
+func readFile<F: Reflect>(path ref string) F {
+	return json.Unmarshal<F>(ref os.ReadToString(path).Expect("the file")).Expect("JSON")
+}
+
+// arrayOf returns the N bytes that text writes, zeros where it is empty.
+func arrayOf<N: int>(text ref string) [N]byte {
+	var bytes [N]byte
+	(mut bytes[:]).Copy(ref fromHex(text))
+	return bytes
+}
+
+// textOf lends a text that a file has or not, and is empty when it has not.
+func textOf(text ref (string?)) ref string {
+	return match text {
+		Some(given) => given,
+		None => "",
+	}
+}
+
+// fromHex returns the bytes text writes.
+func fromHex(text ref string) []byte {
+	return hex.DecodeString(text).Expect("hexadecimal")
+}

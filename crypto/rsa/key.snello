@@ -1,0 +1,233 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"math/bits"
+
+	"crypto/der"
+)
+
+// twoPrimes is the version of an RSAPrivateKey that has two primes, as all
+// have that are read here.
+const twoPrimes byte = 0
+
+// mostExponent is the largest public exponent of a key that is read.
+const mostExponent u64 = 0xffffffff
+
+// publicExponentBytes is the bytes of PublicExponent.
+var publicExponentBytes = [3]byte{1, 0, 1}
+
+// A limits is what a public key must be to be read.
+struct limits impl Copy, Clone {
+	leastBits     int
+	leastExponent u64
+	mostExponent  u64
+}
+
+// strict is for a key that is in use, and legacy for one that verifies what
+// was signed long ago.
+const strict = limits{leastBits: LeastBits, leastExponent: PublicExponent, mostExponent: mostExponent}
+const legacy = limits{leastBits: 1024, leastExponent: 3, mostExponent: mostExponent}
+
+// A privateNumbers is the numbers of an RSAPrivateKey, RFC 8017 section
+// A.1.2, each in bytes with the most significant first.
+struct privateNumbers {
+	modulus        ref []byte // n
+	publicExponent ref []byte // e
+	exponent       ref []byte // d
+	first          ref []byte // p
+	second         ref []byte // q
+	firstExponent  ref []byte // d modulo p - 1
+	secondExponent ref []byte // d modulo q - 1
+	coefficient    ref []byte // 1 divided by q modulo p
+}
+
+// inOrder returns the numbers in the order in which they are written.
+func (n ref privateNumbers) inOrder() [8]ref []byte {
+	return [8]ref []byte{n.modulus, n.publicExponent, n.exponent, n.first, n.second, n.firstExponent, n.secondExponent, n.coefficient}
+}
+
+// bytes returns an RSAPrivateKey in DER. It is made at its full length, so
+// that no shorter copy of it is left behind.
+func (n ref privateNumbers) bytes() []byte {
+	version := []byte{twoPrimes}
+	var length = der.NumberSize(ref version)
+	for _, number := range n.inOrder() {
+		length += der.NumberSize(number)
+	}
+
+	var bytes = make([]byte, 0, der.ElementSize(length))
+	der.WriteHeader(mut bytes, der.Sequence, length)
+	der.WriteNumber(mut bytes, ref version)
+	for _, number := range n.inOrder() {
+		der.WriteNumber(mut bytes, number)
+	}
+
+	return bytes
+}
+
+// readPrivate returns the private key that bytes hold: an RSAPrivateKey in
+// DER, within limits, whose numbers belong together.
+func readPrivate(bytes ref []byte, limits ref limits) Result<PrivateKey, Error> {
+	numbers := readNumbers(bytes) ?? return Err(InvalidPrivateKey)
+	public := match newPublic(numbers.modulus, numbers.publicExponent, limits) {
+		Ok(key) => key,
+		Err(KeyLength) => return Err(KeyLength),
+		Err(_) => return Err(InvalidPrivateKey),
+	}
+
+	// Each prime has half the bits, which the lengths and the highest bits
+	// say, and is odd.
+	half := public.Bits() / 2
+	first := newPrime(numbers.first, numbers.firstExponent, half) ?? return Err(InvalidPrivateKey)
+	second := newPrime(numbers.second, numbers.secondExponent, half) ?? return Err(InvalidPrivateKey)
+	size := len(first.modulus.words)
+	if public.Bits()%2 != 0 || len(numbers.exponent) > public.Size() || len(numbers.coefficient) > wordBytes*size {
+		return Err(InvalidPrivateKey)
+	}
+
+	var coefficient = make([]u64, size)
+	load(mut coefficient, numbers.coefficient)
+	var key = PrivateKey{public: public, first: first, second: second, coefficient: coefficient, encoded: bytes.Clone()}
+	var exponent [mostWords]u64
+	load(mut exponent[:], numbers.exponent)
+	if !key.belongs(exponent[:wordsFor(key.public.Bits())]).Declassify() {
+		return Err(InvalidPrivateKey)
+	}
+
+	return Ok(key)
+}
+
+// belongs returns whether the numbers of a key whose private exponent is
+// exponent are those that the others make them, and puts the coefficient in
+// Montgomery form, which until then is as it was read.
+func (k mut PrivateKey) belongs(exponent ref []u64) subtle.Choice {
+	size := len(k.first.modulus.words)
+	var product, sum [2 * mostPrimeWords]u64
+	multiply(mut product[:2*size], ref k.first.modulus.words, ref k.second.modulus.words)
+	copyWords(mut sum[:2*size], ref k.public.modulus.words)
+	isProduct := isEqual(product[:2*size], sum[:2*size])
+	isFirst := k.first.undoes(exponent, k.public.exponent)
+	isSecond := k.second.undoes(exponent, k.public.exponent)
+
+	// The coefficient in Montgomery form, times q out of it, is their product.
+	p := ref k.first.modulus
+	isReduced := isBelow(ref k.coefficient, ref p.words)
+	p.into(mut k.coefficient, mut sum[:])
+	var one [mostPrimeWords]u64
+	p.reduceOnce(mut one[:size], ref k.second.modulus.words, 0)
+	p.times(mut one[:size], ref k.coefficient, mut sum[:])
+	return isProduct.And(isFirst).And(isSecond).And(isReduced).And(isSmall(one[:size], 1))
+}
+
+// newPrime returns a prime of count bits and its exponent, or None when the
+// number has not that many bits or is even, or the exponent is longer.
+func newPrime(number ref []byte, exponent ref []byte, count int) prime? {
+	bytes := (count + 7) / 8
+	if len(number) != bytes || len(exponent) > bytes || bitsOf(ref []u64{u64(number[0])}) != count-8*(bytes-1) || number[bytes-1]&1 == 0 {
+		return None
+	}
+
+	var value = newWiped(wordsFor(count))
+	load(mut value.words, number)
+	m := newModulus(ref value.words, count)
+	var power = make([]u64, len(m.words))
+	load(mut power, exponent)
+	return Some(prime{modulus: m, exponent: power})
+}
+
+// privateBytes returns the RSAPrivateKey of a key's numbers, in the order in
+// which it has them.
+func privateBytes(modulus ref []u64, exponent ref []u64, first ref []u64, second ref []u64, firstExponent ref []u64, secondExponent ref []u64, coefficient ref []u64) wipedBytes {
+	n, d := bytesOf(modulus), bytesOf(exponent)
+	p, q := bytesOf(first), bytesOf(second)
+	a, b, c := bytesOf(firstExponent), bytesOf(secondExponent), bytesOf(coefficient)
+	e := publicExponentBytes
+	numbers := privateNumbers{modulus: ref n.bytes, publicExponent: ref e[:], exponent: ref d.bytes, first: ref p.bytes, second: ref q.bytes, firstExponent: ref a.bytes, secondExponent: ref b.bytes, coefficient: ref c.bytes}
+	return wipedBytes{bytes: numbers.bytes()}
+}
+
+// readNumbers returns the numbers that an RSAPrivateKey in DER holds, or
+// None when it is not one of two primes.
+func readNumbers(bytes ref []byte) privateNumbers? {
+	version, rest := der.ReadNumber(der.ReadOnly(bytes, der.Sequence) ?? return None) ?? return None
+	if !version.Equal(ref []byte{twoPrimes}) {
+		return None
+	}
+
+	n, afterN := der.ReadNumber(rest) ?? return None
+	e, afterE := der.ReadNumber(afterN) ?? return None
+	d, afterD := der.ReadNumber(afterE) ?? return None
+	p, afterP := der.ReadNumber(afterD) ?? return None
+	q, afterQ := der.ReadNumber(afterP) ?? return None
+	first, afterFirst := der.ReadNumber(afterQ) ?? return None
+	second, afterSecond := der.ReadNumber(afterFirst) ?? return None
+	coefficient, end := der.ReadNumber(afterSecond) ?? return None
+	if len(end) != 0 {
+		return None
+	}
+
+	return Some(privateNumbers{modulus: n, publicExponent: e, exponent: d, first: p, second: q, firstExponent: first, secondExponent: second, coefficient: coefficient})
+}
+
+// readPublic returns the public key that bytes hold: an RSAPublicKey in DER,
+// RFC 8017 section A.1.1, within limits.
+func readPublic(bytes ref []byte, limits ref limits) Result<PublicKey, Error> {
+	numbers := der.ReadOnly(bytes, der.Sequence) ?? return Err(InvalidPublicKey)
+	modulus, rest := der.ReadNumber(numbers) ?? return Err(InvalidPublicKey)
+	exponent, end := der.ReadNumber(rest) ?? return Err(InvalidPublicKey)
+	if len(end) != 0 {
+		return Err(InvalidPublicKey)
+	}
+
+	return newPublic(modulus, exponent, limits)
+}
+
+// newPublic returns the public key of a modulus and an exponent within
+// limits.
+func newPublic(modulus ref []byte, exponent ref []byte, limits ref limits) Result<PublicKey, Error> {
+	digits, power := digitsOf(modulus), digitsOf(exponent)
+	count := if len(digits) == 0 { 0 } else { 8*(len(digits)-1) + bits.Len8(digits[0]) }
+	if count < limits.leastBits || count > MostBits {
+		return Err(KeyLength)
+	}
+
+	if digits[len(digits)-1]&1 == 0 || len(power) > wordBytes {
+		return Err(InvalidPublicKey)
+	}
+
+	var number [1]u64
+	load(mut number[:], power)
+	if number[0] < limits.leastExponent || number[0] > limits.mostExponent || number[0]&1 == 0 {
+		return Err(InvalidPublicKey)
+	}
+
+	var words [mostWords]u64
+	load(mut words[:], digits)
+	return Ok(PublicKey{modulus: newModulus(words[:wordsFor(count)], count), exponent: number[0], isLegacy: limits.leastBits < LeastBits})
+}
+
+// publicBytes returns an RSAPublicKey in DER.
+func publicBytes(modulus ref []byte, exponent ref []byte) []byte {
+	length := der.NumberSize(modulus) + der.NumberSize(exponent)
+	var bytes = make([]byte, 0, der.ElementSize(length))
+	der.WriteHeader(mut bytes, der.Sequence, length)
+	der.WriteNumber(mut bytes, modulus)
+	der.WriteNumber(mut bytes, exponent)
+	return bytes
+}
+
+// digitsOf returns the bytes of a number from its first that is not 0.
+func digitsOf(number ref []byte) ref []byte {
+	var start = 0
+	for start < len(number) && number[start] == 0 {
+		start++
+	}
+
+	return number[start:]
+}

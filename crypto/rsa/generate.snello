@@ -1,0 +1,308 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"crypto/secret"
+	"crypto/subtle"
+	"math/bits"
+)
+
+// Making a key, as FIPS 186-5 makes one: two primes by its section A.1.3 and
+// the private exponent by A.1.1.
+//
+// Of the numbers that A.1.3 may be asked for, the primes here are 7 modulo
+// 8. Half of the prime less 1 is then odd, and Miller and Rabin's test is
+// one power.
+
+// primeEnd is the lowest three bits of every prime that is made.
+const primeEnd u64 = 7
+
+// leastTop is the highest word of the least prime allowed, rounded up: the
+// square root of 2 times 2 to the power 63. The product of two such primes
+// has all of its bits.
+const leastTop u64 = 0xb504f333f9de6485
+
+// How many numbers are tried before a prime is given up is firstDraws for
+// each of its key's bits, and secondDraws for those of the second: steps 4.7
+// and 5.8. A number that is too low or too near the other prime is drawn
+// again and not counted, as steps 4.4, 5.4 and 5.5 have it.
+const firstDraws = 5
+const secondDraws = 10
+
+// distantBits is how many of the highest bits of the two primes are not all
+// to be the same: step 5.5, which has them further apart than 2 to the
+// power of their bits less distantBits.
+const distantBits = 100
+
+// Table B.1: how many rounds of Miller and Rabin's test a prime of fewer
+// than shortPrime bits takes, and a longer one. The chance that a number
+// passes that is no prime is then below 2 to the power -112 for the first
+// length there is, and below -128 from 1,536 bits.
+const shortPrime = 1536
+const shortRounds = 5
+const longRounds = 4
+
+// sieveLimit is the least number that candidates are not divided by: one
+// of the limits that section B.3 recommends, from 1,000 to 100,000.
+const sieveLimit = 10000
+
+// A group is a few small primes that are looked for in one go, and their
+// product, which is below 2 to the power 64.
+struct group {
+	primes  []u64
+	product u64
+	inverse u64   // minus 1 divided by the product, modulo 2 to the power 64
+}
+
+// divides returns whether a prime of the group divides a number. What a
+// number that serves leaves is not seen in the time it takes, and one that
+// does not is thrown away.
+func (g ref group) divides(number ref []u64) bool {
+	// The number is folded a word at a time, as Montgomery's method does, to
+	// one below the product. That is the number divided by a power of 2
+	// modulo the product, which each prime divides if it divides the number.
+	var folded u64 = 0
+	for i := 0; i < len(number); i++ {
+		low, carry := bits.Add64(number[i], folded, 0)
+		high, lowest := bits.Mul64(low*g.inverse, g.product)
+		_, more := bits.Add64(low, lowest, 0)
+		folded = high + carry + more
+	}
+
+	// An odd prime divides a word when the word times the prime's inverse is
+	// no more than the quotient of the largest word by the prime: Granlund
+	// and Montgomery, "Division by invariant integers using multiplication",
+	// section 9.
+	for _, prime := range g.primes {
+		if folded*inverseOf(prime) <= 0xffffffffffffffff/prime {
+			return true
+		}
+	}
+
+	return false
+}
+
+// generate returns a key of bits bits.
+func generate(count int) Result<PrivateKey, Error> {
+	half := count / 2
+	groups := smallPrimes()
+	var first, second = newWiped(half / wordBits), newWiped(half / wordBits)
+	for {
+		findPrime(mut first.words, ref []u64{}, ref groups, firstDraws*count)?
+		findPrime(mut second.words, ref first.words, ref groups, secondDraws*count)?
+
+		// Section A.1.1 has other primes drawn when the private exponent comes
+		// out short, which is not going to happen.
+		if key := keyOf(ref first.words, ref second.words)? {
+			return Ok(key)
+		}
+	}
+}
+
+// findPrime sets prime to a random prime of all its words, which is not near
+// other, when there is one: steps 4 and 5 of section A.1.3. It tries draws
+// numbers. Of those that are not counted there are mostDraws one after
+// another at most, which a generator that works comes to once in 2 to the
+// power 64.
+func findPrime(prime mut []u64, other ref []u64, groups ref []group, draws int) Result<(), Error> {
+	size := len(prime)
+	exponentGroup := groupOf([]u64{PublicExponent})
+	var drawn = bytesOf(prime)
+	var tried, refused = 0, 0
+	for tried < draws && refused < mostDraws {
+		fill(mut drawn.bytes)?
+		load(prime, ref drawn.bytes)
+		prime[0] |= primeEnd
+		if prime[size-1] < leastTop || (len(other) > 0 && isNear(prime, other)) {
+			refused++
+			continue
+		}
+
+		tried++
+		refused = 0
+
+		// The public exponent is a prime, so it has an inverse unless it
+		// divides the prime less 1.
+		prime[0] ^= 1
+		isMultiple := exponentGroup.divides(prime)
+		prime[0] ^= 1
+		if !isMultiple && !isDivided(prime, groups) && isPrime(prime)? {
+			return Ok(())
+		}
+	}
+
+	return Err(UnfitRandom)
+}
+
+// isDivided returns whether a prime of any group divides a number.
+func isDivided(number ref []u64, groups ref []group) bool {
+	for _, group := range groups {
+		if group.divides(number) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isNear returns whether the distantBits highest bits of two primes'
+// difference are 1 or less: whether they are as near as 2 to the power of
+// their bits less distantBits, or a little further.
+func isNear(a ref []u64, b ref []u64) bool {
+	size := len(a)
+	var difference, opposite = newWiped(size), newWiped(size)
+	copyWords(mut difference.words, a)
+	copyWords(mut opposite.words, b)
+	isNegative := subtract(mut difference.words, b)
+	subtract(mut opposite.words, a)
+	subtle.Assign(subtle.FromBit(isNegative), mut difference.words, ref opposite.words)
+	return difference.words[size-1] == 0 && difference.words[size-2]>>u64(2*wordBits-distantBits) <= 1
+}
+
+// isPrime returns whether a number that is 3 modulo 4 passes Miller and
+// Rabin's test, section B.3.1, or the error of the generator. With the
+// number 2*m + 1 for an odd m, a random number to the power m is 1 or minus
+// 1 modulo a prime. All but a few numbers that are no prime fail at once.
+func isPrime(number ref []u64) Result<bool, Error> {
+	m := newModulus(number, bitsOf(number))
+	size := len(m.words)
+	rounds := if m.bits < shortPrime { shortRounds } else { longRounds }
+	var work = newWorkspace()
+	var exponent, one, minusOne = newWiped(size), newWiped(size), newWiped(size)
+	copyWords(mut exponent.words, number)
+	halve(mut exponent.words)
+	one.words[0] = 1
+	m.into(mut one.words, mut work.sum[:])
+	copyWords(mut minusOne.words, number)
+	subtract(mut minusOne.words, ref one.words)
+
+	// The random number is drawn in Montgomery form, so 1 and minus 1, which
+	// every number passes with, are looked for in it too.
+	// The last one is left at either, which gives the prime away.
+	var power = newWiped(size)
+	for i := 0; i < rounds; i++ {
+		for {
+			draw(mut power.words, ref m)?
+			if !isEqual(ref power.words, ref one.words).Or(isEqual(ref power.words, ref minusOne.words)).Declassify() {
+				break
+			}
+		}
+
+		m.power(mut power.words, ref exponent.words, mut work)
+		if !isEqual(ref power.words, ref one.words).Or(isEqual(ref power.words, ref minusOne.words)).Declassify() {
+			return Ok(false)
+		}
+	}
+
+	return Ok(true)
+}
+
+// keyOf returns the private key of two primes, or None when its private
+// exponent is not longer than one of them, which A.1.1 has it be. The
+// exponent is 1 divided by the public one modulo L, the least common
+// multiple of the primes, each less 1.
+func keyOf(p ref []u64, q ref []u64) Result<PrivateKey?, Error> {
+	size := len(p)
+	var exponent = newWiped(2 * size)
+	invertExponent(mut exponent.words, ref commonMultiple(p, q).words)
+	if isSmall(exponent.words[size:], 0).Declassify() {
+		return Ok(None)
+	}
+
+	var first, second, coefficient, divisor = newWiped(size), newWiped(size), newWiped(size), newWiped(size)
+	remainderLess(mut first.words, ref exponent.words, p)
+	remainderLess(mut second.words, ref exponent.words, q)
+	m := newModulus(p, size*wordBits)
+	m.reduceOnce(mut coefficient.words, q, 0)
+	m.inverted(mut coefficient.words, mut divisor.words)
+
+	var modulus = newWiped(2 * size)
+	multiply(mut modulus.words, p, q)
+	return readPrivate(ref privateBytes(ref modulus.words, ref exponent.words, p, q, ref first.words, ref second.words, ref coefficient.words).bytes, ref strict).Map(func(key PrivateKey) PrivateKey? { return Some(key) })
+}
+
+// commonMultiple returns L. Half of each prime less 1 is odd, so it is twice
+// the product of those halves, divided by what divides both.
+func commonMultiple(p ref []u64, q ref []u64) wiped {
+	size := len(p)
+	var first, second, divisor, rest = newWiped(size), newWiped(size), newWiped(size), newWiped(size)
+	copyWords(mut first.words, p)
+	copyWords(mut second.words, q)
+	halve(mut first.words)
+	halve(mut second.words)
+	var product, multiple = newWiped(2 * size), newWiped(2 * size)
+	multiply(mut product.words, ref first.words, ref second.words)
+	newModulus(ref first.words, size*wordBits-1).inverted(mut second.words, mut divisor.words)
+	divide(mut multiple.words, mut rest.words, ref product.words, ref divisor.words)
+	copyWords(mut product.words, ref multiple.words)
+	add(mut multiple.words, ref product.words)
+	return multiple
+}
+
+// invertExponent sets exponent to 1 divided by PublicExponent modulo L,
+// which is even. With e the public exponent and x minus 1 divided by L
+// modulo e, L*x + 1 is a multiple of e, and the quotient is below L. e is a
+// prime, so 1 divided by L is L to the power e - 2 modulo it: Fermat's
+// little theorem.
+func invertExponent(exponent mut []u64, multiple ref []u64) {
+	divisor := [1]u64{PublicExponent}
+	var rest = [1]u64{}
+	divide(exponent, mut rest[:], multiple, ref divisor[:])
+
+	m := newModulus(ref divisor[:], bitsOf(ref divisor[:]))
+	var inverse [blockWords]u64
+	var sum [2 * blockWords]u64
+	inverse[0] = rest[0]
+	m.into(mut inverse[:], mut sum[:])
+	m.publicPower(mut inverse[:], PublicExponent-2, mut sum[:])
+	m.outOf(mut inverse[:], mut sum[:])
+
+	// L is even, so adding 1 to its product sets the lowest bit.
+	var product = newWiped(len(multiple))
+	rest[0] = addRow(mut product.words, PublicExponent-inverse[0], multiple)
+	product.words[0] |= 1
+	divide(exponent, mut rest[:], ref product.words, ref divisor[:])
+}
+
+// smallPrimes returns the odd primes below sieveLimit in groups, the
+// smallest first: the sieve of Eratosthenes.
+func smallPrimes() []group {
+	var isComposite = make([]bool, sieveLimit)
+	var groups, primes = []group{}, []u64{}
+	var product u64 = 1
+	for i := 3; i < sieveLimit; i += 2 {
+		if isComposite[i] {
+			continue
+		}
+
+		for j := i * i; j < sieveLimit; j += 2 * i {
+			isComposite[j] = true
+		}
+
+		high, low := bits.Mul64(product, u64(i))
+		if high != 0 {
+			groups.Push(groupOf(primes))
+			primes, product = []u64{}, u64(i)
+		} else {
+			product = low
+		}
+
+		primes.Push(u64(i))
+	}
+
+	groups.Push(groupOf(primes))
+	return groups
+}
+
+// groupOf returns the group of primes whose product is a word.
+func groupOf(primes []u64) group {
+	var product u64 = 1
+	for _, prime := range ref primes {
+		product *= prime
+	}
+
+	return group{primes: primes, product: product, inverse: 0 - inverseOf(product)}
+}

@@ -1,0 +1,146 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/subtle"
+	"math/bits"
+)
+
+// A modulus is an odd number of N words, and what Montgomery's method and
+// dividing need of it. The numbers its methods take and return are N words,
+// the least significant first, and below it.
+struct modulus<N: int> {
+	words   [N]u64
+	inverse u64    // what the first word times it, plus 1, is a multiple of 2 to the power 64
+	one     [N]u64 // 2 to the power 64N, modulo it: 1, as the method keeps it
+	square  [N]u64 // that number's square, which takes a number to the form the method keeps
+	batches int    // how many batches of division steps are enough for every number below it
+	start   [N]u64 // what the steps begin with, so that they end with an inverse in that form
+}
+
+// times returns a times b divided by 2 to the power 64N, by Montgomery's
+// method a word at a time: the CIOS method of Koc, Acar and Kaliski's
+// "Analyzing and Comparing Montgomery Multiplication Algorithms".
+func (m ref modulus<N>) times(a ref [N]u64, b ref [N]u64) [N]u64 {
+	var sum [N]u64
+	var above u64 = 0
+	for i := 0; i < N; i++ {
+		high, over := plusProduct(mut sum, a[i], b, above)
+		above = over + m.folded(mut sum, high)
+	}
+
+	return m.reducedOnce(ref sum, above)
+}
+
+// folded adds the multiple of the modulus to sum that makes its first word
+// 0, and divides it by 2 to the power 64, each word written in the place
+// of the one below it. high is the word past the last, and what is
+// carried out is returned.
+func (m ref modulus<N>) folded(sum mut [N]u64, high u64) u64 {
+	uppers, lowers := products(sum[0]*m.inverse, ref m.words)
+	var carry u64 = 0
+	for i := 0; i < N; i++ {
+		sum[i], carry = bits.Add64(sum[i], lowers[i], carry)
+	}
+
+	above, over := bits.Add64(high, 0, carry)
+	carry = 0
+	for i := 1; i < N; i++ {
+		sum[i-1], carry = bits.Add64(sum[i], uppers[i-1], carry)
+	}
+
+	last, more := bits.Add64(above, uppers[N-1], carry)
+	sum[N-1] = last
+	return over + more
+}
+
+// plus returns the sum of two numbers.
+func (m ref modulus<N>) plus(a ref [N]u64, b ref [N]u64) [N]u64 {
+	var sum [N]u64
+	var carry u64 = 0
+	for i := 0; i < N; i++ {
+		sum[i], carry = bits.Add64(a[i], b[i], carry)
+	}
+
+	return m.reducedOnce(ref sum, carry)
+}
+
+// minus returns the difference of two numbers.
+func (m ref modulus<N>) minus(a ref [N]u64, b ref [N]u64) [N]u64 {
+	less, borrow := subtracted(a, b)
+	return m.plusIf(subtle.FromBit(borrow), ref less)
+}
+
+// halved returns a number divided by 2.
+func (m ref modulus<N>) halved(a ref [N]u64) [N]u64 {
+	// The modulus is added to an odd number, which makes it even.
+	isOdd := subtle.FromBit(a[0])
+	var sum [N]u64
+	var carry u64 = 0
+	for i := 0; i < N; i++ {
+		sum[i], carry = bits.Add64(a[i], subtle.Select(isOdd, m.words[i], 0), carry)
+	}
+
+	for i := 0; i < N-1; i++ {
+		sum[i] = sum[i]>>1 | sum[i+1]<<63
+	}
+
+	sum[N-1] = sum[N-1]>>1 | carry<<63
+	return sum
+}
+
+// reducedOnce returns a number below twice the modulus modulo it. above is
+// its word past the last, 0 or 1.
+func (m ref modulus<N>) reducedOnce(a ref [N]u64, above u64) [N]u64 {
+	less, borrow := subtracted(a, ref m.words)
+	_, isBelow := bits.Sub64(above, 0, borrow)
+	return m.plusIf(subtle.FromBit(isBelow), ref less)
+}
+
+// plusIf returns a number with the modulus added when choice is true: when
+// it is a difference that went below zero.
+func (m ref modulus<N>) plusIf(choice subtle.Choice, a ref [N]u64) [N]u64 {
+	var sum [N]u64
+	var carry u64 = 0
+	for i := 0; i < N; i++ {
+		sum[i], carry = bits.Add64(a[i], subtle.Select(choice, m.words[i], 0), carry)
+	}
+
+	return sum
+}
+
+// plusProduct adds a word times a number to sum, whose word past the last
+// is high, and returns that word and what is carried out of it.
+func plusProduct<N: int>(sum mut [N]u64, word u64, number ref [N]u64, high u64) (u64, u64) {
+	// The products' low halves are one chain of carries and their high
+	// halves another, a word above. Each is a loop of its own, so that a
+	// compiler keeps its carry in the processor's flag.
+	uppers, lowers := products(word, number)
+	var carry u64 = 0
+	for i := 0; i < N; i++ {
+		sum[i], carry = bits.Add64(sum[i], lowers[i], carry)
+	}
+
+	above, over := bits.Add64(high, 0, carry)
+	carry = 0
+	for i := 1; i < N; i++ {
+		sum[i], carry = bits.Add64(sum[i], uppers[i-1], carry)
+	}
+
+	last, more := bits.Add64(above, uppers[N-1], carry)
+	return (last, over+more)
+}
+
+// products returns the high halves and the low ones of a word times each
+// word of a number.
+func products<N: int>(word u64, number ref [N]u64) ([N]u64, [N]u64) {
+	var uppers, lowers [N]u64
+	for i := 0; i < N; i++ {
+		uppers[i], lowers[i] = bits.Mul64(word, number[i])
+	}
+
+	return (uppers, lowers)
+}

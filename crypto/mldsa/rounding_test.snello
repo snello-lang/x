@@ -1,0 +1,130 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package mldsa
+
+import "expect"
+
+// Every number modulo the prime is split at 2^13 as the standard says.
+func TestSplitPower() {
+	var wrong = 0
+	for start := 0; start < int(prime); start += degree {
+		numbers := numbersFrom(start)
+		high, low := numbers.splitPower()
+		var raised = high
+		raised.raise()
+		for i := 0; i < degree; i++ {
+			number := int(numbers.numbers[i])
+			rest := centered(number, 1<<13)
+			isHigh := int(high.numbers[i]) == (number-rest)>>13 && int(raised.numbers[i]) == number-rest
+			if !isHigh || int(low.numbers[i]) != rest {
+				wrong++
+			}
+		}
+	}
+
+	expect.Equal(wrong, 0)
+}
+
+// Every number modulo the prime is split in steps as the standard says, and
+// moved by a hint as it says, with both sizes of step.
+func TestSplitSteps() {
+	expect.Equal(wrongSteps<MLDSA44>(), 0)
+	expect.Equal(wrongSteps<MLDSA65>(), 0)
+}
+
+// A hint is 1 where the high part of a commitment changes, for numbers at
+// every edge of every step and for what changes them by as much as may be.
+func TestHints() {
+	expect.Equal(wrongHints<MLDSA44>(), 0)
+	expect.Equal(wrongHints<MLDSA65>(), 0)
+}
+
+// wrongSteps returns for how many numbers splitSteps, stepOf or hinted is
+// not what Decompose and UseHint are.
+func wrongSteps<P: Parameters>() int {
+	var wrong = 0
+	for start := 0; start < int(prime); start += degree {
+		numbers := numbersFrom(start)
+		high, low := numbers.splitSteps<P>()
+		var every [degree]byte
+		for i := 0; i < degree; i++ {
+			every[i] = byte(i)
+		}
+
+		moved, unmoved := numbers.hinted<P>(ref every[:]), numbers.hinted<P>(every[:0])
+		for i := 0; i < degree; i++ {
+			step, rest := decomposed<P>(int(numbers.numbers[i]))
+			steps := int(P.steps())
+			next := if rest > 0 { (step + 1) % steps } else { (step + steps - 1) % steps }
+			isSplit := int(high.numbers[i]) == step && int(low.numbers[i]) == rest
+			if !isSplit || int(unmoved.numbers[i]) != step || int(moved.numbers[i]) != next {
+				wrong++
+			}
+		}
+	}
+
+	return wrong
+}
+
+// wrongHints returns for how many pairs of a number and a change to it hints
+// is not what MakeHint is.
+func wrongHints<P: Parameters>() int {
+	half := int(stepSize<P>() / 2)
+	most := half - int(largestProduct<P>()) - 1 // what the low part is at most when hints are made
+	var wrong = 0
+	for step := 0; step < int(P.steps()); step++ {
+		for _, rest := range [7]int{-most, 1 - most, -1, 0, 1, most - 1, most} {
+			whole := modulo(2*half*step + rest)
+			_, low := decomposed<P>(whole)
+			for near := -3; near <= 3; near++ {
+				for _, change := range [5]int{half - low + near, -half - low + near, near, half - 4 + near, 4 - half + near} {
+					if change >= half || change <= -half {
+						continue // it is thrown away before
+					}
+
+					var high, lowPart polynomial
+					high.numbers[5], lowPart.numbers[5] = i32(step), i32(rest+change)
+					before, _ := decomposed<P>(whole)
+					after, _ := decomposed<P>(modulo(whole + change))
+					expected := if before != after { 1 } else { 0 }
+					if int(hints<P>(ref high, ref lowPart).numbers[5]) != expected || before != step {
+						wrong++
+					}
+				}
+			}
+		}
+	}
+
+	return wrong
+}
+
+// decomposed is Decompose as the standard writes it, algorithm 36.
+func decomposed<P: Parameters>(number int) (int, int) {
+	size := (int(prime) - 1) / int(P.steps())
+	rest := centered(number, size)
+	if number-rest == int(prime)-1 {
+		return (0, rest-1)
+	}
+
+	return ((number-rest)/size, rest)
+}
+
+// centered is the standard's mod±: what number is modulo an even size, above
+// minus half of it and up to half of it.
+func centered(number int, size int) int {
+	rest := number % size
+	return if rest > size/2 { rest - size } else { rest }
+}
+
+// numbersFrom returns the polynomial of the numbers from start, modulo the
+// prime.
+func numbersFrom(start int) polynomial {
+	var result polynomial
+	for i := 0; i < degree; i++ {
+		result.numbers[i] = i32(modulo(start + i))
+	}
+
+	return result
+}

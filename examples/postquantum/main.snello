@@ -1,0 +1,146 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Command postquantum has two sides agree on a key that stays secret from
+// who keeps what they send until there is a quantum computer. The key is
+// made of two secrets, one of X25519 and one of ML-KEM, and is safe while
+// either of the two is.
+//
+// Ada asks with a public key of each. Bob answers with his of X25519 and
+// with what ML-KEM makes of hers, and signs both the question and the
+// answer with ML-DSA, by which she knows that it is his, and his to her.
+// Bob does not know who asks: a program that has to know has Ada sign as
+// well, as the example handshake does.
+package main
+
+import (
+	"crypto/secret"
+	"fmt"
+
+	"x/crypto/aead"
+	"x/crypto/ecdh"
+	"x/crypto/hkdf"
+	"x/crypto/mldsa"
+	"x/crypto/mlkem"
+	"x/crypto/sha256"
+)
+
+// purpose is the context of Bob's signature and begins what the key is for,
+// so that neither is good for anything else.
+const purpose = "postquantum example"
+
+// keyLength is how many bytes the conversation's key is.
+const keyLength = 32
+
+// A Refusal says why an answer is not taken.
+enum Refusal impl Error, Clone {
+	// NotSigned is that it is not signed by who it should be.
+	NotSigned
+}
+
+// Error returns what is wrong.
+func (r ref Refusal) Error() string {
+	return match *r {
+		NotSigned => "the answer is not signed by who it should be".Clone(),
+	}
+}
+
+// A secrets is the two private keys that Ada made for one conversation.
+struct secrets {
+	curve   ecdh.PrivateKey<ecdh.X25519>
+	lattice mlkem.PrivateKey<mlkem.MLKEM768>
+}
+
+// question returns what Ada sends: both public keys.
+func (s ref secrets) question() question {
+	return question{curve: s.curve.Public().Bytes().Clone(), lattice: s.lattice.Public().Bytes().Clone()}
+}
+
+// A question is the public keys of X25519 and ML-KEM of who asks.
+struct question {
+	curve   []byte
+	lattice []byte
+}
+
+// An answer is the public key of X25519 of who answers, the ciphertext that
+// ML-KEM made, and the signature of them with the question.
+struct answer {
+	curve      []byte
+	ciphertext []byte
+	signature  []byte
+}
+
+func main() {
+	match run() {
+		Ok(_) => {},
+		Err(e) => fmt.Println("failed:", e),
+	}
+}
+
+// run holds the conversation, and then has the answer changed on its way.
+func run() Result<(), Error> {
+	bob := mldsa.Generate<mldsa.MLDSA65>()?
+	ada := secrets{curve: ecdh.Generate<ecdh.X25519>()?, lattice: mlkem.Generate<mlkem.MLKEM768>()?}
+	asked := ada.question()
+	answered, atBob := reply(ref bob, ref asked)?
+	var received = answered
+
+	atAda := finish(ref ada, bob.Public(), ref received)?
+	sealed := aead.ChaCha20Poly1305.New(ref atAda)?.Seal("hello, Bob".Bytes(), ref []byte{})?
+	opened := aead.ChaCha20Poly1305.New(ref atBob)?.Open(ref sealed, ref []byte{})?
+	fmt.Println("Bob reads:", string(opened))
+
+	received.ciphertext[0] ^= 1
+	match finish(ref ada, bob.Public(), ref received) {
+		Ok(_) => fmt.Println("Ada took a changed answer"),
+		Err(e) => fmt.Println("Ada, of a changed answer:", e),
+	}
+
+	return Ok(())
+}
+
+// reply returns what Bob sends back, and the key he has.
+func reply(identity ref mldsa.PrivateKey<mldsa.MLDSA65>, asked ref question) Result<(answer, []byte), Error> {
+	mine := ecdh.Generate<ecdh.X25519>()?
+	ofCurve := mine.Agree(ref ecdh.ReadPublicKey<ecdh.X25519>(ref asked.curve)?)?
+	ciphertext, ofLattice := mlkem.ReadPublicKey<mlkem.MLKEM768>(ref asked.lattice)?.Encapsulate()?
+
+	said := saidOf(asked, mine.Public().Bytes(), ref ciphertext)
+	signature := identity.SignWithContext(ref said, purpose.Bytes())?
+	key := keyOf(ref ofLattice, ref ofCurve, ref said)?
+	return Ok((answer{curve: mine.Public().Bytes().Clone(), ciphertext: ciphertext, signature: signature}, key))
+}
+
+// finish returns the key that Ada has, once the answer is known to be from
+// the holder of identity.
+func finish(mine ref secrets, identity ref mldsa.PublicKey<mldsa.MLDSA65>, answered ref answer) Result<[]byte, Error> {
+	said := saidOf(ref mine.question(), ref answered.curve, ref answered.ciphertext)
+	if !identity.VerifyWithContext(ref said, purpose.Bytes(), ref answered.signature) {
+		return Err(NotSigned)
+	}
+
+	ofCurve := mine.curve.Agree(ref ecdh.ReadPublicKey<ecdh.X25519>(ref answered.curve)?)?
+	ofLattice := mine.lattice.Decapsulate(ref answered.ciphertext)?
+	return Ok(keyOf(ref ofLattice, ref ofCurve, ref said)?)
+}
+
+// saidOf returns all that the two sides sent but for the signature, each
+// part of it of a length that does not change.
+func saidOf(asked ref question, curve ref []byte, ciphertext ref []byte) []byte {
+	said := []byte(purpose)
+	said.Extend(ref asked.curve)
+	said.Extend(ref asked.lattice)
+	said.Extend(curve)
+	said.Extend(ciphertext)
+	return said
+}
+
+// keyOf returns the conversation's key, made of both secrets, one after the
+// other, and of what was said.
+func keyOf(ofLattice ref mlkem.SharedSecret, ofCurve ref ecdh.SharedSecret<ecdh.X25519>, said ref []byte) Result<[]byte, Error> {
+	both := secret.New<byte, 64>()
+	(mut both.ExposeMut()[:32]).Copy(ofLattice.Expose())
+	(mut both.ExposeMut()[32:]).Copy(ofCurve.Expose())
+	return Ok(hkdf.Key<sha256.Hash256>(both.Expose()[:], ref []byte{}, said, keyLength)?)
+}

@@ -1,0 +1,92 @@
+// Copyright 2026 The Snello Programming Language. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nistec
+
+import (
+	"crypto/subtle"
+	"math/bits"
+
+	"crypto/divsteps"
+)
+
+// Dividing by the division steps of x/crypto/divsteps, which begin as the
+// modulus and a. After them g is 0 and f is 1 or -1. Each of f and g is all
+// along a multiple of a, modulo the modulus. d and e say which: they take the
+// same steps, and in the end d is 1 divided by a, or minus that. For an a of
+// 0, f stays the modulus and d stays 0.
+
+// inverted returns 1 divided by a number in the form Montgomery's method
+// keeps, in that form, or 0 for 0. It takes the same steps for every
+// number.
+func (m ref modulus<N>) inverted(a ref [N]u64) [N]u64 {
+	var f, g = m.words, *a
+	var fAbove, gAbove u64 = 0, 0 // the words past the last, which have the sign
+	var d = [N]u64{}
+	var e = m.start
+	var negative = divsteps.Start // minus delta: -1 for the 1 it begins as
+	for i := 0; i < m.batches; i++ {
+		steps, after := divsteps.Steps(negative, f[0], g[0])
+		nextF, nextFAbove := mixed(ref f, fAbove, ref g, gAbove, steps.U, steps.V)
+		nextG, nextGAbove := mixed(ref f, fAbove, ref g, gAbove, steps.Q, steps.R)
+		nextD, nextE := m.mixedIn(ref d, ref e, steps.U, steps.V), m.mixedIn(ref d, ref e, steps.Q, steps.R)
+		f, fAbove, g, gAbove = nextF, nextFAbove, nextG, nextGAbove
+		d, e, negative = nextD, nextE, after
+	}
+
+	return m.oppositeIf(subtle.FromBit(fAbove>>63), ref d)
+}
+
+// mixedIn returns a*u + b*v modulo the modulus, divided by 2 to the power
+// 64, for u and v in two's complement. The sum is below the modulus times 2
+// to the power 62, so folding its lowest word away leaves it below twice
+// the modulus.
+func (m ref modulus<N>) mixedIn(a ref [N]u64, b ref [N]u64, u u64, v u64) [N]u64 {
+	first, isFirstBelow := divsteps.Magnitude(u)
+	second, isSecondBelow := divsteps.Magnitude(v)
+	var sum [N]u64
+	high, _ := plusProduct(mut sum, first, ref m.oppositeIf(subtle.FromBit(isFirstBelow), a), 0)
+	above, _ := plusProduct(mut sum, second, ref m.oppositeIf(subtle.FromBit(isSecondBelow), b), high)
+	over := m.folded(mut sum, above)
+	return m.reducedOnce(ref sum, over)
+}
+
+// oppositeIf returns the modulus less a number when choice is true, and the
+// number when it is false.
+func (m ref modulus<N>) oppositeIf(choice subtle.Choice, a ref [N]u64) [N]u64 {
+	opposite, _ := subtracted(ref m.words, a)
+	return chosenOf(choice, ref opposite, a)
+}
+
+// mixed returns a*u + b*v divided by 2 to the power divsteps.BatchSteps, which it is
+// a multiple of. All are in two's complement, and each of a, b and the
+// result has a word past its last. What is carried out of that word is
+// dropped, as it is in two's complement, and the sum fits in the words.
+func mixed<N: int>(a ref [N]u64, aAbove u64, b ref [N]u64, bAbove u64, u u64, v u64) ([N]u64, u64) {
+	first, isFirstBelow := divsteps.Magnitude(u)
+	second, isSecondBelow := divsteps.Magnitude(v)
+	x, xAbove := signedBy(isFirstBelow, a, aAbove)
+	y, yAbove := signedBy(isSecondBelow, b, bAbove)
+	var sum [N]u64
+	high, _ := plusProduct(mut sum, first, ref x, first*xAbove)
+	above, _ := plusProduct(mut sum, second, ref y, high+second*yAbove)
+	for i := 0; i < N; i++ {
+		next := if i+1 < N { sum[i+1] } else { above }
+		sum[i] = sum[i]>>u64(divsteps.BatchSteps) | next<<u64(64-divsteps.BatchSteps)
+	}
+
+	return (sum, u64(i64(above)>>i64(divsteps.BatchSteps)))
+}
+
+// signedBy returns minus a number in two's complement, of N words and one
+// above, when isBelow is all ones, and the number when it is 0.
+func signedBy<N: int>(isBelow u64, a ref [N]u64, above u64) ([N]u64, u64) {
+	var number [N]u64
+	var carry = isBelow & 1
+	for i := 0; i < N; i++ {
+		number[i], carry = bits.Add64(a[i]^isBelow, 0, carry)
+	}
+
+	return (number, (above^isBelow)+carry)
+}
